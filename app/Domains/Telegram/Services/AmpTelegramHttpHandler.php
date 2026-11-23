@@ -4,11 +4,15 @@ namespace App\Domains\Telegram\Services;
 
 use Amp\ByteStream\ReadableIterableStream;
 use Amp\ByteStream\WritableResourceStream;
+use Amp\Http\Client\Connection\DefaultConnectionFactory;
+use Amp\Http\Client\Connection\UnlimitedConnectionPool;
 use Amp\Http\Client\HttpClient;
 use Amp\Http\Client\HttpClientBuilder;
 use Amp\Http\Client\HttpException;
 use Amp\Http\Client\Request;
 use Amp\Http\Client\StreamedContent;
+use Amp\Socket\Socks5SocketConnector;
+use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Promise\FulfilledPromise;
 use GuzzleHttp\Promise\PromiseInterface;
@@ -29,7 +33,26 @@ class AmpTelegramHttpHandler
 
     public function __construct()
     {
-        $this->client = (new HttpClientBuilder)->retry(0)->followRedirects(0)->build();
+        $builder = new HttpClientBuilder;
+        $proxy = TelegramWorkerSettings::query()->find(1)?->proxyConfig();
+
+        if ($proxy !== null) {
+            $proxyHost = str_contains($proxy['host'], ':') ? '['.$proxy['host'].']' : $proxy['host'];
+            $proxyAddress = 'tcp://'.$proxyHost.':'.$proxy['port'];
+            $connector = $proxy['type'] === 'socks5'
+                ? new Socks5SocketConnector(
+                    $proxyAddress,
+                    $proxy['username'] ?? null,
+                    $proxy['password'] ?? null,
+                    new PlainSocketConnector,
+                )
+                : new HttpProxySocketConnector($proxyAddress, $proxy['username'] ?? null, $proxy['password'] ?? null);
+            $builder = $builder->usingPool(new UnlimitedConnectionPool(
+                new DefaultConnectionFactory($connector),
+            ));
+        }
+
+        $this->client = $builder->retry(0)->followRedirects(0)->build();
     }
 
     /** @param array<string, mixed> $options */

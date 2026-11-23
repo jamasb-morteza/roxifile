@@ -3,7 +3,11 @@
 namespace Tests\Feature\Telegram;
 
 use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Models\TelegramWorkerSettings;
+use App\Domains\Telegram\Runtime\MadelineProtoFactory;
 use App\Domains\Telegram\Runtime\RoxiLoginException;
+use danog\MadelineProto\Stream\Proxy\HttpProxy;
+use danog\MadelineProto\Stream\Proxy\SocksProxy;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -12,6 +16,13 @@ use Tests\TestCase;
 class RoxiWebLoginTest extends TestCase
 {
     use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        config()->set('inertia.ssr.enabled', false);
+    }
 
     public function test_super_admin_sees_the_configured_roxi_username_in_telegram_settings(): void
     {
@@ -37,6 +48,69 @@ class RoxiWebLoginTest extends TestCase
             ->assertInertia(fn (Assert $page) => $page
                 ->component('settings/Telegram')
                 ->where('roxi_username', null));
+    }
+
+    public function test_super_admin_can_save_worker_proxy_settings_with_an_encrypted_password(): void
+    {
+        $admin = User::factory()->superAdmin()->create();
+
+        $this->actingAs($admin)
+            ->withSession(['auth.password_confirmed_at' => now()->timestamp])
+            ->putJson('/settings/telegram/proxy', [
+                'type' => 'socks5',
+                'host' => 'proxy.example.test',
+                'port' => 1080,
+                'username' => 'telegram-user',
+                'password' => 'proxy-secret',
+            ])
+            ->assertOk()
+            ->assertJsonPath('type', 'socks5')
+            ->assertJsonPath('host', 'proxy.example.test')
+            ->assertJsonPath('port', 1080)
+            ->assertJsonPath('username_configured', true)
+            ->assertJsonPath('password_configured', true)
+            ->assertDontSee('proxy-secret');
+
+        $settings = TelegramWorkerSettings::query()->findOrFail(1);
+        $this->assertSame('telegram-user', $settings->proxy_username);
+        $this->assertNotSame('telegram-user', $settings->getRawOriginal('proxy_username'));
+        $this->assertSame('proxy-secret', $settings->proxy_password);
+        $this->assertNotSame('proxy-secret', $settings->getRawOriginal('proxy_password'));
+
+        $madelineSettings = app(MadelineProtoFactory::class)
+            ->build(config('telegram'), 'proxy-test-session');
+        $this->assertArrayHasKey(SocksProxy::class, $madelineSettings->getConnection()->getProxies());
+
+        $this->putJson('/settings/telegram/proxy', [
+            'type' => 'http',
+            'host' => 'proxy.example.test',
+            'port' => 8080,
+        ])->assertOk();
+
+        $madelineSettings = app(MadelineProtoFactory::class)
+            ->build(config('telegram'), 'proxy-test-session');
+        $this->assertArrayHasKey(HttpProxy::class, $madelineSettings->getConnection()->getProxies());
+        $this->assertSame('proxy-secret', TelegramWorkerSettings::query()->findOrFail(1)->proxy_password);
+    }
+
+    public function test_worker_proxy_requires_valid_type_host_port_and_super_admin_access(): void
+    {
+        $admin = User::factory()->superAdmin()->create();
+        $this->actingAs($admin)
+            ->withSession(['auth.password_confirmed_at' => now()->timestamp])
+            ->putJson('/settings/telegram/proxy', [
+                'type' => 'socks5',
+                'host' => '',
+                'port' => 70000,
+            ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors(['host', 'port']);
+
+        $user = User::factory()->create();
+        $this->actingAs($user)
+            ->withSession(['auth.password_confirmed_at' => now()->timestamp])
+            ->putJson('/settings/telegram/proxy', ['type' => null])
+            ->assertForbidden();
     }
 
     public function test_guest_cannot_start_roxi_login(): void

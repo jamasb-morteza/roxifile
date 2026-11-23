@@ -2,10 +2,13 @@
 
 namespace App\Domains\Telegram\Runtime;
 
+use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use danog\MadelineProto\API;
 use danog\MadelineProto\Settings;
 use danog\MadelineProto\Settings\AppInfo;
 use danog\MadelineProto\Settings\Database\Postgres;
+use danog\MadelineProto\Stream\Proxy\HttpProxy;
+use danog\MadelineProto\Stream\Proxy\SocksProxy;
 use LogicException;
 
 /**
@@ -44,6 +47,18 @@ class MadelineProtoFactory
                 ->setUsername((string) ($db['username'] ?? ''))
                 ->setPassword((string) ($db['password'] ?? '')),
         );
+
+        $proxy = TelegramWorkerSettings::query()->find(1)?->proxyConfig();
+        if ($proxy !== null) {
+            $proxyClass = $proxy['type'] === 'socks5' ? SocksProxy::class : HttpProxy::class;
+            $settings->setConnection(
+                $settings->getConnection()->addProxy($proxyClass, [
+                    'address' => $proxy['host'],
+                    'port' => $proxy['port'],
+                    ...array_intersect_key($proxy, array_flip(['username', 'password'])),
+                ]),
+            );
+        }
 
         return $settings;
     }

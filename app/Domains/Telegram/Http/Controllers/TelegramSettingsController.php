@@ -4,6 +4,7 @@ namespace App\Domains\Telegram\Http\Controllers;
 
 use App\Domains\Telegram\Actions\AuthenticateRoxiTelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -12,6 +13,10 @@ class TelegramSettingsController
 {
     public function __invoke(Request $request, AuthenticateRoxiTelegramAccount $roxiLogin): Response
     {
+        $proxy = $request->user()->isSuperAdmin()
+            ? TelegramWorkerSettings::query()->find(1)
+            : null;
+
         return Inertia::render('settings/Telegram', [
             'connections' => TelegramConnection::query()
                 ->where('user_id', $request->user()->id)
@@ -30,6 +35,13 @@ class TelegramSettingsController
                 : null,
             'roxi_login_open' => $request->user()->isSuperAdmin()
                 && (bool) $request->session()->pull('roxi_login_open', false),
+            'proxy_settings' => [
+                'type' => $proxy?->proxy_type,
+                'host' => $proxy?->proxy_host,
+                'port' => $proxy?->proxy_port,
+                'username_configured' => filled($proxy?->proxy_username),
+                'password_configured' => filled($proxy?->proxy_password),
+            ],
         ]);
     }
 }

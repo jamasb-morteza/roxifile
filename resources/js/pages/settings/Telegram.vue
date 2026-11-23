@@ -46,7 +46,36 @@ const props = defineProps<{
     roxi_username: string | null;
     roxi_login_step: RoxiLoginStep | null;
     roxi_login_open: boolean;
+    proxy_settings: {
+        type: 'socks5' | 'http' | null;
+        host: string | null;
+        port: number | null;
+        username_configured: boolean;
+        password_configured: boolean;
+    };
 }>();
+
+const proxyForm = useHttp({
+    type: props.proxy_settings.type ?? '',
+    host: props.proxy_settings.host ?? '',
+    port: props.proxy_settings.port?.toString() ?? '',
+    username: '',
+    password: '',
+});
+
+function saveProxySettings(): void {
+    proxyForm.put('/settings/telegram/proxy', {
+        onSuccess: () => {
+            proxyForm.reset('password');
+            router.reload({ only: ['proxy_settings'] });
+            toast.success('Telegram proxy settings saved. Restart the worker to apply them.');
+        },
+        onHttpException: () => {
+            toast.error('Could not save Telegram proxy settings.');
+            return false;
+        },
+    });
+}
 
 const captionForm = useHttp({ sync_caption_tags: true });
 
@@ -264,6 +293,62 @@ const { t } = useLocalization();
         <Head title="Telegram settings" />
 
         <h1 class="sr-only">{{ t('Telegram settings') }}</h1>
+
+        <Card v-if="isSuperAdmin">
+            <CardHeader>
+                <CardTitle class="text-base">Telegram worker proxy</CardTitle>
+                <CardDescription>
+                    Route Roxi’s MTProto and Bot API traffic through a proxy.
+                    Leave the type empty to disable the proxy. Changes apply
+                    after the worker restarts.
+                </CardDescription>
+            </CardHeader>
+            <CardContent>
+                <form class="max-w-xl space-y-4" @submit.prevent="saveProxySettings">
+                    <div class="grid gap-2">
+                        <Label for="telegram-proxy-type">Type</Label>
+                        <select
+                            id="telegram-proxy-type"
+                            v-model="proxyForm.type"
+                            class="border-input bg-background h-10 rounded-md border px-3 text-sm"
+                            :disabled="proxyForm.processing"
+                        >
+                            <option value="">Disabled</option>
+                            <option value="socks5">SOCKS5</option>
+                            <option value="http">HTTP CONNECT</option>
+                        </select>
+                        <InputError :message="proxyForm.errors.type" />
+                    </div>
+                    <template v-if="proxyForm.type">
+                        <div class="grid gap-4 sm:grid-cols-[1fr_10rem]">
+                            <div class="grid gap-2">
+                                <Label for="telegram-proxy-host">Host</Label>
+                                <Input id="telegram-proxy-host" v-model="proxyForm.host" autocomplete="off" required :disabled="proxyForm.processing" />
+                                <InputError :message="proxyForm.errors.host" />
+                            </div>
+                            <div class="grid gap-2">
+                                <Label for="telegram-proxy-port">Port</Label>
+                                <Input id="telegram-proxy-port" v-model="proxyForm.port" type="number" min="1" max="65535" required :disabled="proxyForm.processing" />
+                                <InputError :message="proxyForm.errors.port" />
+                            </div>
+                        </div>
+                        <div class="grid gap-2">
+                            <Label for="telegram-proxy-username">Username</Label>
+                            <Input id="telegram-proxy-username" v-model="proxyForm.username" autocomplete="off" :placeholder="props.proxy_settings.username_configured ? 'Saved; leave blank to keep' : 'Optional'" :disabled="proxyForm.processing" />
+                            <InputError :message="proxyForm.errors.username" />
+                        </div>
+                        <div class="grid gap-2">
+                            <Label for="telegram-proxy-password">Password</Label>
+                            <Input id="telegram-proxy-password" v-model="proxyForm.password" type="password" autocomplete="new-password" :placeholder="props.proxy_settings.password_configured ? 'Saved; leave blank to keep' : 'Optional'" :disabled="proxyForm.processing" />
+                            <InputError :message="proxyForm.errors.password" />
+                        </div>
+                    </template>
+                    <Button type="submit" :disabled="proxyForm.processing">
+                        {{ proxyForm.processing ? 'Saving…' : 'Save proxy settings' }}
+                    </Button>
+                </form>
+            </CardContent>
+        </Card>
 
         <Card v-if="isSuperAdmin">
             <CardHeader>

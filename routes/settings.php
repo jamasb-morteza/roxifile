@@ -4,6 +4,7 @@ use App\Domains\Identity\Http\Controllers\Settings\ProfileController;
 use App\Domains\Identity\Http\Controllers\Settings\SecurityController;
 use App\Domains\Telegram\Http\Controllers\RoxiLoginController;
 use App\Domains\Telegram\Http\Controllers\TelegramSettingsController;
+use App\Domains\Telegram\Http\Controllers\UpdateTelegramWorkerSettingsController;
 use Illuminate\Auth\Middleware\RequirePassword;
 use Illuminate\Support\Facades\Route;
 
@@ -14,6 +15,9 @@ Route::middleware(['auth'])->group(function () {
     Route::patch('settings/profile', [ProfileController::class, 'update'])->name('profile.update');
 
     Route::get('settings/telegram', TelegramSettingsController::class)->name('telegram.settings');
+    Route::put('settings/telegram/proxy', UpdateTelegramWorkerSettingsController::class)
+        ->middleware(['can:start-telegram-worker', RequirePassword::class])
+        ->name('telegram.proxy.update');
 
     Route::get('settings/telegram/roxi-login/confirm', [RoxiLoginController::class, 'confirmAccess'])
         ->middleware(['can:start-telegram-worker', RequirePassword::class])
