@@ -23,6 +23,7 @@ use App\Domains\Telegram\Services\AmpTelegramHttpHandler;
 use App\Domains\Telegram\Services\WorkerTelegramDownloadStreamTransport;
 use App\Domains\Telegram\Services\WorkerTelegramUploadStreamTransport;
 use Carbon\CarbonImmutable;
+use Illuminate\Foundation\DevCommands;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -62,6 +63,11 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        DevCommands::artisan(
+            'octane:start --watch --https --caddyfile=config/octane-frankenphp.Caddyfile',
+            'server',
+        );
+
         $this->configureDefaults();
 
         // Super admin is the only role allowed to boot the Telegram runtime
