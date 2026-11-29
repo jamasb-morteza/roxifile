@@ -8,3 +8,5 @@ Route::middleware('auth')->group(function (): void {
     Route::post('s/{token}/files/{file}/save', [SaveSharedFileController::class, 'link'])->where(['token' => '[a-f0-9]{64}', 'file' => '[0-9]+'])->middleware('throttle:20,1,shared-copy')->name('shared-copies.link');
     Route::post('workspaces/{workspace}/files/{file}/save', [SaveSharedFileController::class, 'workspace'])->whereNumber(['workspace', 'file'])->middleware('throttle:20,1,shared-copy')->name('shared-copies.workspace');
 });
+
+require __DIR__.'/shared-playlist-extras.php';

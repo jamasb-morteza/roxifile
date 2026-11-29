@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Head, Link, router, usePoll } from '@inertiajs/vue3';
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ArrowDown, ArrowLeft, ArrowUp, Copy, Heart, Music2, Play, Plus, Settings, ShieldOff, Trash2, UserPlus, Users, Bookmark, SkipForward, SkipBack } from '@lucide/vue';
 import { toast } from 'vue-sonner';
 import { Button } from '@/components/ui/button';
@@ -12,6 +12,8 @@ import { useLocalization } from '@/composables/useLocalization';
 import { workspaceRequest } from '@/lib/workspaces';
 import { moveSharedEntry, type SharedPlaylistDetail, type SharedCandidate, type SharedEntry, type SourcePlaylist } from '@/lib/sharedPlaylists';
 import * as routes from '@/routes/shared-playlists';
+import { playback as sharedPlayback } from '@/routes/shared-playlist-extras';
+import { listenedMilliseconds, type PlaybackSample } from '@/lib/mediaPlaybackHistory';
 import * as entriesRoutes from '@/routes/shared-playlists/entries';
 import * as membersRoutes from '@/routes/shared-playlists/members';
 import { index as mediaIndex } from '@/routes/media';
@@ -28,8 +30,32 @@ const ownCount=computed(()=>props.entries.filter(item=>item.contributor_id===pro
 const player=ref<HTMLMediaElement|null>(null), current=ref<SharedEntry|null>(null), streamUrl=ref(''), preparing=ref(false), playbackError=ref('');
 let controller:AbortController|undefined; let playGeneration=0;
 const currentIndex=computed(()=>props.entries.findIndex(item=>item.id===current.value?.id));
-function stop():void{++playGeneration;controller?.abort();player.value?.pause();streamUrl.value='';current.value=null;preparing.value=false;}
-onBeforeUnmount(stop);
+let session:{entry:number;id:string;total:number;sent:number;sample:PlaybackSample|null;started:boolean}|null=null;
+function flushListening():void{
+    if(!session||!session.started||Math.floor(session.total)===session.sent)return;
+    const snapshot=session, amount=Math.min(86400000,Math.floor(snapshot.total));
+    snapshot.sent=amount;
+    const token=decodeURIComponent(document.cookie.split('; ').find(row=>row.startsWith('XSRF-TOKEN='))?.slice(11)??'');
+    void fetch(sharedPlayback.url([props.token,snapshot.entry]),{method:'POST',credentials:'same-origin',keepalive:true,headers:{Accept:'application/json','Content-Type':'application/json','X-XSRF-TOKEN':token},body:JSON.stringify({event_id:snapshot.id,listened_ms:amount})}).then(response=>{if(!response.ok&&snapshot.sent===amount)snapshot.sent=-1;}).catch(()=>{if(snapshot.sent===amount)snapshot.sent=-1;});
+}
+function sampleListening(event?:Event):void{
+    const media=player.value;
+    if(!session||!media||!current.value||session.entry!==current.value.id||(event&&event.target!==media))return;
+    const next:PlaybackSample={position:media.currentTime,clock:performance.now(),rate:media.playbackRate,playing:!media.paused&&!media.ended&&media.readyState>=2,seeking:media.seeking};
+    session.total=Math.min(86400000,session.total+listenedMilliseconds(session.sample,next));session.sample=next;
+    if(session.total-session.sent>=15000)flushListening();
+}
+function startListening(event:Event):void{
+    if(event.target!==player.value||!current.value)return;
+    if(!session||session.entry!==current.value.id){session={entry:current.value.id,id:crypto.randomUUID(),total:0,sent:-1,sample:null,started:true};flushListening();}
+    sampleListening(event);
+}
+function pauseListening(event?:Event):void{sampleListening(event);if(session){session.sample=null;flushListening();}}
+function endListening():void{pauseListening();session=null;step(1);}
+function stop():void{pauseListening();session=null;++playGeneration;controller?.abort();player.value?.pause();streamUrl.value='';current.value=null;preparing.value=false;}
+const flushOnHide=()=>pauseListening();
+onMounted(()=>window.addEventListener('pagehide',flushOnHide));
+onBeforeUnmount(()=>{window.removeEventListener('pagehide',flushOnHide);stop();});
 watch(()=>props.entries,entries=>{if(current.value&&!entries.some(item=>item.id===current.value?.id))stop();});
 function refresh():void{router.reload({only:['playlist','entries','members','sources','unavailable_count']});}
 usePoll(20000,{only:['playlist','entries','members','sources','unavailable_count']});
@@ -124,8 +150,8 @@ const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlis
             <div class="flex items-center gap-2"><Music2 class="size-5 text-primary"/><span class="min-w-0 flex-1 truncate text-sm font-medium">{{ current.name }}</span><Button size="icon" variant="ghost" :disabled="currentIndex<=0" :aria-label="t('Previous')" @click="step(-1)"><SkipBack class="size-4"/></Button><Button size="icon" variant="ghost" :disabled="currentIndex>=entries.length-1" :aria-label="t('Next')" @click="step(1)"><SkipForward class="size-4"/></Button><Button size="sm" variant="outline" @click="stop">{{ t('Cancel') }}</Button></div>
             <p v-if="preparing" class="text-xs text-muted-foreground">{{ t('Preparing file…') }}</p>
             <p v-if="playbackError" role="alert" class="text-sm text-destructive">{{ playbackError }}</p>
-            <video v-if="streamUrl&&current.mime_type.startsWith('video/')" :key="streamUrl" ref="player" :src="streamUrl" controls controlslist="nodownload" class="max-h-48 w-full" @ended="step(1)" @error="mediaError"/>
-            <audio v-else-if="streamUrl" :key="streamUrl" ref="player" :src="streamUrl" controls controlslist="nodownload" class="w-full" @ended="step(1)" @error="mediaError"/>
+            <video v-if="streamUrl&&current.mime_type.startsWith('video/')" :key="streamUrl" ref="player" :src="streamUrl" controls controlslist="nodownload" class="max-h-48 w-full" @playing="startListening" @timeupdate="sampleListening" @pause="pauseListening" @waiting="pauseListening" @seeking="pauseListening" @seeked="sampleListening" @ended="endListening" @error="mediaError"/>
+            <audio v-else-if="streamUrl" :key="streamUrl" ref="player" :src="streamUrl" controls controlslist="nodownload" class="w-full" @playing="startListening" @timeupdate="sampleListening" @pause="pauseListening" @waiting="pauseListening" @seeking="pauseListening" @seeked="sampleListening" @ended="endListening" @error="mediaError"/>
         </div>
         <SharedPlaylistSettings v-model:open="settings" :editing="playlist" :token="token" :sources="sources" @saved="refresh"/>
         <Dialog :open="dialog!==null" @update:open="value=>{if(!value&&!pending){dialog=null;loadGeneration++;}}">

@@ -26,6 +26,17 @@ class RecordMediaPlayback
         $this->record($data, 'media_playback_events', 'file_id', $fileId);
     }
 
+    public function shared(UpdateMediaLibraryData $data, string $token, int $entry): void
+    {
+        $actor = User::query()->findOrFail($data->userId);
+        $track = app(PlaySharedTrack::class)->authorized($actor, $token, $entry);
+        if ($track['file'] !== null) {
+            $this->record($data, 'media_playback_events', 'file_id', $track['file']->id);
+        } else {
+            $this->record($data, 'media_chat_playback_events', 'media_track_id', (int) $track['chat']->id);
+        }
+    }
+
     private function record(UpdateMediaLibraryData $data, string $table, string $key, int $id): void
     {
         $eventId = strtolower($data->changes['event_id']);

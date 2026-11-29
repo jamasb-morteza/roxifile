@@ -16,7 +16,7 @@ class PlaySharedTrack
 {
     public function __construct(private readonly ManageSharedPlaylists $shares, private readonly SharedPlaylistTracks $tracks, private readonly DownloadFile $downloads, private readonly TransferChatMusic $chat, private readonly TelegramTempStorage $storage) {}
 
-    private function authorized(User $actor, string $token, int $entry, bool $lock = false): array
+    public function authorized(User $actor, string $token, int $entry, bool $lock = false): array
     {
         $share = $this->shares->resolve($actor, $token, $lock);
         $row = DB::table('shared_playlist_entries')->where('shared_playlist_id', $share->id)->where('id', $entry)->first();
