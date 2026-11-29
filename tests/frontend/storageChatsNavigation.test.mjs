@@ -93,3 +93,41 @@ test('admin connection management opens the existing owner-scoped provisioning w
     assert.match(wizard, /onMounted\(\(\) => \{[\s\S]*?URLSearchParams\(window.location.search\).get\('add'\) === '1'[\s\S]*?openWizard\(\)/);
     assert.match(wizard, /function openWizard\(\): void \{\s*if \(quotaReached.value\) return;/);
 });
+
+
+test('admin connections displays live MTProto worker health separately from session readiness', () => {
+    const page = source('pages/settings/Connections.vue');
+    assert.match(page, /data-test="madeline-worker-status"/);
+    assert.match(page, /fetch\(workerStatus.url\(\)/);
+    assert.match(page, /setInterval\(\(\) => void refreshWorkerHealth\(\), 10_000\)/);
+    assert.match(page, /clearInterval\(healthTimer\)/);
+    assert.match(page, /if \(!health.value.running\) return 'Offline'/);
+    assert.match(page, /if \(!health.value.session_loaded\) return 'Running — MTProto not ready'/);
+    assert.match(page, /if \(!health.value.roxi_connected\) return 'Running — Telegram disconnected'/);
+    assert.match(page, /if \(healthError.value\) return 'Status unavailable'/);
+    assert.match(page, /Last heartbeat/);
+});
+
+
+test('admin worker health shows a copyable CLI command and a single-instance hint', () => {
+    const page = source('pages/settings/Connections.vue');
+    assert.match(page, /const workerCommand = 'php artisan telegram:worker'/);
+    assert.match(page, /data-test="worker-cli-hint"/);
+    assert.match(page, /navigator.clipboard.writeText\(workerCommand\)/);
+    assert.match(page, /@click="copyWorkerCommand"/);
+    assert.match(page, /Run only one worker instance/);
+});
+
+
+test('admin connections includes the shared system login and worker start controls', () => {
+    const admin = source('pages/settings/Connections.vue');
+    const component = source('components/RoxiSystemConnection.vue');
+    const storage = source('pages/telegram/Connections.vue');
+    assert.match(admin, /<RoxiSystemConnection/);
+    assert.match(admin, /data-test="roxi-sharing"/);
+    assert.match(admin, /sharingForm.put\(routes.roxiSharing.url\(\)/);
+    assert.match(admin, /data-test="admin-worker-start"/);
+    assert.match(component, /data-test="roxi-system-connection"/);
+    assert.match(component, /roxiLoginRoutes.phone.url\(\)/);
+    assert.match(storage, /v-if="props.roxi_sharing_available"/);
+});

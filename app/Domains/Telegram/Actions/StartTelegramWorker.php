@@ -5,6 +5,7 @@ namespace App\Domains\Telegram\Actions;
 use App\Domains\Telegram\Contracts\TelegramWorkerLauncher;
 use App\Domains\Telegram\Enums\WorkerStartOutcome;
 use App\Domains\Telegram\Models\TelegramWorkerStatus;
+use App\Domains\Telegram\Runtime\WorkerLock;
 
 /**
  * Start the Telegram worker on behalf of a super admin (settings page).
@@ -28,6 +29,10 @@ class StartTelegramWorker
 
         if (TelegramWorkerStatus::query()->find(1)?->isRunning()) {
             return WorkerStartOutcome::AlreadyRunning;
+        }
+
+        if (WorkerLock::isHeld((string) config('telegram.worker.lock', 'roxi-runtime'))) {
+            return WorkerStartOutcome::RuntimeLocked;
         }
 
         $this->launcher->launch();

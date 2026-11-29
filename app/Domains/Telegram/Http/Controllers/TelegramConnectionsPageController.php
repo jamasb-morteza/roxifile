@@ -15,7 +15,7 @@ class TelegramConnectionsPageController
 {
     public function __invoke(Request $request, EnsureRoxiAccount $ensureRoxiAccount): Response
     {
-        ($ensureRoxiAccount)();
+        $roxi = ($ensureRoxiAccount)();
 
         $connections = TelegramConnection::query()
             ->withCount(['files' => fn ($query) => $query->withTrashed()])
@@ -24,6 +24,7 @@ class TelegramConnectionsPageController
             ->get();
 
         return Inertia::render('telegram/Connections', [
+            'roxi_sharing_available' => $request->user()->isSuperAdmin() || $roxi->allowsSharedConnections(),
             'proxy_options' => $request->user()->isSuperAdmin() ? TelegramProxy::query()->orderBy('name')->get(['id', 'name', 'type']) : [],
             'connection_limit' => $request->user()->effectiveConnectionLimit(),
             'contents_encryption_enabled' => (bool) config('telegram.contents_encryption_enabled'),

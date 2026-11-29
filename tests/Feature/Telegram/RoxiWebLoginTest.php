@@ -239,6 +239,7 @@ class RoxiWebLoginTest extends TestCase
             ->assertSessionMissing('telegram.roxi_login.lock_owner');
 
         $this->assertFalse(Cache::has('telegram.roxi_login.in_progress'));
+        $this->assertDatabaseHas('telegram_accounts', ['method' => 'roxi', 'is_system' => true, 'status' => 'connected']);
     }
 
     public function test_cancelling_roxi_login_clears_the_pending_session_and_releases_the_worker_lock(): void

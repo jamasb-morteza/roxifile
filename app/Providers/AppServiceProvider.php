@@ -45,7 +45,7 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(AmpTelegramHttpHandler::class);
         $this->app->singleton(TelegramQueueConsumer::class);
         $this->app->singleton(PersonalTelegramSessionClient::class, MadelineProtoPersonalTelegramSessionClient::class);
-        $this->app->singleton(RoxiLoginSessionClient::class, MadelineProtoRoxiLoginSessionClient::class);
+        $this->app->scoped(RoxiLoginSessionClient::class, MadelineProtoRoxiLoginSessionClient::class);
         $this->app->singleton(PersonalTelegramRuntimeManager::class);
         $this->app->singleton(TelegramUploadStreamBridge::class);
         $this->app->singleton(TelegramUploadStreamServer::class);

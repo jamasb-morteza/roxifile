@@ -69,20 +69,22 @@ function remove(): void {
                 </div>
             </CardHeader>
             <CardContent class="space-y-3">
-                <div v-for="user in users.data" :key="user.id" class="flex flex-col gap-3 rounded-lg border p-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div class="min-w-0 space-y-1">
-                        <div class="flex flex-wrap items-center gap-2">
-                            <span class="font-medium break-all">{{ user.name }}</span>
-                            <Badge :variant="user.role === 'super_admin' ? 'default' : 'secondary'">{{ user.role === 'super_admin' ? 'SuperAdmin' : 'User' }}</Badge>
-                            <Badge v-if="user.deleting" variant="destructive">Deleting</Badge>
+                <div class="grid min-w-0 items-start gap-3 @min-[60rem]/settings:grid-cols-2">
+                    <div v-for="user in users.data" :key="user.id" class="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
+                        <div class="min-w-0 flex-1 basis-48 space-y-1">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="font-medium break-all">{{ user.name }}</span>
+                                <Badge :variant="user.role === 'super_admin' ? 'default' : 'secondary'">{{ user.role === 'super_admin' ? 'SuperAdmin' : 'User' }}</Badge>
+                                <Badge v-if="user.deleting" variant="destructive">Deleting</Badge>
+                            </div>
+                            <p class="text-muted-foreground break-all text-sm">{{ user.email }}</p>
+                            <Link :href="connectionsIndex({ query: { user: user.id } }).url" class="text-muted-foreground text-xs underline">{{ user.connections_count }} / {{ user.effective_connection_limit ?? 'Unlimited' }} connections</Link>
+                            <p v-if="user.role === 'user'" class="text-muted-foreground text-xs">{{ user.connection_limit === null ? 'Default limit' : 'Custom limit' }}</p>
                         </div>
-                        <p class="text-muted-foreground break-all text-sm">{{ user.email }}</p>
-                        <Link :href="connectionsIndex({ query: { user: user.id } }).url" class="text-muted-foreground text-xs underline">{{ user.connections_count }} / {{ user.effective_connection_limit ?? 'Unlimited' }} connections</Link>
-                        <p v-if="user.role === 'user'" class="text-muted-foreground text-xs">{{ user.connection_limit === null ? 'Default limit' : 'Custom limit' }}</p>
-                    </div>
-                    <div v-if="!user.deleting" class="flex shrink-0 flex-wrap gap-2">
-                        <Button size="sm" variant="outline" @click="edit(user)">Edit</Button>
-                        <Button v-if="user.role !== 'super_admin'" size="sm" variant="destructive" @click="deleteForm.clearErrors(); removal = user">Delete</Button>
+                        <div v-if="!user.deleting" class="flex flex-wrap gap-2">
+                            <Button size="sm" variant="outline" @click="edit(user)">Edit</Button>
+                            <Button v-if="user.role !== 'super_admin'" size="sm" variant="destructive" @click="deleteForm.clearErrors(); removal = user">Delete</Button>
+                        </div>
                     </div>
                 </div>
                 <div class="flex items-center justify-between gap-2 pt-2 text-sm">

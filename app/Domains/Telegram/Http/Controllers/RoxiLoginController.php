@@ -14,9 +14,9 @@ use Illuminate\Http\Request;
 
 class RoxiLoginController
 {
-    public function confirmAccess(): RedirectResponse
+    public function confirmAccess(Request $request): RedirectResponse
     {
-        return to_route('telegram.settings')->with('roxi_login_open', true);
+        return to_route($request->query('from') === 'connections' ? 'settings.connections.index' : 'telegram.settings')->with('roxi_login_open', true);
     }
 
     public function start(

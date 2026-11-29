@@ -8,6 +8,7 @@ use App\Domains\Telegram\Http\Controllers\PollPersonalTelegramLoginController;
 use App\Domains\Telegram\Http\Controllers\RoxiLoginController;
 use App\Domains\Telegram\Http\Controllers\TelegramProxyController;
 use App\Domains\Telegram\Http\Controllers\TelegramSettingsController;
+use App\Domains\Telegram\Http\Controllers\UpdateRoxiSharingController;
 use App\Domains\Telegram\Http\Controllers\UpdateTelegramWorkerSettingsController;
 use Illuminate\Auth\Middleware\RequirePassword;
 use Illuminate\Support\Facades\Route;
@@ -24,6 +25,7 @@ Route::middleware(['auth'])->group(function () {
 
     Route::prefix('settings/connections')->name('settings.connections.')->middleware(['can:administer-telegram-connections', RequirePassword::class])->group(function () {
         Route::get('/', [AdminTelegramConnectionController::class, 'index'])->name('index');
+        Route::put('roxi-sharing', UpdateRoxiSharingController::class)->name('roxi-sharing');
         Route::patch('{connection}', [AdminTelegramConnectionController::class, 'update'])->name('update');
         Route::post('{connection}/verify', [AdminTelegramConnectionController::class, 'verify'])->name('verify');
         Route::delete('{connection}', [AdminTelegramConnectionController::class, 'destroy'])->name('destroy');

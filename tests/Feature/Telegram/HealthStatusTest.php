@@ -8,6 +8,7 @@ use App\Domains\Telegram\Models\TelegramWorkerStatus;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 use Tests\TestCase;
 
 class HealthStatusTest extends TestCase
@@ -136,5 +137,36 @@ class HealthStatusTest extends TestCase
         $health->markStopped();
 
         $this->assertTrue(TelegramWorkerStatus::query()->findOrFail(1)->isRunning());
+    }
+
+    public function test_status_distinguishes_login_lock_from_worker_heartbeat_and_stale_marker(): void
+    {
+        $this->actingAs(User::factory()->superAdmin()->create());
+        $name = config('telegram.worker.lock');
+        $lock = Cache::lock($name, 900, 'login-owner');
+        $this->assertTrue($lock->get());
+        Cache::put('telegram.roxi_login.in_progress', 'login-owner', 900);
+
+        $this->getJson('/telegram/worker-status')->assertOk()
+            ->assertJsonPath('running', false)
+            ->assertJsonPath('login_in_progress', true)
+            ->assertJsonPath('runtime_locked', true);
+
+        $this->artisan('telegram:worker')
+            ->expectsOutput('Roxi sign-in is in progress. Complete or cancel it in Settings > Connections before starting the worker.')
+            ->assertExitCode(1);
+
+        $lock->release();
+        $this->getJson('/telegram/worker-status')->assertOk()
+            ->assertJsonPath('running', false)
+            ->assertJsonPath('login_in_progress', false)
+            ->assertJsonPath('runtime_locked', false);
+
+        $other = Cache::lock($name, 90, 'worker-owner');
+        $this->assertTrue($other->get());
+        $this->getJson('/telegram/worker-status')->assertOk()
+            ->assertJsonPath('login_in_progress', false)
+            ->assertJsonPath('runtime_locked', true);
+        $other->release();
     }
 }

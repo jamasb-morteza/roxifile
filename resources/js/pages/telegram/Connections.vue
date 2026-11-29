@@ -101,6 +101,7 @@ type Connection = {
 type Props = {
     connections: Connection[];
     roxi_username: string;
+    roxi_sharing_available: boolean;
     contents_encryption_enabled: boolean;
     connection_limit: number | null;
     proxy_options: { id: number; name: string; type: string }[];
@@ -1518,6 +1519,7 @@ const { t } = useLocalization();
                                     ? 'border-primary bg-primary/5'
                                     : 'hover:bg-muted/40'
                             "
+                            v-if="props.roxi_sharing_available"
                             data-test="wizard-method-invite"
                             @click="wizardMethod = 'invite'"
                         >

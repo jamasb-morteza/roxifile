@@ -22,6 +22,13 @@ class StartTelegramWorkerController
             ], 409);
         }
 
+        if ($outcome === WorkerStartOutcome::RuntimeLocked) {
+            return response()->json([
+                'outcome' => $outcome->value,
+                'message' => 'The Telegram runtime lock is held, but no fresh heartbeat is available. Check the worker or wait for the lock to expire.',
+            ], 409);
+        }
+
         return response()->json(['outcome' => $outcome->value]);
     }
 }

@@ -91,6 +91,8 @@ class StartTelegramWorkerTest extends TestCase
 
     public function test_worker_start_is_refused_while_the_roxi_login_flow_uses_its_session(): void
     {
+        $lock = Cache::lock(config('telegram.worker.lock'), 900, 'owner');
+        $this->assertTrue($lock->get());
         Cache::put('telegram.roxi_login.in_progress', 'owner', 900);
         $admin = User::factory()->superAdmin()->create();
 
@@ -98,5 +100,28 @@ class StartTelegramWorkerTest extends TestCase
 
         $response->assertConflict()->assertJsonPath('outcome', 'login_in_progress');
         $this->assertSame(0, $this->launches);
+    }
+
+    public function test_worker_start_is_refused_when_runtime_lock_is_held_without_heartbeat(): void
+    {
+        $lock = Cache::lock(config('telegram.worker.lock'), 90, 'worker');
+        $this->assertTrue($lock->get());
+
+        $this->actingAs(User::factory()->superAdmin()->create())
+            ->postJson('/telegram/worker/start')
+            ->assertConflict()
+            ->assertJsonPath('outcome', 'runtime_locked');
+
+        $this->assertSame(0, $this->launches);
+    }
+
+    public function test_expired_login_marker_does_not_prevent_worker_start(): void
+    {
+        Cache::put('telegram.roxi_login.in_progress', 'expired-owner', 900);
+        $this->actingAs(User::factory()->superAdmin()->create())
+            ->postJson('/telegram/worker/start')
+            ->assertOk()
+            ->assertJsonPath('outcome', 'started');
+        $this->assertSame(1, $this->launches);
     }
 }

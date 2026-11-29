@@ -2,8 +2,11 @@
 
 namespace App\Console\Commands;
 
+use App\Domains\Telegram\Actions\AuthenticateRoxiTelegramAccount;
+use App\Domains\Telegram\Actions\EnsureRoxiAccount;
 use App\Domains\Telegram\Actions\PollBotUpdates;
 use App\Domains\Telegram\Actions\ReceiveTelegramImport;
+use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Runtime\MadelineProtoFactory;
 use App\Domains\Telegram\Runtime\OperationLease;
 use App\Domains\Telegram\Runtime\RoxiEventHandler;
@@ -58,7 +61,11 @@ class TelegramWorkerCommand extends Command
         );
 
         if (! $lock->acquire()) {
-            $this->error('Another Telegram worker is already running (lock "'.config('telegram.worker.lock').'"). Exiting.');
+            if (app(AuthenticateRoxiTelegramAccount::class)->isInProgress()) {
+                $this->error('Roxi sign-in is in progress. Complete or cancel it in Settings > Connections before starting the worker.');
+            } else {
+                $this->error('Telegram runtime lock "'.config('telegram.worker.lock').'" is held. A worker may be running or its lock may not have expired. Exiting.');
+            }
 
             return self::FAILURE;
         }
@@ -121,6 +128,7 @@ class TelegramWorkerCommand extends Command
         try {
             $api = $factory->make(config('telegram'), $session);
             if ($api->getAuthorization() !== API::LOGGED_IN) {
+                app(EnsureRoxiAccount::class)()->forceFill(['status' => TelegramAccountStatus::Disconnected])->save();
                 $this->error('Roxi session is not authorized. Run php artisan telegram:roxi:login interactively first.');
 
                 return self::FAILURE;

@@ -58,8 +58,8 @@ class RoxiProvisioningService
     public function start(User $user, string $name): TelegramConnection
     {
         [$connection, $code] = DB::transaction(function () use ($user, $name): array {
-            $this->quota->lockOwnerWithCapacity($user);
-            $account = ($this->ensureRoxiAccount)();
+            $owner = $this->quota->lockOwnerWithCapacity($user);
+            $account = $this->sharedAccountFor($owner);
 
             $connection = TelegramConnection::create([
                 'user_id' => $user->id,
@@ -94,6 +94,15 @@ class RoxiProvisioningService
         ));
 
         return $connection->setAttribute(self::TRANSIENT_CODE_ATTRIBUTE, $code);
+    }
+
+    private function sharedAccountFor(User $user): TelegramAccount
+    {
+        $account = ($this->ensureRoxiAccount)();
+        $account = TelegramAccount::query()->lockForUpdate()->findOrFail($account->id);
+        abort_unless($user->isSuperAdmin() || $account->allowsSharedConnections(), 403, 'New shared Roxi connections are disabled.');
+
+        return $account;
     }
 
     /**
@@ -162,8 +171,8 @@ class RoxiProvisioningService
     {
         $target = $this->normalizeTarget($data->target);
         $connection = DB::transaction(function () use ($user, $data, $target): TelegramConnection {
-            $this->quota->lockOwnerWithCapacity($user);
-            $account = ($this->ensureRoxiAccount)();
+            $owner = $this->quota->lockOwnerWithCapacity($user);
+            $account = $this->sharedAccountFor($owner);
 
             return TelegramConnection::create([
                 'user_id' => $user->id,

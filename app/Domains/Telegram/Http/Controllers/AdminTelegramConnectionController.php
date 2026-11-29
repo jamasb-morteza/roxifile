@@ -2,11 +2,14 @@
 
 namespace App\Domains\Telegram\Http\Controllers;
 
+use App\Domains\Telegram\Actions\AuthenticateRoxiTelegramAccount;
 use App\Domains\Telegram\Actions\ManageTelegramConnection;
 use App\Domains\Telegram\Actions\VerifyTelegramConnection;
+use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Http\Requests\AdminUpdateTelegramConnectionRequest;
+use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
@@ -17,11 +20,19 @@ use Inertia\Response;
 
 class AdminTelegramConnectionController
 {
-    public function index(Request $request): Response
+    public function index(Request $request, AuthenticateRoxiTelegramAccount $roxiLogin): Response
     {
         $filter = $request->validate(['user' => ['nullable', 'integer', 'min:1']]);
 
+        $roxi = TelegramAccount::query()->where('method', TelegramMethod::Roxi)->where('is_system', true)->first();
+
         return Inertia::render('settings/Connections', [
+            'roxi_username' => ltrim(trim((string) config('telegram.roxi.username')), '@'),
+            'roxi_login_step' => $roxiLogin->step($request->session())->value,
+            'roxi_login_open' => (bool) $request->session()->pull('roxi_login_open', false),
+            'roxi_signed_in' => $roxi?->status === TelegramAccountStatus::Connected,
+            'roxi_sharing_enabled' => $roxi?->allowsSharedConnections() ?? true,
+
             'proxies' => TelegramProxy::query()->orderBy('name')->get(['id', 'name', 'type']),
             'default_proxy_id' => TelegramWorkerSettings::query()->find(1)?->telegram_proxy_id,
             'default_proxy_is_direct' => TelegramWorkerSettings::query()->find(1)?->proxyConfig() === null,

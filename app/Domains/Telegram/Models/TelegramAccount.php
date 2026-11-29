@@ -66,6 +66,13 @@ class TelegramAccount extends Model
         ];
     }
 
+    /** Only the system Roxi identity can be offered for new shared connections. */
+    public function allowsSharedConnections(): bool
+    {
+        return $this->is_system && $this->method === TelegramMethod::Roxi
+            && ($this->metadata['sharing_enabled'] ?? true) === true;
+    }
+
     /** @return BelongsTo<User, $this> */
     public function user(): BelongsTo
     {

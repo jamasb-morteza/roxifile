@@ -216,9 +216,10 @@ onBeforeUnmount(release);
                     t('Preview file contents and details.')
                 }}</SheetDescription>
             </SheetHeader>
-            <div class="flex min-h-0 flex-1 flex-col gap-6 overflow-auto px-4">
+            <div class="min-h-0 flex-1 space-y-6 overflow-auto px-4">
                 <div
-                    class="bg-muted/60 flex min-h-64 flex-col justify-center gap-4 rounded-2xl border p-4"
+                    class="bg-muted/60 flex min-w-0 min-h-64 flex-col items-stretch justify-center gap-4 overflow-hidden rounded-2xl border p-4"
+                    data-test="media-preview-frame"
                 >
                     <p v-if="error || playbackError" role="alert">
                         {{ error || playbackError }}
@@ -243,7 +244,7 @@ onBeforeUnmount(release);
                             :key="url"
                             :src="url || undefined"
                             :alt="file.name"
-                            class="max-h-[50vh] w-full object-contain"
+                            class="block h-auto max-h-[50dvh] w-auto max-w-full self-center object-contain"
                             @error="
                                 playbackError = t(
                                     'Preview is unavailable or the saved copy may be corrupt. Refresh it online or use Download.',

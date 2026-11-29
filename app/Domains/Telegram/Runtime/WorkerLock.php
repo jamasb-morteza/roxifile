@@ -73,6 +73,13 @@ class WorkerLock
         $this->lock = null;
     }
 
+    public static function isHeld(string $name): bool
+    {
+        $lock = Cache::lock($name);
+
+        return $lock instanceof Lock && $lock->isLocked();
+    }
+
     public function owner(): string
     {
         return $this->owner;

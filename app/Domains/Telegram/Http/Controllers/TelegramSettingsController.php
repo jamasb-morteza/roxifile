@@ -3,7 +3,9 @@
 namespace App\Domains\Telegram\Http\Controllers;
 
 use App\Domains\Telegram\Actions\AuthenticateRoxiTelegramAccount;
+use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
+use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
@@ -49,6 +51,7 @@ class TelegramSettingsController
             'roxi_username' => $request->user()->isSuperAdmin()
                 ? ltrim(trim((string) config('telegram.roxi.username')), '@')
                 : null,
+            'roxi_signed_in' => $request->user()->isSuperAdmin() && TelegramAccount::query()->where('method', TelegramMethod::Roxi)->where('is_system', true)->where('status', TelegramAccountStatus::Connected)->exists(),
             'roxi_login_step' => $request->user()->isSuperAdmin()
                 ? $roxiLogin->step($request->session())->value
                 : null,

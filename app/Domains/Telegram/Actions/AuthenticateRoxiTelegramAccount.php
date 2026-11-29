@@ -7,6 +7,7 @@ use App\Domains\Telegram\Data\CompleteRoxiLoginCodeData;
 use App\Domains\Telegram\Data\CompleteRoxiLoginPasswordData;
 use App\Domains\Telegram\Data\StartRoxiLoginData;
 use App\Domains\Telegram\Enums\RoxiLoginStep;
+use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Runtime\RoxiLoginException;
 use Illuminate\Cache\Lock as CacheLock;
 use Illuminate\Contracts\Cache\Lock;
@@ -59,6 +60,7 @@ class AuthenticateRoxiTelegramAccount
                 $this->client->logout();
             }
 
+            app(EnsureRoxiAccount::class)()->forceFill(['status' => TelegramAccountStatus::Disconnected])->save();
             $this->client->requestCode($data->phone);
             $session->put(self::SESSION_STEP_KEY, RoxiLoginStep::AwaitingCode->value);
 
@@ -133,7 +135,9 @@ class AuthenticateRoxiTelegramAccount
 
     public function isInProgress(): bool
     {
-        return Cache::has(self::ACTIVE_CACHE_KEY);
+        $owner = Cache::get(self::ACTIVE_CACHE_KEY);
+
+        return is_string($owner) && $this->ownsFlowLock($owner);
     }
 
     private function flowLock(Session $session, RoxiLoginStep $expectedStep): Lock
@@ -170,6 +174,9 @@ class AuthenticateRoxiTelegramAccount
                 'The signed-in Telegram account does not match @'.$expected.'.',
             );
         }
+
+        $account = app(EnsureRoxiAccount::class)();
+        $account->forceFill(['status' => TelegramAccountStatus::Connected])->save();
 
         return $this->releaseFlow($session, $lock, RoxiLoginStep::Connected);
     }
