@@ -87,7 +87,23 @@ Open **Media Player**. Choose library files or discover music in authorized Tele
 - Use the queue, shuffle, repeat, crossfade, equalizer and visualizer. The default visualizer is Wave; preferences are stored in the browser.
 - View play counts on track rows and listening statistics on the Dashboard.
 
-Smart playlists may use tags, metadata, ratings and favorites; some history-based rules currently apply only to file-based tracks. Playlist sharing is planned.
+Smart playlists may use tags, metadata, ratings and favorites; some history-based rules currently apply only to file-based tracks. Playlist sharing is available through Shared playlists.
+
+### Shared playlists and collaboration
+
+Choose **Share playlist** on a manual or synced Telegram playlist, or open **Shared playlists** in the sidebar. Enter a name, description, visibility and optional expiration, and confirm you have permission to share the selected music. The first 1,000 eligible track references are published to a separate collection. Future source additions are not published automatically; smart and encrypted tracks are excluded.
+
+Private playlists are accessible to invited members only. Unlisted playlists are accessible to verified RoxiFile users with the link. Public playlists appear in **Discover playlists** for verified users. All listening requires a verified account.
+
+| Role | Access |
+| --- | --- |
+| Listener | Listen, like and follow |
+| Collaborator | Also add tracks from their own authorized playlists, remove entries and reorder tracks |
+| Owner | Also invite/remove members, change roles and settings, and revoke sharing |
+
+Use the shared player for audio/video playback and the track list to navigate. Follow a playlist to find it in My shared playlists; following does not bypass access checks. Clone my tracks copies only your own eligible track references into your private library. Removing entries does not delete original files. Removing a member also removes their contributions. A public/unlisted playlist may still be accessible to former members as a listener.
+
+Track access is checked again on each preparation and stream request. Removing a track from its original source, disabling the source or revoking the link prevents future shared access. Previously received bytes cannot be recalled. Shared artwork, anonymous listening, full cross-owner cloning, offline shared tracks and shared listening statistics are not supported yet.
 
 ## 6. Offline files and playback
 
