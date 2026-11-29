@@ -50,6 +50,25 @@ Each preview or download consumes one transfer. Preparation and status checks do
 
 **Encrypted files cannot currently be shared.** Folder sharing excludes encrypted files. Secure recipient key exchange and independent release security validation are planned.
 
+### Shared workspaces and collaboration
+
+Open **Workspaces** from the sidebar, or choose **Create workspace** on an existing folder. Create a new folder or select an existing one, choose a connected unencrypted upload storage source and enter a name. The owner or authorized manager can invite existing verified RoxiFile accounts by email and assign roles.
+
+| Role | Additional permissions |
+| --- | --- |
+| Viewer | Browse eligible files, safe previews, workspace discussion |
+| Downloader | Download files |
+| Uploader | Upload files and create subfolders |
+| Editor | Rename files, edit descriptions, move files within the workspace and move files to Trash |
+| Manager | Invite, change roles and remove lower-role members |
+| Owner | Manage managers, change workspace settings and archive |
+
+Roles are cumulative. Uploads use the owner's configured storage connection and quota; members never receive the owner's Telegram credentials. Encrypted files are excluded. A workspace shows current eligible files in its folder and descendants, so new eligible files become visible automatically.
+
+Use **Members** to manage membership and **Activity** to post workspace comments, read recent events and mark activity as read. Upload progress is shown in the workspace. Invitations grant immediate access to verified existing accounts. Members can leave, and the owner can archive a workspace without deleting its files. Revocation prevents future workspace access; previously downloaded copies and transfers already reserved cannot be recalled. Existing independent share links are unaffected by archiving.
+
+Public upload-only file requests, per-file discussion, delegated subfolder rename/move/trash and external notifications are planned.
+
 ## 5. Music and playlists
 
 Open **Media Player**. Choose library files or discover music in authorized Telegram conversations, groups or channels. Sync a chat to create a browsable playlist and retrieve new tracks.
