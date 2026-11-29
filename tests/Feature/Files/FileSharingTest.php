@@ -1,0 +1,208 @@
+<?php
+
+namespace Tests\Feature\Files;
+
+use App\Domains\Files\Models\Directory;
+use App\Domains\Files\Models\File;
+use App\Domains\Files\Models\FileOperation;
+use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Jobs\TelegramOperationJob;
+use App\Domains\Telegram\Models\TelegramConnection;
+use App\Http\Middleware\HandleInertiaRequests;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Routing\Middleware\ThrottleRequests;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Storage;
+use Inertia\Testing\AssertableInertia;
+use Tests\TestCase;
+
+class FileSharingTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function file(User $owner, array $attributes = []): File
+    {
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $owner->id, 'encryption_mode' => 'none']);
+
+        return File::factory()->uploaded()->create([
+            'user_id' => $owner->id, 'telegram_connection_id' => $connection->id, 'telegram_account_id' => $connection->telegram_account_id,
+            'name' => 'report.pdf', 'mime_type' => 'application/pdf', 'size' => 7, ...$attributes,
+        ]);
+    }
+
+    private function payload(File $file, array $attributes = []): array
+    {
+        return ['name' => 'Test share', 'kind' => 'files', 'file_ids' => [$file->id], 'audience' => 'link', 'permission' => 'downloader', ...$attributes];
+    }
+
+    private function guest(): void
+    {
+        auth()->logout();
+        $this->app['auth']->forgetGuards();
+    }
+
+    private function prepared(File $file): void
+    {
+        $path = 'telegram-download/share-test-'.$file->id;
+        Storage::disk('local')->put($path, 'content');
+        FileOperation::factory()->create([
+            'user_id' => $file->user_id, 'file_id' => $file->id, 'operation' => 'download', 'status' => 'completed',
+            'metadata' => ['downloaded_path' => $path, 'expires_at' => now()->addMinutes(15)->toIso8601String()],
+        ]);
+    }
+
+    public function test_password_link_uses_hashed_token_and_limits_transfers_atomically(): void
+    {
+        $this->withoutMiddleware(ThrottleRequests::class);
+        $owner = User::factory()->create();
+        $file = $this->file($owner);
+        $this->prepared($file);
+        $share = $this->actingAs($owner)->postJson('/shares', $this->payload($file, ['password' => 'strong-password', 'download_limit' => 1]))
+            ->assertCreated()->json('share');
+        $url = $share['url'];
+        $token = basename($url);
+        $row = DB::table('file_shares')->find($share['id']);
+        $this->assertSame(hash('sha256', $token), $row->token_hash);
+        $this->assertStringNotContainsString($token, $row->encrypted_token);
+        $this->assertNotSame('strong-password', $row->password_hash);
+        $this->guest();
+        $this->get($url)->assertOk()->assertDontSee($file->name)->assertHeader('Cache-Control', 'no-store, private');
+        $path = $url.'/files/'.$file->id;
+        $this->postJson($path.'/download')->assertForbidden();
+        $this->postJson($url.'/unlock', ['password' => 'wrong-password'])->assertUnprocessable();
+        $this->postJson($url.'/unlock', ['password' => 'strong-password'])->assertOk();
+        $this->get($url)->assertOk()->assertSee($file->name)->assertHeader('Referrer-Policy', 'no-referrer');
+        $this->postJson($path.'/prepare')->assertAccepted();
+        $this->getJson($path.'/status')->assertOk()->assertJsonPath('ready', true);
+        $this->assertDatabaseHas('file_shares', ['id' => $share['id'], 'download_count' => 0]);
+        $response = $this->post($path.'/download')->assertOk()->assertHeader('X-Content-Type-Options', 'nosniff');
+        $this->assertSame('content', $response->streamedContent());
+        $this->assertStringStartsWith('attachment;', $response->headers->get('Content-Disposition'));
+        $this->postJson($path.'/download')->assertForbidden();
+        $this->assertDatabaseHas('file_shares', ['id' => $share['id'], 'download_count' => 1]);
+        $this->actingAs($owner)->getJson('/shares/'.$share['id'].'/activity')->assertOk()->assertJsonPath('events.0.event', 'download');
+        $this->deleteJson('/shares/'.$share['id'])->assertNoContent();
+        $this->guest();
+        $this->get($url)->assertNotFound();
+        $this->postJson($path.'/download')->assertNotFound();
+    }
+
+    public function test_folder_links_recheck_live_nested_membership_and_exclude_encrypted_files(): void
+    {
+        $this->withoutMiddleware(ThrottleRequests::class);
+        $owner = User::factory()->create();
+        $root = Directory::factory()->create(['user_id' => $owner->id, 'name' => 'Shared', 'path' => 'Shared']);
+        $child = Directory::factory()->create(['user_id' => $owner->id, 'parent_id' => $root->id, 'name' => 'Nested', 'path' => 'Shared/Nested']);
+        $outside = Directory::factory()->create(['user_id' => $owner->id, 'name' => 'Shared2', 'path' => 'Shared2']);
+        $file = $this->file($owner, ['directory_id' => $child->id, 'name' => 'nested.pdf']);
+        $foreign = $this->file($owner, ['directory_id' => $outside->id, 'name' => 'outside.pdf']);
+        $encrypted = $this->file($owner, ['directory_id' => $child->id, 'encryption_header' => 'ROXIF001', 'name' => 'private-secret']);
+        $this->prepared($file);
+        $url = $this->actingAs($owner)->postJson('/shares', ['name' => 'Folder', 'kind' => 'folder', 'directory_id' => $root->id, 'audience' => 'link', 'permission' => 'downloader'])->assertCreated()->json('share.url');
+        $this->guest();
+        $this->get($url)->assertOk()->assertSee('Nested')->assertDontSee('outside.pdf');
+        $this->get($url.'?directory_id='.$child->id)->assertOk()->assertSee('nested.pdf')->assertDontSee('private-secret');
+        $this->get($url.'?directory_id='.$outside->id)->assertNotFound();
+        foreach ([$foreign, $encrypted] as $denied) {
+            $this->postJson($url.'/files/'.$denied->id.'/prepare')->assertNotFound();
+            $this->postJson($url.'/files/'.$denied->id.'/download')->assertNotFound();
+        }
+        $file->update(['directory_id' => $outside->id]);
+        $this->postJson($url.'/files/'.$file->id.'/download')->assertNotFound();
+        $file->update(['directory_id' => $child->id]);
+        $file->delete();
+        $this->postJson($url.'/files/'.$file->id.'/download')->assertNotFound();
+        $root->delete();
+        $this->get($url)->assertNotFound();
+    }
+
+    public function test_recipient_permissions_and_password_changes_are_checked_on_every_request(): void
+    {
+        $this->withoutMiddleware(ThrottleRequests::class);
+        $this->withoutVite();
+        $owner = User::factory()->create();
+        $recipient = User::factory()->create();
+        $other = User::factory()->create();
+        $file = $this->file($owner);
+        $this->prepared($file);
+        $settings = ['audience' => 'recipient', 'recipient_email' => $recipient->email, 'permission' => 'viewer', 'password' => 'old-password'];
+        $share = $this->actingAs($owner)->postJson('/shares', $this->payload($file, $settings))->assertCreated()->json('share');
+        $url = $share['url'];
+        $path = $url.'/files/'.$file->id;
+        $this->actingAs($other)->get($url)->assertOk()->assertDontSee($file->name);
+        $this->postJson($url.'/unlock', ['password' => 'old-password'])->assertForbidden();
+        $this->putJson('/shares/'.$share['id'], ['name' => 'Denied', ...$settings])->assertNotFound();
+        $this->deleteJson('/shares/'.$share['id'])->assertNotFound();
+        $this->getJson('/shares/'.$share['id'].'/activity')->assertNotFound();
+        $this->actingAs($recipient)->get('/shares')->assertInertia(fn (AssertableInertia $page) => $page->where('received.data.0.id', $share['id'])->has('owned.data', 0)->etc());
+        $this->withHeaders(['X-Inertia' => 'true', 'X-Inertia-Version' => app(HandleInertiaRequests::class)->version(request()) ?? ''])->get('/shares')->assertOk()->assertJsonPath('component', 'shares/Index')->assertJsonPath('props.received.data.0.id', $share['id']);
+        $this->flushHeaders();
+        $this->postJson($url.'/unlock', ['password' => 'old-password'])->assertOk();
+        $this->postJson($path.'/download')->assertForbidden();
+        $response = $this->post($path.'/download', ['preview' => 1])->assertOk();
+        $this->assertStringStartsWith('inline;', $response->headers->get('Content-Disposition'));
+        $this->actingAs($owner)->putJson('/shares/'.$share['id'], ['name' => 'Updated', ...$settings, 'password' => 'new-password'])->assertOk();
+        $this->actingAs($recipient)->postJson($path.'/download', ['preview' => true])->assertForbidden();
+        $this->postJson($url.'/unlock', ['password' => 'new-password'])->assertOk();
+        $file->update(['mime_type' => 'text/html']);
+        $this->postJson($path.'/download', ['preview' => true])->assertForbidden();
+    }
+
+    public function test_expired_links_and_invalid_targets_are_rejected_without_worker_access(): void
+    {
+        $this->withoutMiddleware(ThrottleRequests::class);
+        Queue::fake([TelegramOperationJob::class]);
+        $owner = User::factory()->create();
+        $file = $this->file($owner);
+        $other = $this->file(User::factory()->create());
+        $encrypted = $this->file($owner, ['encryption_header' => 'ROXIF001']);
+        $this->actingAs($owner);
+        foreach ([$other, $encrypted] as $denied) {
+            $this->postJson('/shares', $this->payload($file, ['file_ids' => [$file->id, $denied->id]]))->assertUnprocessable();
+        }
+        $this->postJson('/shares', $this->payload($file, ['download_limit' => 0]))->assertUnprocessable();
+        $this->postJson('/shares', $this->payload($file, ['expires_at' => now()->subDay()->toIso8601String()]))->assertUnprocessable();
+        $share = $this->postJson('/shares', $this->payload($file, ['expires_at' => now()->addMinute()->toIso8601String()]))->assertCreated()->json('share');
+        $url = $share['url'];
+        $this->guest();
+        $this->travel(2)->minutes();
+        $this->get($url)->assertNotFound();
+        $this->postJson($url.'/files/'.$file->id.'/prepare')->assertNotFound();
+        Queue::assertNothingPushed();
+    }
+
+    public function test_collection_prepares_download_in_worker_and_does_not_grant_owner_api_access(): void
+    {
+        $this->withoutMiddleware(ThrottleRequests::class);
+        Queue::fake([TelegramOperationJob::class]);
+        $owner = User::factory()->create();
+        $first = $this->file($owner);
+        $second = $this->file($owner, ['name' => 'second.pdf']);
+        $third = $this->file($owner, ['name' => 'unshared.pdf']);
+        $url = $this->actingAs($owner)->postJson('/shares', $this->payload($first, ['file_ids' => [$first->id, $second->id]]))
+            ->assertCreated()->json('share.url');
+        $this->guest();
+        $this->get($url)->assertOk()->assertSee('second.pdf')->assertDontSee('unshared.pdf');
+        $this->postJson($url.'/files/'.$third->id.'/prepare')->assertNotFound();
+        $this->postJson($url.'/files/'.$first->id.'/prepare')->assertAccepted();
+        $operation = FileOperation::query()->where('file_id', $first->id)->where('operation', 'download')->firstOrFail();
+        Queue::assertPushed(TelegramOperationJob::class, fn ($job) => $job->operationId === $operation->id);
+        $this->getJson($url.'/files/'.$first->id.'/status')->assertOk()->assertJsonPath('ready', false);
+        $this->postJson($url.'/files/'.$first->id.'/download')->assertConflict();
+        $this->assertDatabaseHas('file_shares', ['download_count' => 0]);
+        $this->get('/files/'.$first->id.'/download')->assertRedirect(route('login'));
+    }
+
+    public function test_password_attempts_are_throttled(): void
+    {
+        $owner = User::factory()->create();
+        $file = $this->file($owner);
+        $url = $this->actingAs($owner)->postJson('/shares', $this->payload($file, ['password' => 'strong-password']))->assertCreated()->json('share.url');
+        $this->guest();
+        for ($attempt = 0; $attempt < 8; $attempt++) {
+            $this->postJson($url.'/unlock', ['password' => 'wrong-password'])->assertUnprocessable();
+        }
+        $this->postJson($url.'/unlock', ['password' => 'strong-password'])->assertTooManyRequests();
+    }
+}

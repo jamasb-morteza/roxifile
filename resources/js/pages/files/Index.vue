@@ -3,6 +3,7 @@ import { Head, Link, router, useHttp, usePage, usePoll } from '@inertiajs/vue3';
 import { useLocalization } from '@/composables/useLocalization';
 import {
     ArrowDown,
+    Share2,
     ArrowUp,
     ChevronLeft,
     ChevronRight,
@@ -118,6 +119,8 @@ import * as filesTags from '@/routes/files/tags';
 import { index as tagsIndexRoute } from '@/routes/tags';
 import { connections as telegramConnections } from '@/routes/telegram';
 import EntryMenu from './EntryMenu.vue';
+import FileShareDialog from '@/components/FileShareDialog.vue';
+import type { ShareTarget } from '@/lib/fileShares';
 import SavedFileViews from '@/components/SavedFileViews.vue';
 import { savedFileFilters, type SavedFileView } from '@/lib/savedFileViews';
 
@@ -231,6 +234,21 @@ type Props = {
 };
 
 const props = defineProps<Props>();
+const shareOpen = ref(false);
+const shareTarget = ref<ShareTarget | null>(null);
+function shareEntry(entry: FileEntry | DirectoryEntry, kind: 'file' | 'directory'): void {
+    if (kind === 'file' && (((entry as FileEntry).encryption_header !== null || (entry as FileEntry).metadata_protected || availableConnections.value.some(connection => connection.id === (entry as FileEntry).connection_id && connection.encryption_mode !== 'none')) || (entry as FileEntry).status !== 'uploaded')) {
+        toast.error(t('Some files are unavailable or encrypted and cannot be shared.'));
+        return;
+    }
+    shareTarget.value = kind === 'directory' ? { kind: 'folder', name: entry.name, directory_id: entry.id } : { kind: 'files', name: entry.name, file_ids: [entry.id] };
+    shareOpen.value = true;
+}
+function shareSelected(): void {
+    if (!selectedIds.value.length || selectedIds.value.length > 100 || privateConnection.value) return;
+    shareTarget.value = { kind: 'files', name: t('Selected files'), file_ids: [...selectedIds.value] };
+    shareOpen.value = true;
+}
 const browserSaves = new Map<number, AbortController>();
 
 // ── Listing navigation & filters ────────────────────────────────────
@@ -2464,6 +2482,7 @@ const { t } = useLocalization();
         @drop.prevent="onDrop"
     >
         <Head title="File Manager" />
+        <FileShareDialog v-model:open="shareOpen" :target="shareTarget" />
         <header
             class="bg-card -mx-4 -mt-4 flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3 md:-mx-6 md:px-6"
             data-test="file-manager-header"
@@ -2989,6 +3008,7 @@ const { t } = useLocalization();
                     <Badge variant="secondary" class="me-1" data-test="selected-files-count">
                         {{ selectedIds.length }} {{ t('selected') }}
                     </Badge>
+                    <Button type="button" variant="ghost" size="icon" class="size-8" :title="t('Share selected files')" :aria-label="t('Share selected files')" :disabled="selectedIds.length > 100 || !!privateConnection" @click="shareSelected"><Share2 class="size-4" /></Button>
                     <Button
                         type="button"
                         variant="ghost"
@@ -3277,6 +3297,7 @@ const { t } = useLocalization();
                                     @open="openDirectory(dir.id)"
                                     @rename="openRename(dir, 'directory')"
                                     @tags="openFolderTags(dir)"
+                                    @share="shareEntry(dir, 'directory')"
                                     @move="openMove(dir, 'directory')"
                                     @delete="deleteEntry(dir, 'directory')"
                                     @restore="restoreEntry(dir, 'directory')"
@@ -3398,6 +3419,7 @@ const { t } = useLocalization();
                                         kind="file"
                                         :in-trash="filters.trash"
                                         @download="download(file)"
+                                        @share="shareEntry(file, 'file')"
                                         @browser-download="
                                             saveBrowserDownload(file)
                                         "
@@ -3439,6 +3461,7 @@ const { t } = useLocalization();
                                     @open="openDirectory(dir.id)"
                                     @rename="openRename(dir, 'directory')"
                                     @tags="openFolderTags(dir)"
+                                    @share="shareEntry(dir, 'directory')"
                                     @move="openMove(dir, 'directory')"
                                     @delete="deleteEntry(dir, 'directory')"
                                     @restore="restoreEntry(dir, 'directory')"
@@ -3489,6 +3512,7 @@ const { t } = useLocalization();
                                     kind="file"
                                     :in-trash="filters.trash"
                                     @download="download(file)"
+                                        @share="shareEntry(file, 'file')"
                                     @browser-download="
                                         saveBrowserDownload(file)
                                     "

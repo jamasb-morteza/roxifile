@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="{{ app()->getLocale() }}" dir="{{ app()->isLocale('fa') ? 'rtl' : 'ltr' }}">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <meta name="robots" content="noindex,nofollow">
+    <title>{{ __('Shared files') }} · RoxiFile</title>
+    <style nonce="{{ $nonce }}">
+        :root{color-scheme:light dark;font-family:system-ui,sans-serif;--bg:#f4f5f7;--card:#fff;--text:#182133;--muted:#677184;--line:#e1e5eb;--accent:#365dc4}
+        @media(prefers-color-scheme:dark){:root{--bg:#10141d;--card:#171e2a;--text:#eef2f8;--muted:#aab5c5;--line:#2d3747;--accent:#7e9fff}}
+        *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}main{max-width:880px;margin:3rem auto;padding:0 1rem}header{display:flex;align-items:center;gap:1rem;margin-bottom:1.5rem}.logo{background:var(--accent);color:white;border-radius:12px;width:44px;height:44px;display:grid;place-items:center;font-weight:800}h1{font-size:1.55rem;margin:.25rem 0;overflow-wrap:anywhere}p{color:var(--muted);line-height:1.55;margin:.4rem 0}.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:1.25rem;margin-bottom:1rem}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}button,.button{display:inline-flex;align-items:center;justify-content:center;gap:.4rem;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text);padding:.55rem .8rem;cursor:pointer;font:inherit;text-decoration:none}button.primary{background:var(--accent);color:#fff;border-color:transparent}button:disabled{opacity:.5;cursor:not-allowed}input{padding:.65rem;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit;min-width:0}label{display:block;margin:.75rem 0 .3rem}.row{display:flex;align-items:center;gap:.75rem;padding:.8rem 0;border-bottom:1px solid var(--line);flex-wrap:wrap}.row:last-child{border-bottom:0}.name{flex:1;min-width:150px;overflow-wrap:anywhere}.muted{font-size:.85rem;color:var(--muted)}.actions{display:flex;gap:.4rem;flex-wrap:wrap}.notice{color:var(--muted);font-size:.9rem;margin-top:.8rem}#message{white-space:pre-wrap;overflow-wrap:anywhere}nav{display:flex;gap:1rem;margin:.8rem 0}footer{font-size:.8rem;color:var(--muted);text-align:center;margin-top:2rem}
+    </style>
+</head>
+<body>
+<main>
+    <header><div class="logo">R</div><div><strong>RoxiFile</strong><p class="muted">{{ __('Secure sharing') }}</p></div></header>
+    @if (!$authorized)
+        <section class="card">
+            <h1>{{ __('Protected share') }}</h1>
+            @if ($recipientDenied)
+                <p>{{ __('Sign in with the invited, verified RoxiFile account to access this share.') }}</p>
+                <a class="button" href="{{ route('login') }}">{{ __('Log in') }}</a>
+            @else
+                <p>{{ __('Enter the password provided by the sender.') }}</p>
+                <form id="unlock" action="{{ route('public-shares.unlock', $token) }}" method="post">
+                    @csrf
+                    <label for="password">{{ __('Password') }}</label>
+                    <input type="password" id="password" name="password" required maxlength="72" autocomplete="current-password">
+                    <button type="submit" class="primary">{{ __('Unlock') }}</button>
+                </form>
+            @endif
+        </section>
+    @else
+        <section class="card">
+            <h1 dir="auto">{{ $shareName }}</h1>
+            <p>{{ $permission === 'viewer' ? __('Preview access') : __('Preview and download access') }}</p>
+            @if ($remaining !== null)<p>{{ __('Remaining transfers') }}: {{ $remaining }}</p>@endif
+            @if ($directory)
+                <nav aria-label="{{ __('Shared folder') }}">
+                    <a href="{{ route('public-shares.show', $token) }}">{{ __('Shared folder') }}</a>
+                    @if ($directory->id !== $root_id)<span> / </span><span dir="auto">{{ $directory->name }}</span>@endif
+                </nav>
+            @endif
+            @foreach ($folders as $folder)
+                <div class="row"><span aria-hidden="true">📁</span><a class="name" dir="auto" href="{{ route('public-shares.show', ['token' => $token, 'directory_id' => $folder->id]) }}">{{ $folder->name }}</a></div>
+            @endforeach
+            @if ($directory && $folders->hasPages())
+                <nav>@if ($folders->previousPageUrl())<a href="{{ $folders->appends(['directory_id' => $directory->id])->previousPageUrl() }}">{{ __('Previous') }}</a>@endif
+                    @if ($folders->nextPageUrl())<a href="{{ $folders->appends(['directory_id' => $directory->id])->nextPageUrl() }}">{{ __('Next') }}</a>@endif</nav>
+            @endif
+            @foreach ($files as $file)
+                <div class="row">
+                    <span aria-hidden="true">📄</span><div class="name"><strong dir="auto">{{ $file->name }}</strong><div class="muted">{{ number_format($file->size / 1024, 1) }} KiB · {{ $file->mime_type }}</div></div>
+                    <div class="actions">
+                        @if ($access->canPreview($file))
+                            <button type="button" data-transfer data-preview="1" data-prepare="{{ route('public-shares.prepare', [$token, $file->id]) }}" data-status="{{ route('public-shares.status', [$token, $file->id]) }}" data-download="{{ route('public-shares.download', [$token, $file->id]) }}" @disabled($remaining === 0)>{{ __('Preview') }}</button>
+                        @endif
+                        @if ($permission === 'downloader')
+                            <button type="button" class="primary" data-transfer data-preview="0" data-prepare="{{ route('public-shares.prepare', [$token, $file->id]) }}" data-status="{{ route('public-shares.status', [$token, $file->id]) }}" data-download="{{ route('public-shares.download', [$token, $file->id]) }}" @disabled($remaining === 0)>{{ __('Download') }}</button>
+                        @endif
+                    </div>
+                </div>
+            @endforeach
+            @if ($files->hasPages())
+                <nav>@if ($files->previousPageUrl())<a href="{{ $files->appends(['directory_id' => $directory?->id])->previousPageUrl() }}">{{ __('Previous') }}</a>@endif
+                    @if ($files->nextPageUrl())<a href="{{ $files->appends(['directory_id' => $directory?->id])->nextPageUrl() }}">{{ __('Next') }}</a>@endif</nav>
+            @endif
+            @if ($files->isEmpty() && count($folders) === 0)<p>{{ __('No available files.') }}</p>@endif
+            <p class="notice">{{ __('Each preview or download consumes one transfer. Access may be revoked at any time.') }}</p>
+        </section>
+    @endif
+    <p id="message" role="status" aria-live="polite"></p>
+    <footer>{{ __('Files are delivered by RoxiFile without sharing Telegram credentials.') }}</footer>
+</main>
+<script nonce="{{ $nonce }}">
+    const csrf = {{ Illuminate\Support\Js::from($csrf) }};
+    const message = document.getElementById('message');
+    async function json(url, method = 'GET', body = undefined) {
+        const response = await fetch(url, {method, credentials:'same-origin', cache:'no-store', headers:{Accept:'application/json','Content-Type':'application/json','X-CSRF-TOKEN':csrf}, body:body === undefined ? undefined : JSON.stringify(body)});
+        if (!response.ok) throw new Error(response.status === 429 ? {{ Illuminate\Support\Js::from(__('Too many requests. Try again later.')) }} : {{ Illuminate\Support\Js::from(__('Access denied or file unavailable.')) }});
+        return response.json();
+    }
+    document.getElementById('unlock')?.addEventListener('submit', async event => {
+        event.preventDefault();
+        const button = event.target.querySelector('button');
+        button.disabled = true;
+        try { await json(event.target.action, 'POST', {password: document.getElementById('password').value}); location.reload(); }
+        catch { message.textContent = {{ Illuminate\Support\Js::from(__('Incorrect password or access unavailable.')) }}; button.disabled = false; }
+    });
+    document.querySelectorAll('[data-transfer]').forEach(button => button.addEventListener('click', async () => {
+        if (button.disabled) return;
+        const preview = button.dataset.preview === '1';
+        const buttons = [...document.querySelectorAll('[data-transfer]')].filter(item => !item.disabled);
+        buttons.forEach(item => item.disabled = true);
+        message.textContent = {{ Illuminate\Support\Js::from(__('Preparing file…')) }};
+        try {
+            await json(button.dataset.prepare, 'POST', {preview});
+            let ready = false;
+            for (let i = 0; i < 60; i++) {
+                const state = await json(button.dataset.status + '?preview=' + (preview ? '1' : '0'));
+                if (state.ready) { ready = true; break; }
+                if (['failed','cancelled','needs_review'].includes(state.status)) break;
+                await new Promise(resolve => setTimeout(resolve, 2500));
+            }
+            if (!ready) throw new Error({{ Illuminate\Support\Js::from(__('File is not ready. Try again later.')) }});
+            // A deliberate second click avoids popup blockers and makes transfer counting explicit.
+            const form = document.createElement('form');
+            form.method = 'POST'; form.action = button.dataset.download; form.target = '_blank'; form.rel = 'noopener noreferrer';
+            for (const [name,value] of [['_token',csrf],['preview',preview ? '1' : '0']]) {
+                const input = document.createElement('input'); input.type='hidden'; input.name=name; input.value=value; form.append(input);
+            }
+            const submit = document.createElement('button'); submit.type='submit'; submit.className='primary'; submit.textContent = {{ Illuminate\Support\Js::from(__('Open prepared file')) }};
+            form.append(submit);
+            message.textContent = {{ Illuminate\Support\Js::from(__('File ready.')) }} + ' ';
+            message.append(form);
+            form.addEventListener('submit', () => { setTimeout(() => { message.textContent = {{ Illuminate\Support\Js::from(__('Transfer requested. Refresh to see the remaining limit.')) }}; }, 0); });
+        } catch(error) { message.textContent = error.message; }
+        finally { buttons.forEach(item => item.disabled = false); }
+    }));
+</script>
+</body>
+</html>

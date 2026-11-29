@@ -14,6 +14,7 @@ use App\Domains\Files\Http\Controllers\DeleteFileController;
 use App\Domains\Files\Http\Controllers\DeleteTagController;
 use App\Domains\Files\Http\Controllers\DetachTagController;
 use App\Domains\Files\Http\Controllers\DownloadFileController;
+use App\Domains\Files\Http\Controllers\FileShareController;
 use App\Domains\Files\Http\Controllers\ListDirectoriesController;
 use App\Domains\Files\Http\Controllers\ListFileOperationsController;
 use App\Domains\Files\Http\Controllers\ListFilesController;
@@ -21,6 +22,7 @@ use App\Domains\Files\Http\Controllers\ListTagsController;
 use App\Domains\Files\Http\Controllers\MoveDirectoryController;
 use App\Domains\Files\Http\Controllers\MoveFileController;
 use App\Domains\Files\Http\Controllers\PrepareDownloadController;
+use App\Domains\Files\Http\Controllers\PublicFileShareController;
 use App\Domains\Files\Http\Controllers\PurgeDirectoryController;
 use App\Domains\Files\Http\Controllers\PurgeFileController;
 use App\Domains\Files\Http\Controllers\RenameDirectoryController;
@@ -59,6 +61,14 @@ use App\Domains\Telegram\Http\Controllers\UpdateTelegramConnectionController;
 use App\Domains\Telegram\Http\Controllers\VerifyTelegramConnectionController;
 use Illuminate\Support\Facades\Route;
 
+Route::prefix('s/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-shares.')->group(function (): void {
+    Route::get('/', [PublicFileShareController::class, 'show'])->middleware('throttle:60,1,share-show')->name('show');
+    Route::post('unlock', [PublicFileShareController::class, 'unlock'])->middleware('throttle:8,1,share-unlock')->name('unlock');
+    Route::post('files/{file}/prepare', [PublicFileShareController::class, 'prepare'])->whereNumber('file')->middleware('throttle:10,1,share-prepare')->name('prepare');
+    Route::get('files/{file}/status', [PublicFileShareController::class, 'status'])->whereNumber('file')->middleware('throttle:60,1,share-status')->name('status');
+    Route::post('files/{file}/download', [PublicFileShareController::class, 'download'])->whereNumber('file')->middleware('throttle:20,1,share-download')->name('download');
+});
+
 Route::middleware(['auth'])->group(function (): void {
     // ── File manager page ────────────────────────────────────────────
     Route::post('media/chat-playlists', [ChatMusicPlaylistController::class, 'store'])->middleware('throttle:10,1')->name('media.chat-playlists.store');
@@ -86,6 +96,11 @@ Route::middleware(['auth'])->group(function (): void {
 
     Route::post('media/tracks/{file}/playback', [MediaLibraryController::class, 'playback'])->name('media.tracks.playback');
 
+    Route::get('shares', [FileShareController::class, 'index'])->name('shares.index');
+    Route::post('shares', [FileShareController::class, 'store'])->middleware('throttle:20,1')->name('shares.store');
+    Route::put('shares/{share}', [FileShareController::class, 'update'])->whereNumber('share')->name('shares.update');
+    Route::delete('shares/{share}', [FileShareController::class, 'revoke'])->whereNumber('share')->name('shares.revoke');
+    Route::get('shares/{share}/activity', [FileShareController::class, 'activity'])->whereNumber('share')->name('shares.activity');
     Route::get('files', ListFilesController::class)->name('files.index');
     Route::get('saved-file-searches', [SavedFileSearchController::class, 'index'])->name('saved-file-searches.index');
     Route::post('saved-file-searches', [SavedFileSearchController::class, 'store'])->name('saved-file-searches.store');

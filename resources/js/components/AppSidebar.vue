@@ -2,6 +2,7 @@
 import { Link, usePage } from '@inertiajs/vue3';
 import {
     HardDrive,
+    Share2,
     BookOpen,
     Files,
     Folder,
@@ -33,6 +34,7 @@ import {
 import { dashboard } from '@/routes';
 import { index as mediaIndex } from '@/routes/media';
 import { index as filesIndex } from '@/routes/files';
+import { index as sharesIndex } from '@/routes/shares';
 import { index as tagsIndex } from '@/routes/tags';
 import { connections as telegramConnections } from '@/routes/telegram';
 import { useLocalization } from '@/composables/useLocalization';
@@ -102,6 +104,11 @@ const mainNavItems = computed<NavItem[]>(() => [
         title: t('Tags'),
         href: tagsIndex(),
         icon: Tags,
+    },
+    {
+        title: t('Sharing'),
+        href: sharesIndex(),
+        icon: Share2,
     },
     {
         title: t('Storage Chats'),

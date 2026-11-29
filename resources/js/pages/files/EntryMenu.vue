@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
     Copy,
+    Share2,
     Download,
     Eye,
     FolderOpen,
@@ -31,6 +32,7 @@ defineProps<{
 
 defineEmits<{
     open: [];
+    share: [];
     download: [];
     browserDownload: [];
     preview: [];
@@ -97,6 +99,7 @@ defineEmits<{
                         Copy
                     </DropdownMenuItem>
                 </template>
+                <DropdownMenuItem @select="$emit('share')"><Share2 class="size-4" />{{ t('Share') }}</DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem v-if="kind === 'directory'" data-test="edit-folder-tags" @select="$emit('tags')">
                     <Tags class="size-4" />
