@@ -257,7 +257,7 @@ onBeforeUnmount(() => {
 <template>
     <div
         ref="frame"
-        class="fullscreen:flex fullscreen:flex-col fullscreen:justify-center fullscreen:rounded-none fullscreen:overflow-auto overflow-hidden rounded-2xl bg-[#101b19] text-white"
+        class="fullscreen:flex fullscreen:flex-col fullscreen:justify-center fullscreen:rounded-none fullscreen:overflow-auto overflow-hidden rounded-xl bg-card text-card-foreground"
     >
         <div
             :class="
@@ -269,7 +269,7 @@ onBeforeUnmount(() => {
             <slot />
         </div>
         <div
-            class="space-y-3 bg-linear-to-br from-emerald-950 to-[#101b19] p-4 sm:p-5"
+            class="space-y-2 bg-linear-to-br from-primary/10 to-card p-3 sm:px-4"
         >
             <canvas
                 v-if="!video"
@@ -290,7 +290,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-wrap items-center gap-2 sm:gap-3">
                 <button
                     type="button"
-                    class="grid size-11 shrink-0 place-items-center rounded-full bg-emerald-300 text-emerald-950 hover:bg-emerald-200 disabled:opacity-50"
+                    class="grid size-11 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground hover:bg-primary/80 shadow-sm disabled:opacity-50"
                     :aria-label="playing ? t('Pause') : t('Play')"
                     :disabled="!media"
                     @click="togglePlay"
@@ -302,7 +302,7 @@ onBeforeUnmount(() => {
                 </button>
                 <div class="min-w-16 flex-1">
                     <input
-                        class="block w-full cursor-pointer accent-emerald-300"
+                        class="block w-full cursor-pointer accent-primary"
                         type="range"
                         min="0"
                         :max="duration || 1"
@@ -313,7 +313,7 @@ onBeforeUnmount(() => {
                         @input="seek"
                     />
                     <div
-                        class="flex justify-between text-xs text-emerald-100/80 tabular-nums"
+                        class="flex justify-between text-xs text-muted-foreground tabular-nums"
                     >
                         <span>{{ clock(elapsed) }}</span
                         ><span>{{ clock(duration) }}</span>
@@ -321,7 +321,7 @@ onBeforeUnmount(() => {
                 </div>
                 <button
                     type="button"
-                    class="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-white/15"
+                    class="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-muted"
                     :aria-label="muted ? t('Unmute') : t('Mute')"
                     @click="toggleMute"
                 >
@@ -337,7 +337,7 @@ onBeforeUnmount(() => {
                     step="0.01"
                     :value="volume"
                     :aria-label="t('Volume')"
-                    class="w-14 shrink-0 accent-emerald-300 sm:w-24"
+                    class="w-14 shrink-0 accent-primary sm:w-24"
                     @input="
                         setVolume(
                             Number(($event.target as HTMLInputElement).value),
@@ -347,7 +347,7 @@ onBeforeUnmount(() => {
                 <button
                     v-if="!video && !fullscreen"
                     type="button"
-                    class="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-white/15"
+                    class="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-muted"
                     :aria-label="t('Equalizer')"
                     :aria-expanded="showEqualizer || fullscreen"
                     @click="showEqualizer = !showEqualizer"
@@ -356,7 +356,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                     type="button"
-                    class="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-white/15"
+                    class="grid size-9 shrink-0 place-items-center rounded-lg hover:bg-muted"
                     :aria-label="
                         fullscreen ? t('Exit fullscreen') : t('Fullscreen')
                     "
@@ -370,12 +370,12 @@ onBeforeUnmount(() => {
             </div>
             <fieldset
                 v-if="!video && (showEqualizer || fullscreen)"
-                class="space-y-3 rounded-lg border border-white/20 px-3 pb-3"
+                class="space-y-3 rounded-lg border border-border px-3 pb-3"
             >
                 <legend class="px-1 text-sm font-medium">
                     {{ t('Equalizer') }}
                 </legend>
-                <p v-if="!equalizerReady" class="text-sm text-emerald-100/80">
+                <p v-if="!equalizerReady" class="text-sm text-muted-foreground">
                     {{
                         t(
                             'Equalizer controls are available during supported audio playback.',
@@ -390,7 +390,7 @@ onBeforeUnmount(() => {
                             {{ t('Preset') }}
                             <select
                                 :value="preset"
-                                class="rounded-md border border-white/20 bg-emerald-950 px-2 py-1"
+                                class="rounded-md border border-border bg-background px-2 py-1"
                                 @change="setPreset"
                             >
                                 <option
@@ -408,7 +408,7 @@ onBeforeUnmount(() => {
                             <input
                                 v-model="bypass"
                                 type="checkbox"
-                                class="accent-emerald-300"
+                                class="accent-primary"
                             />
                             {{ t('Bypass') }}
                         </label>
@@ -430,17 +430,17 @@ onBeforeUnmount(() => {
                                 max="12"
                                 :value="gains[index]"
                                 :disabled="bypass"
-                                class="w-full accent-emerald-300 disabled:opacity-50"
+                                class="w-full accent-primary disabled:opacity-50"
                                 @input="setBand(index, $event)"
                             />
-                            <span class="text-emerald-100/80 tabular-nums"
+                            <span class="text-muted-foreground tabular-nums"
                                 >{{ gains[index] }} dB</span
                             >
                         </label>
                     </div>
                 </template>
             </fieldset>
-            <p v-if="error" role="alert" class="text-sm text-rose-200">
+            <p v-if="error" role="alert" class="text-sm text-destructive">
                 {{ error }}
             </p>
         </div>

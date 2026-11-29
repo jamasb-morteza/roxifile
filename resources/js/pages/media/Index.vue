@@ -704,13 +704,13 @@ const { t } = useLocalization();
 <template>
     <div
         :data-media-theme="mediaTheme"
-        class="bg-background text-foreground grid min-h-[calc(100dvh-7rem)] w-full rounded-xl border lg:grid-cols-[14rem_minmax(0,1fr)]"
+        class="bg-background text-foreground grid min-h-[calc(100dvh-7rem)] w-full rounded-2xl border lg:grid-cols-[14rem_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)_auto]"
     >
         <Head title="Media Player" />
-        <aside class="bg-muted/60 border-b p-4 lg:border-r lg:border-b-0">
-            <h1 class="mb-5 flex items-center gap-2 text-lg font-semibold">
+        <aside class="bg-muted/40 border-b p-4 rounded-tl-2xl lg:border-r lg:border-b-0">
+            <h1 class="mb-5 flex items-center gap-3 text-lg font-semibold tracking-tight">
                 <Music2
-                    class="size-5 text-[var(--media-theme-highlight,var(--color-rose-600))]"
+                    class="size-9 rounded-xl bg-primary/15 p-2 text-primary"
                 />
                 {{ t('Media Player') }}
             </h1>
@@ -725,10 +725,10 @@ const { t } = useLocalization();
             >
                 <Button
                     variant="ghost"
-                    class="justify-start"
+                    class="justify-start gap-3 rounded-lg transition-colors"
                     :aria-current="selected === null ? 'page' : undefined"
                     :class="{
-                        'bg-accent text-[var(--media-theme-highlight,var(--color-rose-600))]':
+                        'bg-primary/15 text-primary font-semibold':
                             selected === null,
                     }"
                     @click="selected = null"
@@ -736,12 +736,12 @@ const { t } = useLocalization();
                 >
                 <Button
                     variant="ghost"
-                    class="justify-start"
+                    class="justify-start gap-3 rounded-lg transition-colors"
                     :aria-current="
                         selected === 'favorites' ? 'page' : undefined
                     "
                     :class="{
-                        'bg-accent text-[var(--media-theme-highlight,var(--color-rose-600))]':
+                        'bg-primary/15 text-primary font-semibold':
                             selected === 'favorites',
                     }"
                     @click="selected = 'favorites'"
@@ -749,10 +749,10 @@ const { t } = useLocalization();
                 >
                 <Button
                     variant="ghost"
-                    class="justify-start"
+                    class="justify-start gap-3 rounded-lg transition-colors"
                     :aria-current="selected === 'offline' ? 'page' : undefined"
                     :class="{
-                        'bg-accent text-[var(--media-theme-highlight,var(--color-rose-600))]':
+                        'bg-primary/15 text-primary font-semibold':
                             selected === 'offline',
                     }"
                     @click="selected = 'offline'"
@@ -761,10 +761,10 @@ const { t } = useLocalization();
                 </Button>
                 <Button
                     variant="ghost"
-                    class="justify-start"
+                    class="justify-start gap-3 rounded-lg transition-colors"
                     :aria-current="selected === 'discover' ? 'page' : undefined"
                     :class="{
-                        'bg-accent text-rose-500': selected === 'discover',
+                        'bg-primary/15 text-primary font-semibold': selected === 'discover',
                     }"
                     @click="selected = 'discover'"
                 >
@@ -811,7 +811,7 @@ const { t } = useLocalization();
                             selected === entry.id ? 'page' : undefined
                         "
                         :class="{
-                            'bg-accent text-[var(--media-theme-highlight,var(--color-rose-600))]':
+                            'bg-primary/15 text-primary font-semibold':
                                 selected === entry.id,
                         }"
                         @click="selected = entry.id"
@@ -925,11 +925,11 @@ const { t } = useLocalization();
                 </DialogContent>
             </Dialog>
         </aside>
-        <main class="min-w-0 space-y-4 p-4 sm:p-6">
+        <main class="min-w-0 space-y-5 p-4 sm:p-6">
             <header
-                class="flex flex-wrap items-end justify-between gap-4 border-b pb-4"
+                class="flex flex-wrap items-center justify-between gap-4 rounded-xl border bg-linear-to-br from-primary/10 via-card to-card p-5"
             >
-                <h2 class="text-2xl font-semibold tracking-tight">
+                <h2 class="text-3xl font-bold tracking-tight">
                     {{
                         activePlaylist?.name ??
                         (selected === 'offline'
@@ -965,10 +965,10 @@ const { t } = useLocalization();
                 <section
                     v-for="section in historySections"
                     :key="section.title"
-                    class="rounded-lg border p-3"
+                    class="rounded-xl border bg-card/70 p-4 shadow-sm transition-colors hover:border-primary/30"
                     :aria-label="section.title"
                 >
-                    <h3 class="mb-2 font-semibold">{{ section.title }}</h3>
+                    <h3 class="mb-3 flex items-center gap-2 font-semibold"><span class="grid size-8 place-items-center rounded-lg bg-primary/10 text-primary"><Music2 class="size-4" /></span>{{ section.title }}</h3>
                     <ul v-if="section.tracks.length">
                         <li v-for="track in section.tracks" :key="track.id">
                             <button
@@ -999,13 +999,14 @@ const { t } = useLocalization();
                     </p>
                 </section>
             </div>
+            <div class="flex flex-wrap items-center gap-3 rounded-xl border bg-card/50 p-3">
             <MediaDiscovery
                 v-if="selected === 'discover'"
                 v-model:query="discoveryQuery"
                 v-model:group="discoveryGroup"
                 :tracks="discoverySource"
             />
-            <div v-else class="relative max-w-xs">
+            <div v-else class="relative min-w-40 flex-1 max-w-sm">
                 <Search
                     class="text-muted-foreground pointer-events-none absolute top-2.5 left-3 size-4"
                 />
@@ -1067,6 +1068,8 @@ const { t } = useLocalization();
                     </option>
                 </select>
             </label>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
             <div v-if="!offlineMode" class="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" @click="openSmartPlaylist()"
                     >Create smart playlist</Button
@@ -1119,6 +1122,7 @@ const { t } = useLocalization();
                     }}</Button
                 >
             </form>
+            </div>
             <label
                 v-if="activePlaylist && !offlineMode && folderOptions.length"
                 class="flex flex-wrap items-center gap-2 text-sm"
@@ -1390,8 +1394,9 @@ const { t } = useLocalization();
             </p>
             <p
                 v-if="!visibleTracks.length"
-                class="text-muted-foreground rounded-xl border p-5 text-sm"
+                class="text-muted-foreground flex min-h-44 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-muted/20 p-6 text-center text-sm"
             >
+                <Music2 class="size-10 rounded-xl bg-primary/10 p-2 text-primary" />
                 {{
                     offlineMode || selected === 'offline'
                         ? 'No offline tracks in this view.'
@@ -1403,11 +1408,11 @@ const { t } = useLocalization();
                             : 'Select a discovery folder to find your media.'
                 }}
             </p>
-            <ul v-else class="divide-y border-y">
+            <ul v-else class="divide-y rounded-xl border bg-card/40">
                 <li
                     v-for="(track, position) in visibleTracks"
                     :key="track.id"
-                    class="hover:bg-muted/60 flex flex-wrap items-center gap-2 px-2 py-1.5"
+                    class="hover:bg-muted/60 flex flex-wrap items-center gap-2 px-3 py-2 transition-colors"
                 >
                     <input
                         v-model="selectedTracks"
@@ -1700,7 +1705,7 @@ const { t } = useLocalization();
             </Dialog>
         </main>
         <div
-            class="bg-background sticky bottom-0 z-10 min-w-0 border-t lg:col-span-2"
+            class="bg-background sticky bottom-0 z-10 min-w-0 self-end rounded-b-2xl border-t shadow-lg lg:col-span-2"
         >
             <MediaPlayback
                 ref="player"

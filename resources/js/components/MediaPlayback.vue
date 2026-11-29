@@ -802,21 +802,21 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
 
 <template>
     <section
-        class="bg-card space-y-2 p-3"
+        class="bg-card/95 space-y-3 p-3 sm:px-5 backdrop-blur"
         :class="
             docked
-                ? 'rounded-none'
+                ? 'rounded-b-2xl'
                 : 'border-border rounded-2xl border shadow-sm'
         "
         aria-label="Playback"
     >
-        <div class="flex items-center gap-3">
+        <div class="flex flex-wrap items-center gap-2 sm:gap-3">
             <div
-                class="bg-primary text-primary-foreground grid size-11 shrink-0 place-items-center rounded-xl"
+                class="bg-linear-to-br from-primary to-primary/60 text-primary-foreground grid size-12 shrink-0 place-items-center rounded-xl shadow-md"
             >
                 <Headphones class="size-5" />
             </div>
-            <div class="min-w-0 flex-1">
+            <div class="min-w-32 flex-1">
                 <p class="truncate font-semibold">
                     {{ current?.name ?? 'Now playing' }}
                 </p>
@@ -831,10 +831,13 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                     Select a track to play
                 </p>
             </div>
+            <div class="flex items-center gap-1 rounded-full border bg-background/70 p-1">
             <Button
                 variant="ghost"
                 size="icon"
                 aria-label="Playback queue"
+                title="Playback queue"
+                :class="{ 'bg-accent text-primary': showQueue }"
                 :aria-expanded="showQueue"
                 @click="showQueue = !showQueue"
                 ><ListMusic class="size-4"
@@ -843,6 +846,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                 variant="ghost"
                 size="icon"
                 aria-label="Shuffle"
+                title="Shuffle"
                 :aria-pressed="shuffle"
                 :class="{ 'text-primary bg-accent': shuffle }"
                 @click="toggleShuffle"
@@ -852,6 +856,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                 variant="ghost"
                 size="icon"
                 aria-label="Previous track"
+                title="Previous track"
                 :disabled="trackIndex <= 0"
                 @click="previous"
                 ><SkipBack class="size-4"
@@ -860,6 +865,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                 variant="ghost"
                 size="icon"
                 aria-label="Next track"
+                title="Next track"
                 :disabled="!queue.length"
                 @click="advance()"
                 ><SkipForward class="size-4"
@@ -875,7 +881,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                     v-else
                     class="size-4"
             /></Button>
-        </div>
+            </div>
         <label
             class="text-muted-foreground flex w-fit items-center gap-2 text-xs"
         >
@@ -894,9 +900,19 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                 </option>
             </select>
         </label>
+        </div>
+        <div
+            v-if="!source && !locked"
+            class="flex items-center gap-3 rounded-xl bg-muted/30 px-3 py-2 text-muted-foreground"
+        >
+            <span class="grid size-9 shrink-0 place-items-center rounded-full bg-muted"><Play class="size-4" /></span>
+            <span class="text-xs tabular-nums">0:00</span>
+            <div class="h-1 flex-1 rounded-full bg-muted-foreground/20"></div>
+            <span class="text-xs tabular-nums">0:00</span>
+        </div>
         <div
             v-if="showQueue"
-            class="bg-popover max-h-64 overflow-auto border-y p-3"
+            class="bg-popover max-h-64 overflow-auto rounded-xl border p-3"
             :class="{ 'absolute inset-x-0 bottom-full shadow-lg': docked }"
             aria-label="Playback queue"
         >
