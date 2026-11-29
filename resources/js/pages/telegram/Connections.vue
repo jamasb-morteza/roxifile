@@ -102,9 +102,11 @@ type Props = {
     connections: Connection[];
     roxi_username: string;
     contents_encryption_enabled: boolean;
+    connection_limit: number | null;
 };
 
 const props = defineProps<Props>();
+const quotaReached = computed(() => props.connection_limit !== null && props.connections.length >= props.connection_limit);
 const vaultUserId = Number(usePage().props.auth.user.id);
 
 // ── Worker health strip (spec §41) ──────────────────────────────────
@@ -263,6 +265,7 @@ const canStartProvisioning = computed((): boolean => {
 });
 
 function openWizard(): void {
+    if (quotaReached.value) return;
     wizardStep.value = 1;
     wizardMethod.value = null;
     wizardMode.value = 'create';
@@ -322,6 +325,11 @@ function startProvisioning(): void {
                     errors.token ??
                     errors.name ??
                     'Could not create the bot connection.';
+            },
+            onHttpException: (response) => {
+                provState.value = 'failed';
+                provError.value = (response.data as { message?: string } | null)?.message ?? 'Could not create the bot connection.';
+                return false;
             },
         });
 
@@ -1033,7 +1041,7 @@ useTelegramEvents({
 // ── Helpers ─────────────────────────────────────────────────────────
 
 function reloadConnections(): void {
-    router.reload({ only: ['connections'] });
+    router.reload({ only: ['connections', 'connection_limit'] });
 }
 
 function methodLabel(method: string): string {
@@ -1139,6 +1147,7 @@ const { t } = useLocalization();
             />
             <Button
                 size="sm"
+                :disabled="quotaReached"
                 data-test="add-connection-button"
                 @click="openWizard"
             >
@@ -1152,6 +1161,11 @@ const { t } = useLocalization();
             Roxi is RoxiFile's Telegram identity; you do not need to log in as
             Roxi. A bot or personal Telegram account is an optional way to
             access storage.
+        </p>
+
+        <p v-if="connection_limit !== null" class="text-muted-foreground text-sm" data-test="connection-quota">
+            {{ connections.length }} / {{ connection_limit }} connections used.
+            <span v-if="quotaReached">Connection limit reached. Remove a connection or contact your administrator.</span>
         </p>
 
         <!-- Worker health strip (spec §41) -->

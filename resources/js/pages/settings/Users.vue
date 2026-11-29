@@ -1,0 +1,134 @@
+<script setup lang="ts">
+import { Head, Link, useForm, usePage } from '@inertiajs/vue3';
+import { ref } from 'vue';
+import { toast } from 'vue-sonner';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import InputError from '@/components/InputError.vue';
+import * as routes from '@/routes/settings/users';
+import { index as connectionsIndex } from '@/routes/settings/connections';
+
+type User = { id: number; name: string; email: string; role: 'super_admin' | 'user'; deleting: boolean; connections_count: number; connection_limit: number | null; effective_connection_limit: number | null };
+defineProps<{ default_connection_limit: number; users: { data: User[]; prev_page_url: string | null; next_page_url: string | null; current_page: number; last_page: number; total: number } }>();
+defineOptions({ layout: { breadcrumbs: [{ title: 'Users', href: routes.index() }] } });
+const page = usePage();
+const open = ref(false);
+const selected = ref<User | null>(null);
+const removal = ref<User | null>(null);
+const form = useForm({ name: '', email: '', role: 'user' as User['role'], password: '', password_confirmation: '', connection_limit: '' as string | number });
+const deleteForm = useForm({ user: '' });
+
+function edit(user: User | null = null): void {
+    form.reset();
+    form.clearErrors();
+    selected.value = user;
+    if (user) {
+        form.name = user.name;
+        form.email = user.email;
+        form.role = user.role;
+        form.connection_limit = user.connection_limit ?? '';
+    }
+    open.value = true;
+}
+function save(): void {
+    const options = { preserveScroll: true, onSuccess: () => { open.value = false; form.reset(); toast.success('User saved.'); } };
+    form.transform((data) => ({
+        ...data,
+        connection_limit: data.connection_limit === '' ? null : data.connection_limit,
+    }));
+    if (selected.value) {
+        form.patch(routes.update(selected.value.id).url, options);
+    } else {
+        form.post(routes.store.url(), options);
+    }
+}
+function remove(): void {
+    if (!removal.value) return;
+    deleteForm.delete(routes.destroy(removal.value.id).url, {
+        preserveScroll: true,
+        onSuccess: () => { removal.value = null; toast.success('Account deletion requested.'); },
+    });
+}
+</script>
+
+<template>
+    <div class="space-y-6">
+        <Head title="User management" />
+        <Card>
+            <CardHeader>
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="space-y-1">
+                        <CardTitle>Users</CardTitle>
+                        <CardDescription>Manage users and their access roles.</CardDescription>
+                    </div>
+                    <Button @click="edit()">Add user</Button>
+                </div>
+            </CardHeader>
+            <CardContent class="space-y-3">
+                <div v-for="user in users.data" :key="user.id" class="flex flex-col gap-3 rounded-lg border p-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div class="min-w-0 space-y-1">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <span class="font-medium break-all">{{ user.name }}</span>
+                            <Badge :variant="user.role === 'super_admin' ? 'default' : 'secondary'">{{ user.role === 'super_admin' ? 'SuperAdmin' : 'User' }}</Badge>
+                            <Badge v-if="user.deleting" variant="destructive">Deleting</Badge>
+                        </div>
+                        <p class="text-muted-foreground break-all text-sm">{{ user.email }}</p>
+                        <Link :href="connectionsIndex({ query: { user: user.id } }).url" class="text-muted-foreground text-xs underline">{{ user.connections_count }} / {{ user.effective_connection_limit ?? 'Unlimited' }} connections</Link>
+                        <p v-if="user.role === 'user'" class="text-muted-foreground text-xs">{{ user.connection_limit === null ? 'Default limit' : 'Custom limit' }}</p>
+                    </div>
+                    <div v-if="!user.deleting" class="flex shrink-0 flex-wrap gap-2">
+                        <Button size="sm" variant="outline" @click="edit(user)">Edit</Button>
+                        <Button v-if="user.role !== 'super_admin'" size="sm" variant="destructive" @click="deleteForm.clearErrors(); removal = user">Delete</Button>
+                    </div>
+                </div>
+                <div class="flex items-center justify-between gap-2 pt-2 text-sm">
+                    <Button v-if="users.prev_page_url" variant="outline" size="sm" as-child><Link :href="users.prev_page_url">Previous</Link></Button>
+                    <span class="text-muted-foreground">{{ users.current_page }} / {{ users.last_page }} · {{ users.total }} users</span>
+                    <Button v-if="users.next_page_url" variant="outline" size="sm" as-child><Link :href="users.next_page_url">Next</Link></Button>
+                </div>
+            </CardContent>
+        </Card>
+        <Dialog v-model:open="open">
+            <DialogContent>
+                <DialogHeader><DialogTitle>{{ selected ? 'Edit user' : 'Add user' }}</DialogTitle><DialogDescription>Choose the user's account details and role.</DialogDescription></DialogHeader>
+                <form class="space-y-4" @submit.prevent="save">
+                    <div class="grid gap-2"><Label for="user-name">Name</Label><Input id="user-name" v-model="form.name" required /><InputError :message="form.errors.name" /></div>
+                    <div class="grid gap-2"><Label for="user-email">Email</Label><Input id="user-email" v-model="form.email" type="email" required /><InputError :message="form.errors.email" /></div>
+                    <div class="grid gap-2">
+                        <Label for="user-role">Role</Label>
+                        <select id="user-role" v-model="form.role" :disabled="selected?.id === page.props.auth.user.id" class="border-input bg-background h-10 rounded-md border px-3 text-sm">
+                            <option value="user">User</option><option value="super_admin">SuperAdmin</option>
+                        </select>
+                        <InputError :message="form.errors.role" />
+                    </div>
+                    <div v-if="form.role === 'user'" class="grid gap-2">
+                        <Label for="connection-limit">Connection limit</Label>
+                        <Input id="connection-limit" v-model="form.connection_limit" type="number" min="0" max="2147483647" step="1" :placeholder="String(default_connection_limit)" />
+                        <p class="text-muted-foreground text-xs">Leave blank to use the default ({{ default_connection_limit }}). Set 0 to prevent new connections. Existing connections are not removed.</p>
+                        <InputError :message="form.errors.connection_limit" />
+                    </div>
+                    <p v-else class="text-muted-foreground text-xs">SuperAdmin has unlimited connections.</p>
+                    <template v-if="!selected">
+                        <div class="grid gap-2"><Label for="user-password">Password</Label><Input id="user-password" v-model="form.password" type="password" autocomplete="new-password" required /><InputError :message="form.errors.password" /></div>
+                        <div class="grid gap-2"><Label for="user-password-confirmation">Confirm password</Label><Input id="user-password-confirmation" v-model="form.password_confirmation" type="password" autocomplete="new-password" required /></div>
+                    </template>
+                    <div class="flex justify-end gap-2"><Button type="button" variant="outline" @click="open = false">Cancel</Button><Button type="submit" :disabled="form.processing">Save</Button></div>
+                </form>
+            </DialogContent>
+        </Dialog>
+        <Dialog :open="removal !== null" @update:open="(value) => { if (!value) removal = null; }">
+            <DialogContent>
+                <DialogHeader>
+                    <DialogTitle>Delete {{ removal?.name }}?</DialogTitle>
+                    <DialogDescription>This disables the user's access and requests permanent cleanup of their account and stored files. This cannot be undone.</DialogDescription>
+                </DialogHeader>
+                <InputError :message="deleteForm.errors.user" />
+                <div class="flex justify-end gap-2"><Button variant="outline" @click="removal = null">Cancel</Button><Button variant="destructive" :disabled="deleteForm.processing" @click="remove">Delete user</Button></div>
+            </DialogContent>
+        </Dialog>
+    </div>
+</template>

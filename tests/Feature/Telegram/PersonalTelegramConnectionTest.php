@@ -59,6 +59,78 @@ class PersonalTelegramConnectionTest extends TestCase
         });
     }
 
+    public function test_qr_login_requires_name_but_not_phone_and_stores_optional_description(): void
+    {
+        $owner = User::factory()->create();
+        Queue::fake();
+
+        $this->actingAs($owner)->postJson('/telegram/connections/personal', ['login_method' => 'qr'])
+            ->assertUnprocessable()->assertJsonValidationErrors('name');
+
+        $response = $this->postJson('/telegram/connections/personal', [
+            'name' => 'QR account',
+            'description' => 'Private archive',
+            'login_method' => 'qr',
+        ])->assertAccepted()->assertJsonPath('connection.personal_login_step', 'requesting_qr');
+
+        $connection = TelegramConnection::query()->findOrFail($response->json('connection.id'));
+        $account = $connection->account()->firstOrFail();
+        $this->assertSame('Private archive', $account->description);
+
+        config()->set('inertia.ssr.enabled', false);
+        $this->withoutVite()->get('/settings/telegram')->assertOk()->assertInertia(fn ($page) => $page
+            ->component('settings/Telegram')
+            ->where('personal_accounts.0.name', 'QR account')
+            ->where('personal_accounts.0.description', 'Private archive')
+            ->missing('personal_accounts.0.credentials'));
+    }
+
+    public function test_qr_login_refresh_is_owner_scoped_and_transitions_to_password(): void
+    {
+        $owner = User::factory()->create();
+        $other = User::factory()->create();
+        $connection = $this->personalConnection($owner, ['personal_login_step' => 'requesting_qr'], credentials: ['qr' => 'start']);
+        $account = $connection->account()->firstOrFail();
+        $svg = '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
+        $this->mock(PersonalTelegramRuntimeManager::class)
+            ->shouldReceive('qrLogin')->twice()
+            ->andReturn(['svg' => $svg, 'expiry' => time() + 60], PersonalTelegramLoginOutcome::PasswordRequired);
+
+        app(ProcessPersonalTelegramLogin::class)->handle($account->id);
+        $this->assertSame('awaiting_qr', $connection->fresh()->metadata['personal_login_step']);
+        $this->assertStringNotContainsString($svg, (string) DB::table('telegram_accounts')->where('id', $account->id)->value('credentials'));
+
+        $url = '/settings/telegram/accounts/'.$connection->id.'/login-status';
+        $this->actingAs($other)->postJson($url)->assertNotFound();
+
+        Queue::fake();
+        $this->actingAs($owner)->postJson($url)->assertOk()
+            ->assertJsonPath('step', 'checking_qr')
+            ->assertJsonPath('qr', 'data:image/svg+xml;base64,'.base64_encode($svg));
+        Queue::assertPushed(ProcessPersonalTelegramLoginJob::class, 1);
+        $this->postJson($url)->assertOk();
+        Queue::assertPushed(ProcessPersonalTelegramLoginJob::class, 1);
+
+        app(ProcessPersonalTelegramLogin::class)->handle($account->id);
+        $this->postJson($url)->assertOk()->assertJsonPath('step', 'awaiting_password')->assertJsonPath('qr', null);
+        $this->assertNull($account->fresh()->credentials);
+    }
+
+    public function test_qr_login_can_connect_without_password(): void
+    {
+        $owner = User::factory()->create();
+        $connection = $this->personalConnection($owner, ['personal_login_step' => 'checking_qr'], credentials: ['qr' => 'poll']);
+        $account = $connection->account()->firstOrFail();
+        $this->mock(PersonalTelegramRuntimeManager::class)->shouldReceive('qrLogin')->once()
+            ->andReturn(PersonalTelegramLoginOutcome::Connected);
+
+        app(ProcessPersonalTelegramLogin::class)->handle($account->id);
+
+        $this->assertSame(TelegramAccountStatus::Connected, $account->fresh()->status);
+        $this->assertNull($account->fresh()->credentials);
+        $this->assertSame('connected', $connection->fresh()->metadata['personal_login_step']);
+    }
+
     public function test_owner_cannot_create_a_duplicate_active_personal_connection(): void
     {
         $owner = User::factory()->create();
@@ -224,6 +296,11 @@ class PersonalTelegramConnectionTest extends TestCase
         {
             /** @var list<string> */
             public array $sessionNames = [];
+
+            public function qrLogin(string $sessionName): PersonalTelegramLoginOutcome|array
+            {
+                return PersonalTelegramLoginOutcome::Connected;
+            }
 
             public function requestCode(string $sessionName, string $phone): void
             {

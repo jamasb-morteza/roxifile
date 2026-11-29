@@ -17,22 +17,25 @@ use Illuminate\Support\Facades\DB;
 
 class ManagePersonalTelegramConnection
 {
+    public function __construct(private readonly CheckConnectionQuota $quota) {}
+
     public function start(User $user, PersonalTelegramConnectionData $data): TelegramConnection
     {
         $connection = DB::transaction(function () use ($user, $data): TelegramConnection {
-            User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $owner = $this->quota->lockOwnerWithCapacity($user);
 
-            if (TelegramAccount::query()->where('user_id', $user->id)->where('method', TelegramMethod::Personal)->exists()) {
+            if (! $owner->isSuperAdmin() && TelegramAccount::query()->where('user_id', $user->id)->where('method', TelegramMethod::Personal)->exists()) {
                 abort(409, 'A personal Telegram connection already exists. Reconnect or remove it first.');
             }
 
             $account = TelegramAccount::query()->create([
                 'user_id' => $user->id,
                 'name' => trim($data->name),
+                'description' => $data->description,
                 'method' => TelegramMethod::Personal,
                 'is_system' => false,
                 'status' => TelegramAccountStatus::Reconnecting,
-                'credentials' => $this->credentials('phone', $data->phone),
+                'credentials' => $data->loginMethod === 'qr' ? $this->credentials('qr', 'start') : $this->credentials('phone', (string) $data->phone),
             ]);
 
             return TelegramConnection::query()->create([
@@ -41,13 +44,38 @@ class ManagePersonalTelegramConnection
                 'method' => TelegramMethod::Personal,
                 'name' => trim($data->name),
                 'status' => TelegramConnectionStatus::Connecting,
-                'metadata' => ['personal_login_step' => 'requesting_code'],
+                'metadata' => ['personal_login_step' => $data->loginMethod === 'qr' ? 'requesting_qr' : 'requesting_code'],
             ]);
         });
 
         ProcessPersonalTelegramLoginJob::dispatch($connection->telegram_account_id);
 
         return $connection;
+    }
+
+    public function pollLogin(User $user, int $connectionId): TelegramConnection
+    {
+        $shouldDispatch = DB::transaction(function () use ($user, $connectionId): bool {
+            User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $connection = $this->ownedPersonalConnection($user, $connectionId, lock: true);
+
+            if (($connection->metadata['personal_login_step'] ?? null) !== 'awaiting_qr') {
+                return false;
+            }
+
+            $connection->forceFill([
+                'metadata' => array_merge($connection->metadata ?? [], ['personal_login_step' => 'checking_qr']),
+            ])->save();
+
+            return true;
+        });
+
+        $connection = $this->ownedPersonalConnection($user, $connectionId);
+        if ($shouldDispatch) {
+            ProcessPersonalTelegramLoginJob::dispatch($connection->telegram_account_id);
+        }
+
+        return $connection->fresh(['account']);
     }
 
     public function reconnect(User $user, PersonalTelegramReconnectData $data): TelegramConnection

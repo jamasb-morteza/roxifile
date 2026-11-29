@@ -12,6 +12,7 @@ class UpdateTelegramWorkerSettings
         $settings = TelegramWorkerSettings::query()->firstOrNew(['id' => 1]);
         $proxy = $data->proxy;
 
+        $settings->telegram_proxy_id = null;
         $settings->proxy_type = $proxy['type'];
         $settings->proxy_host = $proxy['host'];
         $settings->proxy_port = $proxy['port'];

@@ -25,6 +25,11 @@ class FakePersonalTelegramSessionClient implements PersonalTelegramSessionClient
 
     public int $nextMessageId = 45000;
 
+    public function qrLogin(string $sessionName): PersonalTelegramLoginOutcome|array
+    {
+        return PersonalTelegramLoginOutcome::Connected;
+    }
+
     public function requestCode(string $sessionName, string $phone): void {}
 
     public function completeCode(string $sessionName, string $code): PersonalTelegramLoginOutcome

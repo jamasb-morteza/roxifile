@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { Link } from '@inertiajs/vue3';
-import { Bot, Palette, ShieldCheck, UserRound } from '@lucide/vue';
+import { Link, usePage } from '@inertiajs/vue3';
+import { computed } from 'vue';
+import { Bot, Palette, ShieldCheck, UserRound, Users, Network } from '@lucide/vue';
 import { toUrl } from '@/lib/utils';
 import { useCurrentUrl } from '@/composables/useCurrentUrl';
 import { edit as editAppearance } from '@/routes/appearance';
@@ -8,8 +9,11 @@ import { edit as editProfile } from '@/routes/profile';
 import { edit as editSecurity } from '@/routes/security';
 import { settings as telegramSettings } from '@/routes/telegram';
 import type { NavItem } from '@/types';
+import { index as usersIndex } from '@/routes/settings/users';
+import { index as connectionsIndex } from '@/routes/settings/connections';
 
-const sidebarNavItems: (NavItem & { icon: NonNullable<NavItem['icon']> })[] = [
+const page = usePage();
+const sidebarNavItems = computed<(NavItem & { icon: NonNullable<NavItem['icon']> })[]>(() => [
     {
         title: 'Profile',
         href: editProfile(),
@@ -30,7 +34,11 @@ const sidebarNavItems: (NavItem & { icon: NonNullable<NavItem['icon']> })[] = [
         href: telegramSettings(),
         icon: Bot,
     },
-];
+    ...(page.props.auth.user.is_super_admin === true ? [
+        { title: 'Users', href: usersIndex(), icon: Users },
+        { title: 'Connections', href: connectionsIndex(), icon: Network },
+    ] : []),
+]);
 
 const { isCurrentOrParentUrl } = useCurrentUrl();
 </script>

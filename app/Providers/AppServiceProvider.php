@@ -74,6 +74,8 @@ class AppServiceProvider extends ServiceProvider
         // (settings page worker start). Bootstrap the first super admin via
         // `php artisan user:make-super-admin`.
         Gate::define('start-telegram-worker', fn (User $user): bool => $user->isSuperAdmin());
+        Gate::define('manage-users', fn (User $user): bool => $user->isSuperAdmin());
+        Gate::define('administer-telegram-connections', fn (User $user): bool => $user->isSuperAdmin());
     }
 
     /**

@@ -30,7 +30,7 @@ class PollBotUpdates
         }
 
         $account->forceFill(['bot_polled_at' => now()])->save();
-        $response = app(TelegramBotApi::class)->call((string) $account->credentials, 'getUpdates', [
+        $response = app(TelegramBotApi::class)->forAccount($account)->call((string) $account->credentials, 'getUpdates', [
             'offset' => $account->bot_update_offset,
             'limit' => 50,
             'timeout' => 2,

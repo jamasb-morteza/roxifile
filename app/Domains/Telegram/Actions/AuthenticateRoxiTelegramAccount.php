@@ -8,7 +8,9 @@ use App\Domains\Telegram\Data\CompleteRoxiLoginPasswordData;
 use App\Domains\Telegram\Data\StartRoxiLoginData;
 use App\Domains\Telegram\Enums\RoxiLoginStep;
 use App\Domains\Telegram\Runtime\RoxiLoginException;
+use Illuminate\Cache\Lock as CacheLock;
 use Illuminate\Contracts\Cache\Lock;
+use Illuminate\Contracts\Session\Session;
 use Illuminate\Session\Store;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
@@ -116,7 +118,7 @@ class AuthenticateRoxiTelegramAccount
         $this->clearSession($session, RoxiLoginStep::AwaitingPhone);
     }
 
-    public function step(Store $session): RoxiLoginStep
+    public function step(Session $session): RoxiLoginStep
     {
         $owner = $session->get(self::SESSION_LOCK_OWNER_KEY);
 
@@ -146,7 +148,7 @@ class AuthenticateRoxiTelegramAccount
 
         $lock = Cache::lock($this->workerLockName(), self::FLOW_TTL_SECONDS, $owner);
 
-        if (! $lock->isOwnedBy($owner)) {
+        if (! $lock instanceof CacheLock || ! $lock->isOwnedBy($owner)) {
             $this->forgetActiveMarker($owner);
             $this->clearSession($session, RoxiLoginStep::AwaitingPhone);
 
@@ -229,7 +231,9 @@ class AuthenticateRoxiTelegramAccount
 
     private function ownsFlowLock(string $owner): bool
     {
-        return Cache::lock($this->workerLockName(), self::FLOW_TTL_SECONDS, $owner)->isOwnedBy($owner);
+        $lock = Cache::lock($this->workerLockName(), self::FLOW_TTL_SECONDS, $owner);
+
+        return $lock instanceof CacheLock && $lock->isOwnedBy($owner);
     }
 
     private function workerLockName(): string
@@ -244,7 +248,7 @@ class AuthenticateRoxiTelegramAccount
         }
     }
 
-    private function clearSession(Store $session, RoxiLoginStep $step = RoxiLoginStep::AwaitingPhone): void
+    private function clearSession(Session $session, RoxiLoginStep $step = RoxiLoginStep::AwaitingPhone): void
     {
         $session->forget(self::SESSION_LOCK_OWNER_KEY);
         $session->put(self::SESSION_STEP_KEY, $step->value);

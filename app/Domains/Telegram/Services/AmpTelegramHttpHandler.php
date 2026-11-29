@@ -31,10 +31,11 @@ class AmpTelegramHttpHandler
 {
     private readonly HttpClient $client;
 
-    public function __construct()
+    /** @param array<string, mixed>|null $proxy */
+    public function __construct(?array $proxy = null, bool $useWorkerDefault = true)
     {
         $builder = new HttpClientBuilder;
-        $proxy = TelegramWorkerSettings::query()->find(1)?->proxyConfig();
+        $proxy = $useWorkerDefault ? TelegramWorkerSettings::query()->find(1)?->proxyConfig() : $proxy;
 
         if ($proxy !== null) {
             $proxyHost = str_contains($proxy['host'], ':') ? '['.$proxy['host'].']' : $proxy['host'];

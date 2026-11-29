@@ -2,6 +2,8 @@
 
 namespace App\Domains\Telegram\Services;
 
+use App\Domains\Telegram\Models\TelegramAccount;
+use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\BotApiException;
 use App\Domains\Telegram\Runtime\TelegramErrors;
 use App\Domains\Telegram\Runtime\TelegramUploadContent;
@@ -13,6 +15,21 @@ use Illuminate\Support\Facades\Http;
 class TelegramBotApi
 {
     public function __construct(private readonly AmpTelegramHttpHandler $handler) {}
+
+    public function forConnection(?TelegramConnection $connection): self
+    {
+        return $connection === null ? $this->forProxyId(null) : $this->forProxyId($connection->telegram_proxy_id);
+    }
+
+    public function forAccount(TelegramAccount $account): self
+    {
+        return new self(new AmpTelegramHttpHandler(app(TelegramProxyResolver::class)->forAccount($account), false));
+    }
+
+    public function forProxyId(?int $proxyId): self
+    {
+        return new self(new AmpTelegramHttpHandler(app(TelegramProxyResolver::class)->byId($proxyId), false));
+    }
 
     /** @param array<string, mixed> $data */
     public function call(

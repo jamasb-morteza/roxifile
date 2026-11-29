@@ -13,6 +13,7 @@ import {
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { toast } from 'vue-sonner';
 import InputError from '@/components/InputError.vue';
+import TelegramAccounts from '@/components/TelegramAccounts.vue';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -43,6 +44,8 @@ type RoxiLoginResponse = { step: RoxiLoginStep };
 
 const props = defineProps<{
     connections: Connection[];
+    connection_limit: number | null;
+    personal_accounts: { id: number; name: string; description: string | null; status: string; step: string | null }[];
     roxi_username: string | null;
     roxi_login_step: RoxiLoginStep | null;
     roxi_login_open: boolean;
@@ -293,6 +296,8 @@ const { t } = useLocalization();
         <Head title="Telegram settings" />
 
         <h1 class="sr-only">{{ t('Telegram settings') }}</h1>
+
+        <TelegramAccounts :accounts="props.personal_accounts" :allow-multiple="isSuperAdmin" :connection-limit="props.connection_limit" :connection-count="props.connections.length" />
 
         <Card v-if="isSuperAdmin">
             <CardHeader>

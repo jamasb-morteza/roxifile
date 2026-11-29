@@ -29,7 +29,7 @@ class BotTelegramStorageDriver implements TelegramStorageDriver
         $caption = app(TelegramMetadataProjection::class)->caption($file, TelegramMetadataProjection::BOT_CAPTION_LIMIT);
         $operation = app(OperationLease::class)->beginSend($operation->id);
         try {
-            $response = $this->api->call(
+            $response = $this->api->forConnection($file->connection)->call(
                 $this->token($file->account),
                 'sendDocument',
                 ['chat_id' => $chatId, 'caption' => $caption],
@@ -63,18 +63,18 @@ class BotTelegramStorageDriver implements TelegramStorageDriver
 
     public function download(File $file, string $destinationPath): void
     {
-        $response = $this->api->call($this->token($file->account), 'getFile', ['file_id' => $file->telegram_file_id]);
+        $response = $this->api->forConnection($file->connection)->call($this->token($file->account), 'getFile', ['file_id' => $file->telegram_file_id]);
         $path = $response->json('result.file_path');
         if (! is_string($path)) {
             throw new \RuntimeException('Telegram did not return a downloadable file path.');
         }
-        $this->api->download($this->token($file->account), $path, $destinationPath);
+        $this->api->forConnection($file->connection)->download($this->token($file->account), $path, $destinationPath);
     }
 
     public function delete(File $file): void
     {
         try {
-            $this->api->call($this->token($file->account), 'deleteMessage', [
+            $this->api->forConnection($file->connection)->call($this->token($file->account), 'deleteMessage', [
                 'chat_id' => $file->telegram_chat_id ?? $file->connection?->chat_id,
                 'message_id' => $file->telegram_message_id,
             ]);
@@ -97,11 +97,11 @@ class BotTelegramStorageDriver implements TelegramStorageDriver
         if ($chatRef === null) {
             return ConnectionVerification::failed('No chat reference provided for this connection.');
         }
-        $chat = $this->api->call($token, 'getChat', ['chat_id' => $chatRef])->json('result');
+        $chat = $this->api->forConnection($connection)->call($token, 'getChat', ['chat_id' => $chatRef])->json('result');
         if (! is_array($chat) || ! isset($chat['id'])) {
             return ConnectionVerification::failed('Chat could not be resolved by the Bot API.');
         }
-        $member = $this->api->call($token, 'getChatMember', [
+        $member = $this->api->forConnection($connection)->call($token, 'getChatMember', [
             'chat_id' => $chat['id'], 'user_id' => (int) explode(':', $token, 2)[0],
         ])->json('result', []);
         $type = $chat['type'] ?? '';

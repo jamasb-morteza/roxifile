@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Http\Controllers;
 
 use App\Domains\Telegram\Actions\AuthenticateRoxiTelegramAccount;
+use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use Illuminate\Http\Request;
@@ -18,6 +19,7 @@ class TelegramSettingsController
             : null;
 
         return Inertia::render('settings/Telegram', [
+            'connection_limit' => $request->user()->effectiveConnectionLimit(),
             'connections' => TelegramConnection::query()
                 ->where('user_id', $request->user()->id)
                 ->orderBy('name')
@@ -26,6 +28,19 @@ class TelegramSettingsController
                     'id' => $connection->id,
                     'name' => $connection->name,
                     'sync_caption_tags' => $connection->syncsCaptionTags(),
+                ]),
+            'personal_accounts' => TelegramConnection::query()
+                ->where('user_id', $request->user()->id)
+                ->where('method', TelegramMethod::Personal)
+                ->with('account:id,name,description,status')
+                ->orderBy('name')
+                ->get()
+                ->map(fn (TelegramConnection $connection): array => [
+                    'id' => $connection->id,
+                    'name' => $connection->account->name,
+                    'description' => $connection->account->description,
+                    'status' => $connection->status->value,
+                    'step' => $connection->metadata['personal_login_step'] ?? null,
                 ]),
             'roxi_username' => $request->user()->isSuperAdmin()
                 ? ltrim(trim((string) config('telegram.roxi.username')), '@')

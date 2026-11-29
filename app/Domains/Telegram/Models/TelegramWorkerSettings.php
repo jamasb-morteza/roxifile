@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Attributes\UseFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
+/** @property int|null $telegram_proxy_id */
 #[UseFactory(TelegramWorkerSettingsFactory::class)]
 class TelegramWorkerSettings extends Model
 {
@@ -26,12 +27,17 @@ class TelegramWorkerSettings extends Model
             'proxy_username' => 'encrypted',
             'proxy_password' => 'encrypted',
             'proxy_port' => 'integer',
+            'telegram_proxy_id' => 'integer',
         ];
     }
 
     /** @return array<string, mixed>|null */
     public function proxyConfig(): ?array
     {
+        if ($this->telegram_proxy_id !== null) {
+            return TelegramProxy::query()->findOrFail($this->telegram_proxy_id)->proxyConfig();
+        }
+
         if (! $this->proxy_type || ! $this->proxy_host || ! $this->proxy_port) {
             return null;
         }

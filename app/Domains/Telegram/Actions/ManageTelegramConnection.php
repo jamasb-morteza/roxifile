@@ -6,12 +6,15 @@ use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Data\UpdateTelegramConnectionData;
+use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Jobs\RetractInviteCode;
 use App\Domains\Telegram\Jobs\RevokePersonalTelegramConnectionJob;
 use App\Domains\Telegram\Jobs\VerifyTelegramConnectionJob;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\DB;
 
 class ManageTelegramConnection
@@ -21,6 +24,18 @@ class ManageTelegramConnection
         DB::transaction(function () use ($connection, $data): void {
             User::query()->whereKey($connection->user_id)->lockForUpdate()->firstOrFail();
             $connection = TelegramConnection::query()->lockForUpdate()->findOrFail($connection->id);
+            if ($data->updateProxy && $connection->telegram_proxy_id !== $data->proxyId) {
+                if (! in_array($connection->method, [TelegramMethod::Bot, TelegramMethod::Personal], true)) {
+                    throw ValidationException::withMessages(['telegram_proxy_id' => 'Shared Roxi connections use the worker default proxy.']);
+                }
+                if (FileOperation::query()->where('telegram_connection_id', $connection->id)->whereNotIn('status', ['completed', 'cancelled', 'failed'])->exists()) {
+                    throw ValidationException::withMessages(['telegram_proxy_id' => 'Finish or cancel active transfers before changing the proxy.']);
+                }
+                if ($data->proxyId !== null) {
+                    TelegramProxy::query()->lockForUpdate()->findOrFail($data->proxyId);
+                }
+                $connection->telegram_proxy_id = $data->proxyId;
+            }
             if ($data->name !== null) {
                 $name = trim($data->name);
                 if ($name === '') {
@@ -32,7 +47,11 @@ class ManageTelegramConnection
                 $connection->metadata = array_merge($connection->metadata ?? [], ['status_before_disable' => $connection->status->value]);
                 $connection->status = TelegramConnectionStatus::Disabled;
             } elseif ($data->enabled === true && $connection->status === TelegramConnectionStatus::Disabled) {
-                $connection->status = $connection->chat_id === null ? TelegramConnectionStatus::Pending : TelegramConnectionStatus::Reconnecting;
+                $connection->status = $connection->method === TelegramMethod::Personal
+                    && ($connection->metadata['personal_login_step'] ?? null) === 'connected'
+                    && $connection->account->status === TelegramAccountStatus::Connected
+                    ? TelegramConnectionStatus::Connected
+                    : ($connection->chat_id === null ? TelegramConnectionStatus::Pending : TelegramConnectionStatus::Reconnecting);
             }
             if ($data->syncCaptionTags !== null) {
                 $connection->metadata = array_merge($connection->metadata ?? [], ['sync_caption_tags' => $data->syncCaptionTags]);

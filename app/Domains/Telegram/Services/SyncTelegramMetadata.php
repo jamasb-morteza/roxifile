@@ -139,7 +139,7 @@ class SyncTelegramMetadata
             $this->lease->refresh();
             $this->lease->assertOwned($operation->id);
             if ($file->connection?->method->value === 'bot') {
-                $result = $this->bot->call($file->account->credentials ?? '', 'sendMessage', [
+                $result = $this->bot->forConnection($file->connection)->call($file->account->credentials ?? '', 'sendMessage', [
                     'chat_id' => $file->telegram_chat_id ?? $file->connection->chat_id,
                     'text' => $body, 'reply_parameters' => ['message_id' => $file->telegram_message_id],
                     'link_preview_options' => ['is_disabled' => true],
@@ -233,7 +233,7 @@ class SyncTelegramMetadata
         $this->lease->refresh();
         try {
             if ($file->connection?->method->value === 'bot') {
-                $this->bot->call($file->account->credentials ?? '', $text ? 'editMessageText' : 'editMessageCaption', [
+                $this->bot->forConnection($file->connection)->call($file->account->credentials ?? '', $text ? 'editMessageText' : 'editMessageCaption', [
                     'chat_id' => $file->telegram_chat_id ?? $file->connection->chat_id,
                     'message_id' => $id, $text ? 'text' : 'caption' => $body,
                 ]);

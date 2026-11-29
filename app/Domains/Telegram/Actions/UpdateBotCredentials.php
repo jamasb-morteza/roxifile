@@ -26,7 +26,7 @@ class UpdateBotCredentials
         }
 
         try {
-            $response = app(TelegramBotApi::class)->call($token, 'getMe');
+            $response = app(TelegramBotApi::class)->forAccount($account)->call($token, 'getMe');
         } catch (BotApiException $e) {
             abort($e->retryable ? 503 : 422, $e->getMessage());
         }

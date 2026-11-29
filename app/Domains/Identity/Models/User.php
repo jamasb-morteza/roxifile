@@ -32,6 +32,7 @@ use Laravel\Fortify\TwoFactorAuthenticatable;
  * @property Carbon|null $email_verified_at
  * @property string $password
  * @property bool $is_super_admin
+ * @property int|null $connection_limit
  * @property string|null $two_factor_secret
  * @property string|null $two_factor_recovery_codes
  * @property Carbon|null $two_factor_confirmed_at
@@ -65,6 +66,7 @@ class User extends Authenticatable implements PasskeyUser
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
             'is_super_admin' => 'boolean',
+            'connection_limit' => 'integer',
             'two_factor_confirmed_at' => 'datetime',
         ];
     }
@@ -78,6 +80,16 @@ class User extends Authenticatable implements PasskeyUser
         // Boolean cast backfills on refresh only; freshly created instances
         // keep null when the DB default applied.
         return (bool) $this->is_super_admin;
+    }
+
+    public static function defaultConnectionLimit(): int
+    {
+        return max(0, (int) config('telegram.default_connection_limit', 5));
+    }
+
+    public function effectiveConnectionLimit(): ?int
+    {
+        return $this->isSuperAdmin() ? null : ($this->connection_limit ?? self::defaultConnectionLimit());
     }
 
     /**

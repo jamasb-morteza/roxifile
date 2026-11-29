@@ -8,30 +8,37 @@ use App\Domains\Telegram\Data\TelegramUploadResult;
 use App\Domains\Telegram\Enums\PersonalTelegramLoginOutcome;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramAccount;
+use App\Domains\Telegram\Services\TelegramProxyResolver;
 use Illuminate\Support\Facades\File;
 
 class PersonalTelegramRuntimeManager
 {
     public function __construct(private readonly PersonalTelegramSessionClient $sessions) {}
 
+    /** @return PersonalTelegramLoginOutcome|array{svg: string, expiry: int} */
+    public function qrLogin(TelegramAccount $account): PersonalTelegramLoginOutcome|array
+    {
+        return $this->sessions->qrLogin($this->configuredSessionName($account));
+    }
+
     public function requestCode(TelegramAccount $account, string $phone): void
     {
-        $this->sessions->requestCode($this->sessionNameFor($account), $phone);
+        $this->sessions->requestCode($this->configuredSessionName($account), $phone);
     }
 
     public function completeCode(TelegramAccount $account, string $code): PersonalTelegramLoginOutcome
     {
-        return $this->sessions->completeCode($this->sessionNameFor($account), $code);
+        return $this->sessions->completeCode($this->configuredSessionName($account), $code);
     }
 
     public function completePassword(TelegramAccount $account, string $password): void
     {
-        $this->sessions->completePassword($this->sessionNameFor($account), $password);
+        $this->sessions->completePassword($this->configuredSessionName($account), $password);
     }
 
     public function revoke(TelegramAccount $account): void
     {
-        $this->sessions->revoke($this->sessionNameFor($account));
+        $this->sessions->revoke($this->configuredSessionName($account));
     }
 
     /**
@@ -39,27 +46,37 @@ class PersonalTelegramRuntimeManager
      */
     public function upload(TelegramAccount $account, PersonalTelegramUploadData $data, TelegramUploadContent $content, callable $onProgress): TelegramUploadResult
     {
-        return $this->sessions->upload($this->sessionNameFor($account), $data, $content, $onProgress);
+        return $this->sessions->upload($this->configuredSessionName($account), $data, $content, $onProgress);
     }
 
     public function download(TelegramAccount $account, int $messageId, string $destinationPath): void
     {
-        $this->sessions->download($this->sessionNameFor($account), $messageId, $destinationPath);
+        $this->sessions->download($this->configuredSessionName($account), $messageId, $destinationPath);
     }
 
     public function delete(TelegramAccount $account, int $messageId): void
     {
-        $this->sessions->delete($this->sessionNameFor($account), $messageId);
+        $this->sessions->delete($this->configuredSessionName($account), $messageId);
     }
 
     public function exists(TelegramAccount $account, int $messageId): bool
     {
-        return $this->sessions->exists($this->sessionNameFor($account), $messageId);
+        return $this->sessions->exists($this->configuredSessionName($account), $messageId);
     }
 
     public function verify(TelegramAccount $account): void
     {
-        $this->sessions->verify($this->sessionNameFor($account));
+        $this->sessions->verify($this->configuredSessionName($account));
+    }
+
+    private function configuredSessionName(TelegramAccount $account): string
+    {
+        $name = $this->sessionNameFor($account);
+        if ($this->sessions instanceof MadelineProtoPersonalTelegramSessionClient) {
+            $this->sessions->configureProxy($name, app(TelegramProxyResolver::class)->forAccount($account));
+        }
+
+        return $name;
     }
 
     public function sessionNameFor(TelegramAccount $account): string

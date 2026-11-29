@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Auth;
 
+use App\Domains\Identity\Actions\MakeSuperAdmin;
 use App\Domains\Identity\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
@@ -56,6 +57,22 @@ class MakeSuperAdminCommandTest extends TestCase
 
         $this->assertTrue($user->is_super_admin);
         $this->assertTrue(Hash::check($matches[1], $user->password));
+    }
+
+    public function test_generated_password_output_preserves_console_markup_characters(): void
+    {
+        $fixture = 'Example<info>123!';
+        $user = User::factory()->superAdmin()->create();
+        $this->mock(MakeSuperAdmin::class)
+            ->shouldReceive('handle')->once()->andReturn([
+                'user' => $user,
+                'created' => true,
+                'generated_password' => $fixture,
+            ]);
+
+        Artisan::call('user:make-super-admin', ['email' => $user->email]);
+
+        $this->assertStringContainsString('Generated password (shown once): '.$fixture, Artisan::output());
     }
 
     public function test_rejects_invalid_email_address(): void

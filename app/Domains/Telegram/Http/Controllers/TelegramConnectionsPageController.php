@@ -23,6 +23,7 @@ class TelegramConnectionsPageController
             ->get();
 
         return Inertia::render('telegram/Connections', [
+            'connection_limit' => $request->user()->effectiveConnectionLimit(),
             'contents_encryption_enabled' => (bool) config('telegram.contents_encryption_enabled'),
             'connections' => $connections->map(fn (TelegramConnection $c): array => [
                 'id' => $c->id,

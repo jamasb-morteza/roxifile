@@ -9,6 +9,9 @@ use App\Domains\Telegram\Runtime\TelegramUploadContent;
 
 interface PersonalTelegramSessionClient
 {
+    /** @return PersonalTelegramLoginOutcome|array{svg: string, expiry: int} */
+    public function qrLogin(string $sessionName): PersonalTelegramLoginOutcome|array;
+
     public function requestCode(string $sessionName, string $phone): void;
 
     public function completeCode(string $sessionName, string $code): PersonalTelegramLoginOutcome;

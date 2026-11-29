@@ -41,6 +41,27 @@ class ProcessPersonalTelegramLogin
         }
 
         try {
+            if (isset($credentials['qr'])) {
+                $outcome = $this->runtime->qrLogin($account);
+
+                if ($outcome === PersonalTelegramLoginOutcome::Connected) {
+                    $this->markConnected($connection, $account);
+                } elseif ($outcome === PersonalTelegramLoginOutcome::PasswordRequired) {
+                    $this->setStep($connection, $account, 'awaiting_password', TelegramConnectionStatus::Pending);
+                } else {
+                    $account->forceFill([
+                        'credentials' => json_encode(['qr' => 'poll', 'svg' => $outcome['svg'], 'expiry' => $outcome['expiry']], JSON_THROW_ON_ERROR),
+                        'status' => TelegramAccountStatus::Reconnecting,
+                    ])->save();
+                    $connection->forceFill([
+                        'status' => TelegramConnectionStatus::Pending,
+                        'metadata' => array_merge($connection->metadata ?? [], ['personal_login_step' => 'awaiting_qr']),
+                    ])->save();
+                }
+
+                return;
+            }
+
             if (isset($credentials['phone'])) {
                 $this->runtime->requestCode($account, (string) $credentials['phone']);
                 $this->setStep($connection, $account, 'awaiting_code', TelegramConnectionStatus::Pending);

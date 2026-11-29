@@ -17,7 +17,40 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
     /** @var array<string, API> */
     private array $sessions = [];
 
+    /** @var array<string, array<string, mixed>|null> */
+    private array $proxies = [];
+
+    /** @var array<string, string> */
+    private array $activeProxyHashes = [];
+
     public function __construct(private readonly MadelineProtoFactory $factory) {}
+
+    /** @param array<string, mixed>|null $proxy */
+    public function configureProxy(string $sessionName, ?array $proxy): void
+    {
+        $this->proxies[$sessionName] = $proxy;
+    }
+
+    /** @return PersonalTelegramLoginOutcome|array{svg: string, expiry: int} */
+    public function qrLogin(string $sessionName): PersonalTelegramLoginOutcome|array
+    {
+        try {
+            $api = $this->session($sessionName);
+            $qr = $api->qrLogin();
+
+            if ($qr !== null) {
+                return ['svg' => $qr->getQRSvg(280), 'expiry' => $qr->expiry];
+            }
+
+            return match ($api->getAuthorization()) {
+                API::WAITING_PASSWORD => PersonalTelegramLoginOutcome::PasswordRequired,
+                API::LOGGED_IN => PersonalTelegramLoginOutcome::Connected,
+                default => throw new PersonalTelegramLoginException('temporary', true, 3),
+            };
+        } catch (Throwable $exception) {
+            throw $this->loginException($exception, 'qr');
+        }
+    }
 
     public function requestCode(string $sessionName, string $phone): void
     {
@@ -256,7 +289,18 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
 
     private function session(string $sessionName): API
     {
-        return $this->sessions[$sessionName] ??= $this->factory->makePersonal(config('telegram'), $sessionName);
+        $config = config('telegram');
+        $config['proxy_config'] = $this->proxies[$sessionName] ?? null;
+        $fingerprint = hash('sha256', serialize($config['proxy_config']));
+
+        if (isset($this->sessions[$sessionName]) && ($this->activeProxyHashes[$sessionName] ?? null) !== $fingerprint) {
+            throw new PersonalTelegramLoginException('temporary', true, 30);
+        }
+
+        $api = $this->sessions[$sessionName] ??= $this->factory->makePersonal($config, $sessionName);
+        $this->activeProxyHashes[$sessionName] = $fingerprint;
+
+        return $api;
     }
 
     private function loginException(Throwable $exception, string $stage): PersonalTelegramLoginException

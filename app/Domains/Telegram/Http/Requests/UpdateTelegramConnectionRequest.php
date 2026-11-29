@@ -15,7 +15,7 @@ class UpdateTelegramConnectionRequest extends FormRequest
     /** @return array<string, mixed> */
     public function rules(): array
     {
-        return ['name' => ['sometimes', 'required', 'string', 'max:64'], 'enabled' => ['sometimes', 'required', 'boolean'], 'sync_caption_tags' => ['sometimes', 'required', 'boolean']];
+        return ['telegram_proxy_id' => ['missing'], 'name' => ['sometimes', 'required', 'string', 'max:64'], 'enabled' => ['sometimes', 'required', 'boolean'], 'sync_caption_tags' => ['sometimes', 'required', 'boolean']];
     }
 
     public function toDto(): UpdateTelegramConnectionData

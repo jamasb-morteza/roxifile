@@ -48,11 +48,13 @@ class MadelineProtoFactory
                 ->setPassword((string) ($db['password'] ?? '')),
         );
 
-        $proxy = TelegramWorkerSettings::query()->find(1)?->proxyConfig();
+        $proxy = array_key_exists('proxy_config', $config)
+            ? $config['proxy_config']
+            : (TelegramWorkerSettings::getConnectionResolver() === null ? null : TelegramWorkerSettings::query()->find(1)?->proxyConfig());
         if ($proxy !== null) {
             $proxyClass = $proxy['type'] === 'socks5' ? SocksProxy::class : HttpProxy::class;
             $settings->setConnection(
-                $settings->getConnection()->addProxy($proxyClass, [
+                $settings->getConnection()->setRetry(false)->addProxy($proxyClass, [
                     'address' => $proxy['host'],
                     'port' => $proxy['port'],
                     ...array_intersect_key($proxy, array_flip(['username', 'password'])),

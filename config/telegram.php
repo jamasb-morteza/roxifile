@@ -1,6 +1,9 @@
 <?php
 
 return [
+    // Maximum total storage connections for a regular user without an override.
+    'default_connection_limit' => max(0, (int) env('TELEGRAM_DEFAULT_CONNECTION_LIMIT', 5)),
+
     'contents_encryption_enabled' => (bool) env('TELEGRAM_CONTENTS_ENCRYPTION_ENABLED', false),
 
     /*

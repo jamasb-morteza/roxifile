@@ -43,6 +43,8 @@ abstract class TestCase extends BaseTestCase
         parent::setUp();
 
         Http::preventStrayRequests();
+        // HTTP feature tests must not depend on a running Vite/SSR development server.
+        config(['inertia.ssr.enabled' => false]);
         Storage::fake('local');
         Storage::disk('local')->makeDirectory('telegram-download');
 

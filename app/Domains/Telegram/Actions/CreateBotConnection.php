@@ -16,6 +16,7 @@ use App\Domains\Telegram\Models\TelegramConnectionAttempt;
 use App\Domains\Telegram\Runtime\BotApiException;
 use App\Domains\Telegram\Services\BotProvisioningService;
 use App\Domains\Telegram\Services\TelegramBotApi;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Connect the user's own Telegram Bot (spec §6, phase 13):
@@ -26,6 +27,7 @@ class CreateBotConnection
 {
     public function __construct(
         private readonly BotProvisioningService $provisioning,
+        private readonly CheckConnectionQuota $quota,
     ) {}
 
     /**
@@ -33,50 +35,57 @@ class CreateBotConnection
      */
     public function handle(User $user, CreateBotConnectionData $data): array
     {
+        $this->quota->assertCapacity($user);
         $bot = $this->validateToken($data->token);
 
-        $account = TelegramAccount::query()
-            ->where('user_id', $user->id)
-            ->where('method', TelegramMethod::Bot)
-            ->where('metadata->bot_id', $bot['id'])
-            ->first();
+        [$connection, $code] = DB::transaction(function () use ($user, $data, $bot): array {
+            $this->quota->lockOwnerWithCapacity($user);
 
-        if ($account === null) {
-            $account = TelegramAccount::create([
+            $account = TelegramAccount::query()
+                ->where('user_id', $user->id)
+                ->where('method', TelegramMethod::Bot)
+                ->where('metadata->bot_id', $bot['id'])
+                ->first();
+
+            if ($account === null) {
+                $account = TelegramAccount::create([
+                    'user_id' => $user->id,
+                    'name' => '@'.($bot['username'] ?? 'bot'),
+                    'method' => TelegramMethod::Bot,
+                    'is_system' => false,
+                    'status' => TelegramAccountStatus::Connected,
+                    'credentials' => $data->token,
+                    'metadata' => [
+                        'bot_id' => $bot['id'],
+                        'bot_username' => $bot['username'] ?? null,
+                    ],
+                ]);
+            } else {
+                // Re-connecting an already known bot: refresh the credentials.
+                $account->forceFill(['credentials' => $data->token])->save();
+            }
+
+            $connection = TelegramConnection::create([
                 'user_id' => $user->id,
-                'name' => '@'.($bot['username'] ?? 'bot'),
+                'telegram_account_id' => $account->id,
                 'method' => TelegramMethod::Bot,
-                'is_system' => false,
-                'status' => TelegramAccountStatus::Connected,
-                'credentials' => $data->token,
-                'metadata' => [
-                    'bot_id' => $bot['id'],
-                    'bot_username' => $bot['username'] ?? null,
-                ],
+                'name' => $data->name,
+                'status' => TelegramConnectionStatus::Pending,
+                'metadata' => ['provisioning' => 'bot_invite_code'],
             ]);
-        } else {
-            // Re-connecting an already known bot: refresh the credentials.
-            $account->forceFill(['credentials' => $data->token])->save();
-        }
 
-        $connection = TelegramConnection::create([
-            'user_id' => $user->id,
-            'telegram_account_id' => $account->id,
-            'method' => TelegramMethod::Bot,
-            'name' => $data->name,
-            'status' => TelegramConnectionStatus::Pending,
-            'metadata' => ['provisioning' => 'bot_invite_code'],
-        ]);
+            $code = $this->provisioning->issueCode($connection);
 
-        $code = $this->provisioning->issueCode($connection);
+            TelegramConnectionAttempt::create([
+                'telegram_connection_id' => $connection->id,
+                'telegram_account_id' => $account->id,
+                'type' => ConnectionAttemptType::Provision,
+                'result' => ConnectionAttemptResult::Success,
+                'metadata' => ['event' => 'bot_code_issued'],
+            ]);
 
-        TelegramConnectionAttempt::create([
-            'telegram_connection_id' => $connection->id,
-            'telegram_account_id' => $account->id,
-            'type' => ConnectionAttemptType::Provision,
-            'result' => ConnectionAttemptResult::Success,
-            'metadata' => ['event' => 'bot_code_issued'],
-        ]);
+            return [$connection, $code];
+        });
 
         broadcast(new TelegramConnectionCreated($connection));
 

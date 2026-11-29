@@ -281,7 +281,7 @@ class ReceiveTelegramImport
             }
             try {
                 if ($this->connection($request)->method->value === 'bot') {
-                    $response = $this->botApi->call($this->importToken($request), 'copyMessage', [
+                    $response = $this->botApi->forConnection($this->connection($request))->call($this->importToken($request), 'copyMessage', [
                         'chat_id' => $request->chat_id,
                         'from_chat_id' => $request->chat_id,
                         'message_id' => $request->source_message_id,
@@ -336,7 +336,7 @@ class ReceiveTelegramImport
         }
         try {
             if ($this->connection($request)->method->value === 'bot') {
-                $this->botApi->call($this->importToken($request), 'deleteMessage', [
+                $this->botApi->forConnection($this->connection($request))->call($this->importToken($request), 'deleteMessage', [
                     'chat_id' => $request->chat_id, 'message_id' => $request->managed_message_id,
                 ]);
             } else {
@@ -515,7 +515,7 @@ class ReceiveTelegramImport
     private function say(int $chat, int $reply, string $text, ?TelegramImportRequest $request = null): array
     {
         if ($request !== null && $this->connection($request)->method->value === 'bot') {
-            $result = $this->botApi->call($this->importToken($request), 'sendMessage', [
+            $result = $this->botApi->forConnection($this->connection($request))->call($this->importToken($request), 'sendMessage', [
                 'chat_id' => $chat, 'text' => $text, 'reply_to_message_id' => $reply,
             ])->json('result', []);
 
@@ -530,7 +530,7 @@ class ReceiveTelegramImport
 
     private function sayBot(TelegramAccount $account, int $chat, int $reply, string $text): void
     {
-        $this->botApi->call($account->credentials ?? throw new \RuntimeException('Bot credentials are not configured.'), 'sendMessage', [
+        $this->botApi->forAccount($account)->call($account->credentials ?? throw new \RuntimeException('Bot credentials are not configured.'), 'sendMessage', [
             'chat_id' => $chat, 'text' => $text, 'reply_to_message_id' => $reply,
         ]);
     }

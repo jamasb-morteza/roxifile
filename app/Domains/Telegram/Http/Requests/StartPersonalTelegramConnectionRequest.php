@@ -24,7 +24,9 @@ class StartPersonalTelegramConnectionRequest extends FormRequest
     {
         return [
             'name' => ['required', 'string', 'min:1', 'max:64'],
-            'phone' => ['required', 'string', 'max:16', 'regex:/^\+[1-9][0-9]{5,14}$/'],
+            'description' => ['nullable', 'string', 'max:2000'],
+            'login_method' => ['sometimes', 'required', 'in:code,qr'],
+            'phone' => ['exclude_if:login_method,qr', 'required_unless:login_method,qr', 'string', 'max:16', 'regex:/^\+[1-9][0-9]{5,14}$/'],
         ];
     }
 
@@ -32,7 +34,9 @@ class StartPersonalTelegramConnectionRequest extends FormRequest
     {
         return new PersonalTelegramConnectionData(
             $this->string('name')->trim()->toString(),
-            $this->string('phone')->trim()->toString(),
+            $this->input('login_method') === 'qr' ? null : $this->string('phone')->trim()->toString(),
+            $this->filled('description') ? $this->string('description')->trim()->toString() : null,
+            $this->string('login_method', 'code')->toString(),
         );
     }
 

@@ -25,6 +25,7 @@ use Illuminate\Support\Carbon;
  * @property int $id
  * @property int $user_id
  * @property int $telegram_account_id
+ * @property int|null $telegram_proxy_id
  * @property TelegramMethod $method
  * @property string $name
  * @property TelegramConnectionStatus $status
@@ -50,7 +51,7 @@ use Illuminate\Support\Carbon;
  * @property-read Collection<int, TelegramConnectionAttempt> $attempts
  */
 #[UseFactory(TelegramConnectionFactory::class)]
-#[Fillable(['user_id', 'telegram_account_id', 'method', 'name', 'status', 'chat_id', 'chat_type', 'chat_title', 'chat_username', 'last_verified_at', 'provision_code_hash', 'provision_code_expires_at', 'provision_code_encrypted', 'target_user_id', 'target_identifier', 'last_error', 'last_error_at', 'metadata', 'encryption_mode', 'vault_envelope', 'encryption_locked_at'])]
+#[Fillable(['user_id', 'telegram_account_id', 'telegram_proxy_id', 'method', 'name', 'status', 'chat_id', 'chat_type', 'chat_title', 'chat_username', 'last_verified_at', 'provision_code_hash', 'provision_code_expires_at', 'provision_code_encrypted', 'target_user_id', 'target_identifier', 'last_error', 'last_error_at', 'metadata', 'encryption_mode', 'vault_envelope', 'encryption_locked_at'])]
 class TelegramConnection extends Model
 {
     protected $hidden = ['provision_code_hash', 'provision_code_encrypted', 'vault_envelope'];
@@ -72,6 +73,7 @@ class TelegramConnection extends Model
             'status' => TelegramConnectionStatus::class,
             'chat_type' => ChatType::class,
             'chat_id' => 'integer',
+            'telegram_proxy_id' => 'integer',
             'last_verified_at' => 'datetime',
             'provision_code_expires_at' => 'datetime',
             'provision_code_encrypted' => 'encrypted',
@@ -84,6 +86,12 @@ class TelegramConnection extends Model
     public function syncsCaptionTags(): bool
     {
         return (bool) ($this->metadata['sync_caption_tags'] ?? true);
+    }
+
+    /** @return BelongsTo<TelegramProxy, $this> */
+    public function proxy(): BelongsTo
+    {
+        return $this->belongsTo(TelegramProxy::class, 'telegram_proxy_id');
     }
 
     /** @return BelongsTo<User, $this> */

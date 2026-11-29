@@ -23,6 +23,7 @@ use Illuminate\Support\Carbon;
  * @property int $id
  * @property int|null $user_id
  * @property string $name
+ * @property string|null $description
  * @property TelegramMethod $method
  * @property bool $is_system
  * @property TelegramAccountStatus $status
@@ -38,7 +39,7 @@ use Illuminate\Support\Carbon;
  * @property-read Collection<int, File> $files
  */
 #[UseFactory(TelegramAccountFactory::class)]
-#[Fillable(['user_id', 'name', 'method', 'is_system', 'status', 'credentials', 'last_error', 'last_error_at', 'metadata'])]
+#[Fillable(['user_id', 'name', 'description', 'method', 'is_system', 'status', 'credentials', 'last_error', 'last_error_at', 'metadata'])]
 class TelegramAccount extends Model
 {
     protected $hidden = ['credentials'];

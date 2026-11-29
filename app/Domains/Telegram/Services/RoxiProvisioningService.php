@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Services;
 
 use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Actions\CheckConnectionQuota;
 use App\Domains\Telegram\Actions\EnsureRoxiAccount;
 use App\Domains\Telegram\Actions\SetupRoxiStorageChat;
 use App\Domains\Telegram\Contracts\TelegramPeerClient;
@@ -48,6 +49,7 @@ class RoxiProvisioningService
 
     public function __construct(
         private readonly EnsureRoxiAccount $ensureRoxiAccount,
+        private readonly CheckConnectionQuota $quota,
     ) {}
 
     /**
@@ -55,30 +57,35 @@ class RoxiProvisioningService
      */
     public function start(User $user, string $name): TelegramConnection
     {
-        $account = ($this->ensureRoxiAccount)();
+        [$connection, $code] = DB::transaction(function () use ($user, $name): array {
+            $this->quota->lockOwnerWithCapacity($user);
+            $account = ($this->ensureRoxiAccount)();
 
-        $connection = TelegramConnection::create([
-            'user_id' => $user->id,
-            'telegram_account_id' => $account->id,
-            'method' => TelegramMethod::Roxi,
-            'name' => $name,
-            'status' => TelegramConnectionStatus::Pending,
-            'metadata' => [
-                'provisioning' => 'code_handshake',
-                'provisioning_state' => 'awaiting_code',
-                'provisioning_attempt_id' => (string) Str::ulid(),
-            ],
-        ]);
+            $connection = TelegramConnection::create([
+                'user_id' => $user->id,
+                'telegram_account_id' => $account->id,
+                'method' => TelegramMethod::Roxi,
+                'name' => $name,
+                'status' => TelegramConnectionStatus::Pending,
+                'metadata' => [
+                    'provisioning' => 'code_handshake',
+                    'provisioning_state' => 'awaiting_code',
+                    'provisioning_attempt_id' => (string) Str::ulid(),
+                ],
+            ]);
 
-        $code = $this->issueCode($connection);
+            $code = $this->issueCode($connection);
 
-        TelegramConnectionAttempt::create([
-            'telegram_connection_id' => $connection->id,
-            'telegram_account_id' => $account->id,
-            'type' => ConnectionAttemptType::Provision,
-            'result' => ConnectionAttemptResult::Success,
-            'metadata' => ['event' => 'code_issued'],
-        ]);
+            TelegramConnectionAttempt::create([
+                'telegram_connection_id' => $connection->id,
+                'telegram_account_id' => $account->id,
+                'type' => ConnectionAttemptType::Provision,
+                'result' => ConnectionAttemptResult::Success,
+                'metadata' => ['event' => 'code_issued'],
+            ]);
+
+            return [$connection, $code];
+        });
 
         broadcast(new RoxiProvisioningStarted(
             $connection,
@@ -153,18 +160,21 @@ class RoxiProvisioningService
      */
     public function startInvite(User $user, StartInviteConnectionData $data): TelegramConnection
     {
-        $account = ($this->ensureRoxiAccount)();
         $target = $this->normalizeTarget($data->target);
+        $connection = DB::transaction(function () use ($user, $data, $target): TelegramConnection {
+            $this->quota->lockOwnerWithCapacity($user);
+            $account = ($this->ensureRoxiAccount)();
 
-        $connection = TelegramConnection::create([
-            'user_id' => $user->id,
-            'telegram_account_id' => $account->id,
-            'method' => TelegramMethod::Invite,
-            'name' => $data->name,
-            'status' => TelegramConnectionStatus::Pending,
-            'target_identifier' => $target,
-            'metadata' => ['provisioning' => 'invite', 'storage_mode' => 'existing_chat', 'setup_mode' => $data->setupMode, 'group_name' => $data->groupName],
-        ]);
+            return TelegramConnection::create([
+                'user_id' => $user->id,
+                'telegram_account_id' => $account->id,
+                'method' => TelegramMethod::Invite,
+                'name' => $data->name,
+                'status' => TelegramConnectionStatus::Pending,
+                'target_identifier' => $target,
+                'metadata' => ['provisioning' => 'invite', 'storage_mode' => 'existing_chat', 'setup_mode' => $data->setupMode, 'group_name' => $data->groupName],
+            ]);
+        });
 
         return $this->reissueInviteCode($connection);
     }
