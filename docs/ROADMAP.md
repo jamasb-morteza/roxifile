@@ -1,0 +1,354 @@
+# RoxiFile — Roadmap & Feature Requests
+
+Last reviewed: **2026-11-29** · Baseline: `06d7aea` (main).
+
+This is the living planning document for RoxiFile: the complete roadmap, implementation status, open feature requests, acceptance criteria, and release-validation debt. It consolidates the current working-tree README roadmap and the implemented features verified from repository history and targeted source inspection. The README is the public overview; use this file for detailed planning. This is a roadmap/backlog, not a replacement for the local per-issue tracker.
+
+## How to maintain this document
+
+- `[x]` = implemented; `[ ]` = pending; **partial** means only the described subset exists. Implementation does not imply production readiness.
+- Priority: **P0** = next/highest implementation priority or release-blocking validation; **P1** = next milestone; **P2** = subsequent planned features; **P3** = exploration/future.
+- Each request has a stable ID. Append new requests to the queue, with priority, scope, dependencies and acceptance criteria. Keep IDs when changing status; do not remove completed requests.
+- When implementing a feature, update its checklist/status, reference the commit, add test evidence and record remaining limitations. Do not mark manual QA, external integration, or security review complete until actually performed.
+- Existing tests are evidence for the behavior they cover, not proof of full end-to-end compatibility. Separate feature completion from release acceptance.
+- Keep implementation work on the existing branch unless a new worktree is explicitly requested. Commit each coherent completed feature independently.
+
+## Implementation snapshot
+
+| Area | Implemented / verified in repository | Remaining / caveats |
+| --- | --- | --- |
+| Core file manager | Virtual nested folders; file CRUD, copy, move, trash, restore, purge; metadata and search; bulk operations; supported previews; transfer progress, cancellation and retry | More formats, versioning, duplicate cleanup, bulk and mobile UX improvements |
+| Storage & identity | Shared Roxi/invite, bot and personal Telegram connections; multiple connections, connection limits, proxy CRUD and probes; worker status; authentication, roles and account security; English/Persian UI | Storage dashboard, reconciliation, backup, broader quota management |
+| Offline storage | Browser-managed OPFS/IndexedDB copies, encrypted bytes and metadata safeguards, offline player and chat music copies | File System Access API driver and migration (P0 OFFLINE-01–08); separate native agent later |
+| Tagging & organization | Advanced tags, categories, hierarchy, aliases, folder/file/music/playlist tagging, merge, bulk file tags, multi-tag modes, Tag Explorer, smart folders, saved searches and advanced condition builder | Duplicate-tag cleanup, stars/pins/custom metadata, automatic tagging; protected metadata remains client-side |
+| Music & playlists | Chat discovery/sync/streaming; paginated chat playlists; manual/smart playlists, playlist folders, queue, visualizer, crossfade, offline copies, favorites, ratings, tags | Canonical track identity, unified search/history, additional smart rules, artist/album pages, playlist sharing |
+| Listening stats | Per-track play counts, actual playback duration, total plays and unique tracks on dashboard (both sources) | More listening insights, completion/skip analytics; no historical duration backfill |
+| Sharing | Revocable links, verified-account recipients, password/expiry/limits, viewer/downloader, public page, live folder scope, Shared by me/with me and transfer audit | Encrypted sharing, further permissions/workspaces, file requests, richer collaboration, release validation |
+| APIs and search | Existing authenticated web JSON endpoints, keyword filters and PostgreSQL trigram search | Versioned REST API, OpenAPI, scoped tokens, webhooks, native semantic/embedding search |
+
+### Completed delivery history
+
+| Commit | Delivery |
+| --- | --- |
+| 3683100, 42b4766, 114d999 | Connection/proxy CRUD, probes and compact UI |
+| eb2b00c | MadelineProto log moved to private storage |
+| d2522c6, 74aab33, 58b12e9 | Telegram chat music discovery, history sync, streaming and player UI |
+| 35428c1, 3fc6efc | Visualizer redesign, saved preference, wave default |
+| 586889d | Offline chat tracks and playlist browsing optimization |
+| 28bb8c8 | Advanced tag metadata, Tag Explorer, AND/OR/NOT file filtering |
+| c40573a | Hierarchical tags and safe reparenting |
+| 119e263 | Folder tagging and tag-aware browsing |
+| 2f9d2ef | Tag aliases and canonical resolution |
+| 2fee9b4 | Bulk file tag removal and replacement |
+| 9c8011c | Music and playlist tagging, smart tag filters |
+| 73fe397 | Inline favorite and 5-star/10-point ratings for file and chat tracks |
+| ff63c0d | Play counts and user listening-time dashboard |
+| 724bfa2 | Smart folders and reusable saved searches |
+| 9ad62f9 | Advanced saved conditions and sidebar navigation |
+| 06d7aea | Secure file/folder sharing foundation |
+
+## Prioritized implementation queue
+
+The explicitly requested high-priority browser filesystem milestone remains P0. Security/QA gates below are required before declaring secure sharing production-ready; schedule them before public release, without marking them complete. Other priorities are proposed planning order, not fixed dates.
+
+| Priority | Request / dependency | Status |
+| --- | --- | --- |
+| P0 | OFFLINE-01–08: browser local filesystem storage with OPFS fallback | Pending; next implementation priority |
+| P0 release gate | SHARE-QA-01–03: browser QA, real Telegram transfers, independent penetration testing | Pending |
+| P1 | SHARE-SEC-01: secure encrypted file/folder sharing | Pending; requires reviewed client-side key design |
+| P1 | SHARE-SEC-02: preview/transfer semantics and recipient disclosure | Pending; existing enforcement in place |
+| P1 | SHARE-03, shared workspaces, upload-only links, collaboration, authorized save-to-library | Pending |
+| P1 | Playlist sharing and track-level authorization | Pending |
+| P2 | Canonical music catalog, complete unified history and search; additional smart playlist rules | Partial |
+| P2 | File content indexing, native embeddings / hybrid search | Pending |
+| P2 | Versioned REST API and scoped credentials; automation and webhooks | Pending |
+| P2 | Storage dashboard, backup/recovery, versioning and duplicates | Pending |
+| P3 | Native sync agent (depends on API), WebDAV, Connect, social music and AI | Pending |
+
+## Feature requests and release validation
+
+### SHARE-SEC-01 — Secure sharing of encrypted files and folders (P1)
+
+- [ ] **Status:** requested; not implemented.
+- **Current limitation:** files encrypted on the client cannot be shared; encrypted items are excluded from folder shares. Existing sharing must not expose vault envelopes, keys or plaintext.
+- **Design scope:** define recipient-specific client-side key exchange/wrapping, authenticated key identity and recipient verification, optional guest-link key delivery, protected metadata handling, expiry/revocation, recovery and key rotation. Do not send plaintext keys or decrypted metadata to the server, logs, analytics or Telegram. Do not implement a custom cryptographic protocol without security review.
+- **Acceptance:** authorized recipients can decrypt only the explicitly shared content in their browser; unauthorized, expired and revoked access fails; encrypted bytes stay encrypted in transit/storage; guest and recipient access models have documented threat boundaries. Revocation blocks future server-mediated access but cannot revoke already copied keys or plaintext. Add negative, cross-user, recovery and browser compatibility tests.
+- **Dependencies:** existing client-side vault/encryption architecture, secure key-management design, SHARE-QA-03 security review.
+
+### SHARE-SEC-02 — Preview semantics and transfer-limit UX (P1)
+
+- [ ] **Status:** follow-up; current preview accounting is implemented in `06d7aea`.
+- **Current behavior / inherent limitation:** preview and download each consume one transfer; preparation and status checks do not. Preview-only access is limited to supported safe formats, but recipients can save bytes they receive, capture the screen, or otherwise retain displayed content. There is no absolute prevention of copying.
+- **Scope:** make the limitation clear in owner and recipient UI, improve remaining-limit feedback, review failed/partial transfer accounting and concurrency, and evaluate separate preview/download quotas only if the product needs them. Do not promise DRM or impossible anti-copy guarantees.
+- **Acceptance:** accurate preview/download descriptions, consistent quota accounting under concurrent requests, safe format allowlist, no secret or owner API exposure, no count increment for preparation/polling, and explicit documentation of revocation/copy limitations.
+
+### SHARE-QA-01 — Manual browser and end-to-end UI validation (P0 release gate)
+
+- [ ] **Status:** not performed. Automated frontend checks and successful builds are not visual QA.
+- **Scope:** use real desktop/mobile browsers (Chromium, Firefox and Safari where available); verify file/folder/collection share dialogs, copying links, password unlock, private recipient login, public navigation, pagination, safe preview/download, editing/revoke, expired/exhausted states, concurrent access, Persian RTL, English, light/dark mode and keyboard/accessibility.
+- **Acceptance:** record browser versions, environments, test cases and results; resolve regressions and attach reproduction steps for any remaining defects. No real user secrets or production private files in evidence.
+
+### SHARE-QA-02 — Real Telegram download integration (P0 release gate)
+
+- [ ] **Status:** not performed; tests used the existing preparation pipeline and prepared test files/queue fakes.
+- **Scope:** test with authorized test chats and actual worker downloads for supported Roxi/invite, bot and personal connections; small/large supported files, unavailable messages, disabled/revoked connections, queue failures, expiry, interrupted transfers, temporary storage and quota cleanup. Verify bytes/checksums, filename/content disposition and transfer accounting.
+- **Acceptance:** documented real end-to-end downloads with expected bytes and authorization; no bypass via direct owner routes or worker endpoints; recoverable errors and cleanup demonstrated. Record provider-specific limitations.
+
+### SHARE-QA-03 — Independent security review and penetration test (P0 release gate)
+
+- [ ] **Status:** not performed. Automated authorization/throttling tests do not constitute a penetration test.
+- **Scope:** authorized staging environment and independent review of IDOR/BOLA, nested-folder scope/move races, recipient account isolation, token entropy/storage/leakage, password brute-force and grant invalidation, CSRF, XSS/active content, cache/referrer headers, expiration, revocation, quota concurrency, abuse/resource exhaustion, worker authorization, secret redaction, and encryption boundaries.
+- **Acceptance:** documented threat model and findings with severity, remediation and retest evidence; no unresolved critical/high findings before public production release. Review encrypted sharing design separately before enabling it.
+
+### Additional follow-up items from implemented features
+
+- [ ] **ORG-QA-01 (P1):** Real browser QA for advanced tag dialogs, bulk editing, saved-search editor, advanced condition builder, sidebar navigation, pagination and protected metadata boundaries.
+- [ ] **MUSIC-QA-01 (P1):** Real browser playback QA across file and chat sources, half-star controls, favorites, pause/seek/buffering/playback-rate/crossfade, offline event sync and listening totals. Confirm time accuracy under realistic playback conditions.
+- [ ] **ARCH-QA-01 (P1):** Expand real PostgreSQL integration coverage for query plans, JSON rules, tag merge lifecycle, quota locking/concurrency and migrations; distinguish SQLite regression coverage from PostgreSQL-specific behavior.
+
+### Last recorded sharing validation
+
+At 06d7aea: 6 focused security/feature tests passed (106 assertions), 165 backend regression tests passed (1 skipped, before final focused refinements), 124 frontend tests passed (7 skipped), TypeScript and Pint passed, migration applied on local PostgreSQL, build succeeded, Octane running. No manual browser QA, real Telegram transfer validation or independent penetration test was completed. These are recorded historical results, not a new test run.
+
+## Full roadmap by area
+
+**A self-hosted alternative to traditional cloud drives, with a Spotify-like music experience and an API-first foundation.**
+
+The goal is to make Telegram-backed storage useful as a complete personal cloud drive: store and organize files, share them securely, find information through tags and semantic search, and automate everyday file workflows. Alongside that, bring a Spotify-like experience to your own music collection. Telegram remains the storage layer; RoxiFile owns the interface, metadata, permissions, discovery, and automation. Your files and music should remain under your control whether you use the browser, a mobile client, a Telegram bot, or your own scripts.
+
+The checklist below reconciles the README roadmap with the implemented code and commit history. Checked items mean implemented, not independently security-audited or released; unchecked items are pending, including explicitly marked partial work. Milestones are planning targets, not published release claims.
+
+| Milestone | Focus |
+| --- | --- |
+| v0.2 | **P0: Local filesystem offline storage**, advanced file tagging, smart folders, unified music library and metadata |
+| v0.3 | Secure file/folder sharing, shared workspaces, playlist sharing and collaboration |
+| v0.4 | File content indexing, native embedding search, music discovery, artists and albums |
+| v0.5 | Versioned REST API, file automation, Telegram inbox and integrations |
+| v0.6 | AI-assisted file organization, version history, duplicate detection and music recommendations |
+| v0.7 | Storage management, backup and recovery, social music and listening insights |
+| v0.8 | Desktop synchronization, WebDAV, PWA and RoxiFile Connect |
+| v1.0 | Stable, secure, API-first self-hosted platform |
+
+### P0 — Local filesystem offline storage (next implementation priority)
+
+Allow users to keep offline files and music in a real, user-selected directory using the browser File System Access API. Preserve the current Origin Private File System (OPFS) implementation as the default until a user opts in, and as the fallback for browsers without external directory access. No native installation is required for this milestone.
+
+Implementation order:
+
+- [ ] **OFFLINE-01:** **1. Offline storage abstraction:** refactor the existing `resources/js/lib/browserDownloads.ts` storage operations behind a common client-side interface for capability detection, reading, streamed writing, listing, validation, deletion and cancellation. Keep IndexedDB as the account-scoped metadata catalog; version its schema and preserve existing OPFS copies, account guards, locks and encryption metadata.
+- [ ] **OFFLINE-02:** **2. Local filesystem driver:** feature-detect `showDirectoryPicker()` in a secure context, request read/write access from a user gesture, persist directory handles in IndexedDB and check permissions on reuse. Scope all operations to an app-managed subdirectory and account; never trust raw paths or overwrite unrelated user files. Keep OPFS available when the API is unsupported or permission is unavailable.
+- [ ] **OFFLINE-03:** **3. Storage settings and UX:** add an Offline Storage & Sync settings section with Browser Storage and Local File System options, directory selection/change, permission status and reconnect action, per-driver usage and clear offline availability indicators. Explain device-local settings, data visibility, and the fallback behavior. Never silently duplicate files into OPFS when an explicitly selected local folder becomes unavailable; offer an explicit fallback for new downloads.
+- [ ] **OFFLINE-04:** **4. Download and playback integration:** route existing file, bulk and playlist offline downloads through the chosen driver. Stream bytes directly to storage, verify completion and expected size (and checksum when available), handle interrupted writes and cleanup, and keep the catalog consistent. Resolve validated local copies before OPFS copies and then authorized online streaming; reuse the existing offline player, file previews and offline application shell. Revoke object URLs when no longer needed.
+- [ ] **OFFLINE-05:** **5. Existing copy migration:** offer an opt-in, resumable migration from OPFS to a selected local folder (and back when sufficient browser storage is available). Copy and verify first, switch the catalog only after success, and remove the source only with explicit approval. Keep mixed-driver copies readable and avoid downloading the same file again.
+- [ ] **OFFLINE-06:** **6. Reconciliation and recovery:** check missing, renamed, changed and externally deleted files on app startup, focus and explicit refresh; never treat a missing local file as a request to delete its Telegram original. Maintain a versioned, account-bound recovery manifest with protected metadata; treat restored manifests as untrusted and revalidate them. Support reselecting the folder after browser data loss and show distinct missing-file, disconnected-folder and permission-denied states.
+- [ ] **OFFLINE-07:** **7. Selective offline downloads:** allow explicit pinning of files, folders, playlists, favorites and smart playlists; reconcile membership while the app is active and online, with progress, cancellation, storage budgets and a free-up-space action that removes only managed local copies. Do not promise continuous background synchronization or bidirectional propagation in a browser.
+- [ ] **OFFLINE-08:** **8. Security, compatibility and release validation:** preserve encrypted bytes and protected metadata without writing plaintext unless explicitly requested; isolate accounts and server instances, retain logout access guards and require confirmation before destructive local cleanup. Test migration, permission revocation, missing folders, disk-full/interrupted downloads, multiple tabs, encrypted previews/playback, account switching, offline reload and fallback. Validate real Chromium browsers and unsupported Firefox/Safari environments with capability detection rather than user-agent sniffing.
+
+Acceptance criteria: a supported browser can download a file or track directly into a chosen directory and reopen it offline without network requests for the bytes; existing OPFS downloads remain usable; unsupported browsers retain existing behavior; revoked permissions or deleted files produce actionable states without data loss; encrypted files stay encrypted on disk; local cleanup never removes Telegram originals. The offline shell and catalog remain browser-managed, so clearing site data may require reconnecting the directory and recovering its manifest.
+
+Out of scope: OS-level file watchers, always-on background transfers, automatic propagation of arbitrary local edits/deletions, and virtual drive mounts. These belong to the separate RoxiFile Sync Agent project below.
+
+### File manager sharing and collaboration
+
+- [x] **SHARE-01:** Share individual files, folders, or selected collections through secure, revocable links with optional expiration, password protection, and transfer limits. See 06d7aea; previews also consume a transfer. Encrypted files excluded (SHARE-SEC-01).
+- [x] **SHARE-02:** Invite a specific verified RoxiFile user with viewer (supported safe previews) or downloader permissions. See 06d7aea.
+- [ ] **SHARE-03:** Add uploader, editor, and manager permissions with explicit per-resource authorization.
+- [x] **SHARE-04:** Shared with me / Shared by me dashboard for managing links, recipients, access, expiry, quota, and revocation. See 06d7aea.
+- [ ] **SHARE-08:** Add shared folders and team workspaces with explicit membership, inherited permissions, and per-resource authorization.
+- [ ] **SHARE-09:** Create upload-only file request links so recipients can submit documents without seeing the owner's storage.
+- [x] **SHARE-05:** Initial activity history and audit events for share creation, updates, revocation, previews, and downloads. See 06d7aea.
+- [ ] **SHARE-06:** Comments, notifications, richer collaboration activity, and audit coverage for future mutations.
+- [x] **SHARE-07:** Send share URL via Telegram and provide a lightweight authorized preview/download page without exposing Telegram credentials. See 06d7aea.
+- [ ] **SHARE-10:** Allow recipients to save authorized shared files into their own library, with clear copy and storage accounting.
+
+Sharing should be private by default. Validate file permissions on every preview, download, upload, and mutation, including nested folder contents. Revoking a link must prevent future server-mediated access; it cannot recall copies already downloaded. Encrypted storage must retain its client-side trust boundary.
+
+### Advanced file tagging and organization
+
+- [x] **ORG-01:** Colors, icons, descriptions, categories, hierarchical tags, and aliases. See 28bb8c8, c40573a, 2f9d2ef.
+- [x] **ORG-02:** Folder tags, multi-tag AND/OR/NOT filters, bulk tag removal and replacement, and alias-aware autocomplete. See 119e263, 28bb8c8, 2fee9b4, 2f9d2ef.
+- [x] **ORG-03:** Dedicated tag explorer, usage counts, and tag merging. See 28bb8c8, 119e263, 9c8011c.
+- [ ] **ORG-04:** Dedicated duplicate-tag detection and assisted cleanup beyond manual merging.
+- [x] **ORG-05:** Smart folders and saved searches based on tags, file type, dates, size, storage source, and metadata; advanced conditions with AND/OR, relative dates, tag presence, field-specific comparisons, and sidebar navigation. See 724bfa2, 9ad62f9. Virtual views return files, not physical folders, and exclude protected metadata.
+- [ ] **ORG-06:** Add starred files and folders, pinned locations, recently opened files, and custom collections spanning multiple folders.
+- [ ] **ORG-07:** Support custom metadata fields, file notes, and document attributes such as project, status, and expiry date.
+- [ ] **ORG-08:** Suggest tags and classifications from file metadata and supported content, with user approval and optional local AI.
+- [ ] **ORG-09:** Add rule-based organization: for example, tag incoming PDFs as Documents or move matching invoices into a Finance folder.
+
+Smart folders and collections should reference files rather than duplicate their bytes in Telegram.
+
+### File previews, productivity, and transfers
+
+- [ ] **FILE-01:** Improve image galleries, thumbnail generation, PDF/document previews, text and code viewers, and audio/video previews.
+- [ ] **FILE-02:** Add an advanced document viewer with page navigation, search, and optional OCR for scanned documents.
+- [ ] **FILE-03:** Preview supported archive contents safely and selectively extract files with resource limits.
+- [ ] **FILE-04:** Add browser-side text/Markdown editing and save new versions of supported files.
+- [ ] **FILE-05:** Add file version history, replacement with conflict handling, comparison, and restore of earlier versions.
+- [ ] **FILE-06:** Support bulk rename, drag-and-drop folder uploads, recursive directory imports, and downloadable ZIP collections.
+- [ ] **FILE-07:** Improve resumable uploads and downloads, transfer priorities, bandwidth controls, and recovery after interrupted sessions.
+- [ ] **FILE-08:** Add duplicate detection through content checksums, with explicit confirmation before cleanup and correct reference accounting.
+- [ ] **FILE-09:** Improve keyboard navigation, multi-select, context menus, configurable views, and mobile file management.
+
+### Telegram cloud storage management
+
+- [ ] **STORAGE-03:** Add a storage dashboard with usage by account, connection, folder, file type, trash, and temporary transfers.
+- [x] **STORAGE-01:** Existing application per-user storage/temporary transfer quotas and upload limits (see current config and EnsureStorageCapacity).
+- [ ] **STORAGE-02:** Complete per-connection quotas, headroom visibility, quota alerts and storage management UX.
+- [ ] **STORAGE-04:** Support user-controlled storage placement rules across authorized Telegram connections, with predictable accounting.
+- [ ] **STORAGE-05:** Add verified migration and copy workflows between storage chats/accounts, with progress, integrity checks, and recovery.
+- [ ] **STORAGE-06:** Detect missing Telegram messages, orphaned metadata, failed transfers, and inaccessible storage connections.
+- [ ] **STORAGE-07:** Provide a reconciliation and repair workflow with dry runs, explicit confirmation for destructive actions, and safe retries.
+- [ ] **STORAGE-08:** Add configurable trash retention, cleanup schedules, duplicate reports, and temporary-storage management.
+- [ ] **STORAGE-09:** Export and restore the virtual filesystem manifest, tags, metadata, and permissions; support independent content backups to user-controlled storage.
+- [ ] **STORAGE-10:** Offer optional secondary copies for important files, respecting Telegram limits, quotas, and user consent.
+
+Telegram is a convenient storage backend, not a guaranteed unlimited disk or a substitute for independent backups. The application should not bypass account limits or flood-control policies, and backups must be tested for recoverability.
+
+### File synchronization and automation
+
+- [ ] **SYNC-01:** Add a Telegram File Inbox for registering authorized incoming documents and media in chosen virtual folders, building on existing import workflows.
+- [ ] **SYNC-02:** Integrate the separately developed RoxiFile Sync Agent for selected local folders (see the dedicated roadmap below).
+- [ ] **SYNC-03:** Explore WebDAV support for compatible desktop file managers and applications, with documented limitations and scoped access.
+- [ ] **SYNC-04:** Add scheduled backup tasks, watched folders, and configurable workflows driven by tags, file arrivals, or metadata changes.
+- [ ] **SYNC-05:** Extend PWA support for offline file browsing and managed offline copies, including storage budgets and explicit synchronization.
+- [ ] **SYNC-06:** Add file upload, download, sharing, tagging, and sync integrations through the REST API and webhooks.
+
+### RoxiFile Sync Agent (separate project, after API foundation)
+
+- [ ] **AGENT-01:** Create an independent cross-platform repository and release lifecycle for a lightweight native sync service (Go is the initial candidate; language choice to be validated).
+- [ ] **AGENT-02:** Use the versioned RoxiFile REST API with scoped, revocable device credentials, incremental change tracking, stable file versions and resumable transfers; do not depend on browser storage or direct database access.
+- [ ] **AGENT-03:** Provide selected-folder sync, OS-level file watching, startup/background execution, bandwidth limits, persistent local sync state and retry queues.
+- [ ] **AGENT-04:** Deliver download-only sync first, then opt-in upload and bidirectional sync with conflict copies, explicit deletion policies and protection for encrypted storage.
+- [ ] **AGENT-05:** Explore a CLI, system tray UI and secure optional browser integration; consider virtual filesystem mounts only after the core synchronization engine is reliable.
+
+The native agent is not a dependency of the P0 browser-local filesystem milestone. Its repository and implementation are deferred until the API contracts and native sync scope are defined.
+
+### Unified music library and tagging
+
+- [ ] **MUSIC-08:** Unify file-based music and directly discovered Telegram tracks under a consistent track identity, without duplicating the stored audio.
+- [x] **MUSIC-01:** File and discovered Telegram track favorites, half-star ratings (1–10), personal tags, per-track play counts and recorded listening time. See 9c8011c, 73fe397, ff63c0d.
+- [ ] **MUSIC-02:** Unified Recently Played / Most Played history and rankings for all sources; current history lists remain file-centric even though both sources have playback events.
+- [x] **MUSIC-03:** Track and playlist tags using canonical tags, categories, alias-aware search and filters. See 9c8011c.
+- [ ] **MUSIC-04:** Dedicated bulk music/playlist tagging and typed music taxonomies (genre, mood, activity).
+- [ ] **MUSIC-05 (partial):** Extract and normalize audio metadata (title, artist, album, year, genre, duration, artwork) from ID3 and other supported formats. Existing track details/artwork and client metadata support are a foundation; complete cross-source extraction/normalization and coverage.
+- [ ] **MUSIC-09:** Add artist and album pages, multiple artist credits, artwork management, and bulk metadata editing.
+- [x] **MUSIC-06:** Extend smart playlists to Telegram tracks with tag, metadata, rating and favorite rules. See 9c8011c, 73fe397.
+- [ ] **MUSIC-07:** Extend minimum-play and other listening-history rules to discovered Telegram tracks (current code explicitly skips chat candidates for minimum_plays).
+- [ ] **MUSIC-10:** Detect duplicate tracks through checksums and, later, optional audio fingerprinting.
+
+### Playlist sharing and collaboration
+
+- [ ] **PLAYLIST-03:** Share playlists through revocable, optionally expiring links.
+- [ ] **PLAYLIST-04:** Support private invitations, unlisted links, and opt-in public playlists where the underlying music may be shared.
+- [ ] **PLAYLIST-05:** Provide separate listen-only and collaborative permissions, including controlled editing and track ordering.
+- [ ] **PLAYLIST-06:** Follow, like, and clone playlists while respecting each track's access permissions.
+- [ ] **PLAYLIST-07:** Share a playlist to Telegram with its title, description, artwork, and link.
+- [ ] **PLAYLIST-08:** Support collaborative playlists spanning multiple authorized Telegram sources.
+- [x] **PLAYLIST-01:** Playlist tags. See 9c8011c.
+- [ ] **PLAYLIST-02:** Playlist descriptions, cover management and public discovery where enabled.
+
+Sharing a playlist must never expose a Telegram session, account credentials, private chat access, or encrypted file contents. Playlist visibility and track-level streaming authorization must be checked independently. Access revocation, expiry, and source removal must be enforced when serving tracks, not just when rendering the playlist.
+
+### Music discovery and search
+
+- [ ] **DISC-01 (partial):** Introduce a dedicated music home with Liked Songs, Recently Played, personal mixes, and newly synced tracks. Favorites/history views exist; finish the unified home and mixes.
+- [ ] **DISC-04:** Browse by artist, album, genre, mood, activity, and Telegram source.
+- [ ] **DISC-02 (partial):** Search the entire authorized music library by filename, title, artist, album, and tags. Existing file/library and paginated chat playlist search are not yet a canonical global cross-source search.
+- [x] **DISC-03:** Discover music in authorized Telegram channels, groups and conversations, sync chat history and browse/play tracks. See d2522c6, 74aab33, 58b12e9.
+- [ ] **DISC-05:** Add track radio and related tracks using metadata and listening preferences.
+- [ ] **DISC-06:** Support Telegram deep links to original messages when the user can access them.
+
+### Native embedding search
+
+- [ ] **SEARCH-01:** Add first-class semantic search for files, tracks, playlists, and their searchable metadata using embeddings stored in PostgreSQL with pgvector.
+- [ ] **SEARCH-02:** Generate embeddings locally through a configurable self-hosted embedding provider by default; optionally support external providers with explicit opt-in.
+- [ ] **SEARCH-03:** Index filenames, descriptions, tags, folder paths, supported document text, OCR text, and artist/album metadata. Explore audio embeddings and image embeddings as optional later stages.
+- [ ] **SEARCH-04:** Combine PostgreSQL full-text search, exact filters, and vector similarity into hybrid search with relevance ranking.
+- [ ] **SEARCH-05:** Generate and refresh embeddings asynchronously, with model/version tracking, incremental indexing, retryable jobs, and re-indexing controls.
+- [ ] **SEARCH-06:** Add vector indexes (such as HNSW) when justified by measured workload, and keep search paginated with predictable response times.
+- [ ] **SEARCH-07:** Enforce ownership, source authorization, and sharing permissions throughout retrieval and ranking. Remove embeddings when the source is deleted or access is revoked.
+- [ ] **SEARCH-08:** Preserve the client-side encryption boundary: do not decrypt protected contents on the server or send private metadata to external embedding services without explicit consent.
+
+Example searches: "relaxing instrumental music for late-night coding" or "documents about project architecture". Results should come from the user's authorized library, not an external music catalog. The core file manager and keyword search must work without an embedding provider.
+
+### REST API and API-first management
+
+- [ ] **API-01:** Introduce a documented, versioned REST API (proposed prefix: `/api/v1`) for all supported application operations.
+- [ ] **API-02:** Add scoped, revocable API tokens, per-resource authorization, rate limiting, audit logs, and consistent error responses.
+- [ ] **API-03:** Support file and folder CRUD, uploads, downloads, copies, moves, bulk operations, trash, restoration, tags, metadata, smart folders, file versions, authorized sharing, file requests, quotas, and storage management as these features become available.
+- [ ] **API-04:** Expose music tracks, artists, albums, playlists, playlist membership and ordering, favorites, ratings, playback history, discovery, sync, and authorized streaming.
+- [ ] **API-05:** Support playlist sharing, collaboration, followers, search, semantic search, and recommendations as these features become available.
+- [ ] **API-06:** Provide safe administrative endpoints for users, roles, settings, Telegram accounts, storage connections, proxy profiles, worker health, and transfer operations. Keep secrets write-only and never expose raw session data.
+- [ ] **API-07:** Expose asynchronous operation IDs, progress, cancellation, retry, and status endpoints; support idempotency for retryable mutations.
+- [ ] **API-08:** Provide pagination, filtering, sorting, stable resource identifiers, consistent response schemas, and HTTP Range streaming where appropriate.
+- [ ] **API-09:** Publish an OpenAPI specification, interactive API documentation, and practical examples for curl, CLI tools, mobile clients, and integrations.
+- [ ] **API-10:** Add authenticated webhooks for selected file, sharing, tagging, transfer, playlist, and synchronization events, with signature verification, retry policies, and delivery logs.
+- [ ] **API-11:** Reuse the same domain actions and authorization policies across the web UI, REST API, Telegram bot, and future clients; avoid duplicating business logic.
+
+The API should cover the full server-side feature set, not just read-only access. Browser-local features, such as offline storage, the equalizer, and visualizer settings, remain client-side; the API can expose authorized source data and transferable preferences without pretending to control another device's local storage.
+
+### Telegram automation and integrations
+
+- [ ] **TELEGRAM-01:** Telegram Music Inbox: forward or submit an authorized audio message to a bot and add it to the user's music library.
+- [ ] **TELEGRAM-02:** Telegram Playlist Bot: search music, create playlists, add tracks, and share playlist links from Telegram.
+- [ ] **TELEGRAM-03:** Scheduled and incremental channel synchronization with rate-limit handling, pause/resume, and retryable jobs.
+- [ ] **TELEGRAM-04:** Import and export M3U/M3U8 playlists using authorized, resolvable tracks.
+- [ ] **TELEGRAM-05:** Integrate external apps, scripts, and automation tools through the REST API and webhooks.
+
+### Personalized recommendations and AI
+
+- [ ] **AI-01:** Start with explainable, SQL-based weighted scoring using tags, genres, favorites, ratings, listening history, and recency.
+- [ ] **AI-02:** Build Daily Mix, Discover Weekly, Similar Tracks, and Personal Radio from accessible music.
+- [ ] **AI-03:** Add AI-assisted tagging for mood, genre, and activity, with user review and correction.
+- [ ] **AI-04:** Generate playlists from natural-language prompts using native embedding search and metadata filters.
+- [ ] **AI-05:** Explore optional audio analysis for BPM, energy, and acoustic similarity.
+- [ ] **AI-06:** Keep AI providers optional; ensure ordinary browsing, playback, and management remain available without AI services.
+
+### Social music experience
+
+- [ ] **SOCIAL-01:** Opt-in music profiles, public playlists, following users, and playlist likes.
+- [ ] **SOCIAL-02:** Privacy-controlled listening activity and currently playing status.
+- [ ] **SOCIAL-03:** Collaborative playlists and synchronized listening rooms.
+- [ ] **SOCIAL-04:** Explore community playlists and opt-in weekly music charts.
+- [x] **LISTEN-01:** Per-user total listening time, total plays, unique tracks and per-track counts for both sources; cumulative idempotent events and offline queue. See ff63c0d. Past listening duration cannot be reconstructed.
+- [ ] **LISTEN-02:** Completion/skip classification, granular privacy controls, time-period and source breakdowns.
+- [ ] **SOCIAL-05:** Introduce RoxiFile Wrapped: monthly or yearly listening summaries, favorite artists, genres, tracks, and shareable statistics.
+
+### RoxiFile Connect and offline experience
+
+- [ ] **CONNECT-01:** Discover authenticated devices and remotely control playback using Reverb and Redis.
+- [ ] **CONNECT-02:** Synchronize the queue, current track, seek position, repeat/shuffle state, and volume across supported devices.
+- [ ] **CONNECT-03:** Transfer playback between devices, subject to source permissions and browser autoplay restrictions.
+- [ ] **CONNECT-04:** Improve installable PWA support for mobile and desktop, including media controls.
+- [ ] **CONNECT-05:** Add automatic offline mixes, user-defined storage budgets, and opt-in offline synchronization.
+- [ ] **CONNECT-06:** Add a sleep timer and optional synchronized lyrics from authorized sources.
+
+### Architecture and reliability
+
+- [ ] **ARCH-01:** Evolve existing media tables toward a canonical track catalog with separate storage locations, artist/album relationships, tags, user preferences, playback events, and playlist memberships.
+- [ ] **ARCH-02:** Introduce dedicated records for playlist shares, collaborators, followers, social relationships, and embeddings as required, preserving existing data through migrations.
+- [ ] **ARCH-03:** Keep all API, search, sharing, and recommendation queries permission-aware and add indexes based on actual PostgreSQL query plans.
+- [ ] **ARCH-04:** Retain Telegram as the media storage layer; avoid unnecessary copies, respect API limits, and bound transfer concurrency, caches, and temporary storage.
+- [ ] **ARCH-05:** Add integration tests for access revocation, streaming, API authorization, sync recovery, and large libraries.
+
+RoxiFile is intended for organizing, storing, sharing, and playing files and music that users are entitled to access and share, not for unrestricted redistribution. Telegram's terms, rate limits, source permissions, copyright, and the security of private and encrypted storage remain design constraints.
+
+## New feature request template
+
+Copy this block for a new request. Choose a unique stable ID, then add it to the appropriate roadmap area and prioritized queue when accepted.
+
+```markdown
+### AREA-NN — Short feature title (P1)
+
+- [ ] Status: proposed / accepted / in progress / partial / implemented / validated
+- Requested date: YYYY-MM-DD
+- Problem / user value:
+- Scope:
+- Out of scope:
+- Dependencies:
+- Security / privacy considerations:
+- Acceptance criteria:
+- Implementation commits:
+- Automated / manual validation:
+- Remaining limitations:
+```
