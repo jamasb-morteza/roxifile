@@ -16,7 +16,7 @@ import {
     Wifi,
     WifiOff,
 } from '@lucide/vue';
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { toast } from 'vue-sonner';
 import Heading from '@/components/Heading.vue';
 import { Badge } from '@/components/ui/badge';
@@ -707,7 +707,9 @@ async function submitPersonalPassword(): Promise<void> {
 
 const storageChatOpen = ref(false);
 const storageChatTarget = ref<Connection | null>(null);
-const storageChatForm = useHttp({ chat_ref: '' });
+// Vue language-tools 3.3 narrows these template bindings as refs. Store
+// the already-reactive useHttp forms in shallow refs to match that contract.
+const storageChatForm = shallowRef(useHttp({ chat_ref: '' }));
 const storageChatError = ref<string | null>(null);
 const setupForm = useHttp({
     mode: 'discover' as 'discover' | 'create',
@@ -754,13 +756,13 @@ function setupStorageChat(mode: 'discover' | 'create'): void {
 }
 
 function selectDiscoveredChat(chatId: number): void {
-    storageChatForm.chat_ref = String(chatId);
+    storageChatForm.value.chat_ref = String(chatId);
     connectStorageChat();
 }
 
 function openStorageChat(connection: Connection): void {
     storageChatTarget.value = connection;
-    storageChatForm.reset();
+    storageChatForm.value.reset();
     setupForm.group_name = connection.chat_setup.group_name ?? '';
     storageChatError.value = null;
     storageChatOpen.value = true;
@@ -769,7 +771,7 @@ function openStorageChat(connection: Connection): void {
 function connectStorageChat(): void {
     if (!storageChatTarget.value) return;
     storageChatError.value = null;
-    storageChatForm.post(
+    storageChatForm.value.post(
         connectionsRoutes.verify({ connection: storageChatTarget.value.id })
             .url,
         {
@@ -882,18 +884,18 @@ watch(
 );
 const connectionEditOpen = ref(false);
 const connectionEditTarget = ref<Connection | null>(null);
-const connectionEditForm = useHttp({ name: '', enabled: true });
+const connectionEditForm = shallowRef(useHttp({ name: '', enabled: true }));
 
 function editConnection(connection: Connection): void {
     connectionEditTarget.value = connection;
-    connectionEditForm.name = connection.name;
-    connectionEditForm.enabled = connection.status !== 'disabled';
+    connectionEditForm.value.name = connection.name;
+    connectionEditForm.value.enabled = connection.status !== 'disabled';
     connectionEditOpen.value = true;
 }
 
 function saveConnection(): void {
     if (!connectionEditTarget.value) return;
-    connectionEditForm.patch(
+    connectionEditForm.value.patch(
         connectionsRoutes.update({ connection: connectionEditTarget.value.id })
             .url,
         {
@@ -906,12 +908,12 @@ function saveConnection(): void {
 }
 
 const deleteConnectionOpen = ref(false);
-const deleteConnectionForm = useHttp({ delete_files: false });
+const deleteConnectionForm = shallowRef(useHttp({ delete_files: false }));
 const deleteConnectionError = ref<string | null>(null);
 
 function openDeleteConnection(): void {
     if (!connectionEditTarget.value) return;
-    deleteConnectionForm.delete_files = false;
+    deleteConnectionForm.value.delete_files = false;
     deleteConnectionError.value = null;
     connectionEditOpen.value = false;
     deleteConnectionOpen.value = true;
@@ -921,7 +923,7 @@ function deleteConnection(): void {
     const connection = connectionEditTarget.value;
     if (!connection) return;
 
-    deleteConnectionForm.delete(
+    deleteConnectionForm.value.delete(
         connectionsRoutes.destroy({ connection: connection.id }).url,
         {
             onSuccess: () => {
@@ -950,12 +952,12 @@ function deleteConnection(): void {
 
 const credentialsOpen = ref(false);
 const credentialsConnection = ref<Connection | null>(null);
-const credentialsForm = useHttp({ token: '' });
+const credentialsForm = shallowRef(useHttp({ token: '' }));
 const credentialsError = ref<string | null>(null);
 
 function openCredentials(connection: Connection): void {
     credentialsConnection.value = connection;
-    credentialsForm.reset();
+    credentialsForm.value.reset();
     credentialsError.value = null;
     credentialsOpen.value = true;
 }
@@ -967,7 +969,7 @@ function saveCredentials(): void {
         return;
     }
 
-    credentialsForm.patch(
+    credentialsForm.value.patch(
         connectionsRoutes.credentials({ connection: connection.id }).url,
         {
             onSuccess: () => {
