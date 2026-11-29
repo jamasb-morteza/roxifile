@@ -143,9 +143,9 @@ class SyncChatMusic
         }
         $page = max(1, min($lastPage, $page));
         $tracks = $query->orderByDesc('telegram_message_id')->forPage($page, $perPage)
-            ->get(['id', 'name', 'mime_type', 'size', 'published_at', 'details']);
+            ->get(['id', 'name', 'mime_type', 'size', 'published_at', 'details', 'favorite', 'rating']);
         $tags = $this->mediaTags->trackTags($user->id, $tracks->pluck('id')->map(intval(...))->all());
-        $tracks = $tracks->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true), 'tags' => $tags->get($track->id, [])])->all();
+        $tracks = $tracks->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true), 'tags' => $tags->get($track->id, []), 'favorite' => (bool) $track->favorite, 'rating' => $track->rating === null ? null : (int) $track->rating])->all();
 
         return ['tracks' => $tracks, 'count' => $count, 'total' => $total, 'page' => $page, 'per_page' => $perPage, 'last_page' => $lastPage, 'complete' => (bool) $source->history_complete && (int) $source->sync_offset === 0];
     }

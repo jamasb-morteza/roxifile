@@ -65,6 +65,7 @@ Route::middleware(['auth'])->group(function (): void {
     Route::get('media/chat-playlists/{playlist}/queue', [ChatMusicPlaylistController::class, 'queue'])->whereNumber('playlist')->name('media.chat-playlists.queue');
     Route::get('media/chat-playlists/{playlist}/tracks', [ChatMusicPlaylistController::class, 'tracks'])->whereNumber('playlist')->name('media.chat-playlists.tracks');
     Route::match(['POST', 'DELETE'], 'media/playlists/{playlist}/chat-tracks/{track}', [ChatMusicPlaylistController::class, 'membership'])->whereNumber(['playlist', 'track'])->name('media.playlists.chat-tracks');
+    Route::patch('media/chat-tracks/{track}/preference', [ChatMusicPlaylistController::class, 'preference'])->whereNumber('track')->name('media.chat-tracks.preference');
     Route::get('media/chat-tracks/{track}/stream', [ChatMusicPlaylistController::class, 'stream'])->whereNumber('track')->name('media.chat-tracks.stream');
     Route::get('media/chat-discovery/connections', [ChatMusicDiscoveryController::class, 'index'])->name('media.chat-discovery.connections');
     Route::get('media/chat-discovery/connections/{account}/chats', [ChatMusicDiscoveryController::class, 'chats'])->whereNumber('account')->middleware('throttle:10,1')->name('media.chat-discovery.chats');

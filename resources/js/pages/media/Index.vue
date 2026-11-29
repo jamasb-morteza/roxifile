@@ -31,6 +31,8 @@ import MediaDiscovery from '@/components/MediaDiscovery.vue';
 import ChatMusicDiscovery from '@/components/ChatMusicDiscovery.vue';
 import ChatMusicPlaylist from '@/components/ChatMusicPlaylist.vue';
 import MediaTagEditor from '@/components/MediaTagEditor.vue';
+import MediaTrackPreferences from '@/components/MediaTrackPreferences.vue';
+import { preference as updateChatPreference } from '@/routes/media/chat-tracks';
 import type { MediaTag } from '@/lib/browserDownloads';
 import { file as fileTags, track as chatTags, playlist as playlistTags } from '@/actions/App/Domains/Media/Http/Controllers/SetMediaTagsController';
 import MediaPagination from '@/components/MediaPagination.vue';
@@ -299,7 +301,7 @@ async function addChatToPlaylist(track: ChatTrack, playlist: number, remove = fa
 }
 const manualChatTracks = computed<Track[]>(() => (props.chatTracks ?? []).map(track => ({
     ...track, id: chatPlaybackId(track.id), filename: track.name, encrypted: false, protected: false,
-    streamable: true, discovered: false, favorite: false, rating: null, tags: track.tags ?? [],
+    streamable: true, discovered: false, favorite: track.favorite ?? false, rating: track.rating ?? null, tags: track.tags ?? [],
 })));
 function chatMetadata(id: number): ChatTrack | undefined {
     return props.chatTracks?.find(track => chatPlaybackId(track.id) === id) ?? chatCatalog.get(id);
@@ -382,7 +384,7 @@ const offlineTracks = computed(() => {
     const completed = new Map<number, Track>(
         playableMediaCopies(copies.value).map((copy) => [
             copy.id,
-            tracksById.value.get(copy.id) ?? {
+            tracksById.value.get(copy.id) ?? manualChatTracks.value.find(track => track.id === copy.id) ?? {
                 id: copy.id,
                 name: copy.name,
                 mime_type: copy.mime_type,
@@ -570,6 +572,13 @@ function submit(
             },
         })
         .catch(() => {});
+}
+
+function saveTrackPreference(id: number, changes: { favorite?: boolean; rating?: number | null }): void {
+    if (offlineMode.value || mutationPending.value) return;
+    submit('patch', id < 0 ? updateChatPreference.url(-id) : updateTrack.url(id), changes, () => {
+        if (id < 0) void chatPlaylist.value?.refreshTags();
+    });
 }
 
 async function syncPlaybackHistory(): Promise<void> {
@@ -1166,7 +1175,7 @@ const { t } = useLocalization();
                     >
                 </div>
             </header>
-            <ChatMusicPlaylist :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
+            <ChatMusicPlaylist :preference-pending="mutationPending" @preference="(id, changes) => saveTrackPreference(-id, changes)" :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
             <template v-else>
             <div
                 v-if="selected === null && !offlineMode"
@@ -1729,57 +1738,12 @@ const { t } = useLocalization();
                         :disabled="!!downloadRequest || copyIds.has(track.id)"
                         @click="saveOffline([track.id])"
                         ><CheckCircle2 v-if="copyIds.has(track.id)" class="size-4" /><CloudDownload v-else class="size-4" /></Button>
-                    <Button
-                        size="icon"
-                        variant="ghost"
-                        v-if="track.id > 0"
-                        :aria-pressed="track.favorite"
-                        aria-label="Favorite"
-                        :disabled="
-                            offlineMode ||
-                            mutationPending ||
-                            !tracksById.has(track.id)
-                        "
-                        @click="
-                            submit('patch', updateTrack.url(track.id), {
-                                favorite: !track.favorite,
-                            })
-                        "
-                        ><Heart
-                            class="size-4"
-                            :class="{
-                                'fill-red-500 text-red-500': track.favorite,
-                            }"
-                    /></Button>
-                    <select
-                        v-if="track.id > 0"
-                        :value="track.rating ?? ''"
-                        aria-label="Rating"
-                        class="bg-background rounded-md border p-2 text-sm"
-                        :disabled="
-                            offlineMode ||
-                            mutationPending ||
-                            !tracksById.has(track.id)
-                        "
-                        @change="
-                            submit('patch', updateTrack.url(track.id), {
-                                rating:
-                                    Number(
-                                        ($event.target as HTMLSelectElement)
-                                            .value,
-                                    ) || null,
-                            })
-                        "
-                    >
-                        <option value="">Rate</option>
-                        <option
-                            v-for="rating in 10"
-                            :key="rating"
-                            :value="rating"
-                        >
-                            {{ rating }} / 10
-                        </option>
-                    </select>
+                    <MediaTrackPreferences
+                        :favorite="track.favorite" :rating="track.rating"
+                        :disabled="offlineMode || mutationPending || (track.id > 0 ? !tracksById.has(track.id) : !chatMetadata(track.id))"
+                        @favorite="value => saveTrackPreference(track.id, { favorite: value })"
+                        @rating="value => saveTrackPreference(track.id, { rating: value })"
+                    />
                     <Button
                         v-if="!offlineMode && !track.protected && (track.id < 0 ? chatMetadata(track.id) : tracksById.has(track.id))"
                         size="icon" variant="ghost" :aria-label="t('Manage tags')" :title="t('Manage tags')"

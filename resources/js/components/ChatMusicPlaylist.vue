@@ -6,12 +6,13 @@ import { Input } from '@/components/ui/input';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import type { MediaPlaylist, MediaTag } from '@/lib/browserDownloads';
 import MediaPagination from '@/components/MediaPagination.vue';
+import MediaTrackPreferences from '@/components/MediaTrackPreferences.vue';
 import MediaDownloadProgress from '@/components/MediaDownloadProgress.vue';
 import { mediaPageSize } from '@/lib/mediaPagination';
 import { chatPlaybackId, musicRequest, type ChatTrack, type ChatTrackPage, type ChatQueueTrack } from '@/lib/chatMusic';
 
-const props = defineProps<{ id: number; name: string; offline: boolean; connected: boolean; offlineReady: boolean; offlineUrl: string; initialSync: boolean; currentId: number | null; playing: boolean; savedIds: ReadonlySet<number>; downloading: boolean; downloadId?: number; downloadPercent?: number; cancellingDownload?: boolean; destinations: MediaPlaylist[]; mutating: boolean; tagOptions: MediaTag[]; playlistTags: MediaTag[] }>();
-const emit = defineEmits<{ play: [id: number, tracks: ChatQueueTrack[]]; remove: []; ready: []; toggleOffline: []; catalog: [id: number, tracks: ChatTrack[], count: number]; download: [track: ChatTrack]; add: [track: ChatTrack, playlist: number]; removeOffline: [track: ChatTrack]; cancelDownload: []; editTags: [track: ChatTrack]; editPlaylistTags: [] }>();
+const props = defineProps<{ id: number; name: string; offline: boolean; connected: boolean; offlineReady: boolean; offlineUrl: string; initialSync: boolean; currentId: number | null; playing: boolean; savedIds: ReadonlySet<number>; downloading: boolean; downloadId?: number; downloadPercent?: number; cancellingDownload?: boolean; destinations: MediaPlaylist[]; mutating: boolean; tagOptions: MediaTag[]; playlistTags: MediaTag[]; preferencePending: boolean }>();
+const emit = defineEmits<{ play: [id: number, tracks: ChatQueueTrack[]]; remove: []; ready: []; toggleOffline: []; catalog: [id: number, tracks: ChatTrack[], count: number]; download: [track: ChatTrack]; add: [track: ChatTrack, playlist: number]; removeOffline: [track: ChatTrack]; cancelDownload: []; editTags: [track: ChatTrack]; editPlaylistTags: []; preference: [id: number, changes: { favorite?: boolean; rating?: number | null }] }>();
 const tracks = shallowRef<ChatTrack[]>([]);
 const page = ref(1);
 const perPage = ref(50);
@@ -229,13 +230,16 @@ onBeforeUnmount(() => { controller.abort(); pendingLoad?.abort(); pendingQueue?.
         <div v-if="loading && !tracks.length" class="flex min-h-0 flex-1 items-center justify-center gap-2 rounded-xl border text-sm text-muted-foreground"><LoaderCircle class="size-5 animate-spin text-primary" /> Loading music…</div>
         <div v-else ref="list" role="region" aria-label="Telegram music tracks" tabindex="0" class="max-h-[60dvh] min-h-0 min-w-0 flex-1 divide-y lg:max-h-none overflow-x-hidden overflow-y-auto overscroll-y-contain rounded-xl border [scrollbar-gutter:stable] focus-visible:outline-primary">
             <div v-for="track in filtered" :key="track.id" :data-chat-track-id="track.id" :aria-current="currentId === track.id ? 'true' : undefined" tabindex="-1" class="group flex flex-col px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary" :class="currentId === track.id && 'bg-primary/10 text-primary'">
-                <div class="flex min-w-0 items-center gap-1">
+                <div class="flex min-w-0 flex-wrap items-center gap-1">
                 <button type="button" class="flex min-w-0 flex-1 items-center gap-3 py-2 text-start" :disabled="offline || loading || preparing" @click="playTrack(track.id)">
                     <span class="grid size-10 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary"><AudioLines v-if="currentId === track.id && playing" class="size-5 motion-safe:animate-pulse" aria-label="Playing" /><template v-else><Music2 class="size-5 group-hover:hidden" /><Play class="hidden size-5 group-hover:block" /></template></span>
                     <span class="min-w-0 flex-1"><span class="block truncate text-sm font-medium">{{ track.details?.title || track.name }}</span><span class="block truncate text-xs text-muted-foreground">{{ track.details?.artist || track.name }}</span></span>
                     <span class="shrink-0 text-xs tabular-nums text-muted-foreground" title="Telegram message publication date">{{ date(track.published_at) }}</span>
                     <span class="w-9 shrink-0 text-end text-xs tabular-nums text-muted-foreground">{{ duration(track.details?.duration) }}</span>
                 </button>
+                <MediaTrackPreferences :favorite="track.favorite ?? false" :rating="track.rating ?? null" :disabled="offline || preferencePending"
+                    @favorite="value => emit('preference', track.id, { favorite: value })"
+                    @rating="value => emit('preference', track.id, { rating: value })" />
                 <Button variant="ghost" size="icon" class="size-8 shrink-0" :class="savedIds.has(chatPlaybackId(track.id)) && 'text-emerald-500'" :disabled="offline || downloading || savedIds.has(chatPlaybackId(track.id))" :aria-label="savedIds.has(chatPlaybackId(track.id)) ? 'Saved offline' : 'Save offline'" :title="savedIds.has(chatPlaybackId(track.id)) ? 'Saved offline' : 'Save offline'" @click="emit('download', track)">
                     <CheckCircle2 v-if="savedIds.has(chatPlaybackId(track.id))" class="size-4" /><LoaderCircle v-else-if="downloadId === chatPlaybackId(track.id)" class="size-4 animate-spin" /><CloudDownload v-else class="size-4" />
                 </Button>

@@ -163,3 +163,16 @@ void test('chat playlist shares one compact header and uses the available grid r
     assert.match(playlist, /searchOpen \? 'w-\[min\(38vw,15rem\)\]' : 'w-0'/);
     assert.doesNotMatch(page, /sticky bottom-0[^"]*lg:col-span-2/);
 });
+
+test('both music track lists expose the same favorite and half-star rating controls', () => {
+    const read = path => readFileSync(new URL('../../resources/js/' + path, import.meta.url), 'utf8');
+    const controls = read('components/MediaTrackPreferences.vue');
+    assert.match(controls, /v-for="star in 5"/);
+    assert.match(controls, /v-for="half in 2"/);
+    assert.match(controls, /props.rating === value \? null : value/);
+    assert.match(controls, /emit\('favorite', !favorite\)/);
+    for (const path of ['pages/media/Index.vue', 'components/ChatMusicPlaylist.vue']) {
+        const page = read(path);
+        assert.match(page, /<MediaTrackPreferences[\s\S]*?@favorite=[\s\S]*?@rating=/);
+    }
+});

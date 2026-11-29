@@ -425,5 +425,8 @@
   "Chat tracks": "Chat tracks",
   "All tags": "All tags",
   "Playlists": "Playlists",
-  "Create": "Create"
+  "Create": "Create",
+  "Add to favorites": "Add to favorites",
+  "Remove from favorites": "Remove from favorites",
+  "Rating": "Rating"
 }

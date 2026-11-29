@@ -209,4 +209,39 @@ class ChatMusicSyncTest extends TestCase
         $this->assertDatabaseCount('media_playlist_tags', 0);
         $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page->where('playlists.1.track_count', 0)->etc());
     }
+
+    public function test_chat_track_favorites_and_ratings_are_persistent_and_owner_scoped(): void
+    {
+        $user = User::factory()->create();
+        $account = TelegramAccount::factory()->forUser($user)->create(['status' => 'connected']);
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'telegram_account_id' => $account->id, 'method' => 'personal']);
+        $chat = -1000000000123;
+        Http::fake([
+            '*/dialogs' => Http::response(['chats' => [['id' => (string) $chat, 'name' => 'Music', 'type' => 'channel']]]),
+            '*/search/0/0' => Http::response(['tracks' => [['telegram_message_id' => 10, 'name' => 'Song.mp3', 'mime_type' => 'audio/mpeg', 'size' => 3, 'details' => []]], 'latest' => 10, 'next_offset' => 10, 'complete' => true]),
+            '*/search/0/10' => Http::response(['tracks' => [], 'latest' => 10, 'next_offset' => 0, 'complete' => true]),
+        ]);
+        $this->withoutVite()->actingAs($user);
+        $playlist = $this->postJson('/media/chat-playlists', ['account_id' => $account->id, 'chat_id' => $chat])->assertCreated()->json('id');
+        $this->postJson("/media/chat-playlists/{$playlist}/sync")->assertOk();
+        $track = DB::table('media_tracks')->value('id');
+        $path = "/media/chat-tracks/{$track}/preference";
+        $this->patchJson($path, ['favorite' => true])->assertOk();
+        $this->patchJson($path, ['rating' => 7])->assertOk();
+        $this->patchJson($path, ['rating' => 0])->assertUnprocessable();
+        $this->patchJson($path, ['rating' => 11])->assertUnprocessable();
+        $this->postJson("/media/chat-playlists/{$playlist}/sync")->assertOk();
+        $this->getJson("/media/chat-playlists/{$playlist}/tracks")->assertOk()->assertJsonPath('tracks.0.favorite', true)->assertJsonPath('tracks.0.rating', 7);
+        $this->postJson('/media/playlists', ['name' => 'Top favorites', 'smart_rules' => ['favorite_only' => true, 'minimum_rating' => 7]])->assertCreated();
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('chatTracks.0.favorite', true)->where('chatTracks.0.rating', 7)
+            ->where('playlists.1.chat_track_ids', [$track])->etc());
+        $this->actingAs(User::factory()->create())->patchJson($path, ['favorite' => false])->assertNotFound();
+        $this->actingAs($user)->patchJson($path, ['rating' => null])->assertOk();
+        $this->assertDatabaseHas('media_tracks', ['id' => $track, 'rating' => null, 'favorite' => true]);
+        $this->patchJson($path, ['favorite' => false])->assertOk();
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page->has('chatTracks', 0)->where('playlists.1.chat_track_ids', [])->etc());
+        $connection->update(['status' => 'disabled']);
+        $this->patchJson($path, ['rating' => 10])->assertNotFound();
+    }
 }

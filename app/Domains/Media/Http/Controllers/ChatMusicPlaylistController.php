@@ -3,6 +3,8 @@
 namespace App\Domains\Media\Http\Controllers;
 
 use App\Domains\Media\Actions\SyncChatMusic;
+use App\Domains\Media\Actions\UpdateChatTrackPreference;
+use App\Domains\Media\Http\Requests\UpdateChatTrackPreferenceRequest;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -40,6 +42,13 @@ class ChatMusicPlaylistController
         $music->membership($request->user(), $playlist, $track, $request->isMethod('DELETE'));
 
         return response()->noContent();
+    }
+
+    public function preference(UpdateChatTrackPreferenceRequest $request, int $track, UpdateChatTrackPreference $action): JsonResponse
+    {
+        $action->handle($request->toDto(), $track);
+
+        return response()->json(['updated' => true]);
     }
 
     public function stream(Request $request, int $track, SyncChatMusic $music): Response
