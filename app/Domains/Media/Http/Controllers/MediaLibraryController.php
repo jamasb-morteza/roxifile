@@ -1,10 +1,10 @@
 <?php
 
-namespace App\Domains\Files\Http\Controllers;
+namespace App\Domains\Media\Http\Controllers;
 
-use App\Domains\Files\Actions\ManageMediaLibrary;
-use App\Domains\Files\Http\Requests\UpdateMediaLibraryRequest;
 use App\Domains\Files\Models\File;
+use App\Domains\Media\Actions\ManageMediaLibrary;
+use App\Domains\Media\Http\Requests\UpdateMediaLibraryRequest;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;

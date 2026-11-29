@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Domains\Files\Data;
+namespace App\Domains\Media\Data;
 
 final readonly class UpdateMediaLibraryData
 {

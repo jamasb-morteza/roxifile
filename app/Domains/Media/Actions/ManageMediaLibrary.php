@@ -1,10 +1,10 @@
 <?php
 
-namespace App\Domains\Files\Actions;
+namespace App\Domains\Media\Actions;
 
-use App\Domains\Files\Data\UpdateMediaLibraryData;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
+use App\Domains\Media\Data\UpdateMediaLibraryData;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Runtime\TelegramDownloadStreamToken;
 use Illuminate\Database\Query\Builder;

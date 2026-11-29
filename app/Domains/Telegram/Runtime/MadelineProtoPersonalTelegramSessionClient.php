@@ -215,6 +215,18 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
         );
     }
 
+    public function musicOperation(string $sessionName, callable $operation): mixed
+    {
+        return $this->withAuthenticatedSession($sessionName, $operation);
+    }
+
+    public function musicDialogs(string $sessionName): array
+    {
+        return $this->withAuthenticatedSession($sessionName, fn (API $api): array => (new MusicDialogList)->read(
+            $api->getDialogIds(), fn (int $id): array => $api->getInfo($id),
+        ));
+    }
+
     public function verify(string $sessionName): void
     {
         $this->withAuthenticatedSession($sessionName, static function (API $api): void {

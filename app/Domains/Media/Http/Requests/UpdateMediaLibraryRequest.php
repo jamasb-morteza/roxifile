@@ -1,9 +1,9 @@
 <?php
 
-namespace App\Domains\Files\Http\Requests;
+namespace App\Domains\Media\Http\Requests;
 
-use App\Domains\Files\Data\UpdateMediaLibraryData;
 use App\Domains\Files\Models\File;
+use App\Domains\Media\Data\UpdateMediaLibraryData;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Support\Facades\DB;
