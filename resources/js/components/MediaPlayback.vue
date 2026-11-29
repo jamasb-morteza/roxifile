@@ -22,6 +22,8 @@ import {
     watch,
 } from 'vue';
 import MediaControls from '@/components/MediaControls.vue';
+import MediaPagination from '@/components/MediaPagination.vue';
+import { lastMediaPage } from '@/lib/mediaPagination';
 import { mediaShortcut } from '@/lib/mediaShortcuts';
 import { Button } from '@/components/ui/button';
 import { readBrowserCopy, type BrowserCopy } from '@/lib/browserDownloads';
@@ -110,17 +112,45 @@ const repeat = ref<RepeatMode>('off');
 const queue = ref<number[]>([]);
 let unshuffled: number[] = [];
 const showQueue = ref(false);
+const queuePage = ref(1);
+const queuePerPage = ref(50);
 const queuedTracks = computed(() =>
-    queue.value.flatMap((id) => queueTracks.get(id) ?? []),
+    queue.value.slice((queuePage.value - 1) * queuePerPage.value, queuePage.value * queuePerPage.value).flatMap((id) => queueTracks.get(id) ?? []),
 );
+watch(() => queue.value.length, length => { queuePage.value = Math.min(queuePage.value, lastMediaPage(length, queuePerPage.value)); });
+watch(showQueue, open => {
+    if (open) queuePage.value = Math.max(1, Math.floor(queue.value.indexOf(current.value?.id ?? 0) / queuePerPage.value) + 1);
+});
 const queueTracks = new Map<number, Track>();
 const media = ref<HTMLMediaElement | null>(null);
 const controls = ref<InstanceType<typeof MediaControls> | null>(null);
-watch([current, media], ([track, element], _, cleanup) => {
-    const notify = (event?: Event) => emit('state', track?.id ?? null, event ? event.type === 'playing' : !!element && !element.paused && !element.ended && element.readyState >= 3, track?.filename ?? track?.name ?? null);
-    const events = ['playing', 'pause', 'ended', 'waiting', 'emptied', 'error'] as const;
+// A track transition can leave an outgoing element alive until Vue renders
+// the incoming source. Only publish state for the current source, not its events.
+let lastPlaybackState: { id: number | null; playing: boolean; filename: string | null } | undefined;
+
+function publishPlaybackState(): void {
+    const track = current.value;
+    const element = media.value;
+    const id = track?.id ?? null;
+    const filename = track?.filename ?? track?.name ?? null;
+    const playing = !!track && !!source.value && !!element
+        && element.getAttribute('src') === source.value
+        && !element.paused && !element.ended && !element.error
+        && element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+    if (lastPlaybackState?.id === id && lastPlaybackState.playing === playing && lastPlaybackState.filename === filename) return;
+    lastPlaybackState = { id, playing, filename };
+    emit('state', id, playing, filename);
+}
+
+watch([current, media, source], ([, element], _, cleanup) => {
+    const notify = () => {
+        if (media.value === element) publishPlaybackState();
+    };
+    // Read the element's actual state rather than treating every non-playing
+    // event (e.g. waiting) as a pause. Time updates also recover missed starts.
+    const events = ['play', 'playing', 'pause', 'ended', 'waiting', 'canplay', 'loadeddata', 'timeupdate', 'emptied', 'error'] as const;
     for (const event of events) element?.addEventListener(event, notify);
-    notify();
+    publishPlaybackState();
     cleanup(() => { for (const event of events) element?.removeEventListener(event, notify); });
 }, { flush: 'post', immediate: true });
 
@@ -148,7 +178,9 @@ function stop(): void {
     current.value = null;
     error.value = '';
     media.value?.pause();
+    media.value = null;
     source.value = '';
+    publishPlaybackState();
     release?.();
     release = undefined;
     locked.value = null;
@@ -160,7 +192,10 @@ function stop(): void {
 
 async function autoplay(): Promise<void> {
     await nextTick();
-    await media.value?.play().catch(() => {});
+    const element = media.value;
+    if (!element || !source.value || element.getAttribute('src') !== source.value) return;
+    await element.play().catch(() => {});
+    if (media.value === element) publishPlaybackState();
 }
 
 function useBlob(
@@ -178,7 +213,10 @@ function useBlob(
 }
 
 function recordPlaying(event: Event): void {
-    if (event.target === media.value) reportPlayback();
+    if (event.target === media.value && media.value?.getAttribute('src') === source.value) {
+        publishPlaybackState();
+        reportPlayback();
+    }
 }
 
 function reportPlayback(): void {
@@ -496,6 +534,7 @@ function completeCrossfade(): void {
     incoming.volume = volume;
     previousRelease?.();
     reportedPlayback = false;
+    publishPlaybackState();
     reportPlayback();
 }
 
@@ -930,7 +969,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
             aria-label="Playback queue"
         >
             <p
-                v-if="!queuedTracks.length"
+                v-if="!queue.length"
                 class="text-muted-foreground text-sm"
             >
                 Play a track to start the queue.
@@ -990,6 +1029,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                         </template>
                     </li>
                 </ol>
+                <MediaPagination :page="queuePage" :size="queuePerPage" :total="queue.length" @page="queuePage = $event" @size="queuePerPage = $event; queuePage = 1" />
             </div>
         </div>
         <form

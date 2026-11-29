@@ -23,7 +23,23 @@ class ChatMusicPlaylistController
 
     public function tracks(Request $request, int $playlist, SyncChatMusic $music): JsonResponse
     {
-        return response()->json($music->tracks($request->user(), $playlist))->header('Cache-Control', 'private, no-store');
+        $data = $request->validate(['page' => 'sometimes|integer|min:1', 'per_page' => 'sometimes|integer|in:10,20,30,40,50,100,500', 'search' => 'nullable|string|max:200', 'focus_id' => 'sometimes|integer|min:1']);
+
+        return response()->json($music->tracks($request->user(), $playlist, (int) ($data['page'] ?? 1), (int) ($data['per_page'] ?? 50), trim($data['search'] ?? ''), isset($data['focus_id']) ? (int) $data['focus_id'] : null))->header('Cache-Control', 'private, no-store');
+    }
+
+    public function queue(Request $request, int $playlist, SyncChatMusic $music): JsonResponse
+    {
+        $data = $request->validate(['search' => 'nullable|string|max:200']);
+
+        return response()->json(['queue' => $music->queue($request->user(), $playlist, trim($data['search'] ?? ''))])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function membership(Request $request, int $playlist, int $track, SyncChatMusic $music): Response
+    {
+        $music->membership($request->user(), $playlist, $track, $request->isMethod('DELETE'));
+
+        return response()->noContent();
     }
 
     public function stream(Request $request, int $track, SyncChatMusic $music): Response

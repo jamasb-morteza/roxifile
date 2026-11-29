@@ -33,6 +33,8 @@ class MusicDiscoveryRequestHandler
             $user = User::query()->findOrFail($userId);
             $account = $this->access->account($user, $accountId);
             if ($scope !== 'dialogs') {
+                $this->access->chat($user, $accountId, (int) explode(':', $scope)[1]);
+
                 return $this->musicRequest($request, $account, $scope);
             }
             $chats = $account->is_system

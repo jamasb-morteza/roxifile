@@ -6,6 +6,7 @@ use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Actions\AuthorizeMusicDiscovery;
 use App\Domains\Telegram\Actions\DiscoverMusicChats;
 use App\Domains\Telegram\Actions\TransferChatMusic;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\Response;
@@ -20,7 +21,7 @@ class SyncChatMusic
 
     public function create(User $user, int $account, int $chat): int
     {
-        $this->access->account($user, $account);
+        $this->access->chat($user, $account, $chat);
         $dialog = collect($this->discovery->handle($user, $account))->first(fn ($item) => (string) $item['id'] === (string) $chat);
         abort_if($dialog === null, 404);
 
@@ -34,7 +35,17 @@ class SyncChatMusic
             }
             $playlist = DB::table('media_playlists')->where('media_source_id', $id)->first();
 
-            return $playlist ? (int) $playlist->id : (int) DB::table('media_playlists')->insertGetId(['user_id' => $user->id, 'media_source_id' => $id, 'name' => mb_substr($dialog['name'], 0, 100), 'file_ids' => '[]', 'created_at' => now(), 'updated_at' => now()]);
+            if ($playlist) {
+                return (int) $playlist->id;
+            }
+            $playlistId = (int) DB::table('media_playlists')->insertGetId(['user_id' => $user->id, 'media_source_id' => $id, 'name' => mb_substr($dialog['name'], 0, 100), 'file_ids' => '[]', 'created_at' => now(), 'updated_at' => now()]);
+            // A previously removed sync playlist may still have tracks in manual playlists.
+            DB::table('media_playlist_tracks')->insertUsing(
+                ['media_playlist_id', 'media_track_id', 'position'],
+                DB::table('media_tracks')->where('media_source_id', $id)->selectRaw('? as media_playlist_id, id, 0 as position', [$playlistId]),
+            );
+
+            return $playlistId;
         });
     }
 
@@ -43,7 +54,7 @@ class SyncChatMusic
         $source = DB::table('media_sources as s')->join('media_playlists as p', 'p.media_source_id', '=', 's.id')
             ->where('p.id', $playlist)->where('p.user_id', $user->id)->where('s.user_id', $user->id)->select('s.*')->first();
         abort_if($source === null, 404);
-        $this->access->account($user, (int) $source->telegram_account_id);
+        $this->access->chat($user, (int) $source->telegram_account_id, (int) $source->chat_id);
 
         return $source;
     }
@@ -87,23 +98,93 @@ class SyncChatMusic
         }
     }
 
-    public function tracks(User $user, int $playlist): array
+    private function trackQuery(object $source, string $search): Builder
+    {
+        $query = DB::table('media_tracks')->where('media_source_id', $source->id);
+        if ($search !== '') {
+            // Treat search text literally, including SQL wildcard characters.
+            $pattern = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($search)).'%';
+            $grammar = DB::connection()->getQueryGrammar();
+            $columns = ['name', 'details->title', 'details->artist'];
+            $query->where(function (Builder $scope) use ($columns, $grammar, $pattern): void {
+                foreach ($columns as $column) {
+                    $scope->orWhereRaw('LOWER('.$grammar->wrap($column).") LIKE ? ESCAPE '!'", [$pattern]);
+                }
+            });
+        }
+
+        return $query;
+    }
+
+    public function tracks(User $user, int $playlist, int $page = 1, int $perPage = 50, string $search = '', ?int $focusId = null): array
+    {
+        $source = $this->source($user, $playlist);
+        $query = $this->trackQuery($source, $search);
+        $total = $query->count();
+        $count = $search === '' ? $total : DB::table('media_tracks')->where('media_source_id', $source->id)->count();
+        $lastPage = max(1, (int) ceil($total / $perPage));
+        if ($focusId !== null) {
+            $message = (clone $query)->where('id', $focusId)->value('telegram_message_id');
+            abort_if($message === null, 404);
+            $page = intdiv((clone $query)->where('telegram_message_id', '>', $message)->count(), $perPage) + 1;
+        }
+        $page = max(1, min($lastPage, $page));
+        $tracks = $query->orderByDesc('telegram_message_id')->forPage($page, $perPage)
+            ->get(['id', 'name', 'mime_type', 'size', 'published_at', 'details'])
+            ->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true)])->all();
+
+        return ['tracks' => $tracks, 'count' => $count, 'total' => $total, 'page' => $page, 'per_page' => $perPage, 'last_page' => $lastPage, 'complete' => (bool) $source->history_complete && (int) $source->sync_offset === 0];
+    }
+
+    public function queue(User $user, int $playlist, string $search): array
     {
         $source = $this->source($user, $playlist);
 
-        $tracks = DB::table('media_tracks')->where('media_source_id', $source->id)->orderByDesc('telegram_message_id')->get()
-            ->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true)])->all();
+        // Only fetched on playback, not when browsing pages; no file sizes,
+        // dates, or other metadata are needed by the playback queue.
+        return $this->trackQuery($source, $search)->orderByDesc('telegram_message_id')
+            ->get(['id', 'name', 'mime_type', 'details->title as title'])
+            ->map(fn ($track) => [(int) $track->id, $track->name, $track->mime_type, $track->title])->all();
+    }
 
-        return ['tracks' => $tracks, 'complete' => (bool) $source->history_complete && (int) $source->sync_offset === 0];
+    public function membership(User $user, int $playlist, int $track, bool $remove): void
+    {
+        DB::transaction(function () use ($user, $playlist, $track, $remove): void {
+            DB::table('users')->where('id', $user->id)->lockForUpdate()->first();
+            $target = DB::table('media_playlists')->where('user_id', $user->id)->where('id', $playlist)->lockForUpdate()->first();
+            abort_if($target === null, 404);
+            abort_if($target->media_source_id !== null || $target->smart_rules !== null, 422, 'Choose a manual playlist.');
+            $item = DB::table('media_tracks as t')->join('media_sources as s', 's.id', '=', 't.media_source_id')
+                ->where('t.id', $track)->where('s.user_id', $user->id)->select('s.telegram_account_id', 's.chat_id')->first();
+            abort_if($item === null, 404);
+            $query = DB::table('media_playlist_tracks')->where('media_playlist_id', $playlist);
+            if ($remove) {
+                $query->where('media_track_id', $track)->delete();
+
+                return;
+            }
+            $this->access->chat($user, (int) $item->telegram_account_id, (int) $item->chat_id);
+            if ((clone $query)->where('media_track_id', $track)->exists()) {
+                return;
+            }
+            abort_if($query->count() + count(json_decode($target->file_ids, true)) >= 1000, 422, 'A manual playlist can hold up to 1,000 tracks.');
+            DB::table('media_playlist_tracks')->insert([
+                'media_playlist_id' => $playlist, 'media_track_id' => $track,
+                'position' => (int) $query->max('position') + 1,
+            ]);
+        });
     }
 
     public function stream(User $user, int $id, bool $head, ?string $range): Response
     {
         $track = DB::table('media_tracks as t')->join('media_sources as s', 's.id', '=', 't.media_source_id')
-            ->join('media_playlists as p', 'p.media_source_id', '=', 's.id')
+            ->join('media_playlist_tracks as pt', 'pt.media_track_id', '=', 't.id')
+            ->join('media_playlists as p', 'p.id', '=', 'pt.media_playlist_id')
             ->where('t.id', $id)->where('s.user_id', $user->id)->where('p.user_id', $user->id)
             ->select('t.telegram_message_id', 's.telegram_account_id', 's.chat_id')->first();
         abort_if($track === null, 404);
+
+        $this->access->chat($user, (int) $track->telegram_account_id, (int) $track->chat_id);
 
         return $this->transfer->stream($user, (int) $track->telegram_account_id, (int) $track->chat_id, (int) $track->telegram_message_id, $head, $range);
     }

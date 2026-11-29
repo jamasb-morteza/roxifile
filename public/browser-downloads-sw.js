@@ -1,7 +1,7 @@
 const cacheName = 'roxifile-offline-v1';
 // Bump this revision when the offline shell changes to refresh its cached entry point.
 const shell = '/build/resources/offline.html';
-const shellRevision = 'media-shortcuts';
+const shellRevision = 'media-pagination-v1';
 self.addEventListener('install', (event) => {
     event.waitUntil(
         (async () => {

@@ -5,9 +5,10 @@ import {
     Film,
     ListMusic,
     Music2,
+    Radio,
     Play,
 } from '@lucide/vue';
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -15,6 +16,8 @@ import {
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import MediaThemePicker from './MediaThemePicker.vue';
+import MediaPagination from './MediaPagination.vue';
+import { lastMediaPage, mediaPageSize } from '@/lib/mediaPagination';
 import type { MediaTheme } from '@/lib/mediaTheme';
 import MediaPlayback from '@/components/MediaPlayback.vue';
 import {
@@ -26,6 +29,7 @@ import {
     type BrowserCopy,
 } from '@/lib/browserDownloads';
 
+import { playlistPlaybackIds } from '@/lib/chatMusic';
 import { playableMediaCopies } from '@/lib/mediaDownloads';
 import {
     syncMediaPlayback,
@@ -40,15 +44,25 @@ let logoutEpoch = browserLogoutEpoch(props.account);
 const copies = ref<BrowserCopy[]>([]);
 const playlists = ref(cachedMediaPlaylists(props.account));
 const selected = ref<number | null>(null);
+const savedIds = computed(() => new Set(playableMediaCopies(copies.value).map(copy => copy.id)));
 const tracks = computed(() => {
     const media = playableMediaCopies(copies.value);
     if (selected.value === null) return media;
-    const ids =
-        playlists.value.find((playlist) => playlist.id === selected.value)
-            ?.file_ids ?? [];
+    const playlist = playlists.value.find((playlist) => playlist.id === selected.value);
+    const ids = playlist ? playlistPlaybackIds(playlist) : [];
     const byId = new Map(media.map((copy) => [copy.id, copy]));
     return ids.flatMap((id) => byId.get(id) ?? []);
 });
+const page = ref(1);
+const perPage = ref(50);
+const pageTracks = computed(() => tracks.value.slice((page.value - 1) * perPage.value, page.value * perPage.value));
+watch(selected, () => { page.value = 1; });
+watch(() => tracks.value.length, total => { page.value = Math.min(page.value, lastMediaPage(total, perPage.value)); });
+function changeSize(size: number): void {
+    perPage.value = mediaPageSize(size);
+    page.value = 1;
+    try { localStorage.setItem('roxifile.media-page-size', String(perPage.value)); } catch {}
+}
 let unsubscribe: (() => void) | undefined;
 async function syncHistory(): Promise<void> {
     try {
@@ -60,6 +74,7 @@ async function syncHistory(): Promise<void> {
     }
 }
 function recordPlayback(fileId: number): void {
+    if (fileId < 1) return;
     try {
         queueMediaPlayback(window.localStorage, props.account, {
             fileId,
@@ -86,6 +101,7 @@ async function refresh(): Promise<void> {
     playlists.value = cachedMediaPlaylists(props.account);
 }
 onMounted(() => {
+    try { perPage.value = mediaPageSize(localStorage.getItem('roxifile.media-page-size')); } catch {}
     unsubscribe = onBrowserCopiesChanged(() => void refresh());
     void refresh();
     window.addEventListener('online', syncHistory);
@@ -141,10 +157,8 @@ onBeforeUnmount(() => {
                     :aria-pressed="selected === playlist.id"
                     @click="selected = playlist.id"
                 >
-                    <ListMusic class="size-4 shrink-0" /><span
-                        class="truncate"
-                        >{{ playlist.name }}</span
-                    >
+                    <Radio v-if="playlist.media_source_id" class="size-4 shrink-0 text-sky-400" aria-label="Telegram synced" /><ListMusic v-else class="size-4 shrink-0" /><span class="min-w-0 flex-1 truncate">{{ playlist.name }}</span>
+                    <span class="rounded-full border border-white/10 bg-white/10 px-2 py-0.5 text-xs tabular-nums" title="Saved offline tracks">{{ playlistPlaybackIds(playlist).filter(id => savedIds.has(id)).length }}</span>
                 </button>
             </nav>
         </aside>
@@ -181,7 +195,7 @@ onBeforeUnmount(() => {
             />
             <ul v-if="tracks.length" class="divide-y divide-white/10">
                 <li
-                    v-for="track in tracks"
+                    v-for="track in pageTracks"
                     :key="track.id"
                     class="flex items-center"
                 >
@@ -237,6 +251,7 @@ onBeforeUnmount(() => {
             <p v-else class="px-2 py-4 text-sm text-zinc-400">
                 No playable files are saved in this view.
             </p>
+            <MediaPagination :page="page" :size="perPage" :total="tracks.length" @page="page = $event" @size="changeSize" />
         </div>
     </section>
 </template>

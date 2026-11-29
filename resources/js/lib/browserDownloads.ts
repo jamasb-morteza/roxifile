@@ -2,6 +2,7 @@ import type { MetadataEnvelope, VaultEnvelope } from './contentsEncryption';
 
 export type BrowserSnapshot = {
     id: number;
+    media_source?: 'telegram-chat';
     name: string;
     storage_name: string;
     mime_type: string;
@@ -107,7 +108,9 @@ export function sanitizeBrowserSnapshot(
     const mode = snapshot.encryption_mode;
     if (
         !Number.isSafeInteger(snapshot.id) ||
-        snapshot.id < 1 ||
+        snapshot.id === 0 ||
+        (snapshot.id < 0 && snapshot.media_source !== 'telegram-chat') ||
+        (snapshot.media_source !== undefined && (snapshot.media_source !== 'telegram-chat' || snapshot.id > 0 || encrypted || mode !== 'none' || snapshot.connection_id !== null || typeof snapshot.mime_type !== 'string' || !snapshot.mime_type.startsWith('audio/'))) ||
         typeof snapshot.name !== 'string' ||
         snapshot.name.length > 255 ||
         typeof snapshot.storage_name !== 'string' ||
@@ -173,6 +176,7 @@ export function sanitizeBrowserSnapshot(
 
     return {
         id: snapshot.id,
+        ...(snapshot.media_source === 'telegram-chat' ? { media_source: snapshot.media_source } : {}),
         name: protectedScope ? 'Protected file' : snapshot.name,
         storage_name: snapshot.storage_name,
         mime_type: protectedScope
@@ -244,6 +248,8 @@ export type MediaSmartRules = {
 
 export type MediaPlaylist = {
     media_source_id?: number | null;
+    chat_track_ids?: number[];
+    track_count?: number;
     id: number;
     name: string;
     file_ids: number[];
@@ -374,8 +380,8 @@ export function fileBrowserCopies(
     fileId?: number,
 ): BrowserCopy[] {
     return fileId === undefined
-        ? copies
-        : copies.filter((copy) => copy.id === fileId);
+        ? copies.filter(copy => copy.id > 0)
+        : copies.filter((copy) => copy.id > 0 && copy.id === fileId);
 }
 
 export function localBrowserCopyIds(
@@ -391,7 +397,7 @@ export async function availableBrowserCopyIds(
     if (!browserStorageAvailable() || browserAccount() !== account)
         return new Set();
     try {
-        return localBrowserCopyIds(await listBrowserCopies(account));
+        return localBrowserCopyIds(fileBrowserCopies(await listBrowserCopies(account)));
     } catch {
         return new Set();
     }

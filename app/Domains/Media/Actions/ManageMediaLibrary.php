@@ -91,6 +91,25 @@ class ManageMediaLibrary
             $tracks = $tracks->filter(fn (array $track): bool => $track['discovered'] || $track['favorite'] || $listedIds->has($track['id']))->values();
         }
 
+        $memberships = DB::table('media_playlist_tracks as pt')
+            ->join('media_playlists as p', 'p.id', '=', 'pt.media_playlist_id')
+            ->join('media_tracks as t', 't.id', '=', 'pt.media_track_id')
+            ->join('media_sources as s', 's.id', '=', 't.media_source_id')
+            ->where('p.user_id', $userId)->where('s.user_id', $userId)
+            ->orderBy('pt.position')->orderByDesc('t.telegram_message_id')
+            ->get(['pt.media_playlist_id', 'pt.media_track_id'])->groupBy('media_playlist_id');
+        $playlists = $playlists->map(function (array $playlist) use ($memberships): array {
+            $playlist['chat_track_ids'] = $memberships->get($playlist['id'], collect())->pluck('media_track_id')->map(intval(...))->all();
+            $playlist['track_count'] = count($playlist['file_ids']) + count($playlist['chat_track_ids']);
+
+            return $playlist;
+        });
+        $manualTrackIds = $playlists->whereNull('media_source_id')->pluck('chat_track_ids')->flatten()->unique();
+        $chatTracks = DB::table('media_tracks')->whereIn('id', $manualTrackIds)->get()
+            ->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type,
+                'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at,
+                'details' => json_decode($track->details ?? 'null', true)]);
+
         $artwork = File::query()->where('user_id', $userId)->where('status', 'uploaded')->where('file_type', 'image')
             ->whereNull('encryption_header')->whereIn('mime_type', File::ARTWORK_MIME_TYPES)
             ->orderBy('name')->get(['id', 'name']);
@@ -102,6 +121,7 @@ class ManageMediaLibrary
             'playlists' => $playlists,
             'folders' => $folders,
             'tracks' => $tracks,
+            'chatTracks' => $chatTracks,
             'history' => [
                 'recent' => $recent->pluck('file_id')->map(intval(...)),
                 'most' => $most->pluck('file_id')->map(intval(...)),
@@ -192,8 +212,8 @@ class ManageMediaLibrary
             $playlist = $query->lockForUpdate()->first();
             abort_if($playlist === null, 404);
             $changes = $data->changes;
-            if ($playlist->media_source_id !== null && isset($changes['smart_rules'])) {
-                throw ValidationException::withMessages(['smart_rules' => 'Telegram playlists cannot become smart playlists.']);
+            if (isset($changes['smart_rules']) && ($playlist->media_source_id !== null || DB::table('media_playlist_tracks')->where('media_playlist_id', $id)->exists())) {
+                throw ValidationException::withMessages(['smart_rules' => 'Playlists with Telegram tracks cannot become smart playlists.']);
             }
             if (($playlist->smart_rules !== null || $playlist->media_source_id !== null) && array_intersect_key($changes, array_flip(['file_ids', 'ordered_file_ids', 'add_file_ids', 'add_file_id', 'remove_file_id'])) !== []) {
                 throw ValidationException::withMessages(['file_ids' => 'This playlist manages its tracks automatically.']);
@@ -217,7 +237,7 @@ class ManageMediaLibrary
                 $ids = array_diff($ids, [(int) $changes['remove_file_id']]);
             }
             $ids = array_values(array_unique($ids));
-            if (count($ids) > 1000) {
+            if (count($ids) + DB::table('media_playlist_tracks')->where('media_playlist_id', $id)->count() > 1000 && $playlist->media_source_id === null) {
                 throw ValidationException::withMessages(['file_ids' => 'A playlist can hold up to 1,000 files.']);
             }
             $query->update([
@@ -240,7 +260,12 @@ class ManageMediaLibrary
             abort_if($playlist === null, 404);
             $query->delete();
             if ($playlist->media_source_id !== null) {
-                DB::table('media_sources')->where('user_id', $data->userId)->where('id', $playlist->media_source_id)->delete();
+                // Keep the source alive while another playlist references its tracks.
+                $referenced = DB::table('media_playlist_tracks as pt')->join('media_tracks as t', 't.id', '=', 'pt.media_track_id')
+                    ->where('t.media_source_id', $playlist->media_source_id)->exists();
+                if (! $referenced) {
+                    DB::table('media_sources')->where('user_id', $data->userId)->where('id', $playlist->media_source_id)->delete();
+                }
             }
         });
     }

@@ -7,7 +7,9 @@ use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramAccount;
+use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 
 class AuthorizeMusicDiscovery
 {
@@ -41,5 +43,19 @@ class AuthorizeMusicDiscovery
     public function account(User $user, int $accountId): TelegramAccount
     {
         return $this->accounts($user)->findOrFail($accountId);
+    }
+
+    public function chat(User $user, int $accountId, int $chatId): TelegramAccount
+    {
+        $account = $this->account($user, $accountId);
+        $reserved = TelegramConnection::withTrashed()->where('chat_id', $chatId)
+            ->when($chatId > 0, fn ($query) => $query->where('telegram_account_id', $accountId))
+            ->where('encryption_mode', '!=', 'none')
+            ->exists();
+        if ($reserved) {
+            throw (new ModelNotFoundException)->setModel(TelegramConnection::class);
+        }
+
+        return $account;
     }
 }

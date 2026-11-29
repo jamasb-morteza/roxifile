@@ -3,6 +3,9 @@ import { useLocalization } from '@/composables/useLocalization';
 import { Head, router, useHttp, usePage } from '@inertiajs/vue3';
 import {
     AudioLines,
+    CheckCircle2,
+    Ellipsis,
+    Radio,
     ArrowDown,
     ArrowUp,
     CloudDownload,
@@ -27,8 +30,11 @@ import MediaCover from '@/components/MediaCover.vue';
 import MediaDiscovery from '@/components/MediaDiscovery.vue';
 import ChatMusicDiscovery from '@/components/ChatMusicDiscovery.vue';
 import ChatMusicPlaylist from '@/components/ChatMusicPlaylist.vue';
+import MediaPagination from '@/components/MediaPagination.vue';
+import InlineDownloadProgress from '@/components/MediaDownloadProgress.vue';
+import { lastMediaPage, mediaPageSize } from '@/lib/mediaPagination';
 import { createTabIconController, mediaTabIcon, mediaTabTitle, nextTabFrame, tabFrameInterval } from '@/lib/mediaTabTitle';
-import { chatPlaybackId, chatStreamUrl, type ChatTrack } from '@/lib/chatMusic';
+import { chatPlaybackId, chatStreamUrl, changeChatPlaylistMembership, playlistPlaybackIds, saveChatMusicOffline, type ChatTrack, type ChatQueueTrack } from '@/lib/chatMusic';
 import MediaTrackDetails from '@/components/MediaTrackDetails.vue';
 import MediaSmartPlaylistForm from '@/components/MediaSmartPlaylistForm.vue';
 import MediaThemePicker from '@/components/MediaThemePicker.vue';
@@ -60,6 +66,7 @@ import {
     browserAccount,
     browserLogoutEpoch,
     cacheMediaPlaylists,
+    removeBrowserCopy,
     installOfflineShell,
     listBrowserCopies,
     localBrowserCopyIds,
@@ -114,6 +121,8 @@ import { attach, detach } from '@/routes/files/tags';
 type Track = {
     id: number;
     name: string;
+    filename?: string;
+    published_at?: number | null;
     mime_type: string;
     encrypted: boolean;
     protected: boolean;
@@ -129,6 +138,7 @@ const props = defineProps<{
     directories: { id: number; path: string }[];
     artwork: { id: number; name: string }[];
     tracks: Track[];
+    chatTracks: ChatTrack[];
     playlists: MediaPlaylist[];
     folders: PlaylistFolder[];
     history: {
@@ -215,12 +225,16 @@ function playbackState(id: number | null, playing: boolean, filename: string | n
     isPlaying.value = playing;
 }
 async function focusPlayingTrack(id: number): Promise<void> {
-    if (id < 0) {
-        if (chatPlaybackPlaylist.value === null || !props.playlists.some(p => p.id === chatPlaybackPlaylist.value)) return;
-        selected.value = chatPlaybackPlaylist.value;
-        await nextTick();
-        void chatPlaylist.value?.focusTrack(Math.abs(id));
+    if (id < 0 && chatPlaylist.value && activePlaylist.value && (chatPlaybackPlaylist.value === activePlaylist.value.id || (chatMemberships.value[activePlaylist.value.id] ?? activePlaylist.value.chat_track_ids ?? []).includes(-id))) {
+        void chatPlaylist.value.focusTrack(-id);
         return;
+    }
+    if (id < 0 && !visibleTracks.value.some(track => track.id === id)) {
+        const target = props.playlists.find(p => p.id === chatPlaybackPlaylist.value && (chatMemberships.value[p.id] ?? p.chat_track_ids ?? []).includes(-id))
+            ?? props.playlists.find(p => (chatMemberships.value[p.id] ?? p.chat_track_ids ?? []).includes(-id));
+        selected.value = target?.id ?? 'offline';
+        await nextTick();
+        if (chatPlaylist.value) { void chatPlaylist.value.focusTrack(Math.abs(id)); return; }
     }
     search.value = '';
     activeTag.value = null;
@@ -229,6 +243,9 @@ async function focusPlayingTrack(id: number): Promise<void> {
     if (!visibleTracks.value.some(track => track.id === id)) {
         selected.value = props.playlists.find(p => !p.media_source_id && p.file_ids.includes(id))?.id ?? (copyIds.value.has(id) && offlineMode.value ? 'offline' : props.tracks.find(t => t.id === id)?.favorite ? 'favorites' : null);
     }
+    await nextTick();
+    const position = visibleTracks.value.findIndex(track => track.id === id);
+    if (position >= 0) mediaPage.value = Math.floor(position / mediaPerPage.value) + 1;
     await nextTick();
     const row = document.getElementById('media-track-' + id);
     if (row) {
@@ -239,19 +256,57 @@ async function focusPlayingTrack(id: number): Promise<void> {
 }
 
 const initialChatSync = ref<number | null>(null);
-const activeChatPlaylist = computed(() => activePlaylist.value?.media_source_id ? activePlaylist.value : undefined);
+const activeChatPlaylist = computed(() => activePlaylist.value?.media_source_id && !offlineMode.value ? activePlaylist.value : undefined);
+const chatCatalog = new Map<number, ChatTrack>();
+const liveChatCounts = ref<Record<number, number>>({});
+const chatMemberships = ref<Record<number, number[]>>({});
+function updateChatCatalog(id: number, tracks: ChatTrack[], count: number): void {
+    for (const track of tracks) chatCatalog.set(chatPlaybackId(track.id), track);
+    liveChatCounts.value = { ...liveChatCounts.value, [id]: count };
+    // A page is only a slice. Preserve the existing complete membership for offline.
+    const existing = chatMemberships.value[id] ?? playlistMap.value.get(id)?.chat_track_ids ?? [];
+    const known = new Set(existing);
+    const added = tracks.filter(track => !known.has(track.id));
+    if (added.length) chatMemberships.value = { ...chatMemberships.value, [id]: [...existing, ...added.map(track => track.id)] };
+}
+const playlistMap = computed(() => new Map(props.playlists.map(p => [p.id, p])));
+function playlistCount(id: number): number {
+    const playlist = playlistMap.value.get(id);
+    return liveChatCounts.value[id] ?? playlist?.track_count ?? (playlist ? playlistPlaybackIds(playlist).length : 0);
+}
+const chatMutating = ref(false);
+async function addChatToPlaylist(track: ChatTrack, playlist: number, remove = false): Promise<void> {
+    if (chatMutating.value || offlineMode.value) return;
+    chatMutating.value = true;
+    try {
+        await changeChatPlaylistMembership(playlist, track.id, remove);
+        router.reload({ only: ['playlists', 'chatTracks'], onSuccess: () => toast.success(remove ? 'Removed from playlist' : 'Added to playlist') });
+    } catch (e) { toast.error((e as Error).message); }
+    finally { chatMutating.value = false; }
+}
+const manualChatTracks = computed<Track[]>(() => (props.chatTracks ?? []).map(track => ({
+    ...track, id: chatPlaybackId(track.id), filename: track.name, encrypted: false, protected: false,
+    streamable: true, discovered: false, favorite: false, rating: null, tags: [],
+})));
+function chatMetadata(id: number): ChatTrack | undefined {
+    return chatCatalog.get(id) ?? props.chatTracks?.find(track => chatPlaybackId(track.id) === id);
+}
+function changeMixedMembership(id: number, playlist: number, remove = false): void {
+    const track = chatMetadata(id);
+    if (track) void addChatToPlaylist(track, playlist, remove);
+}
 function chatCreated(id: number): void {
     initialChatSync.value = id;
     router.reload({ only: ['playlists'], onSuccess: () => { selected.value = id; } });
 }
-function playChat(id: number, tracks: ChatTrack[]): void {
+function playChat(id: number, tracks: ChatQueueTrack[]): void {
     if (offlineMode.value) return;
     chatPlaybackPlaylist.value = activeChatPlaylist.value?.id ?? null;
-    player.value?.play(chatPlaybackId(id), tracks.map(track => ({
-        id: chatPlaybackId(track.id),
-        name: track.details?.title || track.name,
-        filename: track.name,
-        mime_type: track.mime_type,
+    player.value?.play(chatPlaybackId(id), tracks.map(([trackId, filename, mime, title]) => ({
+        id: chatPlaybackId(trackId),
+        name: title || filename,
+        filename,
+        mime_type: mime,
         streamable: true,
     })));
 }
@@ -374,7 +429,7 @@ const matchingTracks = computed(() => {
     }
     const query = search.value.trim().toLocaleLowerCase();
     const source =
-        selected.value === 'offline' ? offlineTracks.value : props.tracks;
+        selected.value === 'offline' || offlineMode.value ? offlineTracks.value : [...props.tracks, ...manualChatTracks.value];
     const eligible = source.filter(
         (track) =>
             (!offlineMode.value || copyIds.value.has(track.id)) &&
@@ -386,7 +441,7 @@ const matchingTracks = computed(() => {
     if (selected.value === 'offline') return eligible;
     if (activePlaylist.value) {
         const tracks = new Map(eligible.map((track) => [track.id, track]));
-        return activePlaylist.value.file_ids.flatMap(
+        return playlistPlaybackIds({ ...activePlaylist.value, chat_track_ids: chatMemberships.value[activePlaylist.value.id] ?? activePlaylist.value.chat_track_ids }).flatMap(
             (id) => tracks.get(id) ?? [],
         );
     }
@@ -398,10 +453,26 @@ const matchingTracks = computed(() => {
 const visibleTracks = computed(() =>
     orderMediaTracks(matchingTracks.value, sort.value),
 );
+const mediaPage = ref(1);
+const mediaPerPage = ref(50);
+const pageTracks = computed(() => visibleTracks.value.slice((mediaPage.value - 1) * mediaPerPage.value, mediaPage.value * mediaPerPage.value));
+function changeMediaPage(value: number): void {
+    mediaPage.value = Math.max(1, Math.min(value, lastMediaPage(visibleTracks.value.length, mediaPerPage.value)));
+    document.querySelector('[data-media-track-list]')?.scrollTo({top: 0});
+}
+function changeMediaSize(value: number): void {
+    mediaPerPage.value = mediaPageSize(value);
+    changeMediaPage(1);
+    try { localStorage.setItem('roxifile.media-page-size', String(mediaPerPage.value)); } catch {}
+}
+watch([selected, search, sort, activeTag, discoveryQuery, discoveryGroup], () => { mediaPage.value = 1; });
+watch(() => visibleTracks.value.length, total => { mediaPage.value = Math.min(mediaPage.value, lastMediaPage(total, mediaPerPage.value)); });
 const canReorder = computed(
     () =>
         activePlaylist.value &&
         !activePlaylist.value.smart_rules &&
+        !activePlaylist.value.media_source_id &&
+        !activePlaylist.value.chat_track_ids?.length &&
         !offlineMode.value &&
         sort.value === 'default',
 );
@@ -409,7 +480,7 @@ const selectedIds = computed(() =>
     selectedMediaIds(visibleTracks.value, selectedTracks.value),
 );
 const selectedOriginalIds = computed(() =>
-    selectedIds.value.filter((id) => tracksById.value.has(id)),
+    selectedIds.value.filter((id) => id > 0 && tracksById.value.has(id)),
 );
 const allSelected = computed(
     () => selectedIds.value.length === visibleTracks.value.length,
@@ -463,6 +534,7 @@ function submit(
                     only: [
                         'directoryId',
                         'tracks',
+                        'chatTracks',
                         'playlists',
                         'folders',
                         'artwork',
@@ -494,14 +566,14 @@ async function syncPlaybackHistory(): Promise<void> {
             (fileId) => playback.url(fileId),
         );
         if (synced.length)
-            router.reload({ only: ['history', 'tracks', 'playlists'] });
+            router.reload({ only: ['history', 'tracks', 'playlists', 'chatTracks'] });
     } catch {
         // Playback continues if browser storage is unavailable.
     }
 }
 
 function recordPlayback(trackId: number): void {
-    if (!tracksById.value.has(trackId)) return;
+    if (trackId < 1 || !tracksById.value.has(trackId)) return;
     try {
         queueMediaPlayback(window.localStorage, account, {
             fileId: trackId,
@@ -617,7 +689,7 @@ function openTrackDetails(track: Track): void {
 
 function onTrackDetailsSaved(): void {
     trackDetailsOpen.value = false;
-    router.reload({ only: ['tracks', 'artwork', 'playlists'] });
+    router.reload({ only: ['tracks', 'artwork', 'playlists', 'chatTracks'] });
 }
 
 function setPlaylistCover(playlist: MediaPlaylist, event: Event): void {
@@ -634,13 +706,12 @@ function movePlaylist(playlist: MediaPlaylist, event: Event): void {
     submit('patch', updatePlaylist.url(playlist.id), { folder_id: folderId });
 }
 
-function addToPlaylist(track: Track, event: Event): void {
-    const select = event.target as HTMLSelectElement;
-    if (select.value)
-        submit('patch', updatePlaylist.url(Number(select.value)), {
-            add_file_id: track.id,
-        });
-    select.value = '';
+function addTrackToPlaylist(track: Track, playlistId: number): void {
+    if (track.id < 0) {
+        changeMixedMembership(track.id, playlistId);
+        return;
+    }
+    submit('patch', updatePlaylist.url(playlistId), { add_file_id: track.id }, () => toast.success('Added to playlist'));
 }
 
 async function refreshCopies(): Promise<void> {
@@ -703,7 +774,7 @@ async function saveOffline(ids: readonly number[]): Promise<void> {
     downloadProgress.value = undefined;
     downloadResult.value = undefined;
     downloadNames.value = new Map(
-        props.tracks.map((track) => [track.id, mediaTrackName(track)]),
+        [...props.tracks.map((track) => [track.id, mediaTrackName(track)] as const), ...ids.filter(id => id < 0).map(id => [id, chatMetadata(id)?.name ?? String(id)] as const)],
     );
 
     try {
@@ -711,18 +782,32 @@ async function saveOffline(ids: readonly number[]): Promise<void> {
             ids,
             copyIds.value,
             request.signal,
-            (id, signal, progress) =>
-                downloadToBrowser(account, id, signal, progress),
+            (id, signal, progress) => {
+                if (id > 0) return downloadToBrowser(account, id, signal, progress);
+                const track = chatMetadata(id);
+                if (!track) return Promise.reject(new Error('Telegram track details are unavailable.'));
+                return saveChatMusicOffline(account, track, signal, progress);
+            },
             (update) => (downloadProgress.value = update),
         );
         downloadResult.value = result;
-        if (result.saved.length) offlineReady.value = true;
+        if (result.saved.length) { offlineReady.value = true; cachePlaylists(); }
+        if (result.saved.length) toast.success(result.saved.length + ' saved offline');
+        if (result.failures.length) toast.error(result.failures[0].message);
         await refreshCopies();
     } finally {
         requests.delete(request);
         downloadRequest.value = undefined;
         downloadProgress.value = undefined;
     }
+}
+
+async function removeOfflineCopy(id: number): Promise<void> {
+    try {
+        await removeBrowserCopy(account, id);
+        await refreshCopies();
+        toast.success('Offline copy removed');
+    } catch (e) { toast.error((e as Error).message); }
 }
 
 function cancelDownloads(): void {
@@ -740,7 +825,10 @@ function updateConnection(): void {
 }
 function cachePlaylists(): void {
     try {
-        cacheMediaPlaylists(account, props.playlists.filter(playlist => !playlist.media_source_id));
+        cacheMediaPlaylists(account, props.playlists.map(playlist => {
+            if (!playlist.media_source_id) return playlist;
+            return { ...playlist, chat_track_ids: chatMemberships.value[playlist.id] ?? playlist.chat_track_ids ?? [] };
+        }));
     } catch {
         toast.error('Playlists could not be cached for offline use.');
     }
@@ -750,6 +838,7 @@ watch(offlineMode, (offline) => {
     if (!offline) void syncPlaybackHistory();
 });
 watch(selected, () => {
+    try { mediaPerPage.value = mediaPageSize(localStorage.getItem('roxifile.media-page-size')); } catch {}
     deleteConfirmationOpen.value = false;
     name.value = activePlaylist.value?.name ?? '';
     sort.value = 'default';
@@ -769,6 +858,7 @@ watch(
     },
 );
 onMounted(() => {
+    try { mediaPerPage.value = mediaPageSize(localStorage.getItem('roxifile.media-page-size')); } catch {}
     tabIcon = createTabIconController(document);
     updateTabIcon();
     updateConnection();
@@ -912,10 +1002,8 @@ const { t } = useLocalization();
                         }"
                         @click="selected = entry.id"
                     >
-                        <Send v-if="playlists.find(p => p.id === entry.id)?.media_source_id" class="size-4 shrink-0 text-primary" /><ListMusic v-else class="size-4 shrink-0" /><span
-                            class="truncate"
-                            >{{ entry.name }}</span
-                        >
+                        <span v-if="playlistMap.get(entry.id)?.media_source_id" class="grid size-7 shrink-0 place-items-center rounded-lg border border-sky-400/25 bg-sky-500/10 text-sky-400" title="Telegram chat sync"><Radio class="size-4" /></span><ListMusic v-else class="size-4 shrink-0" /><span class="min-w-0 flex-1 truncate text-start">{{ entry.name }}</span>
+                        <span class="inline-flex shrink-0 items-center rounded-full border border-primary/20 bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-primary" :title="playlistCount(entry.id) + ' tracks'">{{ playlistCount(entry.id).toLocaleString() }}</span>
                     </Button>
                 </template>
             </nav>
@@ -1055,7 +1143,7 @@ const { t } = useLocalization();
                     >
                 </div>
             </header>
-            <ChatMusicPlaylist ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
+            <ChatMusicPlaylist ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
             <template v-else>
             <div
                 v-if="selected === null && !offlineMode"
@@ -1322,9 +1410,9 @@ const { t } = useLocalization();
                 variant="secondary"
                 :disabled="
                     !!downloadRequest ||
-                    !activePlaylist.file_ids.some((id) => !copyIds.has(id))
+                    !playlistPlaybackIds(activePlaylist).some((id) => !copyIds.has(id))
                 "
-                @click="saveOffline(activePlaylist.file_ids)"
+                @click="saveOffline(playlistPlaybackIds(activePlaylist))"
             >
                 <CloudDownload class="size-4" /> Save playlist offline
             </Button>
@@ -1336,32 +1424,13 @@ const { t } = useLocalization();
                 >Export playlist</Button
             >
             <section
-                v-if="downloadRequest || downloadResult"
+                v-if="(downloadRequest && !pageTracks.some(track => track.id === downloadProgress?.id)) || downloadResult"
                 aria-label="Offline downloads"
-                class="space-y-2 rounded-lg border p-3 text-sm"
+                class="space-y-2 rounded-lg border p-2 text-xs"
             >
-                <div
-                    v-if="downloadRequest"
-                    class="flex flex-wrap items-center gap-3"
-                >
-                    <p v-if="downloadProgress" role="status">
-                        Saving {{ downloadProgress.position }} of
-                        {{ downloadProgress.count }} ·
-                        {{ downloadName(downloadProgress.id) }}
-                    </p>
-                    <progress
-                        v-if="downloadProgress?.total"
-                        aria-label="Current track download progress"
-                        :value="downloadProgress.bytes"
-                        :max="downloadProgress.total"
-                    />
-                    <Button
-                        variant="outline"
-                        size="sm"
-                        :disabled="cancellingDownload"
-                        @click="cancelDownloads"
-                        >Stop saving on this browser</Button
-                    >
+                <div v-if="downloadRequest && !pageTracks.some(track => track.id === downloadProgress?.id)" class="flex items-center justify-end gap-2 text-muted-foreground">
+                    <span role="status">Saving a track outside this view</span>
+                    <Button variant="ghost" size="icon" class="size-6" aria-label="Cancel download" title="Cancel download" :disabled="cancellingDownload" @click="cancelDownloads"><X class="size-3.5" /></Button>
                 </div>
                 <template v-if="downloadResult">
                     <p role="status">
@@ -1446,8 +1515,8 @@ const { t } = useLocalization();
                     v-if="!offlineMode"
                     size="sm"
                     variant="secondary"
-                    :disabled="!selectedIds.length"
-                    @click="openExport(selectedIds)"
+                    :disabled="!selectedIds.some(id => id > 0)"
+                    @click="openExport(selectedIds.filter(id => id > 0))"
                     >Export selected</Button
                 >
                 <template v-if="!offlineMode && manualPlaylists.length">
@@ -1509,7 +1578,7 @@ const { t } = useLocalization();
             </p>
             <ul v-else data-media-track-list aria-label="Music tracks" tabindex="0" class="max-h-[clamp(14rem,calc(100dvh-25rem),48rem)] min-w-0 divide-y overflow-x-hidden overflow-y-auto overscroll-y-contain rounded-xl border bg-card/40 [scrollbar-gutter:stable] focus-visible:outline-primary">
                 <li
-                    v-for="(track, position) in visibleTracks"
+                    v-for="(track, position) in pageTracks"
                     :key="track.id"
                     :id="'media-track-' + track.id"
                     tabindex="-1"
@@ -1531,24 +1600,19 @@ const { t } = useLocalization();
                         ><AudioLines v-if="currentTrackId === track.id && isPlaying" class="size-4 text-primary motion-safe:animate-pulse" aria-label="Playing" /><Play v-else class="size-4" /></Button>
                     <DropdownMenu>
                         <DropdownMenuTrigger as-child>
-                            <Button
-                                size="icon"
-                                variant="ghost"
-                                :aria-label="
-                                    'Queue actions for ' + mediaTrackName(track)
-                                "
-                                ><ListMusic class="size-4"
-                            /></Button>
+                            <Button size="icon" variant="ghost" :aria-label="'Track actions for ' + mediaTrackName(track)" title="Track actions"><Ellipsis class="size-4" /></Button>
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent align="start">
-                            <DropdownMenuItem
-                                @select="player?.enqueue(track.id, true)"
-                                >Play next</DropdownMenuItem
-                            >
-                            <DropdownMenuItem
-                                @select="player?.enqueue(track.id)"
-                                >Add to queue</DropdownMenuItem
-                            >
+                        <DropdownMenuContent align="start" class="max-h-80 min-w-48 overflow-y-auto">
+                            <DropdownMenuItem @select="player?.enqueue(track.id, true)">Play next</DropdownMenuItem>
+                            <DropdownMenuItem @select="player?.enqueue(track.id)">Add to queue</DropdownMenuItem>
+                            <template v-if="!offlineMode && (track.id < 0 ? chatMetadata(track.id) : tracksById.has(track.id))">
+                                <div class="mt-1 border-t px-2 py-1.5 text-xs font-medium text-muted-foreground">Add to playlist</div>
+                                <DropdownMenuItem v-for="playlist in manualPlaylists.filter(p => p.id !== activePlaylist?.id)" :key="playlist.id" :disabled="mutationPending || chatMutating || playlistPlaybackIds(playlist).includes(track.id)" @select="addTrackToPlaylist(track, playlist.id)">
+                                    <ListMusic class="size-4" /><span class="flex-1 truncate">{{ playlist.name }}</span><CheckCircle2 v-if="playlistPlaybackIds(playlist).includes(track.id)" class="size-4 text-emerald-500" />
+                                </DropdownMenuItem>
+                                <DropdownMenuItem v-if="track.id < 0 && activePlaylist && !activePlaylist.media_source_id && !activePlaylist.smart_rules" @select="changeMixedMembership(track.id, activePlaylist.id, true)"><Trash2 class="size-4" /> Remove from playlist</DropdownMenuItem>
+                            </template>
+                            <DropdownMenuItem v-if="track.id < 0 && copyIds.has(track.id)" @select="removeOfflineCopy(track.id)"><CloudDownload class="size-4" /> Remove offline copy</DropdownMenuItem>
                         </DropdownMenuContent>
                     </DropdownMenu>
                     <div class="min-w-40 flex-1">
@@ -1582,6 +1646,7 @@ const { t } = useLocalization();
                         <div
                             class="text-muted-foreground mt-1 flex flex-wrap gap-1 text-xs"
                         >
+                            <span v-if="track.published_at">{{ new Date(track.published_at * 1000).toLocaleDateString() }}</span>
                             <span v-if="copyIds.has(track.id)"
                                 >Saved offline</span
                             >
@@ -1618,7 +1683,7 @@ const { t } = useLocalization();
                             size="icon"
                             variant="ghost"
                             :aria-label="'Move up: ' + mediaTrackName(track)"
-                            :aria-disabled="mutationPending || position === 0"
+                            :aria-disabled="mutationPending || (mediaPage - 1) * mediaPerPage + position === 0"
                             @click="reorderPlaylistTrack(track.id, -1)"
                             ><ArrowUp class="size-4"
                         /></Button>
@@ -1628,7 +1693,7 @@ const { t } = useLocalization();
                             :aria-label="'Move down: ' + mediaTrackName(track)"
                             :aria-disabled="
                                 mutationPending ||
-                                position === visibleTracks.length - 1
+                                (mediaPage - 1) * mediaPerPage + position === visibleTracks.length - 1
                             "
                             @click="reorderPlaylistTrack(track.id, 1)"
                             ><ArrowDown class="size-4"
@@ -1648,14 +1713,16 @@ const { t } = useLocalization();
                         v-if="!offlineMode"
                         size="icon"
                         variant="ghost"
-                        aria-label="Save offline"
+                         :aria-label="copyIds.has(track.id) ? 'Saved offline' : 'Save offline'"
+                        :title="copyIds.has(track.id) ? 'Saved offline' : 'Save offline'"
+                        :class="copyIds.has(track.id) && 'text-emerald-500'"
                         :disabled="!!downloadRequest || copyIds.has(track.id)"
                         @click="saveOffline([track.id])"
-                        ><CloudDownload class="size-4"
-                    /></Button>
+                        ><CheckCircle2 v-if="copyIds.has(track.id)" class="size-4" /><CloudDownload v-else class="size-4" /></Button>
                     <Button
                         size="icon"
                         variant="ghost"
+                        v-if="track.id > 0"
                         :aria-pressed="track.favorite"
                         aria-label="Favorite"
                         :disabled="
@@ -1675,6 +1742,7 @@ const { t } = useLocalization();
                             }"
                     /></Button>
                     <select
+                        v-if="track.id > 0"
                         :value="track.rating ?? ''"
                         aria-label="Rating"
                         class="bg-background rounded-md border p-2 text-sm"
@@ -1717,29 +1785,9 @@ const { t } = useLocalization();
                         "
                         ><Tag class="size-4"
                     /></Button>
-                    <select
-                        v-if="
-                            !offlineMode &&
-                            manualPlaylists.length &&
-                            tracksById.has(track.id)
-                        "
-                        aria-label="Add to playlist"
-                        class="bg-background rounded-md border p-2 text-sm"
-                        :disabled="mutationPending"
-                        @change="addToPlaylist(track, $event)"
-                    >
-                        <option value="">Add to playlist</option>
-                        <option
-                            v-for="playlist in manualPlaylists"
-                            :key="playlist.id"
-                            :value="playlist.id"
-                        >
-                            {{ playlist.name }}
-                        </option>
-                    </select>
                     <Button
                         v-if="
-                            activePlaylist &&
+                            track.id > 0 && activePlaylist &&
                             !activePlaylist.smart_rules &&
                             !offlineMode
                         "
@@ -1782,8 +1830,10 @@ const { t } = useLocalization();
                             >Add tag</Button
                         >
                     </form>
+                    <InlineDownloadProgress v-if="downloadRequest && downloadProgress?.id === track.id" :percent="downloadProgress.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" :cancelling="cancellingDownload" class="basis-full" @cancel="cancelDownloads" />
                 </li>
             </ul>
+            <MediaPagination :page="mediaPage" :size="mediaPerPage" :total="visibleTracks.length" @page="changeMediaPage" @size="changeMediaSize" />
             <Dialog v-model:open="exportOpen">
                 <MediaExportDialog
                     v-if="exportOpen"

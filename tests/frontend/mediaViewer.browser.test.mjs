@@ -41,10 +41,14 @@ void test(
                     resolveId(id) {
                         if (id.endsWith('/composables/useTelegramEvents'))
                             return '\0fake-broadcast';
+                        if (id.endsWith('/composables/useLocalization'))
+                            return '\0test-localization';
                     },
                     load(id) {
                         if (id === '\0fake-broadcast')
                             return 'export function useTelegramEvents() {}';
+                        if (id === '\0test-localization')
+                            return 'export const useLocalization = () => ({ t: key => key })';
                     },
                 },
             ],
@@ -354,14 +358,42 @@ void test(
                     );
                     return;
                 }
+                if (req.url.startsWith('/media/chat-playlists/777/')) {
+                    const url = new URL(req.url, 'http://localhost');
+                    const all = Array.from({length: 123}, (_, index) => ({id: index+1, name: 'Song '+(index+1), mime_type: 'audio/wav', size: 100, details: {title: index % 2 === 0 ? 'Rock' : 'Dance'}})).reverse();
+                    const rows = all.filter(track => (track.name + ' ' + track.details.title).toLowerCase().includes((url.searchParams.get('search') ?? '').toLowerCase()));
+                    res.setHeader('Content-Type', 'application/json');
+                    if (url.pathname.endsWith('/queue')) {
+                        res.end(JSON.stringify({queue: rows.map(t => [t.id, t.name, t.mime_type, t.details.title])}));
+                    } else {
+                        const size = Number(url.searchParams.get('per_page') || 50);
+                        const focus = Number(url.searchParams.get('focus_id') || 0);
+                        const page = focus ? Math.floor(rows.findIndex(t => t.id === focus)/size)+1 : Number(url.searchParams.get('page') || 1);
+                        res.end(JSON.stringify({tracks: rows.slice((page-1)*size,page*size), count: all.length, total: rows.length, page, per_page: size, last_page: Math.ceil(rows.length/size), complete:true}));
+                    }
+                    return;
+                }
+                if (req.url === '/__chat_pagination_test') {
+                    res.setHeader('Content-Type', 'text/html');
+                    res.end(await server.transformIndexHtml(req.url, `<html><body><div id="app" style="height:600px;display:flex;flex-direction:column"></div><script type="module">
+import {createApp, reactive, h} from 'vue';
+import '/resources/css/app.css';
+import ChatMusicPlaylist from '/resources/js/components/ChatMusicPlaylist.vue';
+localStorage.removeItem('roxifile.media-page-size');
+window.downloadState = reactive({downloading:false,downloadId:undefined,downloadPercent:undefined});
+createApp({render:()=>h(ChatMusicPlaylist,{id:777,name:'Choices',offline:false,connected:true,offlineReady:false,offlineUrl:'',initialSync:false,currentId:2,playing:true,savedIds:new Set(),...window.downloadState,destinations:[],mutating:false,ref:instance=>window.chat=instance,onPlay:(id,queue)=>window.playedChat={id,queue},onCancelDownload:()=>{window.downloadState.downloading=false;}})}).mount('#app');
+</script></body></html>`));
+                    return;
+                }
                 if (req.url === '/__crossfade_test') {
                     res.setHeader('Content-Type', 'text/html');
                     res.end(
                         await server.transformIndexHtml(
                             req.url,
-                            `<html><body><div id="app"></div><script type="module">
+                            `<html><body><div id="app"></div><div id="offline-player"></div><script type="module">
 import { createApp, h } from 'vue';
 import MediaPlayback from '/resources/js/components/MediaPlayback.vue';
+import { chatBrowserSnapshot } from '/resources/js/lib/chatMusic.ts';
 import { listBrowserCopies, saveBrowserCopy, setBrowserAccount } from '/resources/js/lib/browserDownloads.ts';
 setBrowserAccount(7);
 const track = (id, name, encrypted = false) => ({ id, name, encrypted, mime_type: 'audio/wav' });
@@ -370,13 +402,22 @@ const response = await fetch('/files/3/download');
 const bytes = await response.arrayBuffer();
 const file = { ...tracks[1], size: bytes.byteLength, directory_path: '', description: null, tags: [] };
 await saveBrowserCopy(7, file, new Response(bytes), new AbortController().signal, () => {});
+const chatTrack = { id: 80, name: 'Chat audio', mime_type: 'audio/wav', size: bytes.byteLength, details: null };
+await saveBrowserCopy(7, chatBrowserSnapshot(chatTrack), new Response(bytes), new AbortController().signal, () => {});
 const copies = await listBrowserCopies(7);
+window.offlineState = null;
+window.makeOfflinePlayer = () => { const app = createApp(MediaPlayback, {
+    account: 7, tracks: [{ ...chatTrack, id: -80 }], copies, offline: true,
+    onState: (id, playing) => window.offlineState = { id, playing },
+}); window.offlinePlayer = app.mount('#offline-player'); window.removeOfflinePlayer = () => app.unmount(); };
 window.played = [];
+window.playbackState = null;
 window.player = createApp(MediaPlayback, {
     account: 7, tracks, copies, offline: false,
     remoteUrl: async id => '/files/' + id + '/download',
     remoteEncrypted: async id => ({ copy: { ...file, id, encryption_header: 'locked' }, load: async () => { throw new Error('Ciphertext loaded before unlock'); } }),
     onPlayed: id => window.played.push(id),
+    onState: (id, playing, filename) => window.playbackState = { id, playing, filename },
 }).mount('#app');
 </script></body></html>`,
                         ),
@@ -538,12 +579,48 @@ window.player = createApp(MediaPlayback, {
                 );
             }
 
+            await send('Page.navigate', {url: `${origin}/__chat_pagination_test`}, sessionId);
+            await waitFor('document.querySelectorAll("[data-chat-track-id]").length === 50');
+            await evaluate('Object.assign(downloadState,{downloading:true,downloadId:-122,downloadPercent:42})');
+            await waitFor(`document.querySelector('[data-chat-track-id="122"] [data-track-download-progress] progress')?.value === 42`);
+            assert.equal(await evaluate('document.querySelectorAll("[data-track-download-progress]").length'), 1);
+            await evaluate(`document.querySelector('[data-chat-track-id="122"] [aria-label="Cancel download"]').click()`);
+            await waitFor('!document.querySelector("[data-track-download-progress]")');
+
+            await evaluate(`document.querySelector('[aria-label="Next page"]').click()`);
+            await waitFor('document.querySelector("[data-chat-track-id]")?.dataset.chatTrackId === "73"');
+            await evaluate(`document.querySelector('[aria-label="Play all"]').click()`);
+            await waitFor('window.playedChat?.queue.length === 123 && window.playedChat.id === 73');
+            await evaluate('chat.focusTrack(2)');
+            await waitFor('document.querySelector("[data-chat-track-id]")?.dataset.chatTrackId === "23" && document.activeElement?.dataset.chatTrackId === "2"');
+            await evaluate(`const size = document.querySelector('[aria-label="Tracks per page"]'); size.value = '10'; size.dispatchEvent(new Event('change', {bubbles:true}));`);
+            await waitFor('document.querySelectorAll("[data-chat-track-id]").length === 10 && document.querySelector("[data-chat-track-id]")?.dataset.chatTrackId === "123"');
+            await evaluate(`document.querySelector('[aria-label="Search music"]').click()`);
+            await evaluate(`const field = document.querySelector('[aria-label="Search music in playlist"]'); field.value = 'Dance'; field.dispatchEvent(new Event('input',{bubbles:true}));`);
+            await waitFor('document.querySelector("[data-chat-track-id]")?.dataset.chatTrackId === "122" && document.querySelectorAll("[data-chat-track-id]").length === 10');
+            await evaluate(`document.querySelector('[aria-label="Play all"]').click()`);
+            await waitFor('window.playedChat?.queue.length === 61 && window.playedChat.id === 122');
+
             await send(
                 'Page.navigate',
                 { url: `${origin}/__crossfade_test` },
                 sessionId,
             );
             await waitFor('!!window.player');
+            await evaluate('makeOfflinePlayer(); offlinePlayer.play(-80)');
+            await waitFor('offlineState?.id === -80 && offlineState.playing');
+            assert.equal(await evaluate("document.querySelector('#offline-player audio').src.startsWith('blob:')"), true);
+            await evaluate('removeOfflinePlayer()');
+            await evaluate('player.play(3)');
+            await waitFor('playbackState?.id === 3 && playbackState.playing');
+            await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j' }))");
+            await waitFor('playbackState?.id === 80 && playbackState.playing');
+            await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k' }))");
+            await waitFor('playbackState?.id === 3 && playbackState.playing');
+            await evaluate('document.querySelector("audio").pause()');
+            await waitFor('playbackState?.id === 3 && !playbackState.playing');
+            await evaluate('player.stop(); window.played = []');
+            await waitFor('playbackState?.id === null && !playbackState.playing');
             await evaluate(`
                 const setting = document.querySelector('select');
                 setting.value = '2';
@@ -566,6 +643,7 @@ window.player = createApp(MediaPlayback, {
                 'document.querySelectorAll("audio").length === 1 && document.querySelector("audio") === incoming',
             );
             assert.deepEqual(await evaluate('played'), [3, 80]);
+            await waitFor('playbackState?.id === 80 && playbackState.playing');
             assert.equal(await evaluate('incoming.volume'), 1);
             await evaluate('incoming.currentTime = incoming.duration - 0.4');
             await waitFor(

@@ -59,6 +59,71 @@ class ChatMusicSyncTest extends TestCase
         $this->assertDatabaseCount('media_playlist_tracks', 0);
     }
 
+    public function test_chat_tracks_can_be_linked_to_manual_playlists_without_copying_files(): void
+    {
+        $user = User::factory()->create();
+        $account = TelegramAccount::factory()->forUser($user)->create(['status' => 'connected']);
+        TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'telegram_account_id' => $account->id, 'method' => 'personal']);
+        $chat = -1000000000123;
+        Http::fake([
+            '*/dialogs' => Http::response(['chats' => [['id' => (string) $chat, 'name' => 'Music', 'type' => 'channel']]]),
+            '*/search/0/0' => Http::response(['tracks' => [['telegram_message_id' => 10, 'name' => 'Song.mp3', 'mime_type' => 'audio/mpeg', 'size' => 3, 'details' => []]], 'latest' => 10, 'next_offset' => 10, 'complete' => true]),
+            '*/tracks/10' => Http::response('abc', 200, ['Content-Type' => 'audio/mpeg', 'Content-Length' => '3']),
+        ]);
+        $this->actingAs($user);
+        $source = $this->postJson('/media/chat-playlists', ['account_id' => $account->id, 'chat_id' => $chat])->assertCreated()->json('id');
+        $this->postJson("/media/chat-playlists/{$source}/sync")->assertOk();
+        $track = DB::table('media_tracks')->value('id');
+        $manual = $this->postJson('/media/playlists', ['name' => 'Mix'])->assertCreated()->json('id');
+        $smart = $this->postJson('/media/playlists', ['name' => 'Smart', 'smart_rules' => ['favorite_only' => true]])->assertCreated()->json('id');
+        $path = "/media/playlists/{$manual}/chat-tracks/{$track}";
+        $this->postJson($path)->assertNoContent();
+        $this->postJson($path)->assertNoContent();
+        $this->postJson("/media/playlists/{$source}/chat-tracks/{$track}")->assertUnprocessable();
+        $this->postJson("/media/playlists/{$smart}/chat-tracks/{$track}")->assertUnprocessable();
+        $this->assertDatabaseCount('files', 0);
+        $this->assertDatabaseCount('media_tracks', 1);
+        $this->assertDatabaseCount('media_playlist_tracks', 2);
+        $this->withoutVite()->get('/media')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('playlists.0.track_count', 1)->where('playlists.1.track_count', 1)
+            ->where('playlists.1.chat_track_ids', [$track])->where('chatTracks.0.id', $track)->etc());
+        $this->actingAs(User::factory()->create())->postJson($path)->assertNotFound();
+        $this->actingAs($user)->deleteJson("/media/playlists/{$source}")->assertNoContent();
+        $this->get("/media/chat-tracks/{$track}/stream")->assertOk()->assertHeader('Content-Type', 'audio/mpeg')->assertHeader('Content-Length', '3');
+        $restored = $this->postJson('/media/chat-playlists', ['account_id' => $account->id, 'chat_id' => $chat])->assertCreated()->json('id');
+        $this->assertDatabaseHas('media_playlist_tracks', ['media_playlist_id' => $restored, 'media_track_id' => $track]);
+        $this->deleteJson($path)->assertNoContent();
+        $this->assertDatabaseMissing('media_playlist_tracks', ['media_playlist_id' => $manual, 'media_track_id' => $track]);
+        $this->assertDatabaseCount('files', 0);
+    }
+
+    public function test_chat_music_pagination_search_focus_and_full_queue(): void
+    {
+        $user = User::factory()->create();
+        $account = TelegramAccount::factory()->forUser($user)->create(['status' => 'connected']);
+        TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'telegram_account_id' => $account->id, 'method' => 'personal']);
+        $chat = -1000000000123;
+        $source = DB::table('media_sources')->insertGetId(['user_id' => $user->id, 'telegram_account_id' => $account->id, 'chat_id' => $chat, 'name' => 'Music', 'history_complete' => true]);
+        $playlist = DB::table('media_playlists')->insertGetId(['user_id' => $user->id, 'media_source_id' => $source, 'name' => 'Music', 'file_ids' => '[]']);
+        for ($i = 1; $i <= 123; $i++) {
+            DB::table('media_tracks')->insert(['media_source_id' => $source, 'telegram_message_id' => $i, 'name' => "Song {$i}.mp3", 'mime_type' => 'audio/mpeg', 'size' => 3, 'details' => json_encode(['title' => $i % 2 === 0 ? 'Dance' : 'Rock', 'artist' => $i === 2 ? '100%_artist' : 'Artist'])]);
+        }
+        $path = "/media/chat-playlists/{$playlist}";
+        $this->actingAs($user)->getJson($path.'/tracks')->assertOk()->assertJsonCount(50, 'tracks')->assertJsonPath('total', 123)->assertJsonPath('page', 1)->assertJsonPath('last_page', 3)->assertJsonPath('tracks.0.name', 'Song 123.mp3');
+        $this->getJson($path.'/tracks?page=2&per_page=20')->assertOk()->assertJsonCount(20, 'tracks')->assertJsonPath('tracks.0.name', 'Song 103.mp3')->assertJsonPath('last_page', 7);
+        $this->getJson($path.'/tracks?page=999&per_page=50')->assertOk()->assertJsonCount(23, 'tracks')->assertJsonPath('page', 3);
+        foreach ([10, 20, 30, 40, 50, 100, 500] as $size) {
+            $this->getJson($path.'/tracks?per_page='.$size)->assertOk()->assertJsonCount(min($size, 123), 'tracks');
+        }
+        $this->getJson($path.'/tracks?per_page=1000')->assertUnprocessable();
+        $this->getJson($path.'/tracks?search=DANCE&per_page=10')->assertOk()->assertJsonPath('count', 123)->assertJsonPath('total', 61)->assertJsonCount(10, 'tracks');
+        $this->getJson($path.'/tracks?search='.urlencode('100%_artist'))->assertOk()->assertJsonPath('total', 1)->assertJsonPath('tracks.0.name', 'Song 2.mp3');
+        $track = DB::table('media_tracks')->where('telegram_message_id', 2)->value('id');
+        $this->getJson($path.'/tracks?focus_id='.$track.'&per_page=10')->assertOk()->assertJsonPath('page', 13);
+        $this->getJson($path.'/queue?search=DANCE')->assertOk()->assertJsonCount(61, 'queue')->assertJsonPath('queue.0.1', 'Song 122.mp3')->assertJsonPath('queue.0.3', 'Dance');
+        $this->actingAs(User::factory()->create())->getJson($path.'/queue')->assertNotFound();
+    }
+
     public function test_music_reader_excludes_voice_and_other_peers(): void
     {
         $reader = new MusicMessageReader;
