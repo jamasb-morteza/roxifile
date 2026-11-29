@@ -236,3 +236,5 @@ Route::middleware(['auth'])->group(function (): void {
         ->middleware(['can:start-telegram-worker', 'throttle:6,1'])
         ->name('telegram.worker.start');
 });
+
+require __DIR__.'/shared-copies.php';

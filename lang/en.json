@@ -753,5 +753,21 @@
   "Tracks": "Tracks",
   "Unavailable tracks": "Unavailable tracks",
   "Remove unavailable tracks": "Remove unavailable tracks",
-  "Remove hidden unavailable references without deleting original tracks.": "Remove hidden unavailable references without deleting original tracks."
+  "Remove hidden unavailable references without deleting original tracks.": "Remove hidden unavailable references without deleting original tracks.",
+  "Save to my library": "Save to my library",
+  "Sign in to save to your library": "Sign in to save to your library",
+  "Verify your email to save files": "Verify your email to save files",
+  "Each preview, download or accepted library copy consumes one transfer. Access may be revoked at any time.": "Each preview, download or accepted library copy consumes one transfer. Access may be revoked at any time.",
+  "Create an independent copy in your own Telegram storage. Your storage and temporary transfer quotas apply.": "Create an independent copy in your own Telegram storage. Your storage and temporary transfer quotas apply.",
+  "Only connected, unencrypted destinations are supported.": "Only connected, unencrypted destinations are supported.",
+  "Copy accepted. Track progress in File Manager.": "Copy accepted. Track progress in File Manager.",
+  "File saved to your library.": "File saved to your library.",
+  "Copy requires attention. Open File Manager for details.": "Copy requires attention. Open File Manager for details.",
+  "Copy in progress": "Copy in progress",
+  "Open File Manager": "Open File Manager",
+  "Root folder": "Root folder",
+  "Choose a valid filename.": "Choose a valid filename.",
+  "Choose a non-empty name that is not already used in this folder.": "Choose a non-empty name that is not already used in this folder.",
+  "save_requested": "save_requested",
+  "file_save_requested": "file_save_requested"
 }

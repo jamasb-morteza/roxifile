@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Runtime;
 
 use App\Domains\Files\Actions\PurgeDirectory;
+use App\Domains\Files\Actions\SaveSharedFile;
 use App\Domains\Files\Enums\FileOperationStatus;
 use App\Domains\Files\Enums\FileOperationType;
 use App\Domains\Files\Enums\FileStatus;
@@ -18,10 +19,12 @@ use App\Domains\Files\Models\FileOperation;
 use App\Domains\Telegram\Data\TelegramUploadResult;
 use App\Domains\Telegram\Services\SyncTelegramMetadata;
 use App\Domains\Telegram\StorageManager;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Throwable;
 
 /**
@@ -85,15 +88,30 @@ class TelegramOperationProcessor
         if (is_array($operation->metadata['upload_result'] ?? null)) {
             return $this->upload($operation);
         }
+        $shared = ($operation->metadata['shared_copy'] ?? false) === true;
+        $source = $shared ? $this->sharedCopySource($operation) : null;
         if (! is_string($path) || ! Storage::disk('local')->exists($path)) {
-            $source = File::withTrashed()->where('user_id', $operation->user_id)->whereKey($operation->metadata['source_file_id'] ?? null)->firstOrFail();
+            $source ??= File::withTrashed()->where('user_id', $operation->user_id)->whereKey($operation->metadata['source_file_id'] ?? null)->firstOrFail();
             if ($source->status !== FileStatus::Uploaded) {
                 throw new \InvalidArgumentException('The source is no longer available for copying.');
             }
             $staging = 'telegram-upload/'.Str::ulid();
             Storage::disk('local')->makeDirectory('telegram-upload');
             try {
-                $this->storageManager->for($source->connection)->download($source, Storage::disk('local')->path($staging));
+                try {
+                    $this->storageManager->for($source->connection)->download($source, Storage::disk('local')->path($staging));
+                } catch (Throwable $error) {
+                    if (! $shared) {
+                        throw $error;
+                    }
+                    // Source-side error messages must not reveal another user's Telegram information.
+                    throw new \RuntimeException(ErrorClassifier::classify($error)->retryable
+                        ? 'Shared source temporarily unavailable.' : 'Shared source could not be read.');
+                }
+                if ($shared && (Storage::disk('local')->size($staging) !== $source->size
+                    || ($source->checksum !== null && ! hash_equals($source->checksum, hash_file('sha256', Storage::disk('local')->path($staging)))))) {
+                    throw new \RuntimeException('Shared source content verification failed.');
+                }
                 $this->lease->throwIfCancelled($operation->id);
                 $operation = $this->lease->updateMetadata($operation->id, ['temp_path' => $staging]);
             } catch (Throwable $error) {
@@ -104,7 +122,25 @@ class TelegramOperationProcessor
             }
         }
 
+        if ($shared) {
+            $this->sharedCopySource($operation);
+        }
+
         return $this->upload($operation);
+    }
+
+    private function sharedCopySource(FileOperation $operation): File
+    {
+        try {
+            return app(SaveSharedFile::class)->sourceForWorker($operation);
+        } catch (ModelNotFoundException|HttpException $error) {
+            $path = $operation->metadata['temp_path'] ?? null;
+            if (is_string($path)) {
+                Storage::disk('local')->delete($path);
+                $this->lease->updateMetadata($operation->id, ['temp_path' => null]);
+            }
+            throw new \RuntimeException('Shared source or destination is no longer authorized.');
+        }
     }
 
     /**

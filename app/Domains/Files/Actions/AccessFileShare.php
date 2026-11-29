@@ -22,6 +22,17 @@ class AccessFileShare
     public function resolve(string $token, bool $lock = false): object
     {
         $share = DB::table('file_shares')->where('token_hash', hash('sha256', $token))->when($lock, fn ($q) => $q->lockForUpdate())->first();
+
+        return $this->active($share);
+    }
+
+    public function resolveById(int $id, bool $lock = false): object
+    {
+        return $this->active(DB::table('file_shares')->where('id', $id)->when($lock, fn ($q) => $q->lockForUpdate())->first());
+    }
+
+    private function active(?object $share): object
+    {
         abort_if($share === null || $share->revoked_at !== null || ($share->expires_at !== null && now()->gte(Carbon::parse($share->expires_at))), 404);
         if ($share->kind === 'folder') {
             $this->root($share);
@@ -81,6 +92,26 @@ class AccessFileShare
         }
 
         return $query->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
+    }
+
+    /** A saved copy is a full transfer, not a preview. Verify actual ancestry for folder shares. */
+    public function copySource(object $share, int $id, bool $lock = false): File
+    {
+        abort_unless($share->permission === 'downloader', 403);
+        abort_unless(User::query()->whereKey($share->user_id)->whereNull('deletion_requested_at')->exists(), 404);
+        $file = $this->file($share, $id, $lock);
+        if ($share->kind === 'folder') {
+            $current = $file->directory_id;
+            $seen = [];
+            while ($current !== (int) $share->directory_id) {
+                abort_if($current === null || isset($seen[$current]), 404);
+                $seen[$current] = true;
+                $directory = Directory::query()->where('user_id', $share->user_id)->where('purging', false)->findOrFail($current);
+                $current = $directory->parent_id;
+            }
+        }
+
+        return $file;
     }
 
     public function listing(object $share, ?int $directoryId): array

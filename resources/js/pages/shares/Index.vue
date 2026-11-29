@@ -22,7 +22,7 @@ const editOpen = ref(false);
 const revoking = ref<FileShare | null>(null);
 const revokeForm = useHttp({});
 const activityShare = ref<FileShare | null>(null);
-const activity = ref<{ id:number; event:'created'|'updated'|'revoked'|'preview'|'download'; file_id:number|null; actor_id:number|null; created_at:string }[]>([]);
+const activity = ref<{ id:number; event:'created'|'updated'|'revoked'|'preview'|'download'|'save_requested'; file_id:number|null; actor_id:number|null; created_at:string }[]>([]);
 const loading = ref(false);
 let generation = 0;
 function refresh(): void { router.reload({ only: ['owned','received'] }); }

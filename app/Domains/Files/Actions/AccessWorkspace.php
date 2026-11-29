@@ -41,6 +41,13 @@ class AccessWorkspace
         return $file;
     }
 
+    public function copySource(object $workspace, int $id, bool $lock = false): File
+    {
+        abort_unless($this->workspaces->permits($workspace->role, 'downloader'), 403);
+
+        return $this->file($workspace, $id, $lock);
+    }
+
     public function browse(User $actor, int $id, ?int $directoryId): array
     {
         return $this->workspaces->locked($actor, $id, 'viewer', function (object $workspace) use ($actor, $directoryId): array {

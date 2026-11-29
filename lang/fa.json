@@ -753,5 +753,21 @@
   "Tracks": "ترک‌ها",
   "Unavailable tracks": "ترک‌های در دسترس نیست",
   "Remove unavailable tracks": "حذف ترک‌های در دسترس نیست",
-  "Remove hidden unavailable references without deleting original tracks.": "مرجع‌های پنهان و غیرقابل دسترسی را بدون حذف ترک اصلی حذف کنید."
+  "Remove hidden unavailable references without deleting original tracks.": "مرجع‌های پنهان و غیرقابل دسترسی را بدون حذف ترک اصلی حذف کنید.",
+  "Save to my library": "ذخیره در کتابخانه من",
+  "Sign in to save to your library": "برای ذخیره در کتابخانه وارد شوید",
+  "Verify your email to save files": "برای ذخیره فایل ایمیل خود را تأیید کنید",
+  "Each preview, download or accepted library copy consumes one transfer. Access may be revoked at any time.": "هر پیش‌نمایش، دانلود یا کپی پذیرفته‌شده در کتابخانه یک انتقال محسوب می‌شود. دسترسی ممکن است هر زمان لغو شود.",
+  "Create an independent copy in your own Telegram storage. Your storage and temporary transfer quotas apply.": "یک نسخه مستقل در فضای تلگرام خود ایجاد کنید. سهمیه ذخیره‌سازی و انتقال موقت شما اعمال می‌شود.",
+  "Only connected, unencrypted destinations are supported.": "فقط مقصدهای متصل و رمزگذاری‌نشده پشتیبانی می‌شوند.",
+  "Copy accepted. Track progress in File Manager.": "درخواست کپی پذیرفته شد. پیشرفت را در مدیریت فایل دنبال کنید.",
+  "File saved to your library.": "فایل در کتابخانه شما ذخیره شد.",
+  "Copy requires attention. Open File Manager for details.": "کپی نیاز به بررسی دارد. برای جزئیات مدیریت فایل را باز کنید.",
+  "Copy in progress": "در حال کپی",
+  "Open File Manager": "باز کردن مدیریت فایل",
+  "Root folder": "پوشه اصلی",
+  "Choose a valid filename.": "نام فایل معتبر انتخاب کنید.",
+  "Choose a non-empty name that is not already used in this folder.": "نام غیرخالی و غیرتکراری در این پوشه انتخاب کنید.",
+  "save_requested": "درخواست ذخیره در کتابخانه",
+  "file_save_requested": "درخواست ذخیره فایل در کتابخانه"
 }

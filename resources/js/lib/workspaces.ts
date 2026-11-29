@@ -5,7 +5,7 @@ export type Workspace = { id: number; name: string; description: string | null; 
 export type WorkspaceMember = { id: number; name: string; email?: string; role: WorkspaceRole };
 export type WorkspaceFile = { id: number; name: string; description: string | null; mime_type: string; size: number; can_preview: boolean };
 export type WorkspaceFolder = { id: number; name: string };
-export type WorkspaceEvent = { id: number; event: 'workspace_created'|'workspace_updated'|'workspace_archived'|'member_added'|'member_updated'|'member_removed'|'comment'|'folder_created'|'upload_requested'|'file_updated'|'file_trashed'|'file_previewed'|'file_downloaded'; body: string | null; actor: string | null; created_at: string };
+export type WorkspaceEvent = { id: number; event: 'workspace_created'|'workspace_updated'|'workspace_archived'|'member_added'|'member_updated'|'member_removed'|'comment'|'folder_created'|'upload_requested'|'file_updated'|'file_trashed'|'file_previewed'|'file_downloaded'|'file_save_requested'; body: string | null; actor: string | null; created_at: string };
 export type WorkspacePage<T> = { data: T[]; current_page: number; last_page: number; total: number };
 export type WorkspaceConnection = { id: number; name: string };
 

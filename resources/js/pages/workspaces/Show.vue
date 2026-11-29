@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { Head, Link, router, usePoll } from '@inertiajs/vue3';
 import { computed, onBeforeUnmount, ref } from 'vue';
-import { Archive, ArrowLeft, Bell, Download, Eye, File, Folder, FolderPlus, History, MessageSquare, Pencil, Settings, Trash2, Upload, Users, UserPlus } from '@lucide/vue';
+import { Archive, Copy, ArrowLeft, Bell, Download, Eye, File, Folder, FolderPlus, History, MessageSquare, Pencil, Settings, Trash2, Upload, Users, UserPlus } from '@lucide/vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog';
+import SaveSharedFileDialog from '@/components/SaveSharedFileDialog.vue';
 import WorkspaceSettingsDialog from '@/components/WorkspaceSettingsDialog.vue';
 import { useLocalization } from '@/composables/useLocalization';
 import * as routes from '@/routes/workspaces';
@@ -27,6 +28,8 @@ const pending = ref(false);
 const error = ref('');
 const notice = ref('');
 const settingsOpen = ref(false);
+const saveOpen=ref(false);
+const saveTarget=ref<WorkspaceFile|null>(null);
 const dialog = ref<'folder'|'edit'|'trash'|'member'|'remove'|'archive'|null>(null);
 const selected = ref<WorkspaceFile|null>(null);
 const member = ref<WorkspaceMember|null>(null);
@@ -153,6 +156,7 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
                     <div class="flex gap-1">
                         <Button v-if="file.can_preview" size="icon" variant="ghost" :disabled="transferBusy" :title="t('Preview')" :aria-label="t('Preview')" @click="prepare(file,true)"><Eye class="size-4" /></Button>
                         <Button v-if="canDownload" size="icon" variant="ghost" :disabled="transferBusy" :title="t('Download')" :aria-label="t('Download')" @click="prepare(file,false)"><Download class="size-4" /></Button>
+                        <Button v-if="canDownload" size="icon" variant="ghost" :title="t('Save to my library')" :aria-label="t('Save to my library')" @click="saveTarget=file;saveOpen=true"><Copy class="size-4"/></Button>
                         <Button v-if="canEdit" size="icon" variant="ghost" :title="t('Edit file')" :aria-label="t('Edit file')" @click="beginEdit(file)"><Pencil class="size-4" /></Button>
                         <Button v-if="canEdit" size="icon" variant="ghost" class="text-destructive" :title="t('Move to trash')" :aria-label="t('Move to trash')" @click="selected=file;dialog='trash';error=''"><Trash2 class="size-4" /></Button>
                     </div>
@@ -181,6 +185,7 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
             </div>
             <p class="text-xs text-muted-foreground">{{ t('Showing the latest 100 workspace events.') }}</p>
         </section>
+        <SaveSharedFileDialog v-model:open="saveOpen" :workspace="workspace.id" :file="saveTarget" @saved="refresh"/>
         <WorkspaceSettingsDialog v-model:open="settingsOpen" :editing="workspace" :connections="connections" @saved="refresh" />
         <Dialog :open="dialog !== null" @update:open="value => !value && !pending && (dialog=null)">
             <DialogContent class="sm:max-w-md"><DialogTitle>{{ title }}</DialogTitle><DialogDescription>{{ workspace.name }}</DialogDescription>
