@@ -1,6 +1,6 @@
 # RoxiFile — Roadmap & Feature Requests
 
-Last reviewed: **2026-11-29** · Baseline: `278a344` (main).
+Last reviewed: **2026-11-29** · Baseline: `31a7d06` (main).
 
 This is the living planning document for RoxiFile: the complete roadmap, implementation status, open feature requests, acceptance criteria, and release-validation debt. It consolidates the current working-tree README roadmap and the implemented features verified from repository history and targeted source inspection. The README is the public overview; use this file for detailed planning. This is a roadmap/backlog, not a replacement for the local per-issue tracker.
 
@@ -23,7 +23,7 @@ This is the living planning document for RoxiFile: the complete roadmap, impleme
 | Tagging & organization | Advanced tags, categories, hierarchy, aliases, folder/file/music/playlist tagging, merge, bulk file tags, multi-tag modes, Tag Explorer, smart folders, saved searches and advanced condition builder | Duplicate-tag cleanup, stars/pins/custom metadata, automatic tagging; protected metadata remains client-side |
 | Music & playlists | Chat discovery/sync/streaming; paginated chat playlists; manual/smart playlists, playlist folders, queue, visualizer, crossfade, offline copies, favorites, ratings, tags | Canonical track identity, unified search/history, additional smart rules, artist/album pages, playlist sharing |
 | Listening stats | Per-track play counts, actual playback duration, total plays and unique tracks on dashboard (both sources) | More listening insights, completion/skip analytics; no historical duration backfill |
-| Sharing & workspaces | Revocable links, verified-account recipients, password/expiry/limits, public page, Shared by me/with me; shared folder workspaces with six cumulative roles, delegated uploads, file editing, member management, comments, activity and unread indicators | Encrypted sharing, upload-only public file requests, per-file comments, push/email notifications, delegated folder mutations, release validation |
+| Sharing & workspaces | Revocable links, verified-account recipients, password/expiry/limits, public page, Shared by me/with me; shared folder workspaces with six cumulative roles, delegated uploads, file editing, member management, comments, activity and unread indicators; public upload-only file requests with quotas, password, expiry and receipt status | Encrypted sharing, per-file comments, push/email notifications, delegated folder mutations, release validation |
 | APIs and search | Existing authenticated web JSON endpoints, keyword filters and PostgreSQL trigram search | Versioned REST API, OpenAPI, scoped tokens, webhooks, native semantic/embedding search |
 
 ### Completed delivery history
@@ -48,6 +48,7 @@ This is the living planning document for RoxiFile: the complete roadmap, impleme
 | 06d7aea | Secure file/folder sharing foundation |
 | 5b6d908 | Bilingual in-app Markdown user guides and repository navigation |
 | 278a344 | Shared folder workspaces, six roles, delegated transfers, membership, discussion and unread activity |
+| 31a7d06 | Upload-only public file requests with atomic submission limits and private receipts |
 
 ## Prioritized implementation queue
 
@@ -56,11 +57,12 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 | Priority | Request / dependency | Status |
 | --- | --- | --- |
 | P0 | OFFLINE-01–08: browser local filesystem storage with OPFS fallback | Pending; next implementation priority |
-| P0 release gate | SHARE-QA-01–03, WORKSPACE-QA-01: browser QA, real Telegram transfers, independent penetration testing | Pending |
+| P0 release gate | SHARE-QA-01–03, WORKSPACE-QA-01, REQUEST-QA-01: browser QA, real Telegram transfers, independent penetration testing | Pending |
 | P1 | SHARE-SEC-01: secure encrypted file/folder sharing | Pending; requires reviewed client-side key design |
 | P1 | SHARE-SEC-02: preview/transfer semantics and recipient disclosure | Pending; existing enforcement in place |
 | P1 | SHARE-03 / SHARE-08: workspace role and membership foundation | Implemented (278a344); release QA pending |
-| P1 | SHARE-09, SHARE-10, SHARE-11: upload-only links, authorized save-to-library and collaboration extensions | Pending |
+| P1 | SHARE-09: upload-only public file request links | Implemented (31a7d06); release QA pending |
+| P1 | SHARE-10, SHARE-11: authorized save-to-library and collaboration extensions | Pending |
 | P1 | Playlist sharing and track-level authorization | Pending |
 | P2 | Canonical music catalog, complete unified history and search; additional smart playlist rules | Partial |
 | P2 | File content indexing, native embeddings / hybrid search | Pending |
@@ -113,9 +115,17 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 
 - [ ] **Status:** automated regression coverage passed; manual browser, live Telegram and independent security testing remain pending.
 - **Implemented:** six cumulative roles; owner-selected folder and upload source; verified-account membership; manager cannot grant or remove manager/owner access; owner-scoped quota and worker operations; upload progress; nested resource ancestry checks; member removal and archive without deleting originals; workspace discussion, audit history and unread activity. See 278a344.
-- **Current boundaries:** invitations grant immediate access to an existing verified account. Workspace members can see eligible files and existing workspace discussion history. Viewer supports safe previews only; downloader adds download, uploader adds upload/create subfolder, editor adds file rename/description/move within workspace/trash, manager adds lower-role member administration. Only the owner can change workspace settings/archive or manage managers. Encrypted or unavailable files are excluded. Delegated folder rename/move/trash, public upload-only links, per-file discussion and external notifications remain pending. A transfer already reserved before revocation may finish; future access is checked again. Archive preserves originals and does not revoke independently created share links.
+- **Current boundaries:** invitations grant immediate access to an existing verified account. Workspace members can see eligible files and existing workspace discussion history. Viewer supports safe previews only; downloader adds download, uploader adds upload/create subfolder, editor adds file rename/description/move within workspace/trash, manager adds lower-role member administration. Only the owner can change workspace settings/archive or manage managers. Encrypted or unavailable files are excluded. Delegated folder rename/move/trash, per-file discussion and external notifications remain pending. Public upload-only file requests are available separately to owners (SHARE-09). A transfer already reserved before revocation may finish; future access is checked again. Archive preserves originals and does not revoke independently created share links.
 - **Acceptance:** run real browser tests for every role and role change, member removal, nested folder movement, expired/unavailable source, upload quota and progress, safe previews, activity and unread badges, Persian/English, dark mode and mobile. Run real Telegram upload/download checks and independent security review, including PostgreSQL locking and concurrent revocation. Validate against SHARE-QA-01–03.
 - **Recorded automated results (278a344):** 8 workspace tests / 189 assertions; 173 backend regression tests / 1371 assertions (1 skipped); 128 frontend tests passed (7 skipped); TypeScript, Pint, local PostgreSQL migration and build succeeded; Octane reloaded. These are historical results, not independent validation.
+
+### REQUEST-QA-01 — Upload-only file request release validation (P0 release gate)
+
+- [ ] **Status:** automated tests passed; real browser, live Telegram and independent security testing remain pending.
+- **Implemented (31a7d06):** verified owners create expiring public links with optional password, fixed owned destination folder and connected unencrypted upload source, file-count/per-file/aggregate-byte limits, revocation and submission history. Anonymous recipients can submit one file per request and receive an opaque receipt for safe status polling, without browse/download/delete privileges or owner credentials.
+- **Current boundaries:** each accepted reservation counts toward the request limits even if storage fails or the file is later deleted; the owner can raise limits explicitly. An upload reserved before revocation may finish. Expiry/revocation or source unavailability can also prevent further receipt polling. Optional sender names are self-reported, not verified identity. The request destination is immutable; create a new link to change it. No encrypted destination, automated malware scanning, resumable guest upload or cross-reload receipt recovery is provided.
+- **Acceptance:** verify guest upload and progress across browsers, password grants, expiry, revocation, file size/count/aggregate limits, owner quota, bot limits, owner submission history, independent receipt access, real Telegram storage and worker failure recovery. Review concurrent quota reservation on PostgreSQL, rate limits, abuse and denial-of-service controls, unsafe files and filenames, token/receipt leakage, upload body limits and credential isolation. Apply SHARE-QA-01–03.
+- **Recorded automated results (31a7d06):** 9 focused tests / 127 assertions; 184 backend regression tests / 1520 assertions (1 skipped); 131 frontend tests passed (7 skipped); TypeScript, Pint, migration, build and Octane reload succeeded.
 
 ### Last recorded sharing validation
 
@@ -166,7 +176,7 @@ Out of scope: OS-level file watchers, always-on background transfers, automatic 
 - [x] **SHARE-03:** Add uploader, editor, and manager permissions with explicit per-resource authorization in authenticated workspaces (278a344). Public and single-recipient file links remain viewer/downloader only.
 - [x] **SHARE-04:** Shared with me / Shared by me dashboard for managing links, recipients, access, expiry, quota, and revocation. See 06d7aea.
 - [x] **SHARE-08:** Add shared folders and team workspaces with explicit membership, cumulative workspace-level roles inherited by eligible descendant files, and per-resource authorization (278a344).
-- [ ] **SHARE-09:** Create upload-only file request links so recipients can submit documents without seeing the owner's storage.
+- [x] **SHARE-09:** Create upload-only file request links so recipients can submit documents without seeing the owner's storage. See 31a7d06.
 - [x] **SHARE-05:** Initial activity history and audit events for share creation, updates, revocation, previews, and downloads. See 06d7aea.
 - [x] **SHARE-06:** Workspace-wide discussion, collaboration activity and per-member unread indicators with polling, including member changes, delegated transfers and edits (278a344).
 - [ ] **SHARE-11:** Extend collaboration with file-specific threaded comments, push/email notifications, invitation acceptance, delegated subfolder rename/move/trash, per-folder ACL overrides where justified, and additional audit coverage. Do not expose protected descendants or owner credentials.

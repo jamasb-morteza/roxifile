@@ -67,7 +67,15 @@ Roles are cumulative. Uploads use the owner's configured storage connection and 
 
 Use **Members** to manage membership and **Activity** to post workspace comments, read recent events and mark activity as read. Upload progress is shown in the workspace. Invitations grant immediate access to verified existing accounts. Members can leave, and the owner can archive a workspace without deleting its files. Revocation prevents future workspace access; previously downloaded copies and transfers already reserved cannot be recalled. Existing independent share links are unaffected by archiving.
 
-Public upload-only file requests, per-file discussion, delegated subfolder rename/move/trash and external notifications are planned.
+Per-file discussion, delegated subfolder rename/move/trash and external notifications are planned.
+
+### File requests (upload-only links)
+
+Open **File requests** in the sidebar or choose **Request files** from a folder menu. Select an existing destination folder and a connected, unencrypted storage source, add a name and instructions, set expiration, file-count, per-file and total size limits, and optionally protect the link with a password.
+
+Copy the link or send it via Telegram. Anyone with the valid link (and password if required) can submit a file without a RoxiFile account. Recipients cannot browse, preview, download or delete your existing files. They may enter a self-reported name and follow their current submission progress.
+
+Use the File requests dashboard to inspect submission history, edit limits or password, and revoke a link. Each accepted reservation consumes one submission and its bytes even if the upload later fails. Storage and transfer quotas belong to the owner. Revocation stops new submissions, not already accepted transfers. Encrypted storage is not supported, and uploaded files are not automatically scanned for malware; treat received files as untrusted.
 
 ## 5. Music and playlists
 
