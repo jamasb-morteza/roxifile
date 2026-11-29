@@ -26,7 +26,7 @@ import MediaPagination from '@/components/MediaPagination.vue';
 import { lastMediaPage } from '@/lib/mediaPagination';
 import { mediaShortcut } from '@/lib/mediaShortcuts';
 import { Button } from '@/components/ui/button';
-import { browserAccount, browserLogoutEpoch, readBrowserCopy, type BrowserCopy } from '@/lib/browserDownloads';
+import { browserAccount, browserLogoutEpoch, resolveBrowserCopy, type BrowserCopy } from '@/lib/browserDownloads';
 import {
     decryptBrowserCopy,
     unlockBrowserCopy,
@@ -391,14 +391,19 @@ async function open(track: Track, preservePlayback = false, position = 0): Promi
     busy.value = true;
     const controller = new AbortController();
     request = controller;
-    const copy = props.copies.find(
-        (item) => item.id === track.id && item.available,
-    );
+    const accessAccount = browserAccount();
+    const accessEpoch = browserLogoutEpoch(props.account);
+    const requestedAccount = props.account;
     try {
-        const file = copy
-            ? await readBrowserCopy(props.account, copy.id).catch(() => null)
-            : null;
+        const saved = await resolveBrowserCopy(props.account, track.id, undefined, (row) =>
+            (track.encrypted === undefined || !!row.encryption_header === track.encrypted) &&
+            (row.metadata_protected || /^(audio|video)\//.test(row.mime_type)),
+        ).catch(() => null);
+        const { file, copy } = saved ?? {};
         controller.signal.throwIfAborted();
+        if (props.account !== requestedAccount || browserAccount() !== accessAccount ||
+            browserLogoutEpoch(requestedAccount) !== accessEpoch ||
+            (accessAccount !== null && accessAccount !== requestedAccount)) return;
         if (file && copy) {
             if (copy.encryption_header) {
                 loadCiphertext = async () => ({
@@ -714,16 +719,21 @@ async function prepareCrossfade(track: Track): Promise<void> {
         release: undefined as (() => void) | undefined,
     };
     staged = preparation;
+    const accessAccount = browserAccount();
+    const accessEpoch = browserLogoutEpoch(props.account);
+    const requestedAccount = props.account;
     try {
-        const copy = props.copies.find(
-            (item) => item.id === track.id && item.available,
-        );
-        const file = copy
-            ? await readBrowserCopy(props.account, track.id).catch(() => null)
-            : null;
+        const saved = await resolveBrowserCopy(props.account, track.id, undefined, (row) =>
+            (track.encrypted === undefined || !!row.encryption_header === track.encrypted) &&
+            (row.metadata_protected || /^(audio|video)\//.test(row.mime_type)),
+        ).catch(() => null);
+        const { file, copy } = saved ?? {};
         controller.signal.throwIfAborted();
+        if (props.account !== requestedAccount || browserAccount() !== accessAccount ||
+            browserLogoutEpoch(requestedAccount) !== accessEpoch ||
+            (accessAccount !== null && accessAccount !== requestedAccount)) return;
         if (file && copy) {
-            if (!copy.mime_type.startsWith('audio/')) return;
+            if (copy.encryption_header || !copy.mime_type.startsWith('audio/')) return;
             const url = URL.createObjectURL(
                 file.slice(0, file.size, copy.mime_type),
             );

@@ -12,7 +12,7 @@ test('file preview resolves a browser copy before preparing a remote download', 
         page.indexOf('function preview('),
         page.indexOf('const prepareDownloadForm'),
     );
-    assert.match(preview, /await readBrowserCopy\(vaultUserId, file.id\)/);
+    assert.match(preview, /await resolveBrowserCopy\(vaultUserId, file.id,/);
     assert.match(
         preview,
         /receiveEncryptedDownload\(file, null, true, local\)/,
@@ -23,7 +23,7 @@ test('file preview resolves a browser copy before preparing a remote download', 
     );
     assert.equal(preview.match(/download\(file, true\)/g)?.length, 1);
     assert.ok(
-        preview.indexOf('await readBrowserCopy') <
+        preview.indexOf('await resolveBrowserCopy') <
             preview.indexOf('download(file, true)'),
     );
 });

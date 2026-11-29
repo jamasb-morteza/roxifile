@@ -11,7 +11,8 @@ import {
 } from '@/lib/browserDownloadTransfer';
 import {
     browserAccount,
-    browserStorageAvailable,
+    browserCatalogAvailable,
+    browserLogoutEpoch,
     fileBrowserCopies,
     listBrowserCopies,
     markBrowserOriginalMissing,
@@ -49,6 +50,7 @@ const previewFile = ref<BrowserCopy | null>(null);
 const previewUrl = ref('');
 const previewError = ref('');
 let previewGeneration = 0;
+let epoch = browserLogoutEpoch(props.account);
 let unsubscribe: (() => void) | undefined;
 async function reload(): Promise<void> {
     if (browserAccount() !== props.account) {
@@ -59,14 +61,17 @@ async function reload(): Promise<void> {
     try {
         copies.value = await listBrowserCopies(props.account);
     } catch (cause) {
+        copies.value = [];
         error.value = message(cause);
     }
 }
 function message(cause: unknown): string {
+    if (cause instanceof DOMException && cause.name === 'NotAllowedError')
+        return t('Local offline storage is unavailable. Reconnect or choose Browser Storage in settings.');
     if (cause instanceof DOMException && cause.name === 'QuotaExceededError')
         return t('Browser storage is full. Remove browser copies or use a regular download. The previous snapshot is preserved.');
     return cause instanceof Error
-        ? cause.message
+        ? t(cause.message as import('@/lib/localization.js').TranslationKey)
         : t('Browser storage is unavailable. Use a regular download.');
 }
 async function save(id: number): Promise<void> {
@@ -98,7 +103,7 @@ async function save(id: number): Promise<void> {
 async function exportCopy(copy: BrowserCopy): Promise<void> {
     error.value = '';
     try {
-        const file = await readBrowserCopy(props.account, copy.id);
+        const file = await readBrowserCopy(props.account, copy.id, copy);
         const url = URL.createObjectURL(file);
         const link = document.createElement('a');
         link.href = url;
@@ -163,7 +168,7 @@ async function preview(copy: BrowserCopy): Promise<void> {
         return;
     }
     try {
-        const file = await readBrowserCopy(props.account, copy.id);
+        const file = await readBrowserCopy(props.account, copy.id, copy);
         if (
             generation !== previewGeneration ||
             browserAccount() !== props.account
@@ -177,7 +182,7 @@ async function preview(copy: BrowserCopy): Promise<void> {
 }
 async function remove(copy: BrowserCopy): Promise<void> {
     try {
-        await removeBrowserCopy(props.account, copy.id);
+        await removeBrowserCopy(props.account, copy.id, copy);
         await reload();
     } catch (cause) {
         error.value = message(cause);
@@ -185,12 +190,12 @@ async function remove(copy: BrowserCopy): Promise<void> {
 }
 async function checkOriginals(): Promise<void> {
     if (props.offline || !navigator.onLine) return;
-    for (const copy of visibleCopies.value) {
+    for (const id of new Set(visibleCopies.value.map(copy => copy.id))) {
         try {
-            const original = await browserOriginal(copy.id);
+            const original = await browserOriginal(id);
             await markBrowserOriginalMissing(
                 props.account,
-                copy.id,
+                id,
                 original === null,
             );
         } catch {
@@ -223,13 +228,17 @@ watch(
 onMounted(async () => {
     try {
         if (!props.offline) setBrowserAccount(props.account);
-        if (!browserStorageAvailable())
+        if (!browserCatalogAvailable())
             throw new Error(
                 t('This browser does not support offline file storage. Use a regular download.'),
             );
         retain.value = retainsBrowserCopies(props.account);
         unsubscribe = onBrowserCopiesChanged(() => {
-            if (browserAccount() !== props.account) closePreview();
+            if (browserAccount() !== props.account || browserLogoutEpoch(props.account) !== epoch) {
+                epoch = browserLogoutEpoch(props.account);
+                closePreview();
+                for (const job of jobs.value.values()) job.controller.abort();
+            }
             void reload();
         });
         await reconcileBrowserCopies(props.account);
@@ -274,7 +283,7 @@ defineExpose({ save });
                 v-model="retain"
                 type="checkbox"
                 @change="updateRetention"
-            />{{ t('Keep my browser copies after logout on this personal device. Anyone using this browser may read unencrypted copies.') }}</label
+            />{{ t('Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.') }}</label
         >
         <p v-if="loading" role="status">{{ t('Opening browser downloads…') }}</p>
         <p v-if="error" role="alert">{{ error }}</p>
@@ -324,7 +333,7 @@ defineExpose({ save });
         <ul class="space-y-3">
             <li
                 v-for="copy in visibleCopies"
-                :key="copy.id"
+                :key="`${copy.id}:${copy.storage_driver}`"
                 class="space-y-2 rounded border p-3"
                 data-test="browser-copy"
             >
@@ -337,7 +346,7 @@ defineExpose({ save });
                             ? t('Offline ready')
                             : t('Unavailable: missing or incomplete')
                     }}
-                    · {{ t('Saved :date', { date: formatDate(copy.saved_at, locale) }) }} ·
+                    · {{ t(copy.storage_driver === 'local' ? 'Local File System' : 'Browser Storage') }} · {{ t('Saved :date', { date: formatDate(copy.saved_at, locale) }) }} ·
                     {{ formatFileSize(copy.size, locale) }}
                 </p>
                 <p v-if="copy.original_missing" class="text-sm">

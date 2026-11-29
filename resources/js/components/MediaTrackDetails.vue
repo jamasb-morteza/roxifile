@@ -18,7 +18,7 @@ import {
 import {
     browserAccount,
     browserLogoutEpoch,
-    readBrowserCopy,
+    resolveBrowserCopy,
 } from '@/lib/browserDownloads';
 import {
     encryptMetadata,
@@ -134,11 +134,15 @@ async function unlock(): Promise<void> {
             identity: snapshot.storage_name,
             connection: snapshot.connection_id,
             read: async () => {
-                const encrypted = await readBrowserCopy(
+                const encrypted = await resolveBrowserCopy(
                     props.account,
                     props.track.id,
+                    undefined,
+                    (saved) => saved.encryption_header === snapshot.encryption_header &&
+                        saved.connection_id === snapshot.connection_id &&
+                        saved.size === snapshot.size,
                 )
-                    .then((file) => ({ file, dispose: async () => {} }))
+                    .then(({ file }) => ({ file, dispose: async () => {} }))
                     .catch(async () =>
                         stageDownload(
                             await fetch(
@@ -196,7 +200,7 @@ async function importEmbedded(): Promise<void> {
             ? await privateTrack.read()
             : await readEmbeddedMediaMetadata(
                   props.savedCopy
-                      ? await readBrowserCopy(props.account, props.track.id)
+                      ? (await resolveBrowserCopy(props.account, props.track.id, undefined, (row) => !row.encryption_header)).file
                       : await fetch(
                             await preparedDownloadUrl(
                                 props.track.id,

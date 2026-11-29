@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { index as sharedPlaylistsIndex } from '@/routes/shared-playlists';
 import { useLocalization } from '@/composables/useLocalization';
+import type { TranslationKey } from '@/lib/localization.js';
 import { Head, router, useHttp, usePage } from '@inertiajs/vue3';
 import {
     AudioLines,
@@ -73,6 +74,7 @@ import {
     browserLogoutEpoch,
     cacheMediaPlaylists,
     removeBrowserCopy,
+    selectedDownloadDriver,
     installOfflineShell,
     listBrowserCopies,
     localBrowserCopyIds,
@@ -824,23 +826,27 @@ async function saveOffline(ids: readonly number[]): Promise<void> {
     );
 
     try {
+        if (ids.every(id => copyIds.value.has(id))) return;
+        const driver = await selectedDownloadDriver(account);
         const result = await downloadMediaBatch(
             ids,
             copyIds.value,
             request.signal,
             (id, signal, progress) => {
-                if (id > 0) return downloadToBrowser(account, id, signal, progress);
+                if (id > 0) return downloadToBrowser(account, id, signal, progress, driver);
                 const track = chatMetadata(id);
                 if (!track) return Promise.reject(new Error('Telegram track details are unavailable.'));
-                return saveChatMusicOffline(account, track, signal, progress);
+                return saveChatMusicOffline(account, track, signal, progress, driver);
             },
             (update) => (downloadProgress.value = update),
         );
         downloadResult.value = result;
         if (result.saved.length) { offlineReady.value = true; cachePlaylists(); }
         if (result.saved.length) toast.success(result.saved.length + ' saved offline');
-        if (result.failures.length) toast.error(result.failures[0].message);
+        if (result.failures.length) toast.error(t(result.failures[0].message as TranslationKey));
         await refreshCopies();
+    } catch (cause) {
+        if (!request.signal.aborted) toast.error(t((cause instanceof Error ? cause.message : 'Offline storage usage is unavailable.') as TranslationKey));
     } finally {
         requests.delete(request);
         downloadRequest.value = undefined;

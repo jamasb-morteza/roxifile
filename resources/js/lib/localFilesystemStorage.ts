@@ -281,7 +281,7 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
         id: 'local',
         available: supported,
         // External bytes are not subject to OPFS eviction; the catalog still is.
-        async persist() { return true; },
+        async persist() { return (await navigator.storage?.persist?.().catch(() => false)) ?? false; },
         async open(account) {
             const check = accountGuard(account);
             await useDirectory(account, check, async () => {});
@@ -379,7 +379,16 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
         },
     };
 
-    return { driver, status, directoryName, select, prepareReconnect };
+    async function clearRegistered(account: number): Promise<boolean> {
+        const check = accountGuard(account);
+        const connection = await store.get(account);
+        check();
+        if (!connection) return false;
+        if (connection.paths.length) await driver.clear(account);
+        return true;
+    }
+
+    return { driver, status, directoryName, select, prepareReconnect, clearRegistered };
 }
 
 export const localFilesystemStorage = createLocalFilesystemStorage();

@@ -14,6 +14,8 @@ import {
 import { useLocalization } from '@/composables/useLocalization';
 import {
     browserStorageAvailable,
+    retainBrowserCopies,
+    retainsBrowserCopies,
     listBrowserCopies,
     onBrowserCopiesChanged,
 } from '@/lib/browserDownloads';
@@ -48,6 +50,7 @@ const preferred = ref<OfflineStorageDriverId | null>(null);
 const localStatus = ref<LocalFilesystemStatus | null>(null);
 const directoryName = ref<string | null>(null);
 const opfsAvailable = ref(false);
+const retainCopies = ref(false);
 const usage = ref<ReturnType<typeof summarizeOfflineUsage> | null>(null);
 const reconnect = ref<(() => Promise<LocalFilesystemStatus>) | null>(null);
 const busy = ref(false);
@@ -85,6 +88,7 @@ async function refresh(): Promise<void> {
         preferred.value = null;
     }
     opfsAvailable.value = browserStorageAvailable();
+    retainCopies.value = retainsBrowserCopies(id);
     localStatus.value = null;
     directoryName.value = null;
     reconnect.value = null;
@@ -191,6 +195,13 @@ function chooseDriver(driver: OfflineStorageDriverId): void {
     });
 }
 
+function updateRetention(): void {
+    const retain = retainCopies.value;
+    void perform(async (id, valid) => {
+        if (valid()) retainBrowserCopies(id, retain);
+    });
+}
+
 function refreshOnFocus(): void {
     void refresh();
 }
@@ -247,7 +258,7 @@ onUnmounted(() => {
             <p class="text-muted-foreground">
                 {{
                     t(
-                        'Your preference is saved on this browser and account. Downloads still use Browser Storage until local download integration is enabled.',
+                        'Your preference is saved on this browser and account. New offline downloads use the selected storage.',
                     )
                 }}
             </p>
@@ -428,6 +439,11 @@ onUnmounted(() => {
                 </div>
             </CardContent>
         </Card>
+
+        <label class="flex items-start gap-3 rounded-lg border p-4 text-sm">
+            <input v-model="retainCopies" type="checkbox" :disabled="busy || loading" @change="updateRetention" />
+            {{ t('Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.') }}
+        </label>
 
         <Card>
             <CardHeader>

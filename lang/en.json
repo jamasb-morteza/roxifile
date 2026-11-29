@@ -857,5 +857,15 @@
   "Connections": "Connections",
   "Proxies": "Proxies",
   "Storage preferences are unavailable in this browser.": "Storage preferences are unavailable in this browser.",
-  "Connect the local offline directory first.": "Connect the local offline directory first."
+  "Connect the local offline directory first.": "Connect the local offline directory first.",
+  "Your preference is saved on this browser and account. New offline downloads use the selected storage.": "Your preference is saved on this browser and account. New offline downloads use the selected storage.",
+  "Local offline storage is unavailable. Reconnect or choose Browser Storage in settings.": "Local offline storage is unavailable. Reconnect or choose Browser Storage in settings.",
+  "Offline storage preference changed. Retry the download.": "Offline storage preference changed. Retry the download.",
+  "Offline snapshots on this device. Removing a copy never deletes the original. Offline storage is not a backup.": "Offline snapshots on this device. Removing a copy never deletes the original. Offline storage is not a backup.",
+  "Save selected files offline": "Save selected files offline",
+  "Saving selected files offline…": "Saving selected files offline…",
+  ":count files saved offline": ":count files saved offline",
+  "Reconnect local offline storage before logout.": "Reconnect local offline storage before logout.",
+  "Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.": "Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.",
+  "Offline copies could not be cleared. Reconnect local storage if needed, retry logout, or explicitly retain copies on this personal device.": "Offline copies could not be cleared. Reconnect local storage if needed, retry logout, or explicitly retain copies on this personal device."
 }

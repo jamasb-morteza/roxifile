@@ -232,7 +232,7 @@ window.ready=true;
                 await waitFor('window.ready === true');
             }
             await open();
-            // Seed the exact v1 catalog and OPFS layout before any v2 access.
+            // Seed the exact v1 catalog and OPFS layout before any v3 access.
             await evaluate(`(async()=>{
                 const root=await navigator.storage.getDirectory();
                 const folder=await (await root.getDirectoryHandle('roxifile-browser-copies',{create:true})).getDirectoryHandle('7',{create:true});
@@ -262,6 +262,37 @@ window.ready=true;
             assert.equal(legacy.row.available, true);
             assert.equal(legacy.text, 'hello');
             await evaluate('workflow.removeBrowserCopy(7,99)');
+            // Exercise the deployed v2 schema separately before the mixed-driver tests.
+            const upgradedV2 = await evaluate(`(async()=>{
+                await new Promise((resolve,reject)=>{
+                    const request=indexedDB.deleteDatabase('roxifile-browser-downloads');
+                    request.onsuccess=resolve;request.onerror=()=>reject(request.error);
+                    request.onblocked=()=>reject(new Error('Catalog remained open'));
+                });
+                const root=await navigator.storage.getDirectory();
+                const folder=await (await root.getDirectoryHandle('roxifile-browser-copies',{create:true})).getDirectoryHandle('7',{create:true});
+                const writer=await (await folder.getFileHandle('v2-copy',{create:true})).createWritable();
+                await writer.write('hello');await writer.close();
+                const db=await new Promise((resolve,reject)=>{
+                    const request=indexedDB.open('roxifile-browser-downloads',2);
+                    request.onupgradeneeded=()=>request.result.createObjectStore('copies',{keyPath:['account','id']});
+                    request.onsuccess=()=>resolve(request.result);
+                    request.onerror=()=>reject(request.error);
+                });
+                await new Promise((resolve,reject)=>{
+                    const tx=db.transaction('copies','readwrite');
+                    tx.objectStore('copies').put({...workflow.sanitizeBrowserSnapshot({...snapshot,id:98}),account:7,path:'v2-copy',saved_at:'2026-10-30T00:00:00.000Z',original_missing:false,storage_driver:'opfs'});
+                    tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);
+                });
+                db.close();
+                const row=(await workflow.listBrowserCopies(7)).find(row=>row.id===98);
+                return {row,text:await (await workflow.readBrowserCopy(7,98)).text()};
+            })()`);
+            assert.equal(upgradedV2.row.path, 'v2-copy');
+            assert.equal(upgradedV2.row.storage_driver, 'opfs');
+            assert.equal(upgradedV2.text, 'hello');
+            await evaluate('workflow.removeBrowserCopy(7,98)');
+
             // Exercise native handle structured cloning and the local driver with
             // an OPFS-backed picker double. A real OS picker still needs manual QA.
             const local = await evaluate(`(async()=>{
@@ -279,13 +310,28 @@ window.ready=true;
                     const reopened=await restored.driver.open(7);
                     const text=await (await reopened.read(path)).text();
                     await restored.driver.clear(7);
-                    return {status,text,remaining:await Array.fromAsync(reopened.list())};
+                    const settings=await import('/resources/js/lib/offlineStorageSettings.ts');
+                    const signal=new AbortController().signal;
+                    await workflow.saveBrowserCopy(7,{...snapshot,id:97},new Response('hello'),signal,()=>{});
+                    settings.setPreferredOfflineDriver(7,'local','ready');
+                    await workflow.saveBrowserCopy(7,{...snapshot,id:97},new Response('world'),signal,()=>{});
+                    const rows=(await workflow.listBrowserCopies(7)).filter(row=>row.id===97);
+                    const preferred=await (await workflow.readBrowserCopy(7,97)).text();
+                    const opfs=await (await workflow.readBrowserCopy(7,97,rows.find(row=>row.storage_driver==='opfs'))).text();
+                    Object.defineProperty(window,'showDirectoryPicker',{configurable:true,value:undefined});
+                    const fallback=await (await workflow.readBrowserCopy(7,97)).text();
+                    let blocked=false;
+                    try {await workflow.saveBrowserCopy(7,{...snapshot,id:97},new Response('other'),signal,()=>{});} catch {blocked=true;}
+                    Object.defineProperty(window,'showDirectoryPicker',{configurable:true,value:async()=>root});
+                    settings.setPreferredOfflineDriver(7,'opfs','ready');
+                    await workflow.removeBrowserCopy(7,97);
+                    return {status,text,remaining:await Array.fromAsync(reopened.list()),count:rows.length,preferred,opfs,fallback,blocked};
                 } finally {
                     if(picker)Object.defineProperty(window,'showDirectoryPicker',picker);
                     else delete window.showDirectoryPicker;
                 }
             })()`);
-            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [] });
+            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [], count: 2, preferred: 'world', opfs: 'hello', fallback: 'hello', blocked: true });
             await evaluate('workflow.installOfflineShell()');
             const saved = await evaluate(
                 `(async()=>{Object.defineProperty(navigator.storage,'persist',{configurable:true,value:async()=>false});const result=await transfer.downloadToBrowser(7,1,new AbortController().signal,()=>{});return {text:await (await workflow.readBrowserCopy(7,1)).text(),rows:await workflow.listBrowserCopies(7),persistent:result.persistent};})()`,

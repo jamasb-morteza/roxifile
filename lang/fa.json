@@ -857,5 +857,15 @@
   "Connections": "اتصال‌ها",
   "Proxies": "پروکسی‌ها",
   "Storage preferences are unavailable in this browser.": "تنظیمات ذخیره‌سازی در این مرورگر در دسترس نیست.",
-  "Connect the local offline directory first.": "ابتدا پوشه آفلاین محلی را متصل کنید."
+  "Connect the local offline directory first.": "ابتدا پوشه آفلاین محلی را متصل کنید.",
+  "Your preference is saved on this browser and account. New offline downloads use the selected storage.": "انتخاب شما در همین مرورگر و حساب ذخیره می‌شود. دانلودهای آفلاین جدید در فضای انتخاب‌شده ذخیره می‌شوند.",
+  "Local offline storage is unavailable. Reconnect or choose Browser Storage in settings.": "فضای آفلاین محلی در دسترس نیست. پوشه را دوباره متصل کنید یا در تنظیمات فضای مرورگر را انتخاب کنید.",
+  "Offline storage preference changed. Retry the download.": "انتخاب فضای آفلاین تغییر کرد. دانلود را دوباره انجام دهید.",
+  "Offline snapshots on this device. Removing a copy never deletes the original. Offline storage is not a backup.": "نسخه‌های آفلاین این دستگاه. حذف نسخه آفلاین هرگز فایل اصلی را حذف نمی‌کند. ذخیره‌سازی آفلاین جایگزین پشتیبان‌گیری نیست.",
+  "Save selected files offline": "ذخیره فایل‌های انتخاب‌شده برای استفاده آفلاین",
+  "Saving selected files offline…": "در حال ذخیره آفلاین فایل‌های انتخاب‌شده…",
+  ":count files saved offline": ":count فایل برای استفاده آفلاین ذخیره شد",
+  "Reconnect local offline storage before logout.": "قبل از خروج، فضای آفلاین محلی را دوباره متصل کنید.",
+  "Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.": "نسخه‌های آفلاین را پس از خروج روی این دستگاه شخصی نگه دارید. افراد دارای دسترسی به دستگاه ممکن است فایل‌های رمزنگاری‌نشده را بخوانند.",
+  "Offline copies could not be cleared. Reconnect local storage if needed, retry logout, or explicitly retain copies on this personal device.": "نسخه‌های آفلاین پاک نشدند. در صورت نیاز پوشه محلی را دوباره متصل کنید، خروج را تکرار کنید یا صریحاً نگهداری نسخه‌ها را روی این دستگاه شخصی انتخاب کنید."
 }

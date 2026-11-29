@@ -1,3 +1,4 @@
+import type { OfflineStorageDriverId } from './offlineStorage';
 import type { BrowserSnapshot, MediaTag } from './browserDownloads';
 export type MusicConnection = { id: number; name: string; shared: boolean };
 export type MusicChat = { id: string; name: string; type: 'private' | 'group' | 'supergroup' | 'channel' };
@@ -36,15 +37,25 @@ export function chatBrowserSnapshot(track: ChatTrack): BrowserSnapshot {
         encryption_mode: 'none', encryption_header: null, metadata_protected: false, protected_metadata: null, vault_envelope: null };
 }
 
-export async function saveChatMusicOffline(account: number, track: ChatTrack, signal: AbortSignal, progress: (bytes: number, total: number) => void) {
-    const { installOfflineShell, saveBrowserCopy } = await import('./browserDownloads');
+export async function saveChatMusicOffline(account: number, track: ChatTrack, signal: AbortSignal, progress: (bytes: number, total: number) => void, expectedDriver?: OfflineStorageDriverId) {
+    const { installOfflineShell, saveBrowserCopy, selectedDownloadDriver, browserAccount, browserLogoutEpoch } = await import('./browserDownloads');
+    const epoch = browserLogoutEpoch(account);
+    const driver = await selectedDownloadDriver(account);
+    if (expectedDriver && driver !== expectedDriver) throw new Error('Offline storage preference changed. Retry the download.');
     await installOfflineShell();
     const response = await fetch(chatStreamUrl(track.id), { credentials: 'same-origin', signal });
     if (response.status !== 200 || !response.headers.get('Content-Type')?.startsWith('audio/')) {
         await response.body?.cancel();
         throw new Error('Telegram music could not be downloaded. Try again online.');
     }
-    return saveBrowserCopy(account, chatBrowserSnapshot(track), response, signal, bytes => progress(bytes, track.size));
+    try {
+        signal.throwIfAborted();
+        if (browserAccount() !== account || browserLogoutEpoch(account) !== epoch)
+            throw new Error('The active account changed. Reopen Browser downloads.');
+        return await saveBrowserCopy(account, chatBrowserSnapshot(track), response, signal, bytes => progress(bytes, track.size), driver);
+    } finally {
+        await response.body?.cancel().catch(() => {});
+    }
 }
 
 export async function changeChatPlaylistMembership(playlist: number, track: number, remove = false): Promise<void> {

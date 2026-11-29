@@ -28,7 +28,7 @@ const handleLogout = async () => {
         router.post(logout.url());
     } catch {
         toast.error(
-            t('Browser copies could not be cleared. Retry logout, or explicitly retain copies on this personal device.'),
+            t('Offline copies could not be cleared. Reconnect local storage if needed, retry logout, or explicitly retain copies on this personal device.'),
         );
     }
 };

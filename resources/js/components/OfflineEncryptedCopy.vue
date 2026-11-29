@@ -182,7 +182,7 @@ async function download(): Promise<void> {
     error.value = '';
     let destination: FileSystemWritableFileStream | undefined;
     try {
-        const ciphertext = await readBrowserCopy(account, savedCopy.id);
+        const ciphertext = await readBrowserCopy(account, savedCopy.id, savedCopy);
         assertDownloadIsCurrent(
             controller,
             generation,
@@ -312,7 +312,7 @@ async function preview(): Promise<void> {
     releasePreview = () => abort.abort();
     let ciphertext: File | undefined;
     try {
-        ciphertext = await readBrowserCopy(props.account, copy().id);
+        ciphertext = await readBrowserCopy(props.account, copy().id, copy());
         if (ciphertext.size > 32 * 1024 * 1024) {
             const mime = displayMime();
             if (

@@ -19,7 +19,7 @@ export function preferredOfflineDriver(
 }
 
 // An unavailable local preference must remain local until the user explicitly
-// changes it. This does not activate downloads until OFFLINE-04.
+// changes it. Existing copies are independent of this preference.
 export function setPreferredOfflineDriver(
     account: number,
     driver: OfflineStorageDriverId,

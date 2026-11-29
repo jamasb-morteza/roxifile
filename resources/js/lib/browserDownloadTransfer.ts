@@ -1,8 +1,11 @@
 import * as files from '@/routes/files';
 import * as operations from '@/routes/file-operations';
+import type { OfflineStorageDriverId } from './offlineStorage';
 import type { MetadataEnvelope, VaultEnvelope } from './contentsEncryption';
 import {
-    browserStorageAvailable,
+    selectedDownloadDriver,
+    browserAccount,
+    browserLogoutEpoch,
     installOfflineShell,
     saveBrowserCopy,
     type BrowserSnapshot,
@@ -69,11 +72,12 @@ export async function downloadToBrowser(
     id: number,
     signal: AbortSignal,
     progress: (bytes: number, total: number) => void,
+    expectedDriver?: OfflineStorageDriverId,
 ): Promise<{ persistent: boolean }> {
-    if (!browserStorageAvailable())
-        throw new Error(
-            'This browser does not support offline file storage. Use a regular download.',
-        );
+    const epoch = browserLogoutEpoch(account);
+    const driver = await selectedDownloadDriver(account);
+    if (expectedDriver && driver !== expectedDriver)
+        throw new Error('Offline storage preference changed. Retry the download.');
     await installOfflineShell();
     const file = await browserOriginal(id, signal);
     if (!file)
@@ -107,9 +111,16 @@ export async function downloadToBrowser(
                 : 'The download could not be streamed. Retry the download.',
         );
 
-    return saveBrowserCopy(account, file, response, signal, (bytes) =>
-        progress(bytes, file.size),
-    );
+    try {
+        signal.throwIfAborted();
+        if (browserAccount() !== account || browserLogoutEpoch(account) !== epoch)
+            throw new Error('The active account changed. Reopen Browser downloads.');
+        return await saveBrowserCopy(account, file, response, signal, (bytes) =>
+            progress(bytes, file.size), driver,
+        );
+    } finally {
+        await response.body?.cancel().catch(() => {});
+    }
 }
 
 export async function preparedDownloadUrl(
