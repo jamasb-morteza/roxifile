@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+    AudioLines,
     Maximize,
     Minimize,
     Pause,
@@ -8,7 +9,7 @@ import {
     Volume2,
     VolumeX,
 } from '@lucide/vue';
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { onBeforeUnmount, ref, watch } from 'vue';
 import {
     canProcessMedia,
     createMediaAudioGraph,
@@ -17,7 +18,7 @@ import {
 } from '@/lib/mediaEqualizer';
 import { normalizeVolume } from '@/lib/mediaShortcuts';
 import { useLocalization } from '@/composables/useLocalization';
-import { waveformPeaks } from '@/lib/mediaWaveform';
+import { paintVisualizer, smoothBands, spectrumBands, type VisualizerMode } from '@/lib/mediaVisualizer';
 
 const { t } = useLocalization();
 const props = defineProps<{
@@ -40,9 +41,17 @@ const equalizerReady = ref(false);
 const bypass = ref(false);
 const preset = ref<keyof typeof equalizerPresets | 'Custom'>('Flat');
 const gains = ref<number[]>([...equalizerPresets.Flat]);
-const progress = computed(() =>
-    duration.value ? (elapsed.value / duration.value) * 100 : 0,
-);
+const mode = ref<VisualizerMode>('spectrum');
+const modes: VisualizerMode[] = ['spectrum', 'wave', 'orbit'];
+let smoothed: number[] = [];
+let lastSamples = new Float32Array(0);
+let observer: ResizeObserver | undefined;
+let accent = '#818cf8';
+let lastFrame = 0;
+function cycleVisualizer(): void {
+    mode.value = modes[(modes.indexOf(mode.value) + 1) % modes.length];
+    draw();
+}
 let context: AudioContext | undefined;
 let graph: ReturnType<typeof createMediaAudioGraph>;
 let animation = 0;
@@ -69,27 +78,24 @@ function clock(seconds: number): string {
     return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
 }
 
-function draw(peaks: number[]): void {
+function draw(): void {
     const surface = canvas.value;
-    const brush = surface?.getContext('2d');
-    if (!surface || !brush) return;
-    const { width, height } = surface;
-    brush.clearRect(0, 0, width, height);
-    const spacing = width / peaks.length;
-    peaks.forEach((peak, index) => {
-        const amplitude = Math.max(3, Math.min(1, peak * 2.4) * height * 0.85);
-        brush.fillStyle =
-            (index / peaks.length) * 100 <= progress.value
-                ? '#6ee7b7'
-                : '#6b8b82';
-        brush.fillRect(
-            index * spacing,
-            (height - amplitude) / 2,
-            spacing * 0.62,
-            amplitude,
-        );
-    });
+    if (!surface) return;
+    paintVisualizer(surface, mode.value, smoothed, lastSamples, accent, playing.value && equalizerReady.value);
 }
+
+watch(canvas, (surface, _, cleanup) => {
+    if (!surface) return;
+    const update = () => {
+        accent = getComputedStyle(surface).color || '#818cf8';
+        draw();
+    };
+    update();
+    observer = new ResizeObserver(update);
+    observer.observe(surface);
+    cleanup(() => observer?.disconnect());
+}, { flush: 'post' });
+watch([playing, equalizerReady], draw);
 
 async function visualise(element: HTMLMediaElement): Promise<void> {
     if (
@@ -111,14 +117,26 @@ async function visualise(element: HTMLMediaElement): Promise<void> {
         cancelAnimationFrame(animation);
         const { analyser } = graph;
         const signal = new Float32Array(analyser.fftSize);
-        function paint(): void {
-            analyser.getFloatTimeDomainData(signal);
-            draw(waveformPeaks(signal, 80));
+        const frequencies = new Uint8Array(analyser.frequencyBinCount);
+        const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const interval = reduced ? 120 : 1000 / 60;
+        lastFrame = 0;
+        function paint(now: number): void {
+            if (now - lastFrame >= interval) {
+                lastFrame = now;
+                analyser.getByteFrequencyData(frequencies);
+                analyser.getFloatTimeDomainData(signal);
+                smoothed = smoothBands(smoothed, spectrumBands(frequencies, audio.sampleRate, 64));
+                lastSamples = signal;
+                draw();
+            }
             animation = requestAnimationFrame(paint);
         }
-        paint();
+        animation = requestAnimationFrame(paint);
     } catch {
-        draw(Array<number>(80).fill(0));
+        smoothed = [];
+        lastSamples = new Float32Array(0);
+        draw();
     }
 }
 
@@ -136,7 +154,9 @@ watch(
             volume.value = element?.volume ?? 1;
         }
         sync();
-        draw(Array<number>(80).fill(0));
+        smoothed = [];
+        lastSamples = new Float32Array(0);
+        draw();
         if (!element) return;
         try {
             element.volume = normalizeVolume(
@@ -271,22 +291,22 @@ onBeforeUnmount(() => {
         <div
             class="space-y-2 bg-linear-to-br from-primary/10 to-card p-3 sm:px-4"
         >
-            <canvas
-                v-if="!video"
-                ref="canvas"
-                width="640"
-                :height="fullscreen ? 240 : 96"
-                class="w-full"
-                :class="
-                    fullscreen
-                        ? 'h-[clamp(5rem,28vh,20rem)]'
-                        : compact
-                          ? 'h-8'
-                          : 'h-20'
-                "
-                :aria-label="t('Live audio waveform')"
-                role="img"
-            />
+            <div v-if="!video" class="relative isolate overflow-hidden rounded-lg border border-white/10 bg-[#080c1c]">
+                <canvas
+                    ref="canvas"
+                    class="block w-full text-primary"
+                    :class="fullscreen ? 'h-[clamp(8rem,32vh,24rem)]' : compact ? 'h-12' : 'h-28'"
+                    :aria-label="t('Live audio waveform')"
+                    role="img"
+                />
+                <div class="pointer-events-none absolute start-2 top-1.5 flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-widest text-slate-400">
+                    <span class="size-1.5 rounded-full" :class="playing && equalizerReady ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-slate-600'" />
+                    {{ playing && equalizerReady ? 'Live' : 'Audio' }}
+                </div>
+                <button type="button" class="absolute end-1 top-1 flex items-center gap-1 rounded-md bg-slate-900/80 px-2 py-1 text-[10px] font-medium capitalize text-slate-200 hover:bg-slate-700 focus-visible:ring-2 focus-visible:ring-white" :aria-label="'Change visualizer mode: ' + mode" title="Switch visualizer style" @click="cycleVisualizer">
+                    <AudioLines class="size-3" /> {{ mode }}
+                </button>
+            </div>
             <div class="flex flex-wrap items-center gap-2 sm:gap-3">
                 <button
                     type="button"
