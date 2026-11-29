@@ -2,6 +2,7 @@
 
 namespace App\Domains\Files\Rules;
 
+use App\Domains\Files\Data\FileConditionTree;
 use App\Domains\Files\Enums\FileStatus;
 use App\Domains\Files\Enums\FileType;
 use Closure;
@@ -25,6 +26,46 @@ class SavedFileConditions implements ValidationRule
     ];
 
     public function validate(string $attribute, mixed $value, Closure $fail): void
+    {
+        $remaining = FileConditionTree::MAX_NODES;
+        $this->validateGroup($value, 0, $remaining, $fail);
+    }
+
+    private function validateGroup(mixed $nodes, int $depth, int &$remaining, Closure $fail): void
+    {
+        if (! is_array($nodes) || ! array_is_list($nodes) || ($depth > 0 && $nodes === [])) {
+            $fail(__('Condition groups must contain at least one condition.'));
+
+            return;
+        }
+        foreach ($nodes as $node) {
+            if (--$remaining < 0) {
+                $fail(__('A saved view supports up to 20 conditions and groups in total.'));
+
+                return;
+            }
+            if (is_array($node) && array_key_exists('conditions', $node)) {
+                if (count($node) !== 2 || ! in_array($node['mode'] ?? null, ['all', 'any'], true)) {
+                    $fail(__('Invalid condition group.'));
+
+                    return;
+                }
+                if ($depth >= FileConditionTree::MAX_GROUP_DEPTH) {
+                    $fail(__('Condition groups can be nested up to three levels.'));
+
+                    return;
+                }
+                $this->validateGroup($node['conditions'], $depth + 1, $remaining, $fail);
+                if ($remaining < 0) {
+                    return;
+                }
+            } else {
+                $this->validateLeaf($node, $fail);
+            }
+        }
+    }
+
+    private function validateLeaf(mixed $value, Closure $fail): void
     {
         if (! is_array($value) || count($value) !== 3
             || ! is_string($value['field'] ?? null) || ! is_string($value['operator'] ?? null)

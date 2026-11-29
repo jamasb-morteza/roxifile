@@ -198,4 +198,88 @@ class SavedFileSearchTest extends TestCase
         $this->deleteJson('/tags/'.$target->id)->assertOk();
         $this->getJson($url)->assertJsonPath('saved_view_unavailable', true)->assertJsonPath('files.total', 0);
     }
+
+    public function test_nested_groups_match_boolean_logic_and_keep_security_boundaries(): void
+    {
+        $user = User::factory()->create();
+        $work = Tag::factory()->forUser($user)->create();
+        $projects = Tag::factory()->forUser($user)->create();
+        $protected = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => 'contents_and_metadata']);
+        $factory = File::factory()->uploaded()->state(['user_id' => $user->id, 'size' => 5000, 'updated_at' => now()->subDay()]);
+        $pdf = $factory->create(['name' => 'work.pdf']);
+        $pdf->tags()->attach($work);
+        $image = $factory->create(['name' => 'project.png']);
+        $image->tags()->attach($projects);
+        $wrongType = $factory->create(['name' => 'work.mp3']);
+        $wrongType->tags()->attach($work);
+        $factory->create(['name' => 'untagged.pdf']);
+        $small = $factory->create(['name' => 'small.pdf', 'size' => 10]);
+        $small->tags()->attach($work);
+        $old = $factory->create(['name' => 'old.pdf', 'updated_at' => now()->subDays(90)]);
+        $old->tags()->attach($work);
+        $private = $factory->create(['name' => 'private.pdf', 'telegram_connection_id' => $protected->id]);
+        $private->tags()->attach($work);
+        $trashed = $factory->create(['name' => 'trashed.pdf']);
+        $trashed->tags()->attach($work);
+        $trashed->delete();
+        $foreign = $factory->create(['name' => 'foreign.pdf', 'user_id' => User::factory()->create()->id]);
+        $foreign->tags()->attach($work);
+
+        $conditions = [
+            ['mode' => 'any', 'conditions' => [
+                ['field' => 'tag', 'operator' => 'equals', 'value' => (string) $work->id],
+                ['field' => 'tag', 'operator' => 'equals', 'value' => $projects->id],
+            ]],
+            ['mode' => 'any', 'conditions' => [
+                ['field' => 'extension', 'operator' => 'equals', 'value' => 'pdf'],
+                ['mode' => 'all', 'conditions' => [
+                    ['field' => 'extension', 'operator' => 'equals', 'value' => 'png'],
+                    ['field' => 'name', 'operator' => 'contains', 'value' => 'project'],
+                ]],
+            ]],
+            ['field' => 'updated_at', 'operator' => 'last_days', 'value' => 30],
+        ];
+        $this->withoutVite()->actingAs($user);
+        $id = $this->postJson('/saved-file-searches', ['name' => 'Nested', 'kind' => 'smart_folder', 'filters' => [
+            'min_size' => 100, 'condition_mode' => 'all', 'conditions' => $conditions,
+        ]])->assertCreated()->assertJsonPath('view.filters.conditions.0.conditions.0.value', $work->id)->json('view.id');
+        $url = '/files?saved_search_id='.$id;
+        $this->assertEqualsCanonicalizing([$pdf->id, $image->id], array_column($this->getJson($url)->assertOk()->json('files.data'), 'id'));
+
+        $this->patchJson('/tags/'.$work->id, ['name' => $projects->name])->assertOk();
+        File::query()->whereKey($old->id)->update(['updated_at' => now()->subDays(90)]);
+        $this->getJson($url)->assertJsonPath('active_saved_view.filters.conditions.0.conditions.0.value', $projects->id)->assertJsonPath('files.total', 2);
+        $this->deleteJson('/tags/'.$projects->id)->assertOk();
+        $this->getJson($url)->assertJsonPath('files.total', 0)->assertJsonPath('saved_view_unavailable', true);
+    }
+
+    public function test_nested_groups_reject_empty_malformed_excessive_and_foreign_conditions(): void
+    {
+        $user = User::factory()->create();
+        $foreign = Tag::factory()->create();
+        $protected = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => 'contents_and_metadata']);
+        $leaf = ['field' => 'extension', 'operator' => 'equals', 'value' => 'pdf'];
+        $tooDeep = $leaf;
+        for ($i = 0; $i < 4; $i++) {
+            $tooDeep = ['mode' => 'any', 'conditions' => [$tooDeep]];
+        }
+        $this->actingAs($user);
+        foreach ([
+            ['mode' => 'all', 'conditions' => []],
+            ['mode' => 'xor', 'conditions' => [$leaf]],
+            ['mode' => 'any', 'conditions' => [$leaf], 'extra' => true],
+            ['mode' => 'all', 'conditions' => ['first' => $leaf]],
+            ['mode' => 'all', 'conditions' => [null]],
+            ['mode' => 'all', 'conditions' => [['field' => 'name', 'operator' => 'gte', 'value' => 'x']]],
+            ['mode' => 'any', 'conditions' => [['field' => 'tag', 'operator' => 'not_equals', 'value' => $foreign->id]]],
+            ['mode' => 'any', 'conditions' => [['field' => 'telegram_connection_id', 'operator' => 'not_equals', 'value' => $protected->id]]],
+            ['mode' => 'all', 'conditions' => array_fill(0, 20, $leaf)],
+            $tooDeep,
+        ] as $node) {
+            $this->postJson('/saved-file-searches', ['name' => 'Invalid', 'kind' => 'smart_folder', 'filters' => ['conditions' => [$node]]])->assertUnprocessable();
+        }
+        $this->assertDatabaseCount('saved_file_searches', 0);
+        $valid = ['mode' => 'all', 'conditions' => array_fill(0, 19, $leaf)];
+        $this->postJson('/saved-file-searches', ['name' => 'Valid', 'kind' => 'saved_search', 'filters' => ['conditions' => [$valid]]])->assertCreated();
+    }
 }

@@ -653,5 +653,12 @@
   "This workspace has reached its member limit.": "This workspace has reached its member limit.",
   "Bot uploads are limited to 20 MiB.": "Bot uploads are limited to 20 MiB.",
   "Workspace uploads": "Workspace uploads",
-  "Create workspace": "Create workspace"
+  "Create workspace": "Create workspace",
+  "Condition groups must contain at least one condition.": "Condition groups must contain at least one condition.",
+  "A saved view supports up to 20 conditions and groups in total.": "A saved view supports up to 20 conditions and groups in total.",
+  "Invalid condition group.": "Invalid condition group.",
+  "Condition groups can be nested up to three levels.": "Condition groups can be nested up to three levels.",
+  "Condition group": "Condition group",
+  "Remove group": "Remove group",
+  "Add group": "Add group"
 }

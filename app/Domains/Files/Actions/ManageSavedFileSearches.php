@@ -2,6 +2,7 @@
 
 namespace App\Domains\Files\Actions;
 
+use App\Domains\Files\Data\FileConditionTree;
 use App\Domains\Files\Data\SavedFileSearchData;
 use App\Domains\Identity\Models\User;
 use Illuminate\Database\Query\Builder;
@@ -50,13 +51,13 @@ class ManageSavedFileSearches
                 $filters[$key] = $filters[$key] === null ? null : (int) $filters[$key];
             }
             $filters['tag_ids'] = array_values(array_unique(array_map(intval(...), $filters['tag_ids'])));
-            $filters['conditions'] = array_values(array_map(function (array $condition): array {
+            $filters['conditions'] = FileConditionTree::mapLeaves($filters['conditions'], function (array $condition): array {
                 if (in_array($condition['field'], ['size', 'tag', 'telegram_connection_id'], true) || $condition['operator'] === 'last_days') {
                     $condition['value'] = (int) $condition['value'];
                 }
 
                 return $condition;
-            }, $filters['conditions']));
+            });
             if ($filters['scope'] === 'all') {
                 $filters['directory_id'] = null;
             }
@@ -85,7 +86,7 @@ class ManageSavedFileSearches
     /** A missing reference must not silently broaden a saved query (especially NOT tags). */
     public function hasUnavailableRules(User $user, array $filters): bool
     {
-        $conditions = collect($filters['conditions'] ?? []);
+        $conditions = collect(FileConditionTree::leaves($filters['conditions'] ?? []));
         $ids = array_values(array_unique([...($filters['tag_ids'] ?? []), ...$conditions->where('field', 'tag')->pluck('value')->all()]));
         $connections = array_values(array_unique(array_filter([$filters['telegram_connection_id'] ?? null, ...$conditions->where('field', 'telegram_connection_id')->pluck('value')->all()], fn ($id) => $id !== null)));
         if ($connections !== [] && $user->telegramConnections()->whereIn('id', $connections)->where('encryption_mode', '!=', 'contents_and_metadata')->count() !== count($connections)) {
@@ -106,15 +107,15 @@ class ManageSavedFileSearches
     {
         foreach ($this->query($userId)->get(['id', 'filters']) as $row) {
             $filters = json_decode($row->filters, true, flags: JSON_THROW_ON_ERROR);
-            $conditions = $filters['conditions'] ?? [];
             $updated = false;
-            foreach ($conditions as &$condition) {
+            $conditions = FileConditionTree::mapLeaves($filters['conditions'] ?? [], function (array $condition) use ($sourceId, $targetId, &$updated): array {
                 if ($condition['field'] === 'tag' && $condition['value'] === $sourceId) {
                     $condition['value'] = $targetId;
                     $updated = true;
                 }
-            }
-            unset($condition);
+
+                return $condition;
+            });
             if (! $updated && ! in_array($sourceId, $filters['tag_ids'] ?? [], true)) {
                 continue;
             }

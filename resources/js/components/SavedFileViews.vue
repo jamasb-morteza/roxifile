@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } f
 import * as routes from '@/routes/saved-file-searches';
 import { index as filesIndex } from '@/routes/files';
 import FileConditionBuilder from '@/components/FileConditionBuilder.vue';
-import { savedFileFilters, type SavedFileFilters, type SavedFileView } from '@/lib/savedFileViews';
+import { cloneFileConditionNodes, savedFileFilters, type FileConditionNode, type SavedFileFilters, type SavedFileView } from '@/lib/savedFileViews';
 
 const props = defineProps<{
     views: SavedFileView[];
@@ -26,7 +26,10 @@ const open = ref(false);
 const target = ref<SavedFileView | null>(null);
 const deleting = ref<SavedFileView | null>(null);
 const filter = ref('');
-const form = useHttp({ name: '', kind: 'smart_folder' as SavedFileView['kind'], filters: savedFileFilters({}, null) });
+const { conditions: initialConditions, ...initialFilters } = savedFileFilters({}, null);
+const conditions = ref<FileConditionNode[]>(initialConditions);
+const form = useHttp({ name: '', kind: 'smart_folder' as SavedFileView['kind'], filters: initialFilters });
+form.transform(data => ({ ...data, filters: { ...data.filters, conditions: cloneFileConditionNodes(conditions.value) } }));
 const deleteForm = useHttp({});
 const matchingTags = computed(() => {
     const q = filter.value.trim().toLocaleLowerCase();
@@ -39,8 +42,9 @@ function begin(kind: SavedFileView['kind'], view: SavedFileView | null = null): 
     target.value = view;
     form.name = view?.name ?? '';
     form.kind = view?.kind ?? kind;
-    const filters = view?.filters ?? props.current;
-    form.filters = { ...filters, tag_ids: [...filters.tag_ids], condition_mode: filters.condition_mode ?? 'all', conditions: (filters.conditions ?? []).map(condition => ({ ...condition })) };
+    const { conditions: savedConditions, ...filters } = view?.filters ?? props.current;
+    conditions.value = cloneFileConditionNodes(savedConditions ?? []);
+    form.filters = { ...filters, tag_ids: [...filters.tag_ids], condition_mode: filters.condition_mode ?? 'all' };
     form.clearErrors();
     filter.value = '';
     open.value = true;
@@ -107,7 +111,7 @@ function remove(): void {
             </template>
         </div>
         <Dialog :open="open" @update:open="value => !form.processing && (open = value)">
-            <DialogContent class="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
+            <DialogContent class="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
                 <DialogTitle>{{ target ? t('Edit saved view') : form.kind === 'smart_folder' ? t('New smart folder') : t('Save search') }}</DialogTitle>
                 <DialogDescription>{{ t('Matching files update automatically. Rules are combined with AND, except for the selected tag mode.') }}</DialogDescription>
                 <form class="grid gap-3" @submit.prevent="save">
@@ -165,7 +169,7 @@ function remove(): void {
                             <button v-for="id in missingTags" :key="id" type="button" class="text-destructive flex items-center gap-1 text-sm" @click="form.filters.tag_ids = form.filters.tag_ids.filter(item => item !== id)"><X class="size-3.5" />{{ t('Unavailable reference') }} #{{ id }}</button>
                         </div>
                     </div>
-                    <FileConditionBuilder v-model:conditions="form.filters.conditions" v-model:mode="form.filters.condition_mode" :tags="tags" :connections="connections" />
+                    <FileConditionBuilder v-model:conditions="conditions" v-model:mode="form.filters.condition_mode" :tags="tags" :connections="connections" />
                     <div class="grid gap-3 sm:grid-cols-2">
                         <label class="grid gap-1 text-sm">{{ t('Sort field') }}<select v-model="form.filters.sort" class="bg-background h-9 rounded-md border px-2"><option v-for="field in ['name','size','created_at','updated_at','file_type']" :key="field" :value="field">{{ field.replace('_', ' ') }}</option></select></label>
                         <label class="grid gap-1 text-sm">{{ t('Sort direction') }}<select v-model="form.filters.direction" class="bg-background h-9 rounded-md border px-2"><option value="asc">{{ t('Ascending') }}</option><option value="desc">{{ t('Descending') }}</option></select></label>

@@ -254,3 +254,15 @@ test('advanced saved conditions use field-specific defaults and never capture pr
     assert.ok(!conditionOperators.size.includes('contains'));
     assert.deepEqual(savedFileFilters({ conditions: [{ field: 'name', operator: 'contains', value: 'secret' }] }, null).conditions, []);
 });
+
+test('nested file condition trees count every node and clone without sharing children', async () => {
+    const { countFileConditionNodes, cloneFileConditionNodes, isFileConditionGroup, newFileCondition } = await import('../../resources/js/lib/savedFileViews.ts');
+    const tree = [{ mode: 'all', conditions: [newFileCondition('tagged'), { mode: 'any', conditions: [newFileCondition('file_type')] }] }];
+    assert.equal(countFileConditionNodes(tree), 4);
+    assert.equal(isFileConditionGroup(tree[0]), true);
+    assert.equal(isFileConditionGroup(tree[0].conditions[0]), false);
+    const copy = cloneFileConditionNodes(tree);
+    copy[0].conditions[1].conditions[0].value = 'audio';
+    assert.equal(tree[0].conditions[1].conditions[0].value, 'pdf');
+    assert.equal(countFileConditionNodes([]), 0);
+});

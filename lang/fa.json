@@ -653,5 +653,12 @@
   "This workspace has reached its member limit.": "سقف اعضای فضای کاری پر شده است.",
   "Bot uploads are limited to 20 MiB.": "آپلود ربات به ۲۰ مگابایت محدود است.",
   "Workspace uploads": "آپلودهای فضای کاری",
-  "Create workspace": "ایجاد فضای کاری"
+  "Create workspace": "ایجاد فضای کاری",
+  "Condition groups must contain at least one condition.": "هر گروه باید حداقل یک شرط داشته باشد.",
+  "A saved view supports up to 20 conditions and groups in total.": "هر نمای ذخیره‌شده حداکثر ۲۰ شرط و گروه دارد.",
+  "Invalid condition group.": "گروه شرط نامعتبر است.",
+  "Condition groups can be nested up to three levels.": "گروه‌ها می‌توانند تا سه سطح تودرتو باشند.",
+  "Condition group": "گروه شرط",
+  "Remove group": "حذف گروه",
+  "Add group": "افزودن گروه"
 }

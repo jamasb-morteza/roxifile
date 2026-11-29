@@ -1,4 +1,18 @@
 export type FileCondition = { field: string; operator: string; value: string | number | boolean };
+export type FileConditionMode = 'all' | 'any';
+export type FileConditionGroup = { mode: FileConditionMode; conditions: FileConditionNode[] };
+export type FileConditionNode = FileCondition | FileConditionGroup;
+export const MAX_CONDITION_NODES = 20;
+export const MAX_CONDITION_GROUP_DEPTH = 3;
+export function isFileConditionGroup(node: FileConditionNode): node is FileConditionGroup {
+    return 'conditions' in node;
+}
+export function countFileConditionNodes(nodes: FileConditionNode[]): number {
+    return nodes.reduce((count, node) => count + 1 + (isFileConditionGroup(node) ? countFileConditionNodes(node.conditions) : 0), 0);
+}
+export function cloneFileConditionNodes(nodes: FileConditionNode[]): FileConditionNode[] {
+    return nodes.map(node => isFileConditionGroup(node) ? { mode: node.mode, conditions: cloneFileConditionNodes(node.conditions) } : { ...node });
+}
 export const conditionOperators = {
     name: ['contains', 'not_contains', 'equals', 'not_equals'],
     description: ['contains', 'not_contains'],
@@ -17,8 +31,8 @@ export function newFileCondition(field: keyof typeof conditionOperators = 'name'
     return { field, operator: conditionOperators[field][0], value: field === 'tagged' ? false : field === 'size' ? 0 : field === 'file_type' ? 'pdf' : field === 'status' ? 'uploaded' : '' };
 }
 export type SavedFileFilters = {
-    condition_mode: 'all' | 'any';
-    conditions: FileCondition[];
+    condition_mode: FileConditionMode;
+    conditions: FileConditionNode[];
     q: string | null;
     description: string | null;
     file_type: string | null;

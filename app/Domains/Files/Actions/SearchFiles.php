@@ -42,7 +42,7 @@ class SearchFiles
      *     per_page?: ?int,
      *     trash?: bool,
      *     global?: bool,
-     *     conditions?: list<array{field: string, operator: string, value: mixed}>,
+     *     conditions?: list<array<string, mixed>>,
      *     condition_mode?: string,
      * }  $filters
      * @return LengthAwarePaginator<int, File>

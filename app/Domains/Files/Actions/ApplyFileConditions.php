@@ -9,7 +9,7 @@ use Illuminate\Support\Facades\DB;
 class ApplyFileConditions
 {
     /** @param Builder<File> $query
-     * @param  list<array{field: string, operator: string, value: mixed}>  $conditions
+     * @param  list<array<string, mixed>>  $conditions
      */
     public function handle(Builder $query, int $userId, array $conditions, string $mode): void
     {
@@ -19,7 +19,13 @@ class ApplyFileConditions
 
         $query->where(function (Builder $group) use ($userId, $conditions, $mode): void {
             foreach ($conditions as $condition) {
-                $group->where(fn (Builder $clause) => $this->apply($clause, $userId, $condition), boolean: $mode === 'any' ? 'or' : 'and');
+                $group->where(function (Builder $clause) use ($userId, $condition): void {
+                    if (array_key_exists('conditions', $condition)) {
+                        $this->handle($clause, $userId, $condition['conditions'], $condition['mode']);
+                    } else {
+                        $this->apply($clause, $userId, $condition);
+                    }
+                }, boolean: $mode === 'any' ? 'or' : 'and');
             }
         });
     }
