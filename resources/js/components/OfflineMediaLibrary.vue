@@ -189,6 +189,8 @@ onBeforeUnmount(() => {
                 ref="player"
                 :account="account"
                 :tracks="tracks"
+                :playlist-id="selected"
+                @resumed="id => { if (playlists.some(playlist => playlist.id === id)) selected = id; }"
                 :copies="copies"
                 offline
                 @played="recordPlayback"

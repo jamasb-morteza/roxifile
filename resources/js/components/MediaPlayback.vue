@@ -26,7 +26,7 @@ import MediaPagination from '@/components/MediaPagination.vue';
 import { lastMediaPage } from '@/lib/mediaPagination';
 import { mediaShortcut } from '@/lib/mediaShortcuts';
 import { Button } from '@/components/ui/button';
-import { readBrowserCopy, type BrowserCopy } from '@/lib/browserDownloads';
+import { browserAccount, browserLogoutEpoch, readBrowserCopy, type BrowserCopy } from '@/lib/browserDownloads';
 import {
     decryptBrowserCopy,
     unlockBrowserCopy,
@@ -44,7 +44,8 @@ import {
 
 import { listenedMilliseconds, type PlaybackSample } from '@/lib/mediaPlaybackHistory';
 import { crossfadeCandidate, crossfadeProgress } from '@/lib/mediaCrossfade';
-import { mediaTrackMayUseRemote } from '@/lib/mediaDownloads';
+import { mediaTrackMayUseRemote, playableMediaCopies } from '@/lib/mediaDownloads';
+import { mediaResumeKey, readMediaResume, writeMediaResume, resumeQueue, resumePosition, resumeTimeLabel, type MediaResume } from '@/lib/mediaResume';
 
 type Track = {
     id: number;
@@ -58,6 +59,9 @@ type Track = {
 const props = defineProps<{
     account: number;
     tracks: Track[];
+    resumeTracks?: Track[];
+    playlistId?: number | null;
+    resolveResumeTracks?: (playlistId: number, signal: AbortSignal) => Promise<Track[]>;
     copies: BrowserCopy[];
     offline: boolean;
     docked?: boolean;
@@ -73,6 +77,7 @@ const emit = defineEmits<{
     listened: [trackId: number, eventId: string, listenedMs: number];
     state: [id: number | null, playing: boolean, filename: string | null];
     focus: [id: number];
+    resumed: [playlistId: number | null];
 }>();
 const current = ref<Track | null>(null);
 const mime = ref('');
@@ -124,6 +129,115 @@ watch(showQueue, open => {
     if (open) queuePage.value = Math.max(1, Math.floor(queue.value.indexOf(current.value?.id ?? 0) / queuePerPage.value) + 1);
 });
 const queueTracks = new Map<number, Track>();
+const savedResume = ref<MediaResume | null>(null);
+const resuming = ref(false);
+let resumeRequest: AbortController | undefined;
+let sessionAccount = props.account;
+let sessionEpoch: string | null = null;
+let playbackPlaylist: number | null = null;
+let lastPosition = 0;
+let lastSavedAt = 0;
+
+function sessionValid(): boolean {
+    return sessionAccount === props.account && browserAccount() === sessionAccount
+        && browserLogoutEpoch(sessionAccount) === sessionEpoch;
+}
+
+const resumeCatalog = computed(() => {
+    const tracks = new Map<number, Track>();
+    for (const copy of playableMediaCopies(props.copies)) {
+        tracks.set(copy.id, {
+            id: copy.id, name: copy.name, mime_type: copy.mime_type,
+            encrypted: !!copy.encryption_header, localOnly: true,
+        });
+    }
+    if (!props.offline) {
+        for (const track of props.resumeTracks ?? props.tracks) tracks.set(track.id, track);
+    }
+    return tracks;
+});
+const resumeTrackName = computed(() => savedResume.value && resumeCatalog.value.get(savedResume.value.trackId)?.name);
+
+function cancelResume(): void {
+    resumeRequest?.abort();
+    resumeRequest = undefined;
+    resuming.value = false;
+}
+
+function loadResume(): void {
+    sessionAccount = props.account;
+    sessionEpoch = browserLogoutEpoch(sessionAccount);
+    savedResume.value = null;
+    try {
+        if (sessionValid()) savedResume.value = readMediaResume(localStorage, sessionAccount, sessionEpoch);
+    } catch { /* Storage is optional. */ }
+}
+
+function saveResume(force = false): void {
+    const now = Date.now();
+    if (!force && now - lastSavedAt < 2000) return;
+    const track = current.value;
+    if (!track || !queue.value.includes(track.id) || !sessionValid()) return;
+    const element = media.value;
+    if (resumeAfterFallback !== null) lastPosition = resumeAfterFallback;
+    else if (element && source.value && element.getAttribute('src') === source.value
+        && element.readyState >= 1 && Number.isFinite(element.currentTime)) {
+        lastPosition = element.ended ? 0 : element.currentTime;
+    }
+    lastSavedAt = now;
+    try {
+        writeMediaResume(localStorage, sessionAccount, {
+            version: 1, epoch: sessionEpoch, playlistId: playbackPlaylist,
+            queue: queue.value, unshuffled, trackId: track.id, position: lastPosition,
+            shuffle: shuffle.value, repeat: repeat.value,
+        });
+    } catch { /* Storage is optional. */ }
+}
+
+async function resumeSavedPlayback(): Promise<void> {
+    const saved = savedResume.value;
+    if (!saved || resuming.value || !sessionValid()) return;
+    const controller = new AbortController();
+    resumeRequest = controller;
+    resuming.value = true;
+    error.value = '';
+    try {
+        const catalog = new Map(resumeCatalog.value);
+        if (!props.offline && saved.playlistId && props.resolveResumeTracks
+            && saved.queue.some(id => !catalog.has(id))) {
+            for (const track of await props.resolveResumeTracks(saved.playlistId, controller.signal)) {
+                catalog.set(track.id, track);
+            }
+        }
+        if (controller.signal.aborted || !sessionValid()) return;
+        const restored = resumeQueue(saved, [...catalog.values()]);
+        if (!restored.track) {
+            error.value = 'The saved track is unavailable. Connect or choose another track.';
+            return;
+        }
+        queueTracks.clear();
+        for (const track of restored.tracks) queueTracks.set(track.id, track);
+        queue.value = restored.queue;
+        unshuffled = restored.unshuffled;
+        shuffle.value = saved.shuffle;
+        repeat.value = saved.repeat;
+        playbackPlaylist = saved.playlistId;
+        savedResume.value = null;
+        emit('resumed', playbackPlaylist);
+        void open(restored.track, false, saved.position);
+    } catch {
+        if (!controller.signal.aborted) error.value = 'Could not restore playback. Please try again.';
+    } finally {
+        if (resumeRequest === controller) cancelResume();
+    }
+}
+
+function dismissResume(): void {
+    cancelResume();
+    savedResume.value = null;
+    error.value = '';
+    try { if (sessionValid()) localStorage.removeItem(mediaResumeKey(sessionAccount)); } catch {}
+}
 const media = ref<HTMLMediaElement | null>(null);
 const controls = ref<InstanceType<typeof MediaControls> | null>(null);
 // A track transition can leave an outgoing element alive until Vue renders
@@ -261,12 +375,17 @@ function reportPlayback(): void {
     sampleListening();
 }
 
-async function open(track: Track, preservePlayback = false): Promise<void> {
+async function open(track: Track, preservePlayback = false, position = 0): Promise<void> {
+    cancelResume();
+    savedResume.value = null;
     const previousSession = preservePlayback ? listening : undefined;
     stop();
     if (previousSession) { listening = previousSession; listening.sample = null; }
     if (!preservePlayback) reportedPlayback = false;
     current.value = track;
+    lastPosition = position;
+    resumeAfterFallback = position > 0 ? position : null;
+    saveResume(true);
     mime.value = track.mime_type;
     error.value = '';
     busy.value = true;
@@ -342,7 +461,7 @@ async function fallbackToPreparedDownload(failedUrl: string): Promise<void> {
     if (!controller || controller.signal.aborted) return;
     flushListening();
     if (listening) listening.sample = null;
-    resumeAfterFallback = media.value?.currentTime ?? 0;
+    if (resumeAfterFallback === null) resumeAfterFallback = media.value?.currentTime ?? 0;
     busy.value = true;
     try {
         const url = await props.fallbackRemoteUrl(trackId, controller.signal);
@@ -359,11 +478,12 @@ async function fallbackToPreparedDownload(failedUrl: string): Promise<void> {
 }
 
 function restorePlaybackPosition(): void {
-    if (resumeAfterFallback === null || !media.value) return;
+    if (resumeAfterFallback === null || !media.value || media.value.getAttribute('src') !== source.value) return;
     const position = resumeAfterFallback;
     resumeAfterFallback = null;
     if (Number.isFinite(media.value.duration) && media.value.duration > 0) {
-        media.value.currentTime = Math.min(position, Math.max(0, media.value.duration - 0.25));
+        media.value.currentTime = resumePosition(position, media.value.duration);
+        lastPosition = media.value.currentTime;
     }
 }
 
@@ -425,6 +545,9 @@ async function unlock(): Promise<void> {
 function play(id: number, tracks = props.tracks): void {
     const track = tracks.find((item) => item.id === id);
     if (!track) return;
+    cancelResume();
+    savedResume.value = null;
+    playbackPlaylist = props.playlistId ?? null;
     queueTracks.clear();
     for (const item of tracks) queueTracks.set(item.id, item);
     unshuffled = [...queueTracks.keys()];
@@ -454,6 +577,7 @@ function enqueueSelection(ids: number[], playNext = false): void {
         }
     }
     if (!additions.length) return;
+    if (!current.value && !queue.value.length) playbackPlaylist = props.playlistId ?? null;
 
     queue.value = enqueueTracks(
         queue.value,
@@ -578,6 +702,7 @@ function completeCrossfade(): void {
     reportedPlayback = false;
     publishPlaybackState();
     reportPlayback();
+    saveResume(true);
 }
 
 async function prepareCrossfade(track: Track): Promise<void> {
@@ -772,10 +897,11 @@ watch(
         const track = current.value;
         if (!track) return;
         if (!available.has(track.id)) stop();
-        else if (!wasOffline) void open(track, true);
+        else if (!wasOffline) void open(track, true, resumeAfterFallback ?? media.value?.currentTime ?? lastPosition);
     },
 );
 function reset(): void {
+    dismissResume();
     stop();
     queue.value = [];
     unshuffled = [];
@@ -872,6 +998,7 @@ watch(media, (element, _, onCleanup) => {
 });
 onMounted(() => {
     window.addEventListener('keydown', onKey);
+    loadResume();
     try {
         const saved = Number(localStorage.getItem(crossfadePreference));
         if ([2, 4, 6, 8].includes(saved)) crossfadeSeconds.value = saved;
@@ -888,9 +1015,28 @@ watch(crossfadeSeconds, (seconds) => {
 });
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey));
 
-watch(() => props.account, reset);
-onMounted(() => window.addEventListener('pagehide', flushListening));
-onBeforeUnmount(() => window.removeEventListener('pagehide', flushListening));
+watch(() => props.account, () => {
+    reset();
+    loadResume();
+});
+watch([queue, shuffle, repeat], () => saveResume(true));
+function savePageState(): void {
+    flushListening();
+    saveResume(true);
+}
+function saveOnHidden(): void {
+    if (document.visibilityState === 'hidden') saveResume(true);
+}
+onMounted(() => {
+    window.addEventListener('pagehide', savePageState);
+    document.addEventListener('visibilitychange', saveOnHidden);
+});
+onBeforeUnmount(() => {
+    window.removeEventListener('pagehide', savePageState);
+    document.removeEventListener('visibilitychange', saveOnHidden);
+    saveResume(true);
+    cancelResume();
+});
 onBeforeUnmount(stop);
 defineExpose({ play, stop: reset, enqueue, enqueueSelection });
 </script>
@@ -913,7 +1059,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
             </div>
             <div class="min-w-32 flex-1">
                 <p class="truncate font-semibold">
-                    {{ current?.name ?? 'Now playing' }}
+                    {{ current?.name ?? resumeTrackName ?? 'Now playing' }}
                 </p>
                 <p
                     v-if="busy"
@@ -922,7 +1068,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                 >
                     Preparing media…
                 </p>
-                <p v-else-if="!current" class="text-muted-foreground text-sm">
+                <p v-else-if="!current && !savedResume" class="text-muted-foreground text-sm">
                     Select a track to play
                 </p>
             </div>
@@ -997,8 +1143,16 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
             </select>
         </label>
         </div>
+        <div v-if="savedResume && !current" class="flex flex-wrap items-center gap-3 rounded-xl border border-primary/20 bg-primary/5 px-3 py-2">
+            <div class="min-w-0 flex-1">
+                <p class="text-sm font-medium">Continue listening</p>
+                <p class="text-muted-foreground text-xs">{{ resumeTimeLabel(savedResume.position) }} · {{ savedResume.queue.length }} tracks in queue</p>
+            </div>
+            <Button size="sm" :disabled="resuming" @click="resumeSavedPlayback"><Play class="size-4" /> Resume</Button>
+            <Button size="icon" variant="ghost" aria-label="Discard saved playback" title="Discard saved playback" @click="dismissResume"><X class="size-4" /></Button>
+        </div>
         <div
-            v-if="!source && !locked"
+            v-if="!source && !locked && !savedResume"
             class="flex items-center gap-3 rounded-xl bg-muted/30 px-3 py-2 text-muted-foreground"
         >
             <span class="grid size-9 shrink-0 place-items-center rounded-full bg-muted"><Play class="size-4" /></span>
@@ -1124,13 +1278,13 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                 playsinline
                 @playing="recordPlaying"
                 @loadedmetadata="item.active && restorePlaybackPosition()"
-                @timeupdate="item.active && sampleListening(); startCrossfade($event)"
-                @pause="item.active && flushListening(); item.active && !media?.ended && interruptCrossfade()"
+                @timeupdate="item.active && sampleListening(); item.active && saveResume(); startCrossfade($event)"
+                @pause="item.active && flushListening(); item.active && saveResume(true); item.active && !media?.ended && interruptCrossfade()"
                 @seeking="item.active && seekListening(); item.active && interruptCrossfade()"
-                @seeked="item.active && sampleListening()"
+                @seeked="item.active && sampleListening(); item.active && saveResume(true)"
                 @waiting="item.active && flushListening()"
                 @ratechange="item.active && sampleListening()"
-                @ended="item.active && flushListening(); item.active && advance(true)"
+                @ended="item.active && flushListening(); item.active && saveResume(true); item.active && advance(true)"
                 @error="item.active && fallbackToPreparedDownload(item.url)"
             />
         </MediaControls>

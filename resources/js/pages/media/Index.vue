@@ -40,7 +40,7 @@ import MediaPagination from '@/components/MediaPagination.vue';
 import InlineDownloadProgress from '@/components/MediaDownloadProgress.vue';
 import { lastMediaPage, mediaPageSize } from '@/lib/mediaPagination';
 import { createTabIconController, mediaTabIcon, mediaTabTitle, nextTabFrame, tabFrameInterval } from '@/lib/mediaTabTitle';
-import { chatPlaybackId, chatStreamUrl, changeChatPlaylistMembership, playlistPlaybackIds, saveChatMusicOffline, type ChatTrack, type ChatQueueTrack } from '@/lib/chatMusic';
+import { chatPlaybackId, chatStreamUrl, musicRequest, changeChatPlaylistMembership, playlistPlaybackIds, saveChatMusicOffline, type ChatTrack, type ChatQueueTrack } from '@/lib/chatMusic';
 import MediaTrackDetails from '@/components/MediaTrackDetails.vue';
 import MediaSmartPlaylistForm from '@/components/MediaSmartPlaylistForm.vue';
 import MediaThemePicker from '@/components/MediaThemePicker.vue';
@@ -326,6 +326,18 @@ function playChat(id: number, tracks: ChatQueueTrack[]): void {
         mime_type: mime,
         streamable: true,
     })));
+}
+async function resolveResumeTracks(playlistId: number, signal: AbortSignal) {
+    if (!props.playlists.some(playlist => playlist.id === playlistId && playlist.media_source_id)) return [];
+    const result = await musicRequest<{ queue: ChatQueueTrack[] }>('/media/chat-playlists/' + playlistId + '/queue', undefined, signal);
+    return result.queue.map(([id, filename, mime, title]) => ({
+        id: chatPlaybackId(id), name: title || filename, filename, mime_type: mime, streamable: true,
+    }));
+}
+function restorePlaybackPlaylist(playlistId: number | null): void {
+    const playlist = props.playlists.find(item => item.id === playlistId);
+    if (playlist) selected.value = playlist.id;
+    chatPlaybackPlaylist.value = playlist?.media_source_id ? playlist.id : null;
 }
 function deleteChatPlaylist(): void {
     const playlist = activeChatPlaylist.value;
@@ -1819,6 +1831,10 @@ const { t } = useLocalization();
                 docked
                 :account="account"
                 :tracks="visibleTracks"
+                :resume-tracks="[...tracks, ...manualChatTracks]"
+                :playlist-id="activePlaylist?.id ?? null"
+                :resolve-resume-tracks="resolveResumeTracks"
+                @resumed="restorePlaybackPlaylist"
                 :copies="copies"
                 :offline="offlineMode"
                 :remote-url="remotePlaybackUrl"

@@ -654,6 +654,7 @@ export async function logoutBrowserCopies(account: number): Promise<void> {
             `roxifile.browser-epoch.${account}`,
             crypto.randomUUID(),
         );
+        localStorage.removeItem(`roxifile.media-resume.${account}`);
     } catch {
         /* Cleanup must still run when browser settings disable local storage. */
     }
