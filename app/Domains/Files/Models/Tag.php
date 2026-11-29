@@ -11,6 +11,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Carbon;
 
@@ -23,6 +24,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $description
  * @property string|null $category
  * @property int|null $parent_id
+ * @property-read Collection<int, TagAlias> $aliases
  * @property-read int $files_count
  * @property-read int $directories_count
  * @property-read Collection<int, Directory> $directories
@@ -41,7 +43,7 @@ class Tag extends Model
 
     public const ICONS = ['tag', 'folder', 'music', 'image', 'file-text', 'briefcase', 'heart', 'star', 'book', 'code', 'archive', 'flag'];
 
-    /** @return array{id: int, name: string, color: ?string, icon: ?string, description: ?string, category: ?string, parent_id: ?int} */
+    /** @return array{id: int, name: string, color: ?string, icon: ?string, description: ?string, category: ?string, parent_id: ?int, aliases: list<string>} */
     public function organizationData(): array
     {
         return [
@@ -52,6 +54,7 @@ class Tag extends Model
             'description' => $this->description,
             'category' => $this->category,
             'parent_id' => $this->parent_id,
+            'aliases' => $this->aliases->pluck('name')->values()->all(),
         ];
     }
 
@@ -59,6 +62,12 @@ class Tag extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    /** @return HasMany<TagAlias, $this> */
+    public function aliases(): HasMany
+    {
+        return $this->hasMany(TagAlias::class)->orderBy('name');
     }
 
     /** @return BelongsToMany<Directory, $this> */

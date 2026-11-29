@@ -8,9 +8,9 @@ use Illuminate\Support\Facades\DB;
 
 class CreateTag
 {
-    public function __construct(private readonly ValidateTagParent $validateTagParent) {}
+    public function __construct(private readonly ValidateTagParent $validateTagParent, private readonly ManageTagAliases $manageTagAliases) {}
 
-    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string, parent_id?: ?int} $metadata */
+    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string, parent_id?: ?int, aliases?: list<string>} $metadata */
     public function handle(User $user, string $name, array $metadata = []): Tag
     {
         $name = trim($name);
@@ -26,6 +26,14 @@ class CreateTag
         return DB::transaction(function () use ($user, $name, $metadata): Tag {
             User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
             $tag = $user->tags()->withTrashed()->where('name', $name)->first();
+            $alias = $this->manageTagAliases->resolve($user->id, $name);
+            if ($alias !== null) {
+                return $alias->load('aliases');
+            }
+
+            $aliases = $metadata['aliases'] ?? null;
+            unset($metadata['aliases']);
+            $isNew = $tag === null || $tag->trashed();
             if (array_key_exists('parent_id', $metadata)) {
                 $this->validateTagParent->handle($user->id, $metadata['parent_id'], $tag?->id);
             }
@@ -37,7 +45,11 @@ class CreateTag
                 $tag->restore();
             }
 
-            return $tag->refresh();
+            if ($isNew && $aliases !== null) {
+                $this->manageTagAliases->replace($tag, $aliases);
+            }
+
+            return $tag->refresh()->load('aliases');
         });
     }
 }

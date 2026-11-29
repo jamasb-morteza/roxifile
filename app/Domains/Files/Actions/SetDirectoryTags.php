@@ -25,7 +25,7 @@ class SetDirectoryTags
 
             $directory->tags()->sync($ids);
 
-            return $directory->load('tags');
+            return $directory->load('tags.aliases');
         });
     }
 }

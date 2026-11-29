@@ -396,5 +396,12 @@
   "Folder tags do not change the tags of files inside.": "برچسب‌های پوشه، برچسب فایل‌های داخل آن را تغییر نمی‌دهند.",
   "One or more selected tags are unavailable.": "یک یا چند برچسب انتخاب‌شده در دسترس نیست.",
   "Browse files and folders with this tag": "مشاهده فایل‌ها و پوشه‌های دارای این برچسب",
-  "Folders": "پوشه‌ها"
+  "Folders": "پوشه‌ها",
+  "Tag aliases": "نام‌های مستعار برچسب",
+  "Alternative names resolve to the same tag.": "نام‌های جایگزین به همان برچسب اصلی اشاره می‌کنند.",
+  "Remove alias": "حذف نام مستعار",
+  "Add alias": "افزودن نام مستعار",
+  "An alias cannot duplicate another tag name or alias.": "نام مستعار نباید با نام یا نام مستعار برچسب دیگری یکسان باشد.",
+  "This name is already an alias of another tag.": "این نام قبلاً نام مستعار برچسب دیگری است.",
+  "A merged tag cannot have more than 20 aliases.": "برچسب ادغام‌شده نمی‌تواند بیش از ۲۰ نام مستعار داشته باشد."
 }

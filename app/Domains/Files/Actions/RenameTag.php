@@ -9,9 +9,9 @@ use Illuminate\Support\Facades\DB;
 
 class RenameTag
 {
-    public function __construct(private readonly ValidateTagParent $validateTagParent) {}
+    public function __construct(private readonly ValidateTagParent $validateTagParent, private readonly ManageTagAliases $manageTagAliases) {}
 
-    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string, parent_id?: ?int} $metadata */
+    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string, parent_id?: ?int, aliases?: list<string>} $metadata */
     public function handle(Tag $tag, string $newName, array $metadata = []): Tag
     {
         $newName = trim($newName);
@@ -23,13 +23,20 @@ class RenameTag
         return DB::transaction(function () use ($tag, $newName, $metadata): Tag {
             User::query()->whereKey($tag->user_id)->lockForUpdate()->firstOrFail();
             $tag = Tag::query()->lockForUpdate()->findOrFail($tag->id);
+            $aliases = $metadata['aliases'] ?? null;
+            unset($metadata['aliases']);
+            $this->manageTagAliases->guardRename($tag, $newName);
             if (array_key_exists('parent_id', $metadata)) {
                 $this->validateTagParent->handle($tag->user_id, $metadata['parent_id'], $tag->id);
             }
             if ($tag->name === $newName) {
                 $tag->update($metadata);
 
-                return $tag->refresh();
+                if ($aliases !== null) {
+                    $this->manageTagAliases->replace($tag, $aliases);
+                }
+
+                return $tag->refresh()->load('aliases');
             }
 
             $files = $tag->files()->get();
@@ -52,6 +59,7 @@ class RenameTag
                 $directoryIds = $tag->directories()->withTrashed()->where('directories.user_id', $tag->user_id)->pluck('directories.id');
                 $existing->directories()->syncWithoutDetaching($directoryIds);
                 $tag->directories()->detach();
+                $this->manageTagAliases->merge($tag, $existing);
                 Tag::query()->where('user_id', $tag->user_id)->where('parent_id', $tag->id)->update(['parent_id' => $existing->id]);
                 $tag->update(['parent_id' => null]);
                 $tag->delete();
@@ -60,15 +68,18 @@ class RenameTag
                     app(QueueTelegramMetadata::class)->handle(new QueueTelegramMetadataData($file->id, $file->status, $file->telegram_message_id));
                 }
 
-                return $existing->refresh();
+                return $existing->refresh()->load('aliases');
             }
 
             $tag->update(['name' => $newName, ...$metadata]);
+            if ($aliases !== null) {
+                $this->manageTagAliases->replace($tag, array_values(array_filter($aliases, fn (string $alias): bool => $alias !== $newName)));
+            }
             foreach ($files as $file) {
                 app(QueueTelegramMetadata::class)->handle(new QueueTelegramMetadataData($file->id, $file->status, $file->telegram_message_id));
             }
 
-            return $tag->refresh();
+            return $tag->refresh()->load('aliases');
         });
     }
 }

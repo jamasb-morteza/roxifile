@@ -18,7 +18,7 @@ class ListTagsController
     {
         $tags = Tag::query()
             ->where('user_id', $request->user()->id)
-            ->withCount(['files', 'directories'])
+            ->with('aliases')->withCount(['files', 'directories'])
             ->orderBy('name')
             ->get();
 

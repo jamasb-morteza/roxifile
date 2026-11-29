@@ -28,12 +28,14 @@ class SaveTagRequest extends FormRequest
             'description' => ['sometimes', 'nullable', 'string', 'max:500'],
             'category' => ['sometimes', 'nullable', 'string', 'max:64'],
             'parent_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
+            'aliases' => ['sometimes', 'array', 'max:20'],
+            'aliases.*' => ['required', 'string', 'max:32', 'distinct'],
         ];
     }
 
     public function toDto(): TagData
     {
-        $metadata = $this->safe()->only(['color', 'icon', 'description', 'category', 'parent_id']);
+        $metadata = $this->safe()->only(['color', 'icon', 'description', 'category', 'parent_id', 'aliases']);
         if (isset($metadata['parent_id'])) {
             $metadata['parent_id'] = (int) $metadata['parent_id'];
         }

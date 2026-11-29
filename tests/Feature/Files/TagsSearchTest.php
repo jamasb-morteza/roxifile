@@ -317,4 +317,35 @@ class TagsSearchTest extends TestCase
         $this->deleteJson('/tags/'.$second->id)->assertOk();
         $this->assertDatabaseMissing('directory_tags', ['tag_id' => $second->id]);
     }
+
+    public function test_aliases_resolve_to_the_canonical_tag_and_match_file_search(): void
+    {
+        $tag = $this->actingAs($this->user)->postJson('/tags', ['name' => 'Development', 'aliases' => ['coding', 'dev']])
+            ->assertCreated()->assertJsonPath('tag.aliases', ['coding', 'dev'])->json('tag.id');
+        $file = File::factory()->create(['user_id' => $this->user->id]);
+        $this->postJson('/files/'.$file->id.'/tags', ['tags' => ['coding', 'dev']])->assertOk();
+        $this->assertSame([$tag], $file->fresh()->tags->modelKeys());
+        $this->getJson('/files?q=coding')->assertJsonPath('files.total', 1);
+        $this->getJson('/tags')->assertJsonCount(1, 'tags');
+    }
+
+    public function test_alias_conflicts_are_rejected_and_names_are_owner_scoped(): void
+    {
+        $tag = $this->actingAs($this->user)->postJson('/tags', ['name' => 'original', 'aliases' => ['alternative']])->assertCreated()->json('tag.id');
+        $this->postJson('/tags', ['name' => 'duplicate', 'aliases' => ['alternative']])->assertUnprocessable()->assertJsonValidationErrors('aliases');
+        $this->postJson('/tags', ['name' => 'duplicate', 'aliases' => ['original']])->assertUnprocessable()->assertJsonValidationErrors('aliases');
+        $other = User::factory()->create();
+        $this->actingAs($other)->postJson('/tags', ['name' => 'alternative'])->assertCreated();
+        $this->actingAs($this->user)->patchJson('/tags/'.$tag, ['name' => 'original', 'aliases' => []])->assertOk()->assertJsonCount(0, 'tag.aliases');
+        $this->assertDatabaseMissing('tag_aliases', ['tag_id' => $tag]);
+    }
+
+    public function test_aliases_transfer_on_merge_and_are_removed_on_delete(): void
+    {
+        $source = $this->actingAs($this->user)->postJson('/tags', ['name' => 'source', 'aliases' => ['alias-source']])->assertCreated()->json('tag.id');
+        $target = $this->postJson('/tags', ['name' => 'target', 'aliases' => ['alias-target']])->assertCreated()->json('tag.id');
+        $this->patchJson('/tags/'.$source, ['name' => 'target'])->assertOk()->assertJsonPath('tag.aliases', ['alias-source', 'alias-target']);
+        $this->deleteJson('/tags/'.$target)->assertOk();
+        $this->assertDatabaseMissing('tag_aliases', ['tag_id' => $target]);
+    }
 }

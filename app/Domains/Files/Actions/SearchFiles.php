@@ -155,7 +155,14 @@ class SearchFiles
             ->join('files', 'files.id', '=', 'file_tags.file_id')
             ->where('files.user_id', $user->id)
             ->whereNull('tags.deleted_at')
-            ->whereRaw("tags.name $operator ? ESCAPE '!'", [$needle])
+            ->where('tags.user_id', $user->id)
+            ->where(function (QueryBuilder $matches) use ($operator, $needle, $user): void {
+                $matches->whereRaw("tags.name $operator ? ESCAPE '!'", [$needle])
+                    ->orWhereExists(fn (QueryBuilder $aliases) => $aliases->selectRaw('1')->from('tag_aliases')
+                        ->whereColumn('tag_aliases.tag_id', 'tags.id')
+                        ->where('tag_aliases.user_id', $user->id)
+                        ->whereRaw("tag_aliases.name $operator ? ESCAPE '!'", [$needle]));
+            })
             ->select('file_tags.file_id');
 
         $directoryMatches = DB::table('directories')

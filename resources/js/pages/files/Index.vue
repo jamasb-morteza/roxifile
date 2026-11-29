@@ -118,7 +118,7 @@ import { index as tagsIndexRoute } from '@/routes/tags';
 import { connections as telegramConnections } from '@/routes/telegram';
 import EntryMenu from './EntryMenu.vue';
 
-type Tag = { id: number; name: string; color?: string | null; icon?: string | null };
+type Tag = { id: number; name: string; color?: string | null; icon?: string | null; aliases?: string[] };
 
 type FileEntry = ProtectedFileEntry & {
     encryption_header: string | null;
@@ -1140,7 +1140,7 @@ const folderTagSearch = ref('');
 const folderTagForm = useHttp({ tag_ids: [] as number[] });
 const folderTagOptions = computed(() => {
     const query = folderTagSearch.value.trim().toLocaleLowerCase();
-    return tagOptions.value.filter(tag => !query || tag.name.toLocaleLowerCase().includes(query));
+    return tagOptions.value.filter(tag => !query || [tag.name, ...(tag.aliases ?? [])].some(name => name.toLocaleLowerCase().includes(query)));
 });
 async function openFolderTags(folder: DirectoryEntry): Promise<void> {
     folderTagTarget.value = folder;
@@ -3733,9 +3733,16 @@ const { t } = useLocalization();
                             No tags yet.
                         </span>
                     </div>
+                    <datalist v-if="!detailsFile.metadata_protected" id="file-tag-suggestions">
+                        <template v-for="tag in tagOptions" :key="tag.id">
+                            <option :value="tag.name" />
+                            <option v-for="alias in tag.aliases ?? []" :key="alias" :value="alias">{{ tag.name }}</option>
+                        </template>
+                    </datalist>
                     <form class="flex gap-2" @submit.prevent="attachTag">
                         <Input
                             v-model="tagDraft"
+                            :list="detailsFile.metadata_protected ? undefined : 'file-tag-suggestions'"
                             placeholder="Add a tag…"
                             maxlength="32"
                         />

@@ -19,6 +19,7 @@ class DeleteTag
             $files = $tag->files()->get();
             $tag->files()->detach();
             $tag->directories()->detach();
+            $tag->aliases()->delete();
             $tag->delete();
             foreach ($files as $file) {
                 app(QueueTelegramMetadata::class)->handle(new QueueTelegramMetadataData($file->id, $file->status, $file->telegram_message_id));

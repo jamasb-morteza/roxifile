@@ -57,6 +57,7 @@ type Tag = {
     description: string | null;
     category: string | null;
     parent_id: number | null;
+    aliases: string[];
 };
 
 type Props = {
@@ -102,6 +103,7 @@ const emptyTag = () => ({
     description: '',
     category: '',
     parent_id: null as number | null,
+    aliases: [] as string[],
 });
 const search = ref('');
 const categoryFilter = ref('');
@@ -136,7 +138,7 @@ const visibleTags = computed(() => {
         (tag) =>
             (!categoryFilter.value || tag.category === categoryFilter.value) &&
             (!query ||
-                [tagPath(tag), tag.category, tag.description].some((value) =>
+                [tagPath(tag), tag.category, tag.description, ...tag.aliases].some((value) =>
                     value?.toLocaleLowerCase().includes(query),
                 )),
     );
@@ -187,6 +189,7 @@ function openRename(tag: Tag): void {
     renameForm.description = tag.description ?? '';
     renameForm.category = tag.category ?? '';
     renameForm.parent_id = tag.parent_id;
+    renameForm.aliases = [...tag.aliases];
     renameOpen.value = true;
 }
 
@@ -337,6 +340,9 @@ function filterFiles(tag: Tag): void {
                                     tag.category
                                 }}</Badge>
                             </button>
+                            <div v-if="tag.aliases.length" class="mt-1 flex flex-wrap gap-1">
+                                <Badge v-for="alias in tag.aliases" :key="alias" variant="outline" class="text-muted-foreground text-xs">{{ alias }}</Badge>
+                            </div>
                             <p
                                 v-if="tag.description"
                                 class="text-muted-foreground mt-1 max-w-sm text-xs whitespace-normal"
@@ -429,6 +435,16 @@ function filterFiles(tag: Tag): void {
                                 <option v-for="parent in sortedTags" :key="parent.id" :value="parent.id">{{ tagPath(parent) }}</option>
                             </select>
                             <p v-if="createForm.errors.parent_id" class="text-destructive text-xs">{{ createForm.errors.parent_id }}</p>
+                        </div>
+                        <div class="space-y-2">
+                            <Label>{{ t('Tag aliases') }}</Label>
+                            <p class="text-muted-foreground text-xs">{{ t('Alternative names resolve to the same tag.') }}</p>
+                            <div v-for="(alias, index) in createForm.aliases" :key="index" class="flex items-center gap-2">
+                                <Input v-model="createForm.aliases[index]" maxlength="32" :aria-label="t('Tag aliases')" required />
+                                <Button type="button" variant="ghost" size="icon" :aria-label="t('Remove alias')" @click="createForm.aliases.splice(index, 1)"><Trash2 class="size-4" /></Button>
+                            </div>
+                            <Button type="button" size="sm" variant="outline" :disabled="createForm.aliases.length >= 20" @click="createForm.aliases.push('')"><Plus class="size-4" />{{ t('Add alias') }}</Button>
+                            <p v-for="(message, field) in createForm.errors" v-show="String(field).startsWith('aliases')" :key="field" class="text-destructive text-xs">{{ message }}</p>
                         </div>
                         <div class="space-y-1">
                             <Label for="create-category">{{
@@ -589,6 +605,16 @@ function filterFiles(tag: Tag): void {
                                 <option v-for="parent in sortedTags.filter(item => item.id !== renameTarget?.id && !ancestors(item).some(parent => parent.id === renameTarget?.id))" :key="parent.id" :value="parent.id">{{ tagPath(parent) }}</option>
                             </select>
                             <p v-if="renameForm.errors.parent_id" class="text-destructive text-xs">{{ renameForm.errors.parent_id }}</p>
+                        </div>
+                        <div class="space-y-2">
+                            <Label>{{ t('Tag aliases') }}</Label>
+                            <p class="text-muted-foreground text-xs">{{ t('Alternative names resolve to the same tag.') }}</p>
+                            <div v-for="(alias, index) in renameForm.aliases" :key="index" class="flex items-center gap-2">
+                                <Input v-model="renameForm.aliases[index]" maxlength="32" :aria-label="t('Tag aliases')" required />
+                                <Button type="button" variant="ghost" size="icon" :aria-label="t('Remove alias')" @click="renameForm.aliases.splice(index, 1)"><Trash2 class="size-4" /></Button>
+                            </div>
+                            <Button type="button" size="sm" variant="outline" :disabled="renameForm.aliases.length >= 20" @click="renameForm.aliases.push('')"><Plus class="size-4" />{{ t('Add alias') }}</Button>
+                            <p v-for="(message, field) in renameForm.errors" v-show="String(field).startsWith('aliases')" :key="field" class="text-destructive text-xs">{{ message }}</p>
                         </div>
                         <div class="space-y-1">
                             <Label for="edit-category">{{

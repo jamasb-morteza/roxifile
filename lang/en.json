@@ -396,5 +396,12 @@
   "Folder tags do not change the tags of files inside.": "Folder tags do not change the tags of files inside.",
   "One or more selected tags are unavailable.": "One or more selected tags are unavailable.",
   "Browse files and folders with this tag": "Browse files and folders with this tag",
-  "Folders": "Folders"
+  "Folders": "Folders",
+  "Tag aliases": "Tag aliases",
+  "Alternative names resolve to the same tag.": "Alternative names resolve to the same tag.",
+  "Remove alias": "Remove alias",
+  "Add alias": "Add alias",
+  "An alias cannot duplicate another tag name or alias.": "An alias cannot duplicate another tag name or alias.",
+  "This name is already an alias of another tag.": "This name is already an alias of another tag.",
+  "A merged tag cannot have more than 20 aliases.": "A merged tag cannot have more than 20 aliases."
 }
