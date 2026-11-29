@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { Link } from '@inertiajs/vue3';
+import { useLocalization } from '@/composables/useLocalization';
+import type { TranslationKey } from '@/lib/localization.js';
 import {
     Breadcrumb,
     BreadcrumbItem,
@@ -15,6 +17,7 @@ type Props = {
 };
 
 defineProps<Props>();
+const { t } = useLocalization();
 </script>
 
 <template>
@@ -23,11 +26,11 @@ defineProps<Props>();
             <template v-for="(item, index) in breadcrumbs" :key="index">
                 <BreadcrumbItem>
                     <template v-if="index === breadcrumbs.length - 1">
-                        <BreadcrumbPage>{{ item.title }}</BreadcrumbPage>
+                        <BreadcrumbPage>{{ t(item.title as TranslationKey) }}</BreadcrumbPage>
                     </template>
                     <template v-else>
                         <BreadcrumbLink as-child>
-                            <Link :href="item.href">{{ item.title }}</Link>
+                            <Link :href="item.href">{{ t(item.title as TranslationKey) }}</Link>
                         </BreadcrumbLink>
                     </template>
                 </BreadcrumbItem>

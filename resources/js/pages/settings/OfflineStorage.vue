@@ -1,0 +1,522 @@
+<script setup lang="ts">
+import { Head, usePage } from '@inertiajs/vue3';
+import { FolderOpen, HardDrive, RefreshCw } from '@lucide/vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+    Card,
+    CardContent,
+    CardDescription,
+    CardHeader,
+    CardTitle,
+} from '@/components/ui/card';
+import { useLocalization } from '@/composables/useLocalization';
+import {
+    browserStorageAvailable,
+    listBrowserCopies,
+    onBrowserCopiesChanged,
+} from '@/lib/browserDownloads';
+import {
+    localFilesystemStorage,
+    type LocalFilesystemStatus,
+} from '@/lib/localFilesystemStorage';
+import {
+    formatFileSize,
+    formatNumber,
+    type TranslationKey,
+} from '@/lib/localization.js';
+import type { OfflineStorageDriverId } from '@/lib/offlineStorage';
+import {
+    offlineSettingsGuard,
+    preferredOfflineDriver,
+    setPreferredOfflineDriver,
+    summarizeOfflineUsage,
+} from '@/lib/offlineStorageSettings';
+import { edit } from '@/routes/settings/offline-storage';
+
+defineOptions({
+    layout: {
+        breadcrumbs: [{ title: 'Offline Storage & Sync', href: edit() }],
+    },
+});
+
+const page = usePage();
+const account = computed(() => page.props.auth.user.id);
+const { t, locale } = useLocalization();
+const preferred = ref<OfflineStorageDriverId | null>(null);
+const localStatus = ref<LocalFilesystemStatus | null>(null);
+const directoryName = ref<string | null>(null);
+const opfsAvailable = ref(false);
+const usage = ref<ReturnType<typeof summarizeOfflineUsage> | null>(null);
+const reconnect = ref<(() => Promise<LocalFilesystemStatus>) | null>(null);
+const busy = ref(false);
+const loading = ref(true);
+const error = ref<TranslationKey | null>(null);
+const notice = ref<TranslationKey | null>(null);
+let generation = 0;
+let disposed = false;
+let stopCopiesChanged: (() => void) | undefined;
+
+const statusLabels: Record<LocalFilesystemStatus, TranslationKey> = {
+    unsupported: 'Local filesystem is not supported',
+    unconfigured: 'No directory selected',
+    'permission-required': 'Permission required',
+    'permission-denied': 'Permission denied',
+    'missing-directory': 'Directory is missing',
+    ready: 'Directory connected',
+};
+
+const drivers = [
+    { id: 'opfs', title: 'Browser Storage', icon: HardDrive },
+    { id: 'local', title: 'Local File System', icon: FolderOpen },
+] as const;
+
+async function refresh(): Promise<void> {
+    if (disposed || busy.value) return;
+    const id = account.value;
+    const current = ++generation;
+    const validAccount = offlineSettingsGuard(id);
+    const valid = () => !disposed && current === generation && validAccount();
+    loading.value = true;
+    try {
+        preferred.value = preferredOfflineDriver(id);
+    } catch {
+        preferred.value = null;
+    }
+    opfsAvailable.value = browserStorageAvailable();
+    localStatus.value = null;
+    directoryName.value = null;
+    reconnect.value = null;
+    usage.value = null;
+
+    try {
+        const [catalog, connection] = await Promise.allSettled([
+            listBrowserCopies(id),
+            (async () => {
+                const status = await localFilesystemStorage.status(id);
+                const name = await localFilesystemStorage.directoryName(id);
+                const retry =
+                    status === 'permission-required' ||
+                    status === 'permission-denied'
+                        ? await localFilesystemStorage.prepareReconnect(id)
+                        : null;
+                return { status, name, retry };
+            })(),
+        ]);
+        if (!valid()) return;
+        if (catalog.status === 'fulfilled')
+            usage.value = summarizeOfflineUsage(catalog.value);
+        if (connection.status === 'fulfilled') {
+            localStatus.value = connection.value.status;
+            directoryName.value = connection.value.name;
+            reconnect.value = connection.value.retry;
+        }
+    } finally {
+        if (!disposed && current === generation) loading.value = false;
+    }
+}
+
+function failureMessage(cause: unknown): TranslationKey {
+    if (cause instanceof DOMException) {
+        if (cause.name === 'AbortError')
+            return 'Directory selection was cancelled';
+        if (cause.name === 'NotAllowedError' || cause.name === 'SecurityError')
+            return 'Permission denied';
+    }
+    if (
+        cause instanceof Error &&
+        cause.message.includes('Connect the local offline directory')
+    )
+        return 'Connect the local offline directory first.';
+    if (cause instanceof Error && cause.message.includes('Migrate its copies'))
+        return 'Move existing local copies before changing the directory.';
+    return 'Offline storage settings could not be updated. Try again.';
+}
+
+async function perform(
+    action: (id: number, valid: () => boolean) => Promise<void>,
+): Promise<void> {
+    if (busy.value || loading.value || disposed) return;
+    const id = account.value;
+    const validAccount = offlineSettingsGuard(id);
+    const current = ++generation;
+    const valid = () => !disposed && current === generation && validAccount();
+    if (!valid()) return;
+    busy.value = true;
+    error.value = null;
+    notice.value = null;
+    try {
+        // Call before the first await to retain transient picker activation.
+        await action(id, valid);
+    } catch (cause) {
+        if (valid()) error.value = failureMessage(cause);
+    } finally {
+        if (!disposed && current === generation) {
+            busy.value = false;
+            await refresh();
+        }
+    }
+}
+
+function chooseDirectory(): void {
+    void perform(async (id, valid) => {
+        const status = await localFilesystemStorage.select(id);
+        if (!valid()) return;
+        if (status === 'ready') notice.value = 'Directory connected';
+        else error.value = statusLabels[status];
+    });
+}
+
+function reconnectDirectory(): void {
+    const retry = reconnect.value;
+    if (!retry) return;
+    void perform(async (_id, valid) => {
+        const status = await retry();
+        if (!valid()) return;
+        if (status === 'ready') notice.value = 'Directory connected';
+        else error.value = statusLabels[status];
+    });
+}
+
+function chooseDriver(driver: OfflineStorageDriverId): void {
+    void perform(async (id, valid) => {
+        const status =
+            driver === 'local'
+                ? await localFilesystemStorage.status(id)
+                : 'unconfigured';
+        if (!valid()) return;
+        setPreferredOfflineDriver(id, driver, status);
+        notice.value = 'Storage preference saved';
+    });
+}
+
+function refreshOnFocus(): void {
+    void refresh();
+}
+
+watch(account, () => {
+    generation++;
+    busy.value = false;
+    error.value = null;
+    notice.value = null;
+    void refresh();
+});
+
+onMounted(() => {
+    stopCopiesChanged = onBrowserCopiesChanged(refreshOnFocus);
+    window.addEventListener('focus', refreshOnFocus);
+    void refresh();
+});
+onUnmounted(() => {
+    disposed = true;
+    generation++;
+    stopCopiesChanged?.();
+    window.removeEventListener('focus', refreshOnFocus);
+});
+</script>
+
+<template>
+    <div class="space-y-6">
+        <Head :title="t('Offline Storage & Sync')" />
+        <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="space-y-1">
+                <h2 class="text-lg font-semibold">
+                    {{ t('Offline Storage & Sync') }}
+                </h2>
+                <p class="text-muted-foreground text-sm">
+                    {{ t('Manage offline copies on this device.') }}
+                </p>
+            </div>
+            <Button
+                variant="outline"
+                size="sm"
+                :disabled="busy || loading"
+                @click="refresh"
+            >
+                <RefreshCw
+                    class="size-4"
+                    :class="{ 'animate-spin': loading }"
+                />
+                {{ t('Refresh') }}
+            </Button>
+        </div>
+
+        <div class="bg-muted/40 space-y-2 rounded-lg border p-4 text-sm">
+            <p class="font-medium">{{ t('Offline storage setup') }}</p>
+            <p class="text-muted-foreground">
+                {{
+                    t(
+                        'Your preference is saved on this browser and account. Downloads still use Browser Storage until local download integration is enabled.',
+                    )
+                }}
+            </p>
+            <p class="text-muted-foreground">
+                {{
+                    t(
+                        'Changing the preference does not move or delete existing copies.',
+                    )
+                }}
+            </p>
+        </div>
+
+        <p
+            v-if="error"
+            role="alert"
+            class="text-destructive rounded-lg border p-3 text-sm"
+        >
+            {{ t(error) }}
+        </p>
+        <p v-if="notice" role="status" class="text-sm font-medium">
+            {{ t(notice) }}
+        </p>
+        <p
+            v-if="!loading && preferred === null"
+            role="alert"
+            class="text-muted-foreground text-sm"
+        >
+            {{ t('Storage preferences are unavailable in this browser.') }}
+        </p>
+
+        <Card>
+            <CardHeader>
+                <CardTitle class="text-base">{{
+                    t('Preferred storage')
+                }}</CardTitle>
+                <CardDescription>{{
+                    t('Choose where future offline downloads should be saved.')
+                }}</CardDescription>
+            </CardHeader>
+            <CardContent class="grid gap-4 @min-[60rem]/settings:grid-cols-2">
+                <div
+                    v-for="driver in drivers"
+                    :key="driver.id"
+                    class="space-y-4 rounded-lg border p-4"
+                    :class="{ 'border-primary': preferred === driver.id }"
+                >
+                    <div
+                        class="flex flex-wrap items-start justify-between gap-2"
+                    >
+                        <div class="flex items-center gap-2">
+                            <component
+                                :is="driver.icon"
+                                class="size-5 shrink-0"
+                                aria-hidden="true"
+                            />
+                            <h3 class="font-medium">{{ t(driver.title) }}</h3>
+                        </div>
+                        <Badge
+                            v-if="preferred === driver.id"
+                            variant="secondary"
+                            >{{ t('Preferred') }}</Badge
+                        >
+                    </div>
+                    <p class="text-muted-foreground text-sm">
+                        {{
+                            t(
+                                driver.id === 'opfs'
+                                    ? 'Private browser-managed storage. Browser data cleanup may remove these copies.'
+                                    : 'Files are stored in a managed folder on your device. Other apps or people with filesystem access may see unencrypted files.',
+                            )
+                        }}
+                    </p>
+                    <Badge v-if="driver.id === 'opfs'" variant="outline">{{
+                        t(
+                            opfsAvailable
+                                ? 'Browser storage available'
+                                : 'Browser storage unavailable',
+                        )
+                    }}</Badge>
+                    <Badge v-else variant="outline">{{
+                        t(
+                            localStatus
+                                ? statusLabels[localStatus]
+                                : 'Storage status unavailable',
+                        )
+                    }}</Badge>
+                    <div v-if="driver.id === 'local'" class="space-y-3">
+                        <p
+                            v-if="directoryName"
+                            class="text-muted-foreground break-all text-sm"
+                        >
+                            {{ t('Selected directory') }}:
+                            <bdi class="text-foreground font-medium">{{
+                                directoryName
+                            }}</bdi>
+                        </p>
+                        <div class="flex flex-wrap gap-2">
+                            <Button
+                                variant="outline"
+                                size="sm"
+                                :disabled="
+                                    busy ||
+                                    loading ||
+                                    localStatus === 'unsupported' ||
+                                    !localStatus
+                                "
+                                @click="chooseDirectory"
+                            >
+                                <FolderOpen class="size-4" />
+                                {{
+                                    t(
+                                        directoryName
+                                            ? 'Change directory'
+                                            : 'Choose directory',
+                                    )
+                                }}
+                            </Button>
+                            <Button
+                                v-if="reconnect"
+                                variant="outline"
+                                size="sm"
+                                :disabled="busy || loading"
+                                @click="reconnectDirectory"
+                                >{{ t('Reconnect directory') }}</Button
+                            >
+                        </div>
+                        <p class="text-muted-foreground text-xs">
+                            {{
+                                t(
+                                    'A different directory can be selected only when no managed local copies remain.',
+                                )
+                            }}
+                        </p>
+                    </div>
+                    <Button
+                        :variant="
+                            preferred === driver.id ? 'outline' : 'default'
+                        "
+                        :disabled="
+                            busy ||
+                            loading ||
+                            preferred === null ||
+                            preferred === driver.id ||
+                            (driver.id === 'local'
+                                ? localStatus !== 'ready'
+                                : !opfsAvailable)
+                        "
+                        @click="chooseDriver(driver.id)"
+                    >
+                        {{
+                            t(
+                                driver.id === 'opfs'
+                                    ? 'Use Browser Storage'
+                                    : 'Use Local File System',
+                            )
+                        }}
+                    </Button>
+                </div>
+                <div
+                    v-if="
+                        preferred === 'local' &&
+                        localStatus !== 'ready' &&
+                        !loading
+                    "
+                    class="bg-muted/40 space-y-2 rounded-lg border p-3 text-sm @min-[60rem]/settings:col-span-2"
+                    role="status"
+                >
+                    <p class="font-medium">
+                        {{ t('Your preferred local storage is unavailable.') }}
+                    </p>
+                    <p class="text-muted-foreground">
+                        {{
+                            t(
+                                'Reconnect your directory or explicitly choose Browser Storage for future downloads. Your preference will not change automatically.',
+                            )
+                        }}
+                    </p>
+                </div>
+            </CardContent>
+        </Card>
+
+        <Card>
+            <CardHeader>
+                <CardTitle class="text-base">{{
+                    t('Offline storage usage')
+                }}</CardTitle>
+                <CardDescription>{{
+                    t(
+                        'These totals describe cataloged copies, not the total free space or other files on your device.',
+                    )
+                }}</CardDescription>
+            </CardHeader>
+            <CardContent>
+                <p v-if="!usage" class="text-muted-foreground text-sm">
+                    {{
+                        t(
+                            loading
+                                ? 'Checking offline storage…'
+                                : 'Offline storage usage is unavailable.',
+                        )
+                    }}
+                </p>
+                <div
+                    v-else
+                    class="grid gap-4 @min-[60rem]/settings:grid-cols-2"
+                >
+                    <div
+                        v-for="driver in drivers"
+                        :key="driver.id"
+                        class="min-w-0 space-y-2 rounded-lg border p-4"
+                    >
+                        <h3 class="font-medium">{{ t(driver.title) }}</h3>
+                        <p class="text-xl font-semibold tabular-nums">
+                            {{ formatFileSize(usage[driver.id].bytes, locale) }}
+                        </p>
+                        <p class="text-muted-foreground text-sm">
+                            {{
+                                t(':count saved copies', {
+                                    count: formatNumber(
+                                        usage[driver.id].count,
+                                        locale,
+                                    ),
+                                })
+                            }}
+                        </p>
+                        <p class="text-sm">
+                            {{
+                                t(':count available offline', {
+                                    count: formatNumber(
+                                        usage[driver.id].available,
+                                        locale,
+                                    ),
+                                })
+                            }}
+                            ·
+                            {{
+                                formatFileSize(
+                                    usage[driver.id].availableBytes,
+                                    locale,
+                                )
+                            }}
+                        </p>
+                        <Badge
+                            v-if="
+                                usage[driver.id].count >
+                                usage[driver.id].available
+                            "
+                            variant="outline"
+                        >
+                            {{
+                                t(':count unavailable', {
+                                    count: formatNumber(
+                                        usage[driver.id].count -
+                                            usage[driver.id].available,
+                                        locale,
+                                    ),
+                                })
+                            }}
+                        </Badge>
+                    </div>
+                </div>
+                <p class="text-muted-foreground mt-4 text-xs">
+                    {{
+                        t(
+                            'Encrypted copies remain encrypted and may require your vault credentials to open offline.',
+                        )
+                    }}
+                </p>
+            </CardContent>
+        </Card>
+    </div>
+</template>

@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { Link, usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
-import { Bot, Palette, ShieldCheck, UserRound, Users, Network, Mail } from '@lucide/vue';
+import { Bot, Palette, ShieldCheck, UserRound, Users, Network, Mail, HardDrive } from '@lucide/vue';
+import { useLocalization } from '@/composables/useLocalization';
+import { edit as editOfflineStorage } from '@/routes/settings/offline-storage';
 import { toUrl } from '@/lib/utils';
+import type { TranslationKey } from '@/lib/localization.js';
 import { useCurrentUrl } from '@/composables/useCurrentUrl';
 import { edit as editAppearance } from '@/routes/appearance';
 import { edit as editProfile } from '@/routes/profile';
@@ -14,6 +17,7 @@ import { index as connectionsIndex } from '@/routes/settings/connections';
 import { index as proxiesIndex } from '@/routes/settings/proxies';
 
 const page = usePage();
+const { t } = useLocalization();
 const sidebarNavItems = computed<(NavItem & { icon: NonNullable<NavItem['icon']> })[]>(() => [
     {
         title: 'Profile',
@@ -29,6 +33,11 @@ const sidebarNavItems = computed<(NavItem & { icon: NonNullable<NavItem['icon']>
         title: 'Appearance',
         href: editAppearance(),
         icon: Palette,
+    },
+    {
+        title: 'Offline Storage & Sync',
+        href: editOfflineStorage(),
+        icon: HardDrive,
     },
     {
         title: 'Telegram',
@@ -49,9 +58,9 @@ const { isCurrentOrParentUrl } = useCurrentUrl();
 <template>
     <div class="w-full min-w-0">
         <div class="mb-6 space-y-1">
-            <h1 class="text-2xl font-semibold tracking-tight">Settings</h1>
+            <h1 class="text-2xl font-semibold tracking-tight">{{ t('Settings') }}</h1>
             <p class="text-muted-foreground text-sm">
-                Manage your profile, security and workspace preferences.
+                {{ t('Manage your profile, security and workspace preferences.') }}
             </p>
         </div>
 
@@ -59,7 +68,7 @@ const { isCurrentOrParentUrl } = useCurrentUrl();
             <aside class="w-full lg:w-48 lg:shrink-0">
                 <nav
                     class="flex flex-col space-y-1 space-x-0"
-                    aria-label="Settings"
+                    :aria-label="t('Settings')"
                 >
                     <Link
                         v-for="item in sidebarNavItems"
@@ -69,7 +78,7 @@ const { isCurrentOrParentUrl } = useCurrentUrl();
                         :data-active="isCurrentOrParentUrl(item.href)"
                     >
                         <component :is="item.icon" class="size-4" />
-                        {{ item.title }}
+                        {{ t(item.title as TranslationKey) }}
                     </Link>
                 </nav>
             </aside>

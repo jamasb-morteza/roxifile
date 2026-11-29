@@ -298,3 +298,20 @@ test('a file appearing during catalog reservation is not overwritten or deleted'
     assert.equal(await folder.entries.get(path).text(), 'external');
     assert.deepEqual(records.get(7).paths, []);
 });
+
+test('an empty directory binding can be changed explicitly without deleting previous contents', async (context) => {
+    const { root, storage, records } = setup(context);
+    root.name = 'First folder';
+    await storage.select(7);
+    assert.equal(await storage.directoryName(7), 'First folder');
+    const original = records.get(7).directory;
+    root.entries.get(original).entries.set('personal.txt', new File(['keep'], 'personal.txt'));
+    const replacement = fakeDirectory();
+    replacement.name = 'Second folder';
+    globalThis.showDirectoryPicker = async () => replacement;
+    assert.equal(await storage.select(7), 'ready');
+    assert.equal(await storage.directoryName(7), 'Second folder');
+    assert.notEqual(records.get(7).directory, original);
+    assert.equal(await root.entries.get(original).entries.get('personal.txt').text(), 'keep');
+    assert.deepEqual(records.get(7).paths, []);
+});

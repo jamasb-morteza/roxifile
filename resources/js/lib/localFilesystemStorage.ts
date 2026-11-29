@@ -187,6 +187,14 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
         }
     }
 
+    async function directoryName(account: number): Promise<string | null> {
+        const check = accountGuard(account);
+        if (!supported()) return null;
+        const connection = await store.get(account);
+        check();
+        return connection?.root.name ?? null;
+    }
+
     // Invoke directly in a click handler, before any asynchronous database work.
     async function select(account: number): Promise<LocalFilesystemStatus> {
         const check = accountGuard(account);
@@ -198,10 +206,13 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
             const existing = await store.get(account);
             check();
             if (existing) {
-                if (!(await existing.root.isSameEntry(root)))
-                    throw new Error('A local offline directory is already connected. Migrate its copies before changing directories.');
+                const same = await existing.root.isSameEntry(root);
                 check();
-                return status(account);
+                if (same) return status(account);
+                if (existing.paths.length > 0)
+                    throw new Error('A local offline directory is already connected. Migrate its copies before changing directories.');
+                // An empty binding may be replaced explicitly. Leave the former
+                // directory untouched, including any unrelated external files.
             }
             const permission = await permissionStatus(root);
             check();
@@ -368,7 +379,7 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
         },
     };
 
-    return { driver, status, select, prepareReconnect };
+    return { driver, status, directoryName, select, prepareReconnect };
 }
 
 export const localFilesystemStorage = createLocalFilesystemStorage();

@@ -87,6 +87,7 @@ Route::middleware(['auth'])->group(function () {
         ->name('user-password.update');
 
     Route::inertia('settings/appearance', 'settings/Appearance')->name('appearance.edit');
+    Route::inertia('settings/offline-storage', 'settings/OfflineStorage')->name('settings.offline-storage.edit');
 });
 
 Route::get('.well-known/passkey-endpoints', function () {
