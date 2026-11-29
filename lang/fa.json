@@ -797,5 +797,6 @@
   "Choose a valid filename.": "نام فایل معتبر انتخاب کنید.",
   "Choose a non-empty name that is not already used in this folder.": "نام غیرخالی و غیرتکراری در این پوشه انتخاب کنید.",
   "save_requested": "درخواست ذخیره در کتابخانه",
-  "file_save_requested": "درخواست ذخیره فایل در کتابخانه"
+  "file_save_requested": "درخواست ذخیره فایل در کتابخانه",
+  "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically.": "حداکثر هزار ترک واجد شرایط کپی می‌شود. پلی‌لیست هوشمند یک Snapshot دستی مستقل ایجاد می‌کند؛ ترک‌های رمزگذاری‌شده و تطابق‌های آینده خودکار منتشر نمی‌شوند."
 }

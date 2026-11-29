@@ -797,5 +797,6 @@
   "Choose a valid filename.": "Choose a valid filename.",
   "Choose a non-empty name that is not already used in this folder.": "Choose a non-empty name that is not already used in this folder.",
   "save_requested": "save_requested",
-  "file_save_requested": "file_save_requested"
+  "file_save_requested": "file_save_requested",
+  "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically.": "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically."
 }

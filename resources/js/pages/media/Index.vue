@@ -1324,7 +1324,7 @@ const { t } = useLocalization();
                     >Edit smart playlist rules</Button
                 >
             </div>
-            <Button v-if="activePlaylist && !activePlaylist.smart_rules && !offlineMode" size="sm" variant="outline" @click="router.get(sharedPlaylistsIndex.url(), {source_playlist_id:activePlaylist.id})">{{ t('Share playlist') }}</Button>
+            <Button v-if="activePlaylist && !offlineMode" size="sm" variant="outline" @click="router.get(sharedPlaylistsIndex.url(), {source_playlist_id:activePlaylist.id})">{{ t('Share playlist') }}</Button>
             <Button v-if="activePlaylist && !offlineMode" size="sm" variant="outline" @click="editMediaTags('playlist', activePlaylist.id, activePlaylist.name, activePlaylist.tags ?? [])"><Tag class="size-4" />{{ t('Playlist tags') }}</Button>
             <div v-if="activePlaylist?.tags?.length" class="flex flex-wrap gap-1">
                 <span v-for="tag in activePlaylist.tags" :key="tag.id" class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs"><span v-if="tag.color" class="size-2 rounded-full" :style="{ backgroundColor: tag.color }" />{{ tag.name }}</span>

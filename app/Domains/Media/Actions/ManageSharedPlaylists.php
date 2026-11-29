@@ -2,6 +2,7 @@
 
 namespace App\Domains\Media\Actions;
 
+use App\Domains\Files\Actions\ManageFileShares;
 use App\Domains\Identity\Models\User;
 use App\Domains\Media\Data\SharedPlaylistData;
 use App\Domains\Media\Data\UpdateMediaLibraryData;
@@ -62,7 +63,11 @@ class ManageSharedPlaylists
                 if (DB::table('shared_playlists')->where('user_id', $actor->id)->whereNull('revoked_at')->count() >= 50) {
                     throw ValidationException::withMessages(['name' => __('Revoke an existing shared playlist before creating another.')]);
                 }
-                $source = $this->tracks->source($actor, $values['source_playlist_id']);
+                $source = DB::table('media_playlists')->where('user_id', $actor->id)->where('id', $values['source_playlist_id'])->first();
+                abort_if($source === null, 404);
+                if ($source->smart_rules !== null) {
+                    $source = $this->snapshotSmart($actor, $source);
+                }
                 $token = bin2hex(random_bytes(32));
                 $id = DB::table('shared_playlists')->insertGetId([...$attributes, 'user_id' => $actor->id, 'source_playlist_id' => $source->id, 'token_hash' => hash('sha256', $token), 'encrypted_token' => Crypt::encryptString($token), 'created_at' => now()]);
                 $share = (object) ['id' => $id];
@@ -205,9 +210,29 @@ class ManageSharedPlaylists
         });
     }
 
-    public function sourceOptions(User $actor): array
+    /** Publish a manual snapshot rather than exposing future rule matches. */
+    private function snapshotSmart(User $actor, object $source): object
     {
-        return DB::table('media_playlists')->where('user_id', $actor->id)->whereNull('smart_rules')->orderBy('name')->get(['id', 'name'])->all();
+        $library = $this->library->browse($actor->id);
+        $resolved = collect($library['playlists'])->firstWhere('id', (int) $source->id);
+        abort_if($resolved === null, 404);
+        $ids = array_slice($resolved['file_ids'], 0, 1000);
+        $allowed = app(ManageFileShares::class)->eligibleFiles($actor->id)
+            ->whereIn('files.id', $ids)->whereIn('file_type', ['audio', 'video'])->where('size', '>', 0)
+            ->where(fn ($q) => $q->where('mime_type', 'like', 'audio/%')->orWhere('mime_type', 'like', 'video/%'))->pluck('files.id')->all();
+        $ids = array_values(array_intersect($ids, $allowed));
+        $chatIds = array_slice($resolved['chat_track_ids'], 0, 1000 - count($ids));
+        $id = $this->library->createPlaylist(new UpdateMediaLibraryData($actor->id, ['name' => mb_substr($source->name.' (shared snapshot)', 0, 100), 'file_ids' => $ids]));
+        foreach ($chatIds as $track) {
+            $this->music->membership($actor, $id, (int) $track, false);
+        }
+
+        return $this->tracks->source($actor, $id);
+    }
+
+    public function sourceOptions(User $actor, bool $includeSmart = false): array
+    {
+        return DB::table('media_playlists')->where('user_id', $actor->id)->when(! $includeSmart, fn ($q) => $q->whereNull('smart_rules'))->orderBy('name')->get(['id', 'name'])->all();
     }
 
     public function listing(User $actor): array
@@ -221,7 +246,7 @@ class ManageSharedPlaylists
             ->orderByDesc('s.id')->paginate(30, ['s.*'], 'mine_page')->through(fn ($row) => $this->serialize($row));
         $public = (clone $base)->where('s.visibility', 'public')->where($active)->orderByDesc('s.id')->paginate(30, ['s.*'], 'public_page')->through(fn ($row) => $this->serialize($row));
 
-        return ['mine' => $mine, 'publicPlaylists' => $public, 'sources' => $this->sourceOptions($actor)];
+        return ['mine' => $mine, 'publicPlaylists' => $public, 'sources' => $this->sourceOptions($actor, true)];
     }
 
     public function serialize(object $row): array
