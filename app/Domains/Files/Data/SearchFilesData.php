@@ -25,6 +25,7 @@ final readonly class SearchFilesData
         public int $perPage = 50,
         public bool $trash = false,
         public bool $global = false,
+        public string $tagMode = 'any',
     ) {}
 
     /**
@@ -37,6 +38,7 @@ final readonly class SearchFilesData
             'file_type' => $this->fileType,
             'mime_type' => $this->mimeType,
             'tag_ids' => $this->tagIds,
+            'tag_mode' => $this->tagMode,
             'telegram_account_id' => $this->telegramAccountId,
             'telegram_connection_id' => $this->telegramConnectionId,
             'created_after' => $this->createdAfter,

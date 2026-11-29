@@ -8,7 +8,8 @@ use Illuminate\Support\Facades\DB;
 
 class CreateTag
 {
-    public function handle(User $user, string $name): Tag
+    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string} $metadata */
+    public function handle(User $user, string $name, array $metadata = []): Tag
     {
         $name = trim($name);
 
@@ -20,15 +21,16 @@ class CreateTag
             throw new \InvalidArgumentException('Tag names are limited to 32 characters.');
         }
 
-        return DB::transaction(function () use ($user, $name): Tag {
+        return DB::transaction(function () use ($user, $name, $metadata): Tag {
             User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
-            $tag = $user->tags()->withTrashed()->firstOrCreate(['name' => $name]);
+            $tag = $user->tags()->withTrashed()->firstOrCreate(['name' => $name], $metadata);
 
             if ($tag->trashed()) {
+                $tag->fill($metadata);
                 $tag->restore();
             }
 
-            return $tag;
+            return $tag->refresh();
         });
     }
 }

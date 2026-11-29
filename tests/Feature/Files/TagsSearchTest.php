@@ -175,4 +175,68 @@ class TagsSearchTest extends TestCase
         $this->assertSame(['invoice-january.pdf'], $search(['tag_ids' => [$financeTag->id]]));
         $this->assertCount(2, $search());
     }
+
+    public function test_tag_organization_metadata_can_be_created_updated_and_cleared(): void
+    {
+        $metadata = ['color' => '#3b82f6', 'icon' => 'music', 'category' => 'Personal', 'description' => 'Music collection'];
+
+        $created = $this->actingAs($this->user)->postJson('/tags', ['name' => 'music', ...$metadata])->assertCreated();
+        $tagId = $created->json('tag.id');
+        $created->assertJsonFragment($metadata);
+        $this->assertDatabaseHas('tags', ['id' => $tagId, ...$metadata]);
+
+        $this->getJson('/tags')->assertJsonPath('tags.0.color', '#3b82f6')->assertJsonPath('tags.0.category', 'Personal');
+
+        $this->patchJson('/tags/'.$tagId, ['name' => 'music', 'color' => null, 'description' => 'Updated'])
+            ->assertOk()->assertJsonPath('tag.color', null)->assertJsonPath('tag.icon', 'music');
+        $this->assertDatabaseHas('tags', ['id' => $tagId, 'color' => null, 'description' => 'Updated', 'category' => 'Personal']);
+    }
+
+    public function test_invalid_tag_metadata_is_rejected(): void
+    {
+        $this->actingAs($this->user)->postJson('/tags', [
+            'name' => 'invalid',
+            'color' => 'url(evil)',
+            'icon' => 'unknown',
+            'category' => str_repeat('a', 65),
+            'description' => str_repeat('a', 501),
+        ])->assertUnprocessable()->assertJsonValidationErrors(['color', 'icon', 'category', 'description']);
+
+        $this->assertDatabaseMissing('tags', ['name' => 'invalid']);
+    }
+
+    public function test_existing_tag_metadata_survives_attachment_and_merge(): void
+    {
+        $target = Tag::factory()->create(['user_id' => $this->user->id, 'name' => 'target', 'color' => '#123456', 'icon' => 'star']);
+        $source = Tag::factory()->create(['user_id' => $this->user->id, 'name' => 'source']);
+        $file = File::factory()->create(['user_id' => $this->user->id]);
+        $file->tags()->attach($source);
+
+        $this->actingAs($this->user)->postJson('/files/'.$file->id.'/tags', ['tags' => ['target']])->assertOk();
+        $this->patchJson('/tags/'.$source->id, ['name' => 'target', 'color' => '#ffffff'])
+            ->assertOk()->assertJsonPath('tag.id', $target->id)->assertJsonPath('tag.color', '#123456');
+
+        $this->assertSame([$target->id], $file->fresh()->tags->modelKeys());
+        $this->assertDatabaseHas('tags', ['id' => $target->id, 'color' => '#123456', 'icon' => 'star']);
+    }
+
+    public function test_file_search_supports_any_all_and_none_tag_filters(): void
+    {
+        $first = Tag::factory()->create(['user_id' => $this->user->id]);
+        $second = Tag::factory()->create(['user_id' => $this->user->id]);
+        $both = File::factory()->create(['user_id' => $this->user->id]);
+        $one = File::factory()->create(['user_id' => $this->user->id]);
+        $untagged = File::factory()->create(['user_id' => $this->user->id]);
+        $foreign = File::factory()->create();
+        $both->tags()->attach([$first->id, $second->id]);
+        $one->tags()->attach($first);
+        $ids = [$first->id, $second->id, $first->id];
+
+        foreach (['any' => [$both->id, $one->id], 'all' => [$both->id], 'none' => [$untagged->id]] as $mode => $expected) {
+            $response = $this->actingAs($this->user)->getJson('/files?'.http_build_query(['tag_ids' => $ids, 'tag_mode' => $mode]))->assertOk();
+            $this->assertEqualsCanonicalizing($expected, array_column($response->json('files.data'), 'id'));
+        }
+
+        $this->getJson('/files?tag_mode=invalid')->assertUnprocessable()->assertJsonValidationErrors('tag_mode');
+    }
 }

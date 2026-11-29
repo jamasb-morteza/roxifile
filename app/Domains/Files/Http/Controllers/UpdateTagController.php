@@ -3,23 +3,17 @@
 namespace App\Domains\Files\Http\Controllers;
 
 use App\Domains\Files\Actions\RenameTag;
+use App\Domains\Files\Http\Requests\SaveTagRequest;
 use App\Domains\Files\Models\Tag;
-use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 
 class UpdateTagController
 {
-    use AuthorizesRequests;
-
-    public function __invoke(Request $request, Tag $tag, RenameTag $action): JsonResponse
+    public function __invoke(SaveTagRequest $request, Tag $tag, RenameTag $action): JsonResponse
     {
-        $this->authorize('update', $tag);
+        $data = $request->toDto();
+        $tag = $action->handle($tag, $data->name, $data->metadata);
 
-        $request->validate(['name' => ['required', 'string', 'max:32']]);
-
-        $tag = $action->handle($tag, (string) $request->input('name'));
-
-        return response()->json(['tag' => ['id' => $tag->id, 'name' => $tag->name]]);
+        return response()->json(['tag' => $tag->organizationData()]);
     }
 }

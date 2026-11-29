@@ -18,6 +18,11 @@ use Illuminate\Support\Carbon;
  * @property int $id
  * @property int $user_id
  * @property string $name
+ * @property string|null $color
+ * @property string|null $icon
+ * @property string|null $description
+ * @property string|null $category
+ * @property-read int $files_count
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  * @property Carbon|null $deleted_at
@@ -25,11 +30,26 @@ use Illuminate\Support\Carbon;
  * @property-read Collection<int, File> $files
  */
 #[UseFactory(TagFactory::class)]
-#[Fillable(['user_id', 'name'])]
+#[Fillable(['user_id', 'name', 'color', 'icon', 'description', 'category'])]
 class Tag extends Model
 {
     /** @use HasFactory<TagFactory> */
     use HasFactory, SoftDeletes;
+
+    public const ICONS = ['tag', 'folder', 'music', 'image', 'file-text', 'briefcase', 'heart', 'star', 'book', 'code', 'archive', 'flag'];
+
+    /** @return array{id: int, name: string, color: ?string, icon: ?string, description: ?string, category: ?string} */
+    public function organizationData(): array
+    {
+        return [
+            'id' => $this->id,
+            'name' => $this->name,
+            'color' => $this->color,
+            'icon' => $this->icon,
+            'description' => $this->description,
+            'category' => $this->category,
+        ];
+    }
 
     /** @return BelongsTo<User, $this> */
     public function user(): BelongsTo

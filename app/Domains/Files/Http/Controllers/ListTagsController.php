@@ -20,11 +20,10 @@ class ListTagsController
             ->where('user_id', $request->user()->id)
             ->withCount('files')
             ->orderBy('name')
-            ->get(['id', 'name']);
+            ->get();
 
         $payload = $tags->map(fn (Tag $t): array => [
-            'id' => $t->id,
-            'name' => $t->name,
+            ...$t->organizationData(),
             'files_count' => $t->files_count,
         ])->all();
 

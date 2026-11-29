@@ -114,6 +114,7 @@ class ListFilesController
                 'q' => $request->input('q'),
                 'file_type' => $request->input('file_type'),
                 'tag_ids' => (array) $request->input('tag_ids', []),
+                'tag_mode' => $request->input('tag_mode') ?? 'any',
                 'sort' => $request->input('sort', 'updated_at'),
                 'direction' => $request->input('direction', 'desc'),
                 'trash' => $request->boolean('trash'),
@@ -166,7 +167,7 @@ class ListFilesController
             'updated_at' => $file->updated_at?->toIso8601String(),
             'deleted_at' => $file->deleted_at?->toIso8601String(),
             'directory_id' => $file->directory_id,
-            'tags' => $file->tags->map(fn ($t): array => ['id' => $t->id, 'name' => $t->name])->all(),
+            'tags' => $file->tags->map(fn ($t): array => ['id' => $t->id, 'name' => $t->name, 'color' => $t->color, 'icon' => $t->icon])->all(),
             'telegram' => [
                 'account' => $file->account?->name,
                 'connection' => $file->connection?->chat_title ?: $file->connection?->name,

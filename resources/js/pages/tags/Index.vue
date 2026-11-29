@@ -2,13 +2,25 @@
 import { useLocalization } from '@/composables/useLocalization';
 import { Head, router, useHttp } from '@inertiajs/vue3';
 import {
+    Archive,
+    Book,
+    Briefcase,
+    Code,
+    FileText,
+    Flag,
+    Folder,
     FolderOpen,
+    Heart,
+    Image,
+    Music,
+    Star,
+    Tag as TagIcon,
     Pencil,
     Plus,
     Tags as TagsIcon,
     Trash2,
 } from '@lucide/vue';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { toast } from 'vue-sonner';
 import Heading from '@/components/Heading.vue';
 import { Badge } from '@/components/ui/badge';
@@ -39,6 +51,10 @@ type Tag = {
     id: number;
     name: string;
     files_count: number;
+    color: string | null;
+    icon: string | null;
+    description: string | null;
+    category: string | null;
 };
 
 type Props = {
@@ -46,6 +62,73 @@ type Props = {
 };
 
 const props = defineProps<Props>();
+const { t } = useLocalization();
+
+const icons = {
+    tag: TagIcon,
+    folder: Folder,
+    music: Music,
+    image: Image,
+    'file-text': FileText,
+    briefcase: Briefcase,
+    heart: Heart,
+    star: Star,
+    book: Book,
+    code: Code,
+    archive: Archive,
+    flag: Flag,
+};
+const iconOptions = Object.keys(icons) as (keyof typeof icons)[];
+function iconFor(name: string | null) {
+    return icons[name as keyof typeof icons] ?? TagIcon;
+}
+const colors = [
+    '#64748b',
+    '#ef4444',
+    '#f97316',
+    '#eab308',
+    '#22c55e',
+    '#14b8a6',
+    '#3b82f6',
+    '#8b5cf6',
+    '#ec4899',
+];
+const emptyTag = () => ({
+    name: '',
+    color: null as string | null,
+    icon: null as string | null,
+    description: '',
+    category: '',
+});
+const search = ref('');
+const categoryFilter = ref('');
+const categories = computed(() =>
+    [
+        ...new Set(
+            props.tags
+                .map((tag) => tag.category)
+                .filter((value): value is string => !!value),
+        ),
+    ].sort(),
+);
+const visibleTags = computed(() => {
+    const query = search.value.trim().toLocaleLowerCase();
+    return props.tags.filter(
+        (tag) =>
+            (!categoryFilter.value || tag.category === categoryFilter.value) &&
+            (!query ||
+                [tag.name, tag.category, tag.description].some((value) =>
+                    value?.toLocaleLowerCase().includes(query),
+                )),
+    );
+});
+const mergeTarget = computed(() =>
+    props.tags.find(
+        (tag) =>
+            tag.id !== renameTarget.value?.id &&
+            tag.name === renameForm.name.trim(),
+    ),
+);
 
 // ── Create ──────────────────────────────────────────────────────────
 
@@ -53,7 +136,7 @@ const props = defineProps<Props>();
 const http = useHttp();
 
 const createOpen = ref(false);
-const createForm = useHttp({ name: '' });
+const createForm = useHttp(emptyTag());
 
 function openCreate(): void {
     createForm.reset();
@@ -74,11 +157,16 @@ function submitCreate(): void {
 
 const renameOpen = ref(false);
 const renameTarget = ref<Tag | null>(null);
-const renameForm = useHttp({ name: '' });
+const renameForm = useHttp(emptyTag());
 
 function openRename(tag: Tag): void {
     renameTarget.value = tag;
+    renameForm.reset();
     renameForm.name = tag.name;
+    renameForm.color = tag.color;
+    renameForm.icon = tag.icon;
+    renameForm.description = tag.description ?? '';
+    renameForm.category = tag.category ?? '';
     renameOpen.value = true;
 }
 
@@ -90,7 +178,7 @@ function submitRename(): void {
     renameForm.patch(tagsRoutes.update({ tag: renameTarget.value.id }).url, {
         onSuccess: () => {
             renameOpen.value = false;
-            toast.success('Tag renamed');
+            toast.success(t('Tag saved'));
             router.reload();
         },
     });
@@ -123,8 +211,6 @@ function submitDelete(): void {
 function filterFiles(tag: Tag): void {
     router.get(filesIndex.url(), { tag_ids: [tag.id] });
 }
-
-const { t } = useLocalization();
 </script>
 
 <template>
@@ -135,12 +221,12 @@ const { t } = useLocalization();
             <Heading
                 variant="small"
                 title="Tags"
-                description="Organize files with your own labels"
+                :description="t('Organize files with your own labels')"
             />
 
             <Button size="sm" data-test="create-tag-button" @click="openCreate">
                 <Plus class="size-4" />
-                New tag
+                {{ t('New tag') }}
             </Button>
         </div>
 
@@ -172,70 +258,120 @@ const { t } = useLocalization();
         </div>
 
         <!-- Listing -->
-        <Table v-else>
-            <TableHeader>
-                <TableRow>
-                    <TableHead>{{ t('Name') }}</TableHead>
-                    <TableHead class="hidden sm:table-cell">{{ t('Files') }}</TableHead>
-                    <TableHead class="w-24 text-right">Actions</TableHead>
-                </TableRow>
-            </TableHeader>
-            <TableBody>
-                <TableRow v-for="tag in tags" :key="tag.id" data-test="tag-row">
-                    <TableCell>
-                        <button
-                            class="flex items-center gap-2 font-medium hover:underline"
-                            :title="'Show files tagged “' + tag.name + '”'"
-                            @click="filterFiles(tag)"
-                        >
-                            <TagsIcon class="text-muted-foreground size-4" />
-                            {{ tag.name }}
-                        </button>
-                    </TableCell>
-                    <TableCell class="hidden sm:table-cell">
-                        <Badge variant="secondary">
-                            {{ tag.files_count }}
-                            {{ tag.files_count === 1 ? 'file' : 'files' }}
-                        </Badge>
-                    </TableCell>
-                    <TableCell class="text-right">
-                        <div class="flex justify-end gap-1">
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                class="size-8"
-                                :title="'Browse files with this tag'"
+        <div v-else class="flex flex-col gap-3">
+            <div class="flex flex-wrap items-center gap-2">
+                <Input
+                    v-model="search"
+                    class="max-w-xs"
+                    :placeholder="t('Search tags')"
+                />
+                <select
+                    v-model="categoryFilter"
+                    class="border-input bg-background h-9 rounded-md border px-3 text-sm"
+                >
+                    <option value="">{{ t('All categories') }}</option>
+                    <option
+                        v-for="category in categories"
+                        :key="category"
+                        :value="category"
+                    >
+                        {{ category }}
+                    </option>
+                </select>
+                <span class="text-muted-foreground text-sm"
+                    >{{ visibleTags.length }} / {{ tags.length }}</span
+                >
+            </div>
+            <Table>
+                <TableHeader>
+                    <TableRow>
+                        <TableHead>{{ t('Name') }}</TableHead>
+                        <TableHead class="hidden sm:table-cell">{{
+                            t('Files')
+                        }}</TableHead>
+                        <TableHead class="w-24 text-right">Actions</TableHead>
+                    </TableRow>
+                </TableHeader>
+                <TableBody>
+                    <TableRow
+                        v-for="tag in visibleTags"
+                        :key="tag.id"
+                        data-test="tag-row"
+                    >
+                        <TableCell>
+                            <button
+                                class="flex items-center gap-2 font-medium hover:underline"
+                                :title="'Show files tagged “' + tag.name + '”'"
                                 @click="filterFiles(tag)"
                             >
-                                <FolderOpen class="size-4" />
-                            </Button>
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                class="size-8"
-                                data-test="rename-tag-button"
-                                @click="openRename(tag)"
+                                <component
+                                    :is="iconFor(tag.icon)"
+                                    class="text-muted-foreground size-4 shrink-0"
+                                    :style="{ color: tag.color ?? undefined }"
+                                />
+                                {{ tag.name }}
+                                <Badge v-if="tag.category" variant="outline">{{
+                                    tag.category
+                                }}</Badge>
+                            </button>
+                            <p
+                                v-if="tag.description"
+                                class="text-muted-foreground mt-1 max-w-sm text-xs whitespace-normal"
                             >
-                                <Pencil class="size-4" />
-                            </Button>
-                            <Button
-                                variant="ghost"
-                                size="icon"
-                                class="text-destructive hover:text-destructive size-8"
-                                data-test="delete-tag-button"
-                                @click="openDelete(tag)"
-                            >
-                                <Trash2 class="size-4" />
-                            </Button>
-                        </div>
-                    </TableCell>
-                </TableRow>
-            </TableBody>
-        </Table>
+                                {{ tag.description }}
+                            </p>
+                        </TableCell>
+                        <TableCell class="hidden sm:table-cell">
+                            <Badge variant="secondary">
+                                {{ tag.files_count }}
+                                {{ tag.files_count === 1 ? 'file' : 'files' }}
+                            </Badge>
+                        </TableCell>
+                        <TableCell class="text-right">
+                            <div class="flex justify-end gap-1">
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    class="size-8"
+                                    :title="'Browse files with this tag'"
+                                    @click="filterFiles(tag)"
+                                >
+                                    <FolderOpen class="size-4" />
+                                </Button>
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    class="size-8"
+                                    data-test="rename-tag-button"
+                                    @click="openRename(tag)"
+                                >
+                                    <Pencil class="size-4" />
+                                </Button>
+                                <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    class="text-destructive hover:text-destructive size-8"
+                                    data-test="delete-tag-button"
+                                    @click="openDelete(tag)"
+                                >
+                                    <Trash2 class="size-4" />
+                                </Button>
+                            </div>
+                        </TableCell>
+                    </TableRow>
+                </TableBody>
+            </Table>
+            <p
+                v-if="visibleTags.length === 0"
+                class="text-muted-foreground p-6 text-center text-sm"
+            >
+                {{ t('No matching tags') }}
+            </p>
+        </div>
 
         <!-- Create dialog -->
         <Dialog :open="createOpen" @update:open="createOpen = $event">
-            <DialogContent class="sm:max-w-sm">
+            <DialogContent class="max-h-[90vh] overflow-y-auto sm:max-w-md">
                 <form @submit.prevent="submitCreate">
                     <DialogHeader>
                         <DialogTitle>New tag</DialogTitle>
@@ -259,11 +395,127 @@ const { t } = useLocalization();
                             {{ createForm.errors.name }}
                         </p>
                     </div>
+                    <div class="mt-4 grid gap-3">
+                        <div class="space-y-1">
+                            <Label for="create-category">{{
+                                t('Category')
+                            }}</Label>
+                            <Input
+                                id="create-category"
+                                v-model="createForm.category"
+                                maxlength="64"
+                                :placeholder="t('Optional category')"
+                            />
+                            <p
+                                v-if="createForm.errors.category"
+                                class="text-destructive text-xs"
+                            >
+                                {{ createForm.errors.category }}
+                            </p>
+                        </div>
+                        <div class="space-y-1">
+                            <Label for="create-description">{{
+                                t('Description')
+                            }}</Label>
+                            <textarea
+                                id="create-description"
+                                v-model="createForm.description"
+                                maxlength="500"
+                                rows="2"
+                                class="border-input bg-background w-full rounded-md border px-3 py-2 text-sm"
+                            />
+                            <p
+                                v-if="createForm.errors.description"
+                                class="text-destructive text-xs"
+                            >
+                                {{ createForm.errors.description }}
+                            </p>
+                        </div>
+                        <div class="space-y-2">
+                            <Label>{{ t('Color') }}</Label>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <button
+                                    v-for="color in colors"
+                                    :key="color"
+                                    type="button"
+                                    :aria-label="color"
+                                    :aria-pressed="createForm.color === color"
+                                    :style="{ backgroundColor: color }"
+                                    class="size-7 rounded-full border transition hover:scale-110"
+                                    :class="{
+                                        'ring-ring ring-offset-background ring-2 ring-offset-2':
+                                            createForm.color === color,
+                                    }"
+                                    @click="createForm.color = color"
+                                />
+                                <input
+                                    type="color"
+                                    :aria-label="t('Custom color')"
+                                    :value="createForm.color ?? '#64748b'"
+                                    class="size-7 cursor-pointer rounded border"
+                                    @input="
+                                        createForm.color = (
+                                            $event.target as HTMLInputElement
+                                        ).value
+                                    "
+                                />
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    @click="createForm.color = null"
+                                    >{{ t('Clear') }}</Button
+                                >
+                            </div>
+                            <p
+                                v-if="createForm.errors.color"
+                                class="text-destructive text-xs"
+                            >
+                                {{ createForm.errors.color }}
+                            </p>
+                        </div>
+                        <div class="space-y-2">
+                            <Label>{{ t('Icon') }}</Label>
+                            <div class="flex flex-wrap gap-1">
+                                <Button
+                                    v-for="icon in iconOptions"
+                                    :key="icon"
+                                    type="button"
+                                    size="icon"
+                                    :variant="
+                                        createForm.icon === icon
+                                            ? 'secondary'
+                                            : 'ghost'
+                                    "
+                                    :aria-label="icon"
+                                    :aria-pressed="createForm.icon === icon"
+                                    :title="icon"
+                                    @click="
+                                        createForm.icon =
+                                            createForm.icon === icon
+                                                ? null
+                                                : icon
+                                    "
+                                >
+                                    <component
+                                        :is="iconFor(icon)"
+                                        class="size-4"
+                                    />
+                                </Button>
+                            </div>
+                            <p
+                                v-if="createForm.errors.icon"
+                                class="text-destructive text-xs"
+                            >
+                                {{ createForm.errors.icon }}
+                            </p>
+                        </div>
+                    </div>
                     <DialogFooter class="mt-4">
                         <DialogClose as-child>
-                            <Button type="button" variant="ghost"
-                                >{{ t('Cancel') }}</Button
-                            >
+                            <Button type="button" variant="ghost">{{
+                                t('Cancel')
+                            }}</Button>
                         </DialogClose>
                         <Button type="submit" :disabled="createForm.processing"
                             >Create</Button
@@ -275,10 +527,10 @@ const { t } = useLocalization();
 
         <!-- Rename dialog -->
         <Dialog :open="renameOpen" @update:open="renameOpen = $event">
-            <DialogContent class="sm:max-w-sm">
+            <DialogContent class="max-h-[90vh] overflow-y-auto sm:max-w-md">
                 <form @submit.prevent="submitRename">
                     <DialogHeader>
-                        <DialogTitle>Rename tag</DialogTitle>
+                        <DialogTitle>{{ t('Edit tag') }}</DialogTitle>
                     </DialogHeader>
                     <div class="mt-4 space-y-2">
                         <Label for="rename-tag-name">{{ t('Name') }}</Label>
@@ -295,13 +547,141 @@ const { t } = useLocalization();
                             {{ renameForm.errors.name }}
                         </p>
                     </div>
+                    <div class="mt-4 grid gap-3">
+                        <div class="space-y-1">
+                            <Label for="edit-category">{{
+                                t('Category')
+                            }}</Label>
+                            <Input
+                                id="edit-category"
+                                v-model="renameForm.category"
+                                maxlength="64"
+                                :placeholder="t('Optional category')"
+                            />
+                            <p
+                                v-if="renameForm.errors.category"
+                                class="text-destructive text-xs"
+                            >
+                                {{ renameForm.errors.category }}
+                            </p>
+                        </div>
+                        <div class="space-y-1">
+                            <Label for="edit-description">{{
+                                t('Description')
+                            }}</Label>
+                            <textarea
+                                id="edit-description"
+                                v-model="renameForm.description"
+                                maxlength="500"
+                                rows="2"
+                                class="border-input bg-background w-full rounded-md border px-3 py-2 text-sm"
+                            />
+                            <p
+                                v-if="renameForm.errors.description"
+                                class="text-destructive text-xs"
+                            >
+                                {{ renameForm.errors.description }}
+                            </p>
+                        </div>
+                        <div class="space-y-2">
+                            <Label>{{ t('Color') }}</Label>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <button
+                                    v-for="color in colors"
+                                    :key="color"
+                                    type="button"
+                                    :aria-label="color"
+                                    :aria-pressed="renameForm.color === color"
+                                    :style="{ backgroundColor: color }"
+                                    class="size-7 rounded-full border transition hover:scale-110"
+                                    :class="{
+                                        'ring-ring ring-offset-background ring-2 ring-offset-2':
+                                            renameForm.color === color,
+                                    }"
+                                    @click="renameForm.color = color"
+                                />
+                                <input
+                                    type="color"
+                                    :aria-label="t('Custom color')"
+                                    :value="renameForm.color ?? '#64748b'"
+                                    class="size-7 cursor-pointer rounded border"
+                                    @input="
+                                        renameForm.color = (
+                                            $event.target as HTMLInputElement
+                                        ).value
+                                    "
+                                />
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    @click="renameForm.color = null"
+                                    >{{ t('Clear') }}</Button
+                                >
+                            </div>
+                            <p
+                                v-if="renameForm.errors.color"
+                                class="text-destructive text-xs"
+                            >
+                                {{ renameForm.errors.color }}
+                            </p>
+                        </div>
+                        <div class="space-y-2">
+                            <Label>{{ t('Icon') }}</Label>
+                            <div class="flex flex-wrap gap-1">
+                                <Button
+                                    v-for="icon in iconOptions"
+                                    :key="icon"
+                                    type="button"
+                                    size="icon"
+                                    :variant="
+                                        renameForm.icon === icon
+                                            ? 'secondary'
+                                            : 'ghost'
+                                    "
+                                    :aria-label="icon"
+                                    :aria-pressed="renameForm.icon === icon"
+                                    :title="icon"
+                                    @click="
+                                        renameForm.icon =
+                                            renameForm.icon === icon
+                                                ? null
+                                                : icon
+                                    "
+                                >
+                                    <component
+                                        :is="iconFor(icon)"
+                                        class="size-4"
+                                    />
+                                </Button>
+                            </div>
+                            <p
+                                v-if="renameForm.errors.icon"
+                                class="text-destructive text-xs"
+                            >
+                                {{ renameForm.errors.icon }}
+                            </p>
+                        </div>
+                    </div>
+                    <p
+                        v-if="mergeTarget"
+                        class="mt-3 text-sm text-amber-600 dark:text-amber-400"
+                    >
+                        {{
+                            t(
+                                'Matching tags will be merged. The existing tag keeps its appearance and details.',
+                            )
+                        }}
+                    </p>
                     <DialogFooter class="mt-4">
                         <DialogClose as-child>
-                            <Button type="button" variant="ghost"
-                                >{{ t('Cancel') }}</Button
-                            >
+                            <Button type="button" variant="ghost">{{
+                                t('Cancel')
+                            }}</Button>
                         </DialogClose>
-                        <Button type="submit" :disabled="renameForm.processing"
+                        <Button
+                            type="submit"
+                            :disabled="renameForm.processing"
                             >{{ t('Save') }}</Button
                         >
                     </DialogFooter>

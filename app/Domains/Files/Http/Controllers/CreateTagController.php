@@ -3,17 +3,16 @@
 namespace App\Domains\Files\Http\Controllers;
 
 use App\Domains\Files\Actions\CreateTag;
+use App\Domains\Files\Http\Requests\SaveTagRequest;
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
 
 class CreateTagController
 {
-    public function __invoke(Request $request, CreateTag $action): JsonResponse
+    public function __invoke(SaveTagRequest $request, CreateTag $action): JsonResponse
     {
-        $request->validate(['name' => ['required', 'string', 'max:32']]);
+        $data = $request->toDto();
+        $tag = $action->handle($request->user(), $data->name, $data->metadata);
 
-        $tag = $action->handle($request->user(), (string) $request->input('name'));
-
-        return response()->json(['tag' => ['id' => $tag->id, 'name' => $tag->name]], 201);
+        return response()->json(['tag' => $tag->organizationData()], 201);
     }
 }

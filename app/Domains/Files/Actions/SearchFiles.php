@@ -26,6 +26,7 @@ class SearchFiles
      *     file_type?: ?string,
      *     mime_type?: ?string,
      *     tag_ids?: ?list<int>,
+     *     tag_mode?: ?string,
      *     telegram_account_id?: ?int,
      *     telegram_connection_id?: ?int,
      *     created_after?: ?string,
@@ -74,7 +75,14 @@ class SearchFiles
         }
 
         if (! empty($filters['tag_ids'])) {
-            $query->whereHas('tags', fn ($t) => $t->whereIn('tags.id', $filters['tag_ids']));
+            $tagIds = array_values(array_unique($filters['tag_ids']));
+            $matchingTags = fn ($tags) => $tags->where('tags.user_id', $user->id)->whereIn('tags.id', $tagIds);
+
+            match ($filters['tag_mode'] ?? 'any') {
+                'all' => $query->whereHas('tags', $matchingTags, '=', count($tagIds)),
+                'none' => $query->whereDoesntHave('tags', $matchingTags),
+                default => $query->whereHas('tags', $matchingTags),
+            };
         }
 
         if (! empty($filters['telegram_account_id'])) {

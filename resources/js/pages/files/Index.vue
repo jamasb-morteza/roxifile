@@ -117,7 +117,7 @@ import { index as tagsIndexRoute } from '@/routes/tags';
 import { connections as telegramConnections } from '@/routes/telegram';
 import EntryMenu from './EntryMenu.vue';
 
-type Tag = { id: number; name: string };
+type Tag = { id: number; name: string; color?: string | null; icon?: string | null };
 
 type FileEntry = ProtectedFileEntry & {
     encryption_header: string | null;
@@ -202,6 +202,7 @@ type Props = {
         q: string | null;
         file_type: string | null;
         tag_ids: number[];
+        tag_mode?: 'any' | 'all' | 'none';
         sort: string;
         direction: string;
         trash: boolean;
@@ -237,6 +238,11 @@ const filtersOpen = ref(false);
 const draftChatFilter = ref('');
 const draftTypeFilter = ref('all');
 const draftTagFilter = ref('all');
+type TagMode = 'any' | 'all' | 'none';
+const serverTagIds = ref<number[]>(props.filters.tag_ids.map(Number));
+const serverTagMode = ref<TagMode>(props.filters.tag_mode ?? 'any');
+const draftTagIds = ref<number[]>([]);
+const draftTagMode = ref<TagMode>('any');
 const draftMimeFilter = ref('');
 const draftCreatedAfter = ref('');
 const draftCreatedBefore = ref('');
@@ -245,10 +251,8 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
 // ── Filters (state carried in URL query params, spec §19) ──────────
 
-const tagOptions = ref<{ id: number; name: string }[]>([]);
-const tagFilter = ref<string>(
-    props.filters.tag_ids.length > 0 ? String(props.filters.tag_ids[0]) : 'all',
-);
+const tagOptions = ref<Tag[]>([]);
+const tagFilter = ref<string>('all');
 const typeFilter = ref<string>(props.filters.file_type ?? 'all');
 const gridSortColumns = [
     { value: 'name', label: 'Name' },
@@ -261,7 +265,7 @@ type SortColumn = (typeof gridSortColumns)[number]['value'];
 const activeFilterCount = computed(() => [
     connectionFilter.value !== '',
     typeFilter.value !== 'all',
-    tagFilter.value !== 'all',
+    privateConnection.value ? tagFilter.value !== 'all' : serverTagIds.value.length > 0,
     mimeFilter.value !== '',
     createdAfter.value !== '',
     createdBefore.value !== '',
@@ -272,6 +276,8 @@ function syncDraftFilters(): void {
     draftChatFilter.value = connectionFilter.value;
     draftTypeFilter.value = typeFilter.value;
     draftTagFilter.value = tagFilter.value;
+    draftTagIds.value = [...serverTagIds.value];
+    draftTagMode.value = serverTagMode.value;
     draftMimeFilter.value = mimeFilter.value;
     draftCreatedAfter.value = createdAfter.value;
     draftCreatedBefore.value = createdBefore.value;
@@ -284,6 +290,8 @@ function updateDraftChat(value: AcceptableValue): void {
     draftChatFilter.value = value === 'all' ? '' : String(value ?? '');
     if (draftChatFilter.value !== connectionFilter.value) {
         draftTagFilter.value = 'all';
+        draftTagIds.value = [];
+        draftTagMode.value = 'any';
         draftTypeFilter.value = 'all';
         draftMimeFilter.value = '';
     }
@@ -301,6 +309,8 @@ function applyFilters(): void {
     }
     typeFilter.value = draftTypeFilter.value;
     tagFilter.value = draftTagFilter.value;
+    serverTagIds.value = [...draftTagIds.value];
+    serverTagMode.value = draftTagMode.value;
     mimeFilter.value = draftMimeFilter.value;
     createdAfter.value = draftCreatedAfter.value;
     createdBefore.value = draftCreatedBefore.value;
@@ -312,6 +322,8 @@ function clearDraftFilters(): void {
     draftChatFilter.value = '';
     draftTypeFilter.value = 'all';
     draftTagFilter.value = 'all';
+    draftTagIds.value = [];
+    draftTagMode.value = 'any';
     draftMimeFilter.value = '';
     draftCreatedAfter.value = '';
     draftCreatedBefore.value = '';
@@ -345,8 +357,12 @@ function visit(overrides: Record<string, unknown> = {}): void {
             direction: props.filters.direction,
             trash: props.filters.trash || undefined,
             tag_ids:
-                !privateConnection.value && tagFilter.value !== 'all'
-                    ? [Number(tagFilter.value)]
+                !privateConnection.value && serverTagIds.value.length
+                    ? serverTagIds.value
+                    : undefined,
+            tag_mode:
+                !privateConnection.value && serverTagIds.value.length
+                    ? serverTagMode.value
                     : undefined,
             file_type:
                 !privateConnection.value && typeFilter.value !== 'all'
@@ -375,6 +391,8 @@ function resetFileSelectionForChatChange(): void {
 function setChatFilter(value: AcceptableValue): void {
     resetFileSelectionForChatChange();
     tagFilter.value = 'all';
+    serverTagIds.value = [];
+    serverTagMode.value = 'any';
     typeFilter.value = 'all';
     mimeFilter.value = '';
     connectionFilter.value = value === 'all' ? '' : String(value ?? '');
@@ -394,7 +412,7 @@ async function refreshTagOptions(): Promise<void> {
 
         if (response.ok) {
             const body = (await response.json()) as {
-                tags: { id: number; name: string }[];
+                tags: Tag[];
             };
             tagOptions.value = body.tags;
         }
@@ -517,7 +535,7 @@ const displayedTagOptions = computed(() =>
               ),
           ]
               .sort()
-              .map((name, id) => ({ id, name }))
+              .map((name, id): Tag => ({ id, name }))
         : tagOptions.value,
 );
 const draftTagOptions = computed(() => {
@@ -785,6 +803,8 @@ function lockVault(id: number): void {
         bulkTagDraft.value = '';
         search.value = '';
         tagFilter.value = 'all';
+        serverTagIds.value = [];
+        serverTagMode.value = 'any';
         selectedIds.value = [];
         for (const card of uploadCards.value.filter(
             (item) => item.connectionId === id,
@@ -2522,25 +2542,99 @@ const { t } = useLocalization();
                                 </SelectContent>
                             </Select>
                         </div>
-                        <div class="space-y-2">
-                            <Label>Tag</Label>
-                            <Select v-model="draftTagFilter" :disabled="draftChatFilter !== connectionFilter && draftTagOptions.length === 0">
-                                <SelectTrigger class="w-full" data-test="tag-filter">
+                        <div class="space-y-2" data-test="tag-filter">
+                            <Label>{{ t('Tags') }}</Label>
+                            <Select
+                                v-if="
+                                    draftChatFilter === connectionFilter &&
+                                    privateConnection
+                                "
+                                v-model="draftTagFilter"
+                                :disabled="
+                                    draftChatFilter !== connectionFilter &&
+                                    draftTagOptions.length === 0
+                                "
+                            >
+                                <SelectTrigger class="w-full">
                                     <SelectValue placeholder="All tags" />
                                 </SelectTrigger>
                                 <SelectContent>
-                                    <SelectItem value="all">All tags</SelectItem>
+                                    <SelectItem value="all"
+                                        >All tags</SelectItem
+                                    >
                                     <SelectItem
                                         v-for="tag in draftTagOptions"
                                         :key="tag.id"
-                                        :value="draftChatFilter === connectionFilter && privateConnection ? tag.name : String(tag.id)"
+                                        :value="
+                                            draftChatFilter ===
+                                                connectionFilter &&
+                                            privateConnection
+                                                ? tag.name
+                                                : String(tag.id)
+                                        "
                                     >
                                         {{ tag.name }}
                                     </SelectItem>
                                 </SelectContent>
                             </Select>
-                            <p v-if="draftChatFilter !== connectionFilter && draftTagOptions.length === 0" class="text-muted-foreground text-xs">
-                                Apply the selected chat first to load protected tags.
+                            <template v-else-if="draftTagOptions.length > 0">
+                                <Select v-model="draftTagMode">
+                                    <SelectTrigger class="w-full"
+                                        ><SelectValue
+                                    /></SelectTrigger>
+                                    <SelectContent>
+                                        <SelectItem value="any">{{
+                                            t('Any selected tag (OR)')
+                                        }}</SelectItem>
+                                        <SelectItem value="all">{{
+                                            t('All selected tags (AND)')
+                                        }}</SelectItem>
+                                        <SelectItem value="none">{{
+                                            t('Exclude selected tags (NOT)')
+                                        }}</SelectItem>
+                                    </SelectContent>
+                                </Select>
+                                <div
+                                    class="border-input max-h-40 space-y-1 overflow-y-auto rounded-md border p-2"
+                                >
+                                    <label
+                                        v-for="tag in draftTagOptions"
+                                        :key="tag.id"
+                                        class="flex cursor-pointer items-center gap-2 text-sm"
+                                    >
+                                        <input
+                                            v-model="draftTagIds"
+                                            type="checkbox"
+                                            :value="tag.id"
+                                            :disabled="
+                                                draftTagIds.length >= 20 &&
+                                                !draftTagIds.includes(tag.id)
+                                            "
+                                            class="accent-primary size-4"
+                                        />
+                                        <span
+                                            v-if="tag.color"
+                                            class="size-2 shrink-0 rounded-full"
+                                            :style="{
+                                                backgroundColor: tag.color,
+                                            }"
+                                            aria-hidden="true"
+                                        />
+                                        <span class="truncate">{{
+                                            tag.name
+                                        }}</span>
+                                    </label>
+                                </div>
+                            </template>
+                            <p
+                                v-if="
+                                    draftChatFilter !== connectionFilter &&
+                                    draftTagOptions.length === 0
+                                "
+                                class="text-muted-foreground text-xs"
+                            >
+                                Apply the selected chat first to load protected
+                                tags.
                             </p>
                         </div>
                         <label class="flex flex-col gap-2 text-sm"
@@ -3023,6 +3117,7 @@ const { t } = useLocalization();
                                         variant="outline"
                                         class="shrink-0 text-xs"
                                     >
+                                        <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
                                         {{ tag.name }}
                                     </Badge>
                                 </div>
@@ -3217,6 +3312,7 @@ const { t } = useLocalization();
                                 variant="outline"
                                 class="text-xs"
                             >
+                                <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
                                 {{ tag.name }}
                             </Badge>
                         </div>
@@ -3553,6 +3649,7 @@ const { t } = useLocalization();
                             :key="tag.id"
                             variant="outline"
                         >
+                            <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
                             {{ tag.name }}
                             <button class="ml-1" @click="detachTag(tag)">
                                 <X class="size-3" />

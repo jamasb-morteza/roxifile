@@ -9,7 +9,8 @@ use Illuminate\Support\Facades\DB;
 
 class RenameTag
 {
-    public function handle(Tag $tag, string $newName): Tag
+    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string} $metadata */
+    public function handle(Tag $tag, string $newName, array $metadata = []): Tag
     {
         $newName = trim($newName);
 
@@ -17,9 +18,15 @@ class RenameTag
             throw new \InvalidArgumentException('Tag names must be 1-32 characters.');
         }
 
-        return DB::transaction(function () use ($tag, $newName): Tag {
+        return DB::transaction(function () use ($tag, $newName, $metadata): Tag {
             User::query()->whereKey($tag->user_id)->lockForUpdate()->firstOrFail();
             $tag = Tag::query()->lockForUpdate()->findOrFail($tag->id);
+            if ($tag->name === $newName) {
+                $tag->update($metadata);
+
+                return $tag->refresh();
+            }
+
             $files = $tag->files()->get();
             $existing = Tag::withTrashed()
                 ->where('user_id', $tag->user_id)
@@ -45,7 +52,7 @@ class RenameTag
                 return $existing->refresh();
             }
 
-            $tag->update(['name' => $newName]);
+            $tag->update(['name' => $newName, ...$metadata]);
             foreach ($files as $file) {
                 app(QueueTelegramMetadata::class)->handle(new QueueTelegramMetadataData($file->id, $file->status, $file->telegram_message_id));
             }

@@ -178,3 +178,38 @@ test('File Manager hides worker and Roxi connection pills while keeping flagged-
     assert.match(source, /v-if="\(workerStatus\?\.flagged_files \?\? 0\) > 0"/);
     assert.match(source, /file\(s\) need review/);
 });
+
+test('multi-tag selection and matching mode are sent only for unprotected file listings', () => {
+    const fn = source.match(/function visit\(overrides: Record<string, unknown> = \{\}\): void \{[\s\S]*?\n\}/)?.[0];
+    assert.ok(fn);
+    const script = ts.transpileModule(fn + '\nthis.visit = visit;', {
+        compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const requests = [];
+    const ref = (value) => ({ value });
+    const ctx = {
+        router: { get: (_url, params) => requests.push(params) },
+        filesRoutes: { index: { url: () => '/files' } },
+        props: { directory: null, filters: {} },
+        privateConnection: ref(null),
+        search: ref(''),
+        mimeFilter: ref(''),
+        connectionFilter: ref(''),
+        createdAfter: ref(''),
+        createdBefore: ref(''),
+        searchEverywhere: ref(false),
+        serverTagIds: ref([12, 34]),
+        serverTagMode: ref('all'),
+        typeFilter: ref('all'),
+    };
+    runInNewContext(script, ctx);
+
+    ctx.visit();
+    assert.deepEqual(requests[0].tag_ids, [12, 34]);
+    assert.equal(requests[0].tag_mode, 'all');
+
+    ctx.privateConnection.value = { id: 1 };
+    ctx.visit();
+    assert.equal(requests[1].tag_ids, undefined);
+    assert.equal(requests[1].tag_mode, undefined);
+});

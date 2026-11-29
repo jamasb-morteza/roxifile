@@ -28,6 +28,7 @@ class ListFilesRequest extends FormRequest
             'telegram_connection_id' => ['nullable', 'integer', 'min:1'],
             'tag_ids' => ['nullable', 'array', 'max:20'],
             'tag_ids.*' => ['integer', 'min:1'],
+            'tag_mode' => ['nullable', Rule::in(['any', 'all', 'none'])],
             'created_after' => ['nullable', 'date'],
             'created_before' => ['nullable', 'date'],
             'sort' => ['nullable', Rule::in(SearchFiles::SORTS)],
@@ -49,7 +50,7 @@ class ListFilesRequest extends FormRequest
         return new SearchFilesData(
             q: $this->string('q')->toString() ?: null,
             fileType: $this->input('file_type'), mimeType: $this->input('mime_type'),
-            tagIds: array_values(array_map(intval(...), $this->input('tag_ids', []))),
+            tagIds: array_values(array_map(intval(...), ($this->input('tag_ids') ?? []))),
             telegramAccountId: $this->integer('telegram_account_id') ?: null,
             telegramConnectionId: $this->integer('telegram_connection_id') ?: null,
             createdAfter: $this->input('created_after'), createdBefore: $this->input('created_before'),
@@ -57,6 +58,7 @@ class ListFilesRequest extends FormRequest
             sort: $this->input('sort'), direction: $this->input('direction'),
             perPage: $this->integer('per_page') ?: 50, trash: $this->boolean('trash'),
             global: $this->input('scope') === 'all',
+            tagMode: $this->input('tag_mode') ?? 'any',
         );
     }
 }
