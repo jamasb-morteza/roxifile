@@ -111,6 +111,7 @@ import {
 import { createUploadTracker, uploadRetryMode } from '@/lib/uploadTracker';
 import { useTelegramEvents } from '@/composables/useTelegramEvents';
 import * as directoriesRoutes from '@/routes/directories';
+import { index as workspacesIndex } from '@/routes/workspaces';
 import { change as changeBulkTags } from '@/routes/files/bulk-tags';
 import { update as updateDirectoryTags } from '@/routes/directories/tags';
 import * as filesRoutes from '@/routes/files';
@@ -3298,6 +3299,7 @@ const { t } = useLocalization();
                                     @rename="openRename(dir, 'directory')"
                                     @tags="openFolderTags(dir)"
                                     @share="shareEntry(dir, 'directory')"
+                                    @workspace="router.get(workspacesIndex.url(), { directory_id: dir.id })"
                                     @move="openMove(dir, 'directory')"
                                     @delete="deleteEntry(dir, 'directory')"
                                     @restore="restoreEntry(dir, 'directory')"
@@ -3462,6 +3464,7 @@ const { t } = useLocalization();
                                     @rename="openRename(dir, 'directory')"
                                     @tags="openFolderTags(dir)"
                                     @share="shareEntry(dir, 'directory')"
+                                    @workspace="router.get(workspacesIndex.url(), { directory_id: dir.id })"
                                     @move="openMove(dir, 'directory')"
                                     @delete="deleteEntry(dir, 'directory')"
                                     @restore="restoreEntry(dir, 'directory')"

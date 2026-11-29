@@ -16,7 +16,7 @@ class DownloadFile
 {
     public function __construct(private readonly EnsureStorageCapacity $capacity) {}
 
-    public function handle(File $file): FileOperation
+    public function handle(File $file, bool $deferDispatch = false): FileOperation
     {
         $operation = DB::transaction(function () use ($file): FileOperation {
             User::query()->whereKey($file->user_id)->lockForUpdate()->firstOrFail();
@@ -48,7 +48,11 @@ class DownloadFile
         });
 
         if ($operation->wasRecentlyCreated) {
-            TelegramOperationJob::dispatch($operation->id);
+            if ($deferDispatch) {
+                DB::afterCommit(fn () => TelegramOperationJob::dispatch($operation->id));
+            } else {
+                TelegramOperationJob::dispatch($operation->id);
+            }
         }
 
         return $operation->refresh();

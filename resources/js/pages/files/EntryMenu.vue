@@ -2,6 +2,7 @@
 import {
     Copy,
     Share2,
+    Users,
     Download,
     Eye,
     FolderOpen,
@@ -33,6 +34,7 @@ defineProps<{
 defineEmits<{
     open: [];
     share: [];
+    workspace: [];
     download: [];
     browserDownload: [];
     preview: [];
@@ -100,6 +102,7 @@ defineEmits<{
                     </DropdownMenuItem>
                 </template>
                 <DropdownMenuItem @select="$emit('share')"><Share2 class="size-4" />{{ t('Share') }}</DropdownMenuItem>
+                <DropdownMenuItem v-if="kind === 'directory'" @select="$emit('workspace')"><Users class="size-4" />{{ t('Create workspace') }}</DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem v-if="kind === 'directory'" data-test="edit-folder-tags" @select="$emit('tags')">
                     <Tags class="size-4" />

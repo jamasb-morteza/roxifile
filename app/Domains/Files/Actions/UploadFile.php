@@ -31,7 +31,7 @@ class UploadFile
         private readonly SendTelegramUploadStream $sendTelegramUploadStream,
     ) {}
 
-    public function handle(User $user, UploadFileData $data): FileOperation
+    public function handle(User $user, UploadFileData $data, ?\Closure $authorizeReservation = null, ?\Closure $onReserved = null): FileOperation
     {
         $uploaded = $data->file;
 
@@ -52,8 +52,9 @@ class UploadFile
             throw new \RuntimeException('The uploaded file could not be checked.');
         }
 
-        $operation = DB::transaction(function () use ($user, $data, $uploaded, $mimeType, $checksum, $directory, $header): FileOperation {
+        $operation = DB::transaction(function () use ($user, $data, $uploaded, $mimeType, $checksum, $directory, $header, $authorizeReservation, $onReserved): FileOperation {
             $this->capacity->handle($user, (int) $uploaded->getSize(), 0);
+            $authorizeReservation?->__invoke();
             if ($directory !== null && ! Directory::query()->where('user_id', $user->id)->whereKey($directory->id)->exists()) {
                 throw new \InvalidArgumentException('The destination folder is no longer available.');
             }
@@ -88,7 +89,7 @@ class UploadFile
                 'status' => FileStatus::Pending,
             ]);
 
-            return $user->fileOperations()->create([
+            $operation = $user->fileOperations()->create([
                 'file_id' => $file->id,
                 'telegram_account_id' => $connection->telegram_account_id,
                 'telegram_connection_id' => $connection->id,
@@ -103,6 +104,9 @@ class UploadFile
                     'original_name' => (string) $uploaded->getClientOriginalName(),
                 ],
             ]);
+            $onReserved?->__invoke($operation);
+
+            return $operation;
         });
 
         try {

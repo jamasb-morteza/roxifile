@@ -37,6 +37,7 @@ use App\Domains\Files\Http\Controllers\UpdateFileDescriptionController;
 use App\Domains\Files\Http\Controllers\UpdateProtectedMetadataController;
 use App\Domains\Files\Http\Controllers\UpdateTagController;
 use App\Domains\Files\Http\Controllers\UploadFileController;
+use App\Domains\Files\Http\Controllers\WorkspaceController;
 use App\Domains\Media\Http\Controllers\ChatMusicDiscoveryController;
 use App\Domains\Media\Http\Controllers\ChatMusicPlaylistController;
 use App\Domains\Media\Http\Controllers\MediaLibraryController;
@@ -96,6 +97,26 @@ Route::middleware(['auth'])->group(function (): void {
 
     Route::post('media/tracks/{file}/playback', [MediaLibraryController::class, 'playback'])->name('media.tracks.playback');
 
+    Route::prefix('workspaces')->name('workspaces.')->group(function (): void {
+        Route::get('/', [WorkspaceController::class, 'index'])->name('index');
+        Route::post('/', [WorkspaceController::class, 'store'])->middleware('throttle:10,1,workspace-create')->name('store');
+        Route::prefix('{workspace}')->whereNumber('workspace')->group(function (): void {
+            Route::get('/', [WorkspaceController::class, 'show'])->name('show');
+            Route::put('/', [WorkspaceController::class, 'update'])->name('update');
+            Route::delete('/', [WorkspaceController::class, 'archive'])->name('archive');
+            Route::post('members', [WorkspaceController::class, 'member'])->middleware('throttle:20,1,workspace-member')->name('members.store');
+            Route::delete('members/{member}', [WorkspaceController::class, 'removeMember'])->whereNumber('member')->name('members.destroy');
+            Route::post('comments', [WorkspaceController::class, 'comment'])->middleware('throttle:30,1,workspace-comment')->name('comments.store');
+            Route::post('read', [WorkspaceController::class, 'read'])->name('read');
+            Route::post('folders', [WorkspaceController::class, 'folder'])->name('folders.store');
+            Route::post('files', [WorkspaceController::class, 'upload'])->middleware('throttle:20,1,workspace-upload')->name('files.upload');
+            Route::patch('files/{file}', [WorkspaceController::class, 'edit'])->whereNumber('file')->name('files.update');
+            Route::delete('files/{file}', [WorkspaceController::class, 'trash'])->whereNumber('file')->name('files.destroy');
+            Route::post('files/{file}/prepare', [WorkspaceController::class, 'prepare'])->whereNumber('file')->middleware('throttle:20,1,workspace-prepare')->name('files.prepare');
+            Route::get('files/{file}/status', [WorkspaceController::class, 'status'])->whereNumber('file')->middleware('throttle:120,1,workspace-status')->name('files.status');
+            Route::post('files/{file}/download', [WorkspaceController::class, 'download'])->whereNumber('file')->middleware('throttle:30,1,workspace-download')->name('files.download');
+        });
+    });
     Route::get('shares', [FileShareController::class, 'index'])->name('shares.index');
     Route::post('shares', [FileShareController::class, 'store'])->middleware('throttle:20,1')->name('shares.store');
     Route::put('shares/{share}', [FileShareController::class, 'update'])->whereNumber('share')->name('shares.update');
