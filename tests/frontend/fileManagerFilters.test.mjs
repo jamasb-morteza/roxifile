@@ -194,6 +194,9 @@ test('multi-tag selection and matching mode are sent only for unprotected file l
         privateConnection: ref(null),
         search: ref(''),
         mimeFilter: ref(''),
+        descriptionFilter: ref(''),
+        minimumSize: ref(null),
+        maximumSize: ref(null),
         connectionFilter: ref(''),
         createdAfter: ref(''),
         createdBefore: ref(''),
@@ -229,4 +232,17 @@ test('protected bulk tag transformations preserve unrelated tags and skip unmatc
     assert.deepEqual([...transform(['old', 'keep'], ['old'], [], 'remove')], ['keep']);
     assert.deepEqual([...transform(['old'], ['old', 'new'], [], 'add')], ['old', 'new']);
     assert.deepEqual([...transform(['old', 'new'], ['old'], ['new'], 'replace')], ['new']);
+});
+
+
+test('saved views use a whitelist of current server filters, not transient or private state', async () => {
+    const { savedFileFilters } = await import('../../resources/js/lib/savedFileViews.ts');
+    const filters = savedFileFilters({ q: 'report', tag_ids: [1, 1, 2], tag_mode: 'all', min_size: 0, scope: 'folder', trash: true, page: 4, privateTag: 'secret' }, 9);
+    assert.equal(filters.directory_id, 9);
+    assert.equal(filters.scope, 'folder');
+    assert.equal(filters.min_size, 0);
+    assert.deepEqual(filters.tag_ids, [1, 2]);
+    assert.ok(!('trash' in filters) && !('page' in filters) && !('privateTag' in filters));
+    assert.equal(savedFileFilters({ scope: 'all' }, 9).directory_id, null);
+    assert.equal(savedFileFilters({ scope: 'folder' }, null).scope, 'all');
 });

@@ -118,6 +118,8 @@ import * as filesTags from '@/routes/files/tags';
 import { index as tagsIndexRoute } from '@/routes/tags';
 import { connections as telegramConnections } from '@/routes/telegram';
 import EntryMenu from './EntryMenu.vue';
+import SavedFileViews from '@/components/SavedFileViews.vue';
+import { savedFileFilters, type SavedFileView } from '@/lib/savedFileViews';
 
 type Tag = { id: number; name: string; color?: string | null; icon?: string | null; aliases?: string[] };
 
@@ -168,6 +170,9 @@ type Connection = {
 };
 
 type Props = {
+    saved_views?: SavedFileView[];
+    active_saved_view?: SavedFileView | null;
+    saved_view_unavailable?: boolean;
     max_upload_bytes: number;
     directory: { id: number; name: string; path: string } | null;
     breadcrumbs: Breadcrumb[];
@@ -210,6 +215,9 @@ type Props = {
         direction: string;
         trash: boolean;
         mime_type: string | null;
+        description?: string | null;
+        min_size?: number | null;
+        max_size?: number | null;
         telegram_connection_id: number | null;
         created_after: string | null;
         created_before: string | null;
@@ -227,7 +235,14 @@ const browserSaves = new Map<number, AbortController>();
 
 // ── Listing navigation & filters ────────────────────────────────────
 
+const activeSavedView = computed(() => props.active_saved_view ?? null);
 const search = ref(props.filters.q ?? '');
+const descriptionFilter = ref(props.filters.description ?? '');
+const minimumSize = ref<number | null>(props.filters.min_size ?? null);
+const maximumSize = ref<number | null>(props.filters.max_size ?? null);
+const draftDescription = ref('');
+const draftMinSize = ref<number | null>(null);
+const draftMaxSize = ref<number | null>(null);
 const mimeFilter = ref(props.filters.mime_type ?? '');
 const connectionFilter = ref(
     props.filters.telegram_connection_id
@@ -270,6 +285,9 @@ const activeFilterCount = computed(() => [
     typeFilter.value !== 'all',
     privateConnection.value ? tagFilter.value !== 'all' : serverTagIds.value.length > 0,
     mimeFilter.value !== '',
+    descriptionFilter.value !== '',
+    minimumSize.value !== null,
+    maximumSize.value !== null,
     createdAfter.value !== '',
     createdBefore.value !== '',
     searchEverywhere.value,
@@ -282,6 +300,9 @@ function syncDraftFilters(): void {
     draftTagIds.value = [...serverTagIds.value];
     draftTagMode.value = serverTagMode.value;
     draftMimeFilter.value = mimeFilter.value;
+    draftDescription.value = descriptionFilter.value;
+    draftMinSize.value = minimumSize.value;
+    draftMaxSize.value = maximumSize.value;
     draftCreatedAfter.value = createdAfter.value;
     draftCreatedBefore.value = createdBefore.value;
     draftSearchEverywhere.value = searchEverywhere.value;
@@ -297,9 +318,16 @@ function updateDraftChat(value: AcceptableValue): void {
         draftTagMode.value = 'any';
         draftTypeFilter.value = 'all';
         draftMimeFilter.value = '';
+        draftDescription.value = '';
+        draftMinSize.value = null;
+        draftMaxSize.value = null;
     }
 }
 function applyFilters(): void {
+    if (draftMinSize.value !== null && draftMaxSize.value !== null && draftMinSize.value > draftMaxSize.value) {
+        toast.error(t('Minimum size must not exceed maximum size.'));
+        return;
+    }
     if (draftChatFilter.value !== connectionFilter.value) {
         resetFileSelectionForChatChange();
         connectionFilter.value = draftChatFilter.value;
@@ -315,6 +343,9 @@ function applyFilters(): void {
     serverTagIds.value = [...draftTagIds.value];
     serverTagMode.value = draftTagMode.value;
     mimeFilter.value = draftMimeFilter.value;
+    descriptionFilter.value = draftDescription.value;
+    minimumSize.value = draftMinSize.value;
+    maximumSize.value = draftMaxSize.value;
     createdAfter.value = draftCreatedAfter.value;
     createdBefore.value = draftCreatedBefore.value;
     searchEverywhere.value = draftSearchEverywhere.value;
@@ -328,6 +359,9 @@ function clearDraftFilters(): void {
     draftTagIds.value = [];
     draftTagMode.value = 'any';
     draftMimeFilter.value = '';
+    draftDescription.value = '';
+    draftMinSize.value = null;
+    draftMaxSize.value = null;
     draftCreatedAfter.value = '';
     draftCreatedBefore.value = '';
     draftSearchEverywhere.value = false;
@@ -353,6 +387,9 @@ function visit(overrides: Record<string, unknown> = {}): void {
                 ? undefined
                 : mimeFilter.value || undefined,
             telegram_connection_id: connectionFilter.value || undefined,
+            description: privateConnection.value ? undefined : descriptionFilter.value || undefined,
+            min_size: privateConnection.value ? undefined : minimumSize.value ?? undefined,
+            max_size: privateConnection.value ? undefined : maximumSize.value ?? undefined,
             created_after: createdAfter.value || undefined,
             created_before: createdBefore.value || undefined,
             scope: searchEverywhere.value ? 'all' : 'folder',
@@ -401,6 +438,9 @@ function setChatFilter(value: AcceptableValue): void {
     serverTagMode.value = 'any';
     typeFilter.value = 'all';
     mimeFilter.value = '';
+    descriptionFilter.value = '';
+    minimumSize.value = null;
+    maximumSize.value = null;
     connectionFilter.value = value === 'all' ? '' : String(value ?? '');
     const connection = availableConnections.value.find(
         (item) => item.id === Number(connectionFilter.value),
@@ -434,6 +474,10 @@ function onSearchInput(): void {
 }
 
 function openDirectory(id: number | null): void {
+    if (activeSavedView.value) {
+        router.get(filesRoutes.index.url(), { directory_id: id ?? undefined }, { preserveState: false });
+        return;
+    }
     if (id !== null && serverTagIds.value.length > 0) {
         serverTagIds.value = [];
         serverTagMode.value = 'any';
@@ -464,11 +508,15 @@ function toggleTrash(): void {
 }
 
 function changePage(page: number): void {
+    if (activeSavedView.value) {
+        router.get(filesRoutes.index.url(), { saved_search_id: activeSavedView.value.id, page }, { preserveState: true, preserveScroll: true });
+        return;
+    }
     visit({ page });
 }
 
 usePoll(30_000, {
-    only: ['files', 'directories', 'operations', 'workerStatus'],
+    only: ['files', 'directories', 'operations', 'workerStatus', 'active_saved_view', 'saved_view_unavailable'],
 });
 
 // ── Uploads (spec §20-23, §35) ──────────────────────────────────────
@@ -522,12 +570,31 @@ const vaultGenerations = new Map<number, number>();
 const downloadAborts = new Set<AbortController>();
 const exportedDownloads = new Set<() => void>();
 const privateConnection = computed(() =>
-    availableConnections.value.find(
+    activeSavedView.value ? undefined : availableConnections.value.find(
         (item) =>
             item.id === Number(connectionFilter.value) &&
             item.encryption_mode === 'contents_and_metadata',
     ),
 );
+const savableConnections = computed(() => props.filter_connections.filter(item => !props.vault_connections.some(vault => vault.id === item.id && vault.encryption_mode === 'contents_and_metadata')));
+const currentSavedFilters = computed(() => activeSavedView.value?.filters ?? savedFileFilters(props.filters, props.directory?.id ?? null));
+watch(() => activeSavedView.value ? JSON.stringify(activeSavedView.value.filters) : null, (next, previous) => {
+    if (!next || next === previous) return;
+    const rules = activeSavedView.value!.filters;
+    search.value = rules.q ?? '';
+    descriptionFilter.value = rules.description ?? '';
+    minimumSize.value = rules.min_size;
+    maximumSize.value = rules.max_size;
+    typeFilter.value = rules.file_type ?? 'all';
+    mimeFilter.value = rules.mime_type ?? '';
+    connectionFilter.value = rules.telegram_connection_id === null ? '' : String(rules.telegram_connection_id);
+    createdAfter.value = rules.created_after ?? '';
+    createdBefore.value = rules.created_before ?? '';
+    serverTagIds.value = [...rules.tag_ids];
+    serverTagMode.value = rules.tag_mode;
+    searchEverywhere.value = rules.scope === 'all';
+});
+
 const privateCatalog = ref<FileEntry[]>([]);
 const metadataLoading = ref(false);
 const metadataError = ref('');
@@ -609,7 +676,10 @@ async function loadPrivateCatalog(): Promise<void> {
                         directory_id: props.directory?.id,
                         scope: searchEverywhere.value ? 'all' : 'folder',
                         trash: props.filters.trash ? 1 : undefined,
-                        created_after: createdAfter.value || undefined,
+                        description: privateConnection.value ? undefined : descriptionFilter.value || undefined,
+            min_size: privateConnection.value ? undefined : minimumSize.value ?? undefined,
+            max_size: privateConnection.value ? undefined : maximumSize.value ?? undefined,
+            created_after: createdAfter.value || undefined,
                         created_before: createdBefore.value || undefined,
                         per_page: 100,
                         page,
@@ -900,6 +970,7 @@ function fileChatName(file: FileEntry): string {
     return chat?.chat_title || chat?.name || file.telegram.connection || t('Unknown chat');
 }
 function openUploadPicker(): void {
+    if (activeSavedView.value) return;
     if (isCombinedView.value && props.connections.length > 1) {
         pendingUploadFiles.value = [];
         uploadDestinationId.value = null;
@@ -923,6 +994,7 @@ function confirmUploadDestination(): void {
 const dragging = ref(false);
 
 function enqueueUploads(list: FileList | globalThis.File[] | null, destinationChosen = false): void {
+    if (activeSavedView.value) return;
     if (list && list.length && isCombinedView.value && props.connections.length > 1 && !destinationChosen) {
         pendingUploadFiles.value = Array.from(list);
         uploadDestinationId.value = null;
@@ -1118,7 +1190,7 @@ function dismissUpload(card: UploadCard): void {
 
 function refetch(): void {
     router.reload({
-        only: ['files', 'directories', 'operations'],
+        only: ['files', 'directories', 'operations', 'active_saved_view', 'saved_view_unavailable'],
         onSuccess: () => {
             void refreshTagOptions();
         },
@@ -1170,6 +1242,7 @@ function saveFolderTags(): void {
 const newFolderForm = useHttp({ name: '', parent_id: null as number | null });
 
 function openNewFolder(): void {
+    if (activeSavedView.value) return;
     newFolderForm.reset();
     newFolderForm.parent_id = props.directory?.id ?? null;
     newFolderOpen.value = true;
@@ -2408,6 +2481,7 @@ const { t } = useLocalization();
                     variant="outline"
                     size="sm"
                     data-test="new-folder-button"
+                    :disabled="!!activeSavedView"
                     @click="openNewFolder"
                 >
                     <FolderPlus class="size-4" />
@@ -2417,6 +2491,7 @@ const { t } = useLocalization();
                 <Button
                     size="sm"
                     data-test="upload-button"
+                    :disabled="!!activeSavedView"
                     @click="openUploadPicker"
                 >
                     <Upload class="size-4" />
@@ -2440,8 +2515,8 @@ const { t } = useLocalization();
         <div class="flex flex-wrap items-center justify-between gap-3">
             <Heading
                 variant="small"
-                :title="filters.trash ? 'Trash' : (directory?.name ?? (selectedChatName || t('File Manager')))"
-                :description="selectedChatName ? t('Files in this storage chat') : t('Files from all storage chats')"
+                :title="activeSavedView?.name ?? (filters.trash ? 'Trash' : (directory?.name ?? (selectedChatName || t('File Manager'))))"
+                :description="activeSavedView ? t('Virtual view — files remain in their original folders.') : (selectedChatName ? t('Files in this storage chat') : t('Files from all storage chats'))"
             />
 
             <Badge v-if="selectedChatName" variant="secondary" data-test="active-storage-chat">
@@ -2530,6 +2605,12 @@ const { t } = useLocalization();
             </Badge>
         </div>
 
+        <SavedFileViews :views="saved_views ?? []" :active="activeSavedView" :current="currentSavedFilters" :can-save-current="!privateConnection && !filters.trash && !saved_view_unavailable" :tags="tagOptions" :connections="savableConnections" :directory="directory" />
+        <div v-if="activeSavedView" class="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-sm">
+            <Badge variant="secondary">{{ activeSavedView.kind === 'smart_folder' ? t('Smart folder') : t('Saved search') }}</Badge>
+            <span class="min-w-0 flex-1">{{ saved_view_unavailable ? t('A saved view contains an unavailable tag, folder or storage source.') : t('Matching files update automatically. Changing filters opens a regular search.') }}</span>
+            <Button size="sm" variant="ghost" @click="openDirectory(null)"><X class="size-4" />{{ t('Close view') }}</Button>
+        </div>
         <!-- Toolbar -->
         <div class="flex flex-wrap items-center gap-2">
             <div class="relative w-full max-w-xs">
@@ -2742,6 +2823,13 @@ const { t } = useLocalization();
                                 v-model="draftMimeFilter"
                                 placeholder="application/pdf"
                         /></label>
+                        <template v-if="!availableConnections.some(item => item.id === Number(draftChatFilter) && item.encryption_mode === 'contents_and_metadata')">
+                            <label class="grid gap-1 text-sm">{{ t('Description contains') }}<Input v-model="draftDescription" maxlength="255" /></label>
+                            <div class="grid grid-cols-2 gap-2">
+                                <label class="grid gap-1 text-sm">{{ t('Minimum size (bytes)') }}<Input :model-value="draftMinSize ?? ''" type="number" min="0" step="1" @update:model-value="value => draftMinSize = value === '' ? null : Number(value)" /></label>
+                                <label class="grid gap-1 text-sm">{{ t('Maximum size (bytes)') }}<Input :model-value="draftMaxSize ?? ''" type="number" min="0" step="1" @update:model-value="value => draftMaxSize = value === '' ? null : Number(value)" /></label>
+                            </div>
+                        </template>
                         <label class="text-sm"
                             >Created after<Input
                                 v-model="draftCreatedAfter"
@@ -2872,7 +2960,8 @@ const { t } = useLocalization();
                     >
                         {{ t('My Files') }}
                     </button>
-                    <template v-for="crumb in breadcrumbs" :key="crumb.path">
+                    <template v-if="activeSavedView"><span>/</span><span class="text-foreground font-medium">{{ activeSavedView.name }}</span></template>
+                    <template v-for="crumb in activeSavedView ? [] : breadcrumbs" :key="crumb.path">
                         <span>/</span>
                         <button
                             v-if="crumb.id"

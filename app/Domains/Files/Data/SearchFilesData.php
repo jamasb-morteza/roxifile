@@ -26,6 +26,9 @@ final readonly class SearchFilesData
         public bool $trash = false,
         public bool $global = false,
         public string $tagMode = 'any',
+        public ?int $minSize = null,
+        public ?int $maxSize = null,
+        public ?string $description = null,
     ) {}
 
     /**
@@ -35,6 +38,9 @@ final readonly class SearchFilesData
     {
         return [
             'q' => $this->q,
+            'min_size' => $this->minSize,
+            'max_size' => $this->maxSize,
+            'description' => $this->description,
             'file_type' => $this->fileType,
             'mime_type' => $this->mimeType,
             'tag_ids' => $this->tagIds,

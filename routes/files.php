@@ -28,6 +28,7 @@ use App\Domains\Files\Http\Controllers\RenameFileController;
 use App\Domains\Files\Http\Controllers\RestoreDirectoryController;
 use App\Domains\Files\Http\Controllers\RestoreFileController;
 use App\Domains\Files\Http\Controllers\RetryFileOperationController;
+use App\Domains\Files\Http\Controllers\SavedFileSearchController;
 use App\Domains\Files\Http\Controllers\SetDirectoryTagsController;
 use App\Domains\Files\Http\Controllers\StreamDownloadFileController;
 use App\Domains\Files\Http\Controllers\UpdateFileDescriptionController;
@@ -86,6 +87,10 @@ Route::middleware(['auth'])->group(function (): void {
     Route::post('media/tracks/{file}/playback', [MediaLibraryController::class, 'playback'])->name('media.tracks.playback');
 
     Route::get('files', ListFilesController::class)->name('files.index');
+    Route::get('saved-file-searches', [SavedFileSearchController::class, 'index'])->name('saved-file-searches.index');
+    Route::post('saved-file-searches', [SavedFileSearchController::class, 'store'])->name('saved-file-searches.store');
+    Route::put('saved-file-searches/{view}', [SavedFileSearchController::class, 'update'])->whereNumber('view')->name('saved-file-searches.update');
+    Route::delete('saved-file-searches/{view}', [SavedFileSearchController::class, 'destroy'])->whereNumber('view')->name('saved-file-searches.destroy');
 
     // ── Directories ──────────────────────────────────────────────────
     Route::get('directories', ListDirectoriesController::class)->name('directories.index');

@@ -20,6 +20,10 @@ class ListFilesRequest extends FormRequest
     {
         $rules = [
             'q' => ['nullable', 'string', 'max:255'],
+            'saved_search_id' => ['nullable', 'integer', 'min:1'],
+            'description' => ['nullable', 'string', 'max:255'],
+            'min_size' => ['nullable', 'integer', 'min:0', 'max:9007199254740991'],
+            'max_size' => ['nullable', 'integer', 'min:0', 'max:9007199254740991', ...($this->filled('min_size') ? ['gte:min_size'] : [])],
             'file' => ['nullable', Rule::anyOf([['integer', 'min:1'], ['uuid']])],
             'directory_id' => ['nullable', 'integer', 'min:1'],
             'file_type' => ['nullable', Rule::enum(FileType::class)],
@@ -59,6 +63,9 @@ class ListFilesRequest extends FormRequest
             perPage: $this->integer('per_page') ?: 50, trash: $this->boolean('trash'),
             global: $this->input('scope') === 'all',
             tagMode: $this->input('tag_mode') ?? 'any',
+            minSize: $this->filled('min_size') ? $this->integer('min_size') : null,
+            maxSize: $this->filled('max_size') ? $this->integer('max_size') : null,
+            description: $this->input('description'),
         );
     }
 }

@@ -23,6 +23,11 @@ class SearchFiles
     /**
      * @param  array{
      *     q?: ?string,
+     *     description?: ?string,
+     *     min_size?: ?int,
+     *     max_size?: ?int,
+     *     match_none?: bool,
+     *     exclude_protected?: bool,
      *     file_type?: ?string,
      *     mime_type?: ?string,
      *     tag_ids?: ?list<int>,
@@ -45,6 +50,23 @@ class SearchFiles
         $query = File::query()
             ->with(['account', 'connection.account', 'tags', 'directory' => fn ($query) => $query->withTrashed()])
             ->where('files.user_id', $user->id);
+
+        if ($filters['match_none'] ?? false) {
+            $query->whereRaw('1 = 0');
+        }
+        if ($filters['exclude_protected'] ?? false) {
+            $query->whereDoesntHave('connection', fn ($connection) => $connection->where('encryption_mode', 'contents_and_metadata'));
+        }
+        if (isset($filters['min_size'])) {
+            $query->where('files.size', '>=', $filters['min_size']);
+        }
+        if (isset($filters['max_size'])) {
+            $query->where('files.size', '<=', $filters['max_size']);
+        }
+        if (($description = trim($filters['description'] ?? '')) !== '') {
+            $needle = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $description).'%';
+            $query->whereRaw('files.description '.$this->likeOperator()." ? ESCAPE '!'", [$needle]);
+        }
 
         if ($filters['trash'] ?? false) {
             $query->onlyTrashed();

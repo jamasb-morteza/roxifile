@@ -3,6 +3,7 @@
 namespace App\Domains\Files\Http\Controllers;
 
 use App\Domains\Files\Actions\ListFileOperations;
+use App\Domains\Files\Actions\ManageSavedFileSearches;
 use App\Domains\Files\Actions\SearchFiles;
 use App\Domains\Files\Http\Requests\ListFilesRequest;
 use App\Domains\Files\Models\Directory;
@@ -17,11 +18,19 @@ use Inertia\Response;
 
 class ListFilesController
 {
-    public function __invoke(ListFilesRequest $request, SearchFiles $searchFiles, ListFileOperations $operations, ListStorageConnectionOptions $connectionOptions): Response|JsonResponse|RedirectResponse
+    public function __invoke(ListFilesRequest $request, SearchFiles $searchFiles, ListFileOperations $operations, ListStorageConnectionOptions $connectionOptions, ManageSavedFileSearches $savedSearches): Response|JsonResponse|RedirectResponse
     {
         $user = $request->user();
 
-        $directoryId = $request->integer('directory_id') ?: null;
+        $activeView = null;
+        $unavailable = false;
+        if ($request->filled('saved_search_id')) {
+            $activeView = $savedSearches->find($user, $request->integer('saved_search_id'));
+            $unavailable = $savedSearches->hasUnavailableRules($user, $activeView['filters']);
+            $request->merge([...$activeView['filters'], 'trash' => false, 'telegram_account_id' => null]);
+        }
+
+        $directoryId = $unavailable ? null : ($request->integer('directory_id') ?: null);
         $directory = $directoryId !== null
             ? Directory::query()->when($request->boolean('trash'), fn ($query) => $query->withTrashed())->where('user_id', $user->id)->findOrFail($directoryId)
             : null;
@@ -69,7 +78,7 @@ class ListFilesController
             };
         }
 
-        $directories = $directoryQuery->orderBy('name')->orderBy('id')
+        $directories = $activeView !== null ? collect() : $directoryQuery->orderBy('name')->orderBy('id')
             ->get(['id', 'parent_id', 'name', 'path', 'created_at', 'updated_at', 'purging'])
             ->map(fn (Directory $item): array => [
                 ...$item->attributesToArray(),
@@ -78,7 +87,7 @@ class ListFilesController
 
         $files = $searchFiles->handle(
             $user,
-            [...$request->toDto()->toFilters(), 'global' => $directory === null || $request->input('scope') === 'all'],
+            [...$request->toDto()->toFilters(), 'global' => ($activeView === null && $directory === null) || $request->input('scope') === 'all', 'match_none' => $unavailable, 'exclude_protected' => $activeView !== null],
         );
 
         $files->through($this->serializeFile(...));
@@ -102,7 +111,7 @@ class ListFilesController
         }
 
         if ($request->expectsJson()) {
-            return response()->json(['files' => $files, 'directories' => $directories, 'selected_file' => $selectedFile]);
+            return response()->json(['files' => $files, 'directories' => $directories, 'selected_file' => $selectedFile, 'active_saved_view' => $activeView, 'saved_view_unavailable' => $unavailable]);
         }
 
         $workerStatus = TelegramWorkerStatus::query()->find(1);
@@ -110,6 +119,9 @@ class ListFilesController
         $options = $connectionOptions->handle($user);
 
         return Inertia::render('files/Index', [
+            'saved_views' => fn () => $savedSearches->list($user),
+            'active_saved_view' => $activeView,
+            'saved_view_unavailable' => $unavailable,
             'max_upload_bytes' => (int) config('telegram.storage.max_upload_kib', 204800) * 1024,
             'directory' => $directory ? [
                 'id' => $directory->id,
@@ -126,6 +138,9 @@ class ListFilesController
             'selected_file' => $selectedFile,
             'filters' => [
                 'mime_type' => $request->input('mime_type'),
+                'description' => $request->input('description'),
+                'min_size' => $request->filled('min_size') ? $request->integer('min_size') : null,
+                'max_size' => $request->filled('max_size') ? $request->integer('max_size') : null,
                 'telegram_connection_id' => $request->integer('telegram_connection_id') ?: null,
                 'created_after' => $request->input('created_after'),
                 'created_before' => $request->input('created_before'),

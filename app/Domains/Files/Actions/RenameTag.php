@@ -63,6 +63,7 @@ class RenameTag
                 $tag->directories()->detach();
                 app(ManageMediaTags::class)->transferTag($tag->id, $existing->id);
                 $this->manageTagAliases->merge($tag, $existing);
+                app(ManageSavedFileSearches::class)->mergeTag($tag->user_id, $tag->id, $existing->id);
                 Tag::query()->where('user_id', $tag->user_id)->where('parent_id', $tag->id)->update(['parent_id' => $existing->id]);
                 $tag->update(['parent_id' => null]);
                 $tag->delete();
