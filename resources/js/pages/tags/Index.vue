@@ -51,6 +51,7 @@ type Tag = {
     id: number;
     name: string;
     files_count: number;
+    directories_count: number;
     color: string | null;
     icon: string | null;
     description: string | null;
@@ -228,7 +229,7 @@ function submitDelete(): void {
 }
 
 function filterFiles(tag: Tag): void {
-    router.get(filesIndex.url(), { tag_ids: [tag.id] });
+    router.get(filesIndex.url(), { tag_ids: [tag.id], scope: 'all' });
 }
 </script>
 
@@ -308,6 +309,7 @@ function filterFiles(tag: Tag): void {
                         <TableHead class="hidden sm:table-cell">{{
                             t('Files')
                         }}</TableHead>
+                        <TableHead class="hidden sm:table-cell">{{ t('Folders') }}</TableHead>
                         <TableHead class="w-24 text-right">Actions</TableHead>
                     </TableRow>
                 </TableHeader>
@@ -348,13 +350,16 @@ function filterFiles(tag: Tag): void {
                                 {{ tag.files_count === 1 ? 'file' : 'files' }}
                             </Badge>
                         </TableCell>
+                        <TableCell class="hidden sm:table-cell">
+                            <Badge variant="secondary">{{ tag.directories_count }}</Badge>
+                        </TableCell>
                         <TableCell class="text-right">
                             <div class="flex justify-end gap-1">
                                 <Button
                                     variant="ghost"
                                     size="icon"
                                     class="size-8"
-                                    :title="'Browse files with this tag'"
+                                    :title="t('Browse files and folders with this tag')"
                                     @click="filterFiles(tag)"
                                 >
                                     <FolderOpen class="size-4" />
@@ -733,8 +738,7 @@ function filterFiles(tag: Tag): void {
                     <DialogTitle>Delete tag</DialogTitle>
                     <DialogDescription>
                         Delete “{{ deleteTarget?.name }}”? It will be removed
-                        from {{ deleteTarget?.files_count ?? 0 }} file(s). The
-                        files themselves are not affected. {{ t("Child tags move to the deleted tag’s parent.") }}
+                        from {{ deleteTarget?.files_count ?? 0 }} file(s) and {{ deleteTarget?.directories_count ?? 0 }} folder(s). The files and folders themselves are not affected. {{ t("Child tags move to the deleted tag’s parent.") }}
                     </DialogDescription>
                 </DialogHeader>
                 <DialogFooter class="mt-4">

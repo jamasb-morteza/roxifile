@@ -9,8 +9,10 @@ import {
     Move,
     RotateCcw,
     Trash2,
+    Tags,
     X,
 } from '@lucide/vue';
+import { useLocalization } from '@/composables/useLocalization';
 import { Button } from '@/components/ui/button';
 import {
     DropdownMenu,
@@ -19,6 +21,8 @@ import {
     DropdownMenuSeparator,
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+
+const { t } = useLocalization();
 
 defineProps<{
     kind: 'file' | 'directory';
@@ -32,6 +36,7 @@ defineEmits<{
     preview: [];
     copy: [];
     rename: [];
+    tags: [];
     move: [];
     delete: [];
     restore: [];
@@ -93,6 +98,10 @@ defineEmits<{
                     </DropdownMenuItem>
                 </template>
                 <DropdownMenuSeparator />
+                <DropdownMenuItem v-if="kind === 'directory'" data-test="edit-folder-tags" @select="$emit('tags')">
+                    <Tags class="size-4" />
+                    {{ t('Manage folder tags') }}
+                </DropdownMenuItem>
                 <DropdownMenuItem @select="$emit('rename')">
                     <Pencil class="size-4" />
                     Rename

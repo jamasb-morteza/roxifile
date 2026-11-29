@@ -49,6 +49,9 @@ class RenameTag
                 }
                 $existing->files()->syncWithoutDetaching($fileIds);
                 $tag->files()->detach();
+                $directoryIds = $tag->directories()->withTrashed()->where('directories.user_id', $tag->user_id)->pluck('directories.id');
+                $existing->directories()->syncWithoutDetaching($directoryIds);
+                $tag->directories()->detach();
                 Tag::query()->where('user_id', $tag->user_id)->where('parent_id', $tag->id)->update(['parent_id' => $existing->id]);
                 $tag->update(['parent_id' => null]);
                 $tag->delete();

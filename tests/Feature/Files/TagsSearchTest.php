@@ -4,6 +4,7 @@ namespace Tests\Feature\Files;
 
 use App\Domains\Files\Actions\SearchFiles;
 use App\Domains\Files\Data\SearchFilesData;
+use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\Tag;
 use App\Domains\Identity\Models\User;
@@ -273,5 +274,47 @@ class TagsSearchTest extends TestCase
         $this->assertDatabaseHas('tags', ['id' => $child->id, 'parent_id' => $root->id]);
         $this->deleteJson('/tags/'.$root->id)->assertOk();
         $this->assertDatabaseHas('tags', ['id' => $child->id, 'parent_id' => null]);
+    }
+
+    public function test_folder_tags_can_be_set_cleared_and_are_owner_scoped(): void
+    {
+        $folder = Directory::factory()->create(['user_id' => $this->user->id]);
+        $tag = Tag::factory()->create(['user_id' => $this->user->id]);
+        $foreign = Tag::factory()->create();
+        $foreignFolder = Directory::factory()->create(['user_id' => $foreign->user_id]);
+
+        $this->actingAs($this->user)->putJson('/directories/'.$folder->id.'/tags', ['tag_ids' => [$tag->id]])
+            ->assertOk()->assertJsonPath('tags.0.id', $tag->id);
+        $this->assertDatabaseHas('directory_tags', ['directory_id' => $folder->id, 'tag_id' => $tag->id]);
+        $this->putJson('/directories/'.$folder->id.'/tags', ['tag_ids' => [$foreign->id]])
+            ->assertUnprocessable()->assertJsonValidationErrors('tag_ids');
+        $this->putJson('/directories/'.$foreignFolder->id.'/tags', ['tag_ids' => [$tag->id]])->assertForbidden();
+        $this->assertSame([$tag->id], $folder->fresh()->tags->modelKeys());
+        $this->getJson('/tags')->assertJsonPath('tags.0.directories_count', 1);
+        $this->putJson('/directories/'.$folder->id.'/tags', ['tag_ids' => []])->assertOk()->assertJsonCount(0, 'tags');
+        $this->assertDatabaseMissing('directory_tags', ['directory_id' => $folder->id]);
+    }
+
+    public function test_folder_tags_are_filterable_and_survive_tag_merges_in_trash(): void
+    {
+        $first = Tag::factory()->create(['user_id' => $this->user->id]);
+        $second = Tag::factory()->create(['user_id' => $this->user->id]);
+        $folder = Directory::factory()->create(['user_id' => $this->user->id]);
+        $child = Directory::factory()->create(['user_id' => $this->user->id, 'parent_id' => $folder->id]);
+        $empty = Directory::factory()->create(['user_id' => $this->user->id]);
+        $folder->tags()->attach([$first->id, $second->id]);
+        $child->tags()->attach($first);
+        $foreign = Directory::factory()->create();
+
+        foreach (['any' => [$folder->id, $child->id], 'all' => [$folder->id], 'none' => [$empty->id]] as $mode => $expected) {
+            $response = $this->actingAs($this->user)->getJson('/files?'.http_build_query(['tag_ids' => [$first->id, $second->id], 'tag_mode' => $mode]))->assertOk();
+            $this->assertEqualsCanonicalizing($expected, array_column($response->json('directories'), 'id'));
+        }
+
+        $child->delete();
+        $this->patchJson('/tags/'.$first->id, ['name' => $second->name])->assertOk();
+        $this->assertDatabaseHas('directory_tags', ['directory_id' => $child->id, 'tag_id' => $second->id]);
+        $this->deleteJson('/tags/'.$second->id)->assertOk();
+        $this->assertDatabaseMissing('directory_tags', ['tag_id' => $second->id]);
     }
 }

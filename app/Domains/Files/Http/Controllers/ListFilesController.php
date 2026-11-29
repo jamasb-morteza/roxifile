@@ -48,14 +48,33 @@ class ListFilesController
                 ->values();
         }
 
-        $directories = Directory::query()
+        $tagIds = array_values(array_unique($request->toDto()->tagIds));
+        $globalTaggedDirectories = $tagIds !== [] && ! $request->boolean('trash')
+            && ($directory === null || $request->input('scope') === 'all');
+        $directoryQuery = Directory::query()->with('tags')
             ->when($request->boolean('trash'), fn ($query) => $query->onlyTrashed())
             ->where('user_id', $user->id)
-            ->when($request->boolean('trash') && $directory === null,
+            ->when(! $globalTaggedDirectories, fn ($query) => $query->when(
+                $request->boolean('trash') && $directory === null,
                 fn ($query) => $query->where(fn ($parents) => $parents->whereNull('parent_id')->orWhereNotIn('parent_id', Directory::onlyTrashed()->where('user_id', $user->id)->select('id'))),
-                fn ($query) => $query->where('parent_id', $directory?->id))
-            ->orderBy('name')
-            ->get(['id', 'parent_id', 'name', 'path', 'created_at', 'updated_at', 'purging']);
+                fn ($query) => $query->where('parent_id', $directory?->id),
+            ));
+
+        if ($tagIds !== []) {
+            $matchingTags = fn ($tags) => $tags->where('tags.user_id', $user->id)->whereIn('tags.id', $tagIds);
+            match ($request->input('tag_mode', 'any')) {
+                'all' => $directoryQuery->whereHas('tags', $matchingTags, '=', count($tagIds)),
+                'none' => $directoryQuery->whereDoesntHave('tags', $matchingTags),
+                default => $directoryQuery->whereHas('tags', $matchingTags),
+            };
+        }
+
+        $directories = $directoryQuery->orderBy('name')->orderBy('id')
+            ->get(['id', 'parent_id', 'name', 'path', 'created_at', 'updated_at', 'purging'])
+            ->map(fn (Directory $item): array => [
+                ...$item->attributesToArray(),
+                'tags' => $item->tags->map(fn ($tag): array => ['id' => $tag->id, 'name' => $tag->name, 'color' => $tag->color, 'icon' => $tag->icon])->all(),
+            ]);
 
         $files = $searchFiles->handle(
             $user,
@@ -83,7 +102,7 @@ class ListFilesController
         }
 
         if ($request->expectsJson()) {
-            return response()->json(['files' => $files, 'selected_file' => $selectedFile]);
+            return response()->json(['files' => $files, 'directories' => $directories, 'selected_file' => $selectedFile]);
         }
 
         $workerStatus = TelegramWorkerStatus::query()->find(1);

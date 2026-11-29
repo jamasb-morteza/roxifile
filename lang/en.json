@@ -390,5 +390,11 @@
   "No parent (root tag)": "No parent (root tag)",
   "Child tags move to the deleted tag’s parent.": "Child tags move to the deleted tag’s parent.",
   "A tag cannot be its own ancestor.": "A tag cannot be its own ancestor.",
-  "The selected parent tag is unavailable.": "The selected parent tag is unavailable."
+  "The selected parent tag is unavailable.": "The selected parent tag is unavailable.",
+  "Manage folder tags": "Manage folder tags",
+  "Folder tags saved": "Folder tags saved",
+  "Folder tags do not change the tags of files inside.": "Folder tags do not change the tags of files inside.",
+  "One or more selected tags are unavailable.": "One or more selected tags are unavailable.",
+  "Browse files and folders with this tag": "Browse files and folders with this tag",
+  "Folders": "Folders"
 }

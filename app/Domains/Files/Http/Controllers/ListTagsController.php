@@ -18,13 +18,14 @@ class ListTagsController
     {
         $tags = Tag::query()
             ->where('user_id', $request->user()->id)
-            ->withCount('files')
+            ->withCount(['files', 'directories'])
             ->orderBy('name')
             ->get();
 
         $payload = $tags->map(fn (Tag $t): array => [
             ...$t->organizationData(),
             'files_count' => $t->files_count,
+            'directories_count' => $t->directories_count,
         ])->all();
 
         if ($request->expectsJson()) {

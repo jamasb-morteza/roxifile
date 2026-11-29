@@ -110,6 +110,7 @@ import {
 import { createUploadTracker, uploadRetryMode } from '@/lib/uploadTracker';
 import { useTelegramEvents } from '@/composables/useTelegramEvents';
 import * as directoriesRoutes from '@/routes/directories';
+import { update as updateDirectoryTags } from '@/routes/directories/tags';
 import * as filesRoutes from '@/routes/files';
 import * as operationRoutes from '@/routes/file-operations';
 import * as filesTags from '@/routes/files/tags';
@@ -152,6 +153,7 @@ type DirectoryEntry = {
     path: string;
     updated_at: string | null;
     purging: boolean;
+    tags: Tag[];
 };
 
 type Breadcrumb = { id: number | null; name: string; path: string };
@@ -428,6 +430,10 @@ function onSearchInput(): void {
 }
 
 function openDirectory(id: number | null): void {
+    if (id !== null && serverTagIds.value.length > 0) {
+        serverTagIds.value = [];
+        serverTagMode.value = 'any';
+    }
     searchEverywhere.value = false;
     visit({ directory_id: id ?? undefined, page: 1 });
 }
@@ -1128,6 +1134,32 @@ useTelegramEvents({
 // ── New folder / rename / move ──────────────────────────────────────
 
 const newFolderOpen = ref(false);
+const folderTagOpen = ref(false);
+const folderTagTarget = ref<DirectoryEntry | null>(null);
+const folderTagSearch = ref('');
+const folderTagForm = useHttp({ tag_ids: [] as number[] });
+const folderTagOptions = computed(() => {
+    const query = folderTagSearch.value.trim().toLocaleLowerCase();
+    return tagOptions.value.filter(tag => !query || tag.name.toLocaleLowerCase().includes(query));
+});
+async function openFolderTags(folder: DirectoryEntry): Promise<void> {
+    folderTagTarget.value = folder;
+    folderTagSearch.value = '';
+    folderTagForm.reset();
+    folderTagForm.tag_ids = folder.tags.map(tag => tag.id);
+    folderTagOpen.value = true;
+    await refreshTagOptions();
+}
+function saveFolderTags(): void {
+    if (!folderTagTarget.value) return;
+    folderTagForm.put(updateDirectoryTags({ directory: folderTagTarget.value.id }).url, {
+        onSuccess: () => {
+            folderTagOpen.value = false;
+            toast.success(t('Folder tags saved'));
+            refetch();
+        },
+    });
+}
 const newFolderForm = useHttp({ name: '', parent_id: null as number | null });
 
 function openNewFolder(): void {
@@ -3046,6 +3078,10 @@ const { t } = useLocalization();
                                                 : ''
                                         }}</span
                                     >
+                                    <Badge v-for="tag in dir.tags" :key="tag.id" variant="outline" class="shrink-0 text-xs">
+                                        <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                                        {{ tag.name }}
+                                    </Badge>
                                 </div>
                             </TableCell>
                             <TableCell>—</TableCell>
@@ -3061,6 +3097,7 @@ const { t } = useLocalization();
                                     :in-trash="filters.trash"
                                     @open="openDirectory(dir.id)"
                                     @rename="openRename(dir, 'directory')"
+                                    @tags="openFolderTags(dir)"
                                     @move="openMove(dir, 'directory')"
                                     @delete="deleteEntry(dir, 'directory')"
                                     @restore="restoreEntry(dir, 'directory')"
@@ -3222,6 +3259,7 @@ const { t } = useLocalization();
                                     :in-trash="filters.trash"
                                     @open="openDirectory(dir.id)"
                                     @rename="openRename(dir, 'directory')"
+                                    @tags="openFolderTags(dir)"
                                     @move="openMove(dir, 'directory')"
                                     @delete="deleteEntry(dir, 'directory')"
                                     @restore="restoreEntry(dir, 'directory')"
@@ -3234,6 +3272,13 @@ const { t } = useLocalization();
                             :title="dir.name"
                             >{{ dir.name }}</span
                         >
+                        <div v-if="dir.tags.length" class="flex flex-wrap gap-1">
+                            <Badge v-for="tag in dir.tags" :key="tag.id" variant="outline" class="text-xs">
+                                <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                                {{ tag.name }}
+                            </Badge>
+                        </div>
+                        <span v-if="serverTagIds.length && dir.parent_id !== (directory?.id ?? null)" class="text-muted-foreground truncate text-xs" :title="dir.path">{{ dir.path }}</span>
                         <span class="text-muted-foreground text-xs">{{
                             formatDate(dir.updated_at)
                         }}</span>
@@ -3388,6 +3433,32 @@ const { t } = useLocalization();
         </div>
 
         <!-- New folder dialog -->
+        <Dialog v-model:open="folderTagOpen">
+            <DialogContent class="sm:max-w-md" data-test="folder-tag-dialog">
+                <form class="space-y-4" @submit.prevent="saveFolderTags">
+                    <DialogHeader>
+                        <DialogTitle>{{ t('Manage folder tags') }}</DialogTitle>
+                        <DialogDescription>{{ folderTagTarget?.name }} — {{ t('Folder tags do not change the tags of files inside.') }}</DialogDescription>
+                    </DialogHeader>
+                    <Input v-model="folderTagSearch" :placeholder="t('Search tags')" />
+                    <div class="border-input max-h-60 space-y-1 overflow-y-auto rounded-md border p-2">
+                        <label v-for="tag in folderTagOptions" :key="tag.id" class="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-sm">
+                            <input v-model="folderTagForm.tag_ids" type="checkbox" :value="tag.id" :disabled="folderTagForm.processing || (folderTagForm.tag_ids.length >= 100 && !folderTagForm.tag_ids.includes(tag.id))" class="size-4 accent-primary" />
+                            <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                            {{ tag.name }}
+                        </label>
+                        <p v-if="!folderTagOptions.length" class="text-muted-foreground p-3 text-center text-sm">{{ t('No matching tags') }}</p>
+                    </div>
+                    <p class="text-muted-foreground text-xs">{{ folderTagForm.tag_ids.length }} / 100</p>
+                    <p v-if="folderTagForm.hasErrors" class="text-destructive text-sm" role="alert">{{ Object.values(folderTagForm.errors).join(' ') }}</p>
+                    <DialogFooter>
+                        <DialogClose as-child><Button type="button" variant="outline">{{ t('Cancel') }}</Button></DialogClose>
+                        <Button type="submit" :disabled="folderTagForm.processing">{{ t('Save') }}</Button>
+                    </DialogFooter>
+                </form>
+            </DialogContent>
+        </Dialog>
+
         <Dialog :open="newFolderOpen" @update:open="newFolderOpen = $event">
             <DialogContent class="sm:max-w-sm">
                 <form @submit.prevent="createFolder">

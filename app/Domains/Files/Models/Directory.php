@@ -10,6 +10,7 @@ use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Carbon;
@@ -29,6 +30,7 @@ use Illuminate\Support\Carbon;
  * @property-read Directory|null $parent
  * @property-read Collection<int, Directory> $children
  * @property-read Collection<int, File> $files
+ * @property-read Collection<int, Tag> $tags
  */
 #[UseFactory(DirectoryFactory::class)]
 #[Fillable(['user_id', 'parent_id', 'name', 'path'])]
@@ -63,6 +65,12 @@ class Directory extends Model
     public function children(): HasMany
     {
         return $this->hasMany(self::class, 'parent_id');
+    }
+
+    /** @return BelongsToMany<Tag, $this> */
+    public function tags(): BelongsToMany
+    {
+        return $this->belongsToMany(Tag::class, 'directory_tags');
     }
 
     /** @return HasMany<File, $this> */

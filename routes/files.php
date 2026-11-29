@@ -27,6 +27,7 @@ use App\Domains\Files\Http\Controllers\RenameFileController;
 use App\Domains\Files\Http\Controllers\RestoreDirectoryController;
 use App\Domains\Files\Http\Controllers\RestoreFileController;
 use App\Domains\Files\Http\Controllers\RetryFileOperationController;
+use App\Domains\Files\Http\Controllers\SetDirectoryTagsController;
 use App\Domains\Files\Http\Controllers\StreamDownloadFileController;
 use App\Domains\Files\Http\Controllers\UpdateFileDescriptionController;
 use App\Domains\Files\Http\Controllers\UpdateProtectedMetadataController;
@@ -82,6 +83,7 @@ Route::middleware(['auth'])->group(function (): void {
     // ── Directories ──────────────────────────────────────────────────
     Route::get('directories', ListDirectoriesController::class)->name('directories.index');
     Route::post('directories', CreateDirectoryController::class)->name('directories.store');
+    Route::put('directories/{directory}/tags', SetDirectoryTagsController::class)->name('directories.tags.update');
     Route::patch('directories/{directory}/rename', RenameDirectoryController::class)->name('directories.rename');
     Route::patch('directories/{directory}/move', MoveDirectoryController::class)->name('directories.move');
     Route::delete('directories/{directory}', DeleteDirectoryController::class)->name('directories.destroy');

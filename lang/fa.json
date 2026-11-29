@@ -390,5 +390,11 @@
   "No parent (root tag)": "بدون والد (برچسب اصلی)",
   "Child tags move to the deleted tag’s parent.": "برچسب‌های فرزند به والد برچسب حذف‌شده منتقل می‌شوند.",
   "A tag cannot be its own ancestor.": "برچسب نمی‌تواند والد خودش باشد.",
-  "The selected parent tag is unavailable.": "برچسب والد انتخاب‌شده در دسترس نیست."
+  "The selected parent tag is unavailable.": "برچسب والد انتخاب‌شده در دسترس نیست.",
+  "Manage folder tags": "مدیریت برچسب‌های پوشه",
+  "Folder tags saved": "برچسب‌های پوشه ذخیره شدند",
+  "Folder tags do not change the tags of files inside.": "برچسب‌های پوشه، برچسب فایل‌های داخل آن را تغییر نمی‌دهند.",
+  "One or more selected tags are unavailable.": "یک یا چند برچسب انتخاب‌شده در دسترس نیست.",
+  "Browse files and folders with this tag": "مشاهده فایل‌ها و پوشه‌های دارای این برچسب",
+  "Folders": "پوشه‌ها"
 }

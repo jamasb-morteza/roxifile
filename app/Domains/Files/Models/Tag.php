@@ -24,6 +24,8 @@ use Illuminate\Support\Carbon;
  * @property string|null $category
  * @property int|null $parent_id
  * @property-read int $files_count
+ * @property-read int $directories_count
+ * @property-read Collection<int, Directory> $directories
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  * @property Carbon|null $deleted_at
@@ -57,6 +59,12 @@ class Tag extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    /** @return BelongsToMany<Directory, $this> */
+    public function directories(): BelongsToMany
+    {
+        return $this->belongsToMany(Directory::class, 'directory_tags');
     }
 
     /** @return BelongsToMany<File, $this> */
