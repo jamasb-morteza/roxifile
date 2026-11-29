@@ -9,7 +9,7 @@ import {
     Volume2,
     VolumeX,
 } from '@lucide/vue';
-import { onBeforeUnmount, ref, watch } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
     canProcessMedia,
     createMediaAudioGraph,
@@ -18,7 +18,7 @@ import {
 } from '@/lib/mediaEqualizer';
 import { normalizeVolume } from '@/lib/mediaShortcuts';
 import { useLocalization } from '@/composables/useLocalization';
-import { paintVisualizer, smoothBands, spectrumBands, type VisualizerMode } from '@/lib/mediaVisualizer';
+import { defaultVisualizerMode, paintVisualizer, readVisualizerMode, saveVisualizerMode, smoothBands, spectrumBands, visualizerModes, type VisualizerMode } from '@/lib/mediaVisualizer';
 
 const { t } = useLocalization();
 const props = defineProps<{
@@ -41,15 +41,19 @@ const equalizerReady = ref(false);
 const bypass = ref(false);
 const preset = ref<keyof typeof equalizerPresets | 'Custom'>('Flat');
 const gains = ref<number[]>([...equalizerPresets.Flat]);
-const mode = ref<VisualizerMode>('spectrum');
-const modes: VisualizerMode[] = ['spectrum', 'wave', 'orbit'];
+const mode = ref<VisualizerMode>(defaultVisualizerMode);
 let smoothed: number[] = [];
 let lastSamples = new Float32Array(0);
 let observer: ResizeObserver | undefined;
 let accent = '#818cf8';
 let lastFrame = 0;
 function cycleVisualizer(): void {
-    mode.value = modes[(modes.indexOf(mode.value) + 1) % modes.length];
+    mode.value = visualizerModes[(visualizerModes.indexOf(mode.value) + 1) % visualizerModes.length];
+    try {
+        saveVisualizerMode(window.localStorage, mode.value);
+    } catch {
+        // Visualizer selection still works if browser storage is unavailable.
+    }
     draw();
 }
 let context: AudioContext | undefined;
@@ -267,6 +271,14 @@ watch(frame, (element, _, onCleanup) => {
     onCleanup(() =>
         document.removeEventListener('fullscreenchange', updateFullscreen),
     );
+});
+onMounted(() => {
+    try {
+        mode.value = readVisualizerMode(window.localStorage);
+    } catch {
+        // Accessing localStorage itself can fail in restricted browser contexts.
+    }
+    draw();
 });
 onBeforeUnmount(() => {
     cancelAnimationFrame(animation);

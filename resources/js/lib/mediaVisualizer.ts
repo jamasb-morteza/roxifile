@@ -1,4 +1,21 @@
-export type VisualizerMode = 'spectrum' | 'wave' | 'orbit';
+export const visualizerModes = ['spectrum', 'wave', 'orbit'] as const;
+export type VisualizerMode = (typeof visualizerModes)[number];
+
+export const visualizerPreference = 'roxifile.media-visualizer';
+export const defaultVisualizerMode: VisualizerMode = 'wave';
+
+export function readVisualizerMode(storage: Pick<Storage, 'getItem'>): VisualizerMode {
+    try {
+        const value = storage.getItem(visualizerPreference);
+        return visualizerModes.find(mode => mode === value) ?? defaultVisualizerMode;
+    } catch {
+        return defaultVisualizerMode;
+    }
+}
+
+export function saveVisualizerMode(storage: Pick<Storage, 'setItem'>, mode: VisualizerMode): void {
+    storage.setItem(visualizerPreference, mode);
+}
 
 export function spectrumBands(data: Uint8Array, sampleRate: number, count: number): number[] {
     if (!data.length || count <= 0 || sampleRate <= 0) return [];
