@@ -1,0 +1,375 @@
+import {
+    browserAccount,
+    browserLogoutEpoch,
+} from './browserStorageAccount.ts';
+import type { OfflineStorageDriver } from './offlineStorage.ts';
+import { writeOfflineFile } from './offlineStorageStream.ts';
+
+type PermissionOptions = { mode: 'readwrite' };
+type LocalDirectoryHandle = FileSystemDirectoryHandle & {
+    queryPermission(options: PermissionOptions): Promise<PermissionState>;
+    requestPermission(options: PermissionOptions): Promise<PermissionState>;
+};
+type DirectoryPicker = (options: PermissionOptions) => Promise<LocalDirectoryHandle>;
+type Connection = {
+    account: number;
+    root: LocalDirectoryHandle;
+    directory: string;
+    paths: string[];
+};
+type ConnectionStore = {
+    get(account: number): Promise<Connection | undefined>;
+    put(connection: Connection): Promise<void>;
+};
+
+export type LocalFilesystemStatus =
+    | 'unsupported'
+    | 'unconfigured'
+    | 'permission-required'
+    | 'permission-denied'
+    | 'missing-directory'
+    | 'ready';
+
+const databaseName = 'roxifile-local-filesystem';
+const permissionOptions = { mode: 'readwrite' } as const;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const directoryPrefix = 'roxifile-offline-';
+
+function picker(): DirectoryPicker | undefined {
+    return (globalThis as typeof globalThis & {
+        showDirectoryPicker?: DirectoryPicker;
+    }).showDirectoryPicker;
+}
+
+function supported(): boolean {
+    return !!(
+        globalThis.isSecureContext &&
+        typeof picker() === 'function' &&
+        globalThis.indexedDB &&
+        globalThis.navigator?.locks
+    );
+}
+
+async function connectionTransaction<T>(
+    mode: IDBTransactionMode,
+    action: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(databaseName, 1);
+        request.onupgradeneeded = () => {
+            request.result.createObjectStore('connections', { keyPath: 'account' });
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+    });
+    try {
+        return await new Promise<T>((resolve, reject) => {
+            const tx = db.transaction('connections', mode);
+            const request = action(tx.objectStore('connections'));
+            tx.oncomplete = () => resolve(request.result);
+            tx.onabort = tx.onerror = () =>
+                reject(tx.error ?? request.error ?? new Error('Local storage catalog failed.'));
+        });
+    } finally {
+        db.close();
+    }
+}
+
+const indexedConnections: ConnectionStore = {
+    get: (account) => connectionTransaction('readonly', (store) => store.get(account)),
+    async put(connection) {
+        await connectionTransaction('readwrite', (store) => store.put(connection));
+    },
+};
+
+function accountGuard(account: number): () => void {
+    const epoch = browserLogoutEpoch(account);
+    const check = () => {
+        if (
+            !Number.isSafeInteger(account) ||
+            account <= 0 ||
+            browserAccount() !== account ||
+            browserLogoutEpoch(account) !== epoch
+        ) {
+            throw new Error('The active account changed. Reopen Offline storage.');
+        }
+    };
+    check();
+    return check;
+}
+
+function validPath(path: string): void {
+    if (!uuid.test(path)) throw new Error('Invalid local offline copy identifier.');
+}
+
+function isMissing(error: unknown): boolean {
+    return error instanceof DOMException && error.name === 'NotFoundError';
+}
+
+function requireSupported(): void {
+    if (!supported()) throw new Error('Local filesystem storage is unavailable. Use Browser Storage instead.');
+}
+
+async function lock<T>(account: number, action: () => Promise<T>): Promise<T> {
+    return await navigator.locks.request(`roxifile-local-filesystem-${account}`, action);
+}
+
+async function permissionStatus(root: LocalDirectoryHandle): Promise<LocalFilesystemStatus> {
+    const permission = await root.queryPermission(permissionOptions);
+    return permission === 'granted'
+        ? 'ready'
+        : permission === 'prompt'
+          ? 'permission-required'
+          : 'permission-denied';
+}
+
+async function requireUnusedPath(
+    folder: FileSystemDirectoryHandle,
+    path: string,
+): Promise<void> {
+    try {
+        await folder.getFileHandle(path);
+        throw new Error('Local offline copy already exists.');
+    } catch (error) {
+        if (!isMissing(error)) throw error;
+    }
+}
+
+async function removeManagedFile(
+    folder: FileSystemDirectoryHandle,
+    path: string,
+    check: () => void,
+): Promise<void> {
+    try {
+        // Refuse to remove a directory substituted for a registered file.
+        await folder.getFileHandle(path);
+        check();
+        await folder.removeEntry(path);
+    } catch (error) {
+        if (!isMissing(error)) throw error;
+    }
+}
+
+async function managedDirectory(connection: Connection): Promise<FileSystemDirectoryHandle> {
+    if (
+        !connection.directory.startsWith(directoryPrefix) ||
+        !uuid.test(connection.directory.slice(directoryPrefix.length))
+    ) throw new Error('Invalid local offline directory.');
+    return connection.root.getDirectoryHandle(connection.directory);
+}
+
+// The injected store is used only by unit tests; the registered driver uses
+// IndexedDB structured cloning for the actual FileSystemDirectoryHandle.
+export function createLocalFilesystemStorage(store: ConnectionStore = indexedConnections) {
+    async function getConnection(account: number): Promise<Connection> {
+        const connection = await store.get(account);
+        if (!connection || connection.account !== account)
+            throw new Error('Select a local offline directory first.');
+        return connection;
+    }
+
+    async function status(account: number): Promise<LocalFilesystemStatus> {
+        const check = accountGuard(account);
+        if (!supported()) return 'unsupported';
+        const connection = await store.get(account);
+        check();
+        if (!connection) return 'unconfigured';
+        const permission = await permissionStatus(connection.root);
+        check();
+        if (permission !== 'ready') return permission;
+        try {
+            await managedDirectory(connection);
+            check();
+            return 'ready';
+        } catch (error) {
+            if (isMissing(error)) return 'missing-directory';
+            throw error;
+        }
+    }
+
+    // Invoke directly in a click handler, before any asynchronous database work.
+    async function select(account: number): Promise<LocalFilesystemStatus> {
+        const check = accountGuard(account);
+        requireSupported();
+        const root = await picker()!.call(globalThis, permissionOptions);
+        check();
+        return lock(account, async () => {
+            check();
+            const existing = await store.get(account);
+            check();
+            if (existing) {
+                if (!(await existing.root.isSameEntry(root)))
+                    throw new Error('A local offline directory is already connected. Migrate its copies before changing directories.');
+                check();
+                return status(account);
+            }
+            const permission = await permissionStatus(root);
+            check();
+            if (permission !== 'ready') return permission;
+            const directory = directoryPrefix + crypto.randomUUID();
+            // Never adopt a pre-existing user directory, even on a name collision.
+            try {
+                await root.getDirectoryHandle(directory);
+                throw new Error('Local offline directory already exists.');
+            } catch (error) {
+                if (!isMissing(error)) throw error;
+            }
+            check();
+            await root.getDirectoryHandle(directory, { create: true });
+            check();
+            await store.put({ account, root, directory, paths: [] });
+            check();
+            return 'ready';
+        });
+    }
+
+    // Load the persisted handle before rendering a reconnect button. The returned
+    // callback calls requestPermission synchronously within the user gesture.
+    async function prepareReconnect(account: number): Promise<() => Promise<LocalFilesystemStatus>> {
+        const check = accountGuard(account);
+        requireSupported();
+        const connection = await getConnection(account);
+        check();
+        return async () => {
+            check();
+            requireSupported();
+            const permission = await connection.root.requestPermission(permissionOptions);
+            check();
+            const current = await getConnection(account);
+            check();
+            if (current.directory !== connection.directory)
+                throw new Error('The local offline directory changed. Reopen Offline storage.');
+            if (permission !== 'granted')
+                return permission === 'prompt' ? 'permission-required' : 'permission-denied';
+            return status(account);
+        };
+    }
+
+    async function useDirectory<T>(
+        account: number,
+        check: () => void,
+        action: (connection: Connection, folder: FileSystemDirectoryHandle) => Promise<T>,
+    ): Promise<T> {
+        check();
+        requireSupported();
+        return lock(account, async () => {
+            check();
+            const connection = await getConnection(account);
+            check();
+            if (await permissionStatus(connection.root) !== 'ready')
+                throw new DOMException('Reconnect the local offline directory.', 'NotAllowedError');
+            const folder = await managedDirectory(connection);
+            check();
+            const result = await action(connection, folder);
+            check();
+            return result;
+        });
+    }
+
+    const driver: OfflineStorageDriver = {
+        id: 'local',
+        available: supported,
+        // External bytes are not subject to OPFS eviction; the catalog still is.
+        async persist() { return true; },
+        async open(account) {
+            const check = accountGuard(account);
+            await useDirectory(account, check, async () => {});
+            const read = (path: string) => useDirectory(account, check, async (connection, folder) => {
+                validPath(path);
+                if (!connection.paths.includes(path))
+                    throw new DOMException('Unknown offline copy.', 'NotFoundError');
+                return (await folder.getFileHandle(path)).getFile();
+            });
+            const remove = (path: string) => useDirectory(account, check, async (connection, folder) => {
+                validPath(path);
+                if (!connection.paths.includes(path)) return;
+                await removeManagedFile(folder, path, check);
+                check();
+                await store.put({ ...connection, paths: connection.paths.filter((entry) => entry !== path) });
+            });
+            return {
+                read,
+                async validate(path, size) {
+                    try {
+                        return (await read(path)).size === size;
+                    } catch {
+                        return false;
+                    }
+                },
+                async *list() {
+                    const paths = await useDirectory(account, check, async (connection, folder) => {
+                        const owned = new Set(connection.paths);
+                        const paths: string[] = [];
+                        for await (const name of (folder as unknown as { keys(): AsyncIterable<string> }).keys()) {
+                            check();
+                            if (owned.has(name)) paths.push(name);
+                        }
+                        return paths;
+                    });
+                    for (const path of paths) {
+                        check();
+                        yield path;
+                    }
+                },
+                write: (path, options) => useDirectory(account, check, async (connection, folder) => {
+                    validPath(path);
+                    options.signal.throwIfAborted();
+                    if (connection.paths.includes(path))
+                        throw new Error('Local offline copy already exists.');
+                    await requireUnusedPath(folder, path);
+                    check();
+                    options.signal.throwIfAborted();
+                    // Reserve the opaque path before writing so interrupted writes
+                    // can be cleaned up without touching unrelated directory entries.
+                    const reserved = { ...connection, paths: [...connection.paths, path] };
+                    await store.put(reserved);
+                    let started = false;
+                    try {
+                        check();
+                        options.signal.throwIfAborted();
+                        // Recheck after the asynchronous catalog reservation.
+                        await requireUnusedPath(folder, path);
+                        check();
+                        options.signal.throwIfAborted();
+                        started = true;
+                        await writeOfflineFile(folder, path, {
+                            ...options,
+                            progress(bytes) {
+                                check();
+                                options.progress(bytes);
+                            },
+                        });
+                        check();
+                    } catch (error) {
+                        try {
+                            if (started) await removeManagedFile(folder, path, () => {});
+                            await store.put(connection);
+                        } catch {
+                            // Keep the reservation if cleanup failed (e.g. revoked permission).
+                        }
+                        throw error;
+                    }
+                }),
+                remove,
+            };
+        },
+        async clear(account) {
+            const check = accountGuard(account);
+            await useDirectory(account, check, async (connection, folder) => {
+                // Never recursively delete an external directory or unregistered files.
+                for (const path of connection.paths) {
+                    check();
+                    validPath(path);
+                    await removeManagedFile(folder, path, check);
+                }
+                check();
+                await store.put({ ...connection, paths: [] });
+            });
+        },
+    };
+
+    return { driver, status, select, prepareReconnect };
+}
+
+export const localFilesystemStorage = createLocalFilesystemStorage();
+export const localFilesystemStorageDriver = localFilesystemStorage.driver;

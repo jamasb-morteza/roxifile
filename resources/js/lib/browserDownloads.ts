@@ -1,3 +1,10 @@
+import {
+    browserAccount,
+    browserLogoutEpoch,
+    browserStorageAccountKey,
+} from './browserStorageAccount.ts';
+export { browserAccount, browserLogoutEpoch } from './browserStorageAccount.ts';
+
 import type { MetadataEnvelope, VaultEnvelope } from './contentsEncryption';
 import {
     defaultOfflineStorageDriver,
@@ -36,7 +43,7 @@ type StoredBrowserCopy = BrowserCopy & {
     storage_driver: OfflineStorageDriverId;
 };
 
-const accountKey = 'roxifile.browser-account';
+const accountKey = browserStorageAccountKey;
 const changed = 'roxifile-browser-copies';
 const active = new Set<AbortController>();
 export const offlineShell = '/build/resources/offline.html';
@@ -207,21 +214,6 @@ export function sanitizeBrowserSnapshot(
     };
 }
 
-export function browserAccount(): number | null {
-    try {
-        const id = Number(localStorage.getItem(accountKey));
-        return Number.isSafeInteger(id) && id > 0 ? id : null;
-    } catch {
-        return null;
-    }
-}
-export function browserLogoutEpoch(account: number): string | null {
-    try {
-        return localStorage.getItem(`roxifile.browser-epoch.${account}`);
-    } catch {
-        return null;
-    }
-}
 export function setBrowserAccount(account: number): void {
     if (browserAccount() !== account) {
         for (const controller of active) controller.abort();

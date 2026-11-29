@@ -262,6 +262,30 @@ window.ready=true;
             assert.equal(legacy.row.available, true);
             assert.equal(legacy.text, 'hello');
             await evaluate('workflow.removeBrowserCopy(7,99)');
+            // Exercise native handle structured cloning and the local driver with
+            // an OPFS-backed picker double. A real OS picker still needs manual QA.
+            const local = await evaluate(`(async()=>{
+                const {localFilesystemStorage: local}=await import('/resources/js/lib/localFilesystemStorage.ts');
+                const root=await (await navigator.storage.getDirectory()).getDirectoryHandle('local-driver-test',{create:true});
+                const picker=Object.getOwnPropertyDescriptor(window,'showDirectoryPicker');
+                Object.defineProperty(window,'showDirectoryPicker',{configurable:true,value:async()=>root});
+                try {
+                    const status=await local.select(7);
+                    const path=crypto.randomUUID();
+                    const folder=await local.driver.open(7);
+                    await folder.write(path,{stream:new Blob(['opaque']).stream(),size:6,signal:new AbortController().signal,progress:()=>{}});
+                    const {createLocalFilesystemStorage}=await import('/resources/js/lib/localFilesystemStorage.ts');
+                    const restored=createLocalFilesystemStorage();
+                    const reopened=await restored.driver.open(7);
+                    const text=await (await reopened.read(path)).text();
+                    await restored.driver.clear(7);
+                    return {status,text,remaining:await Array.fromAsync(reopened.list())};
+                } finally {
+                    if(picker)Object.defineProperty(window,'showDirectoryPicker',picker);
+                    else delete window.showDirectoryPicker;
+                }
+            })()`);
+            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [] });
             await evaluate('workflow.installOfflineShell()');
             const saved = await evaluate(
                 `(async()=>{Object.defineProperty(navigator.storage,'persist',{configurable:true,value:async()=>false});const result=await transfer.downloadToBrowser(7,1,new AbortController().signal,()=>{});return {text:await (await workflow.readBrowserCopy(7,1)).text(),rows:await workflow.listBrowserCopies(7),persistent:result.persistent};})()`,
