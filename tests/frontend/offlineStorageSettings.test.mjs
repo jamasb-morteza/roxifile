@@ -133,7 +133,7 @@ test('offline settings navigation and UI expose localized explicit actions witho
     assert.match(source, /setPreferredOfflineDriver\(id, driver, status\)/);
     assert.match(source, /preferred === 'local'\s*&&\s*localStatus !== 'ready'/);
     assert.match(source, /@click="chooseDriver\(driver.id\)"/);
-    assert.match(source, /summarizeOfflineUsage\(catalog.value\)/);
+    assert.match(source, /summarizeOfflineUsage\(catalog.value.copies\)/);
     for (const key of [
         'Offline Storage & Sync',
         'Browser Storage',
@@ -170,6 +170,39 @@ test('migration settings expose both directions, cancellation and a distinct loc
         'Migration paused. Run the same direction again to resume.',
         'Remove verified source copies?',
         'Confirm source removal',
+    ]) {
+        assert.ok(english[key], key);
+        assert.ok(persian[key], key);
+        assert.notEqual(persian[key], english[key], key);
+    }
+});
+
+test('recovery settings expose explicit code saving, directory restore and separate destructive confirmations', () => {
+    const source = readFileSync(
+        new URL(
+            '../../resources/js/pages/settings/OfflineStorage.vue',
+            import.meta.url,
+        ),
+        'utf8',
+    );
+    assert.match(source, /@click="generateRecoveryCode"/);
+    assert.match(source, /!recoveryCodeSaved.value/);
+    assert.match(source, /@click="restoreRecovery"/);
+    assert.match(
+        source,
+        /<Dialog v-model:open="confirmOrphans">[\s\S]*?@click="cleanOrphans"/,
+    );
+    assert.match(
+        source,
+        /<Dialog v-model:open="confirmPrivateOrphans">[\s\S]*?@click="cleanPrivateOrphans"/,
+    );
+    for (const key of [
+        'Recovery code',
+        'Enable encrypted recovery',
+        'Choose folder and recover catalog',
+        'Offline file contents changed',
+        'Possible renamed offline file; restore its original name',
+        'Confirm orphan cleanup',
     ]) {
         assert.ok(english[key], key);
         assert.ok(persian[key], key);

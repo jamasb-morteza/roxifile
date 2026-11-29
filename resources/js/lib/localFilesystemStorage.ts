@@ -4,6 +4,7 @@ import {
 } from './browserStorageAccount.ts';
 import type { OfflineStorageDriver } from './offlineStorage.ts';
 import { writeOfflineFile } from './offlineStorageStream.ts';
+import { createRecoveryCode, parseRecoveryCode, recoveryManifestName, sealRecoveryManifest, openRecoveryManifest, offlineFingerprint, type RecoveryBinding } from './offlineRecoveryManifest.ts';
 
 type PermissionOptions = { mode: 'readwrite' };
 type LocalDirectoryHandle = FileSystemDirectoryHandle & {
@@ -16,6 +17,7 @@ type Connection = {
     root: LocalDirectoryHandle;
     directory: string;
     paths: string[];
+    recovery?: RecoveryBinding;
 };
 type ConnectionStore = {
     get(account: number): Promise<Connection | undefined>;
@@ -209,7 +211,7 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
                 const same = await existing.root.isSameEntry(root);
                 check();
                 if (same) return status(account);
-                if (existing.paths.length > 0)
+                if (existing.paths.length > 0 || existing.recovery)
                     throw new Error('A local offline directory is already connected. Migrate its copies before changing directories.');
                 // An empty binding may be replaced explicitly. Leave the former
                 // directory untouched, including any unrelated external files.
@@ -387,16 +389,203 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
         },
     };
 
+    async function prepareRecoveryCode(account: number): Promise<string> {
+        const check = accountGuard(account);
+        return useDirectory(account, check, async connection => {
+            if (connection.recovery) throw new Error('Offline recovery is already enabled.');
+            return createRecoveryCode(connection.directory.slice(directoryPrefix.length));
+        });
+    }
+
+    async function recoveryEnabled(account: number): Promise<boolean> {
+        const check = accountGuard(account);
+        const connection = await store.get(account);
+        check();
+        return !!connection?.recovery;
+    }
+
+    async function readManifest(account: number, connection: Connection, folder: FileSystemDirectoryHandle, binding: RecoveryBinding): Promise<unknown[]> {
+        const file = await (await folder.getFileHandle(recoveryManifestName(binding))).getFile();
+        return openRecoveryManifest(account, connection.directory.slice(directoryPrefix.length), binding, file);
+    }
+
+    async function writeManifest(account: number, records: unknown[], code?: string): Promise<boolean> {
+        const check = accountGuard(account);
+        return useDirectory(account, check, async (connection, folder) => {
+            const directory = connection.directory.slice(directoryPrefix.length);
+            const parsed = code ? parseRecoveryCode(code) : undefined;
+            if (parsed && (parsed.directory !== directory || connection.recovery))
+                throw new Error('Offline recovery binding changed. Generate a new code.');
+            const binding = parsed ? {id: parsed.id, secret: parsed.secret} : connection.recovery;
+            if (!binding) return false;
+            const name = recoveryManifestName(binding);
+            try {
+                await folder.getFileHandle(name);
+                // Never overwrite an unrelated or tampered file.
+                if (parsed) throw new Error('Offline recovery manifest already exists.');
+                await readManifest(account, connection, folder, binding);
+            } catch (cause) {
+                if (!isMissing(cause)) throw cause;
+            }
+            const blob = await sealRecoveryManifest(account, directory, binding, records);
+            check();
+            if (parsed) {
+                try {
+                    await folder.getFileHandle(name);
+                    throw new Error('Offline recovery manifest already exists.');
+                } catch (cause) {
+                    if (!isMissing(cause)) throw cause;
+                }
+            }
+            check();
+            const handle = await folder.getFileHandle(name, {create: true});
+            const writer = await handle.createWritable();
+            try {
+                check();
+                await writer.write(blob);
+                check();
+                await writer.close();
+            } catch (cause) {
+                await writer.abort().catch(() => {});
+                throw cause;
+            }
+            check();
+            if (parsed) await store.put({...connection, recovery: binding});
+            return true;
+        });
+    }
+
+    async function manifestRecords(account: number): Promise<unknown[] | null> {
+        const check = accountGuard(account);
+        return useDirectory(account, check, async (connection, folder) =>
+            connection.recovery ? readManifest(account, connection, folder, connection.recovery) : null);
+    }
+
+    // The picker is invoked synchronously. No connection is adopted before the
+    // authenticated manifest and its file records are verified by the catalog.
+    async function prepareRecovery(account: number, code: string) {
+        const check = accountGuard(account);
+        requireSupported();
+        const parsed = parseRecoveryCode(code);
+        const root = await picker()!.call(globalThis, permissionOptions);
+        check();
+        const directory = directoryPrefix + parsed.directory;
+        const binding = {id: parsed.id, secret: parsed.secret};
+        if (await permissionStatus(root) !== 'ready') throw new DOMException('Reconnect the local offline directory.', 'NotAllowedError');
+        const folder = await root.getDirectoryHandle(directory);
+        const connection: Connection = {account, root, directory, paths: [], recovery: binding};
+        const records = await readManifest(account, connection, folder, binding);
+        check();
+        return {
+            records,
+            async read(path: string): Promise<File> {
+                check();
+                validPath(path);
+                const file = await (await folder.getFileHandle(path)).getFile();
+                check();
+                return file;
+            },
+            async adopt(entries: {path: string; size: number; fingerprint: string}[]): Promise<void> {
+                check();
+                const paths = entries.map(entry => entry.path);
+                paths.forEach(validPath);
+                await lock(account, async () => {
+                    check();
+                    const existing = await store.get(account);
+                    check();
+                    if (existing && (existing.paths.length || existing.recovery)) {
+                        if (existing.directory !== directory || (existing.recovery &&
+                            (existing.recovery.id !== binding.id || existing.recovery.secret !== binding.secret)))
+                            throw new Error('Existing local storage must be emptied before recovery.');
+                        const sameRoot = await existing.root.isSameEntry(root).catch(() => false);
+                        // The managed directory may have moved to a different parent.
+                        // Rebind only when every existing owned path was verified there.
+                        if ((!sameRoot || !existing.recovery) && existing.paths.some(path => !paths.includes(path)))
+                            throw new Error('Existing local storage must be emptied before recovery.');
+                    }
+                    if (await permissionStatus(root) !== 'ready') throw new DOMException('Reconnect the local offline directory.', 'NotAllowedError');
+                    // Reauthenticate the selected folder before writing registry.
+                    const latest = await readManifest(account, connection, folder, binding);
+                    if (JSON.stringify(latest) !== JSON.stringify(records))
+                        throw new Error('Offline recovery manifest changed. Retry recovery.');
+                    for (const entry of entries) {
+                        check();
+                        if (!records.some(value => {
+                            if (!value || typeof value !== 'object') return false;
+                            const row = value as { account?: unknown; storage_driver?: unknown; path?: unknown; size?: unknown; fingerprint?: unknown };
+                            return row.account === account && row.storage_driver === 'local' && row.path === entry.path &&
+                                row.size === entry.size && row.fingerprint === entry.fingerprint;
+                        })) throw new Error('Invalid offline recovery records.');
+                        const file = await (await folder.getFileHandle(entry.path)).getFile();
+                        if (file.size !== entry.size || await offlineFingerprint(file, check) !== entry.fingerprint)
+                            throw new Error('Offline file changed during verification.');
+                    }
+                    check();
+                    await store.put({...connection, paths: [...new Set([...(existing?.paths ?? []), ...paths])]});
+                });
+            },
+        };
+    }
+
+    async function registeredPaths(account: number): Promise<string[]> {
+        const check = accountGuard(account);
+        const connection = await store.get(account);
+        check();
+        return [...(connection?.paths ?? [])];
+    }
+
+    // Only inspect names of regular files within the managed subdirectory.
+    // Do not adopt, rename or delete unregistered files.
+    async function renameCandidates(account: number, limit = 128): Promise<File[]> {
+        const check = accountGuard(account);
+        return useDirectory(account, check, async (connection, folder) => {
+            const registered = new Set(connection.paths);
+            const candidates: File[] = [];
+            let inspected = 0;
+            for await (const name of (folder as unknown as { keys(): AsyncIterable<string> }).keys()) {
+                check();
+                if (++inspected > 4096 || candidates.length >= limit) break;
+                if (registered.has(name) || name.startsWith('roxifile-recovery-')) continue;
+                try { candidates.push(await (await folder.getFileHandle(name)).getFile()); }
+                catch (cause) {
+                    if (!(cause instanceof DOMException && ['NotFoundError','TypeMismatchError'].includes(cause.name))) throw cause;
+                }
+            }
+            return candidates;
+        });
+    }
+
+    async function clearRecovery(account: number): Promise<void> {
+        const check = accountGuard(account);
+        const connection = await store.get(account);
+        check();
+        if (!connection?.recovery) return;
+        await useDirectory(account, check, async (current, folder) => {
+            if (!current.recovery) return;
+            try {
+                await readManifest(account, current, folder, current.recovery);
+                check();
+                await removeManagedFile(folder, recoveryManifestName(current.recovery), check);
+            } catch (cause) {
+                if (!isMissing(cause)) throw cause;
+            }
+            check();
+            const {recovery: _recovery, ...remaining} = current;
+            await store.put(remaining);
+        });
+    }
+
     async function clearRegistered(account: number): Promise<boolean> {
         const check = accountGuard(account);
         const connection = await store.get(account);
         check();
         if (!connection) return false;
         if (connection.paths.length) await driver.clear(account);
+        if (connection.recovery) await clearRecovery(account);
         return true;
     }
 
-    return { driver, status, directoryName, select, prepareReconnect, clearRegistered };
+    return { driver, status, directoryName, select, prepareReconnect, clearRegistered, prepareRecoveryCode, recoveryEnabled, writeManifest, manifestRecords, prepareRecovery, registeredPaths, renameCandidates };
 }
 
 export const localFilesystemStorage = createLocalFilesystemStorage();

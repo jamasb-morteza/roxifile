@@ -14,6 +14,7 @@ import type { OfflineStorageDriverId } from './offlineStorage.ts';
 import { preferredOfflineDriver } from './offlineStorageSettings.ts';
 import { localFilesystemStorage } from './localFilesystemStorage.ts';
 import { equalOfflineBytes } from './offlineCopyVerification.ts';
+import { offlineFingerprint, validOfflineFingerprint, managedCopyPath } from './offlineRecoveryManifest.ts';
 
 export type BrowserSnapshot = {
     id: number;
@@ -39,6 +40,8 @@ export type BrowserCopy = BrowserSnapshot & {
     saved_at: string;
     original_missing: boolean;
     available?: boolean;
+    fingerprint?: string;
+    health?: OfflineCopyHealth;
 };
 // Transient online media snapshots also use BrowserCopy, but persisted rows
 // always have a driver after the catalog upgrade.
@@ -401,43 +404,124 @@ function copyKey(copy: StoredBrowserCopy): [number, number, OfflineStorageDriver
     return [copy.account, copy.id, copy.storage_driver];
 }
 
+export type OfflineCopyHealth =
+    | 'ready'
+    | 'unverified'
+    | 'missing'
+    | 'modified'
+    | 'renamed'
+    | 'permission-denied'
+    | 'disconnected';
+
+function catalogGuard(account: number): () => void {
+    requireAccount(account);
+    const epoch = browserLogoutEpoch(account);
+    return () => {
+        requireAccount(account);
+        if (browserLogoutEpoch(account) !== epoch)
+            throw new Error(
+                'The active account changed. Reopen Browser downloads.',
+            );
+    };
+}
+
 export async function listBrowserCopies(
     account: number,
 ): Promise<BrowserCopy[]> {
-    requireAccount(account);
-    const epoch = browserLogoutEpoch(account);
+    const check = catalogGuard(account);
     const rows = await accountRows(account);
-    requireAccount(account);
+    check();
     const directories = new Map<
         OfflineStorageDriverId,
         ReturnType<typeof defaultOfflineStorageDriver.open>
     >();
-    const copies = await Promise.all(
-        rows
-            .filter((row) => row.account === account)
-            .map(async (row) => {
-                try {
-                    let directory = directories.get(row.storage_driver);
-                    if (!directory) {
-                        directory = offlineStorageDriver(row.storage_driver).open(
-                            account,
-                        );
-                        directories.set(row.storage_driver, directory);
-                    }
-                    const folder = await directory;
-                    return {
-                        ...row,
-                        available: await folder.validate(row.path, row.size),
-                    };
-                } catch {
-                    return { ...row, available: false };
-                }
-            }),
+    const copies: BrowserCopy[] = [];
+    // Sequential fingerprints keep peak memory bounded even for large libraries.
+    for (const row of rows) {
+        check();
+        let health: OfflineCopyHealth = 'disconnected';
+        try {
+            let directory = directories.get(row.storage_driver);
+            if (!directory) {
+                directory = offlineStorageDriver(row.storage_driver).open(
+                    account,
+                );
+                directories.set(row.storage_driver, directory);
+            }
+            const folder = await directory;
+            try {
+                const file = await folder.read(row.path);
+                check();
+                health =
+                    file.size !== row.size
+                        ? 'modified'
+                        : !validOfflineFingerprint(row.fingerprint)
+                          ? 'unverified'
+                          : (await offlineFingerprint(file, check)) ===
+                              row.fingerprint
+                            ? 'ready'
+                            : 'modified';
+            } catch (cause) {
+                check();
+                health =
+                    cause instanceof DOMException &&
+                    cause.name === 'NotFoundError'
+                        ? 'missing'
+                        : cause instanceof DOMException &&
+                            cause.name === 'NotAllowedError'
+                          ? 'permission-denied'
+                          : cause instanceof DOMException &&
+                              cause.name === 'TypeMismatchError'
+                            ? 'modified'
+                            : 'disconnected';
+            }
+        } catch (cause) {
+            check();
+            if (
+                cause instanceof DOMException &&
+                cause.name === 'NotAllowedError'
+            )
+                health = 'permission-denied';
+        }
+        copies.push({
+            ...row,
+            health,
+            available: health === 'ready' || health === 'unverified',
+        });
+    }
+    // A rename is only a suggestion based on matching opaque bytes. Never
+    // adopt or remove unknown names; limit the scan of unrelated entries.
+    const missing = copies.filter(
+        (row) =>
+            row.storage_driver === 'local' &&
+            row.health === 'missing' &&
+            validOfflineFingerprint(row.fingerprint),
     );
-    requireAccount(account);
-    if (browserLogoutEpoch(account) !== epoch) throw new Error('The active account changed. Reopen Browser downloads.');
+    if (missing.length) {
+        try {
+            let budget = 256 * 1024 * 1024;
+            for (const candidate of await localFilesystemStorage.renameCandidates(
+                account,
+            )) {
+                check();
+                const matches = missing.filter(
+                    (row) =>
+                        row.size === candidate.size && row.health === 'missing',
+                );
+                if (!matches.length || candidate.size > budget) continue;
+                budget -= candidate.size;
+                const fingerprint = await offlineFingerprint(candidate, check);
+                for (const row of matches)
+                    if (row.fingerprint === fingerprint) row.health = 'renamed';
+            }
+        } catch {
+            check();
+        }
+    }
+    check();
     return copies.sort((a, b) => b.saved_at.localeCompare(a.saved_at));
 }
+
 export function fileBrowserCopies(
     copies: BrowserCopy[],
     fileId?: number,
@@ -503,6 +587,8 @@ export async function resolveBrowserCopy(
             const file = await folder.read(row.path);
             check();
             if (file.size !== row.size) throw new Error('Incomplete browser copy. Refresh it while online.');
+            if (validOfflineFingerprint(row.fingerprint) && await offlineFingerprint(file, check) !== row.fingerprint)
+                throw new Error('Offline copy contents changed. Restore or refresh the copy.');
             return { copy: { ...row, available: true }, file };
         } catch (error) {
             check();
@@ -521,25 +607,439 @@ export async function readBrowserCopy(
 ): Promise<File> {
     return (await resolveBrowserCopy(account, id, exact)).file;
 }
-export async function reconcileBrowserCopies(account: number): Promise<void> {
-    requireAccount(account);
-    await navigator.locks.request(`roxifile-browser-${account}`, async () => {
-        requireAccount(account);
-        const rows = await listBrowserCopies(account);
-        const driver = defaultOfflineStorageDriver;
-        if (!driver.available()) return;
-        const keep = new Set(
-            rows
-                .filter((row) => row.storage_driver === driver.id)
-                .map((row) => row.path),
-        );
-        const folder = await driver.open(account);
-        for await (const name of folder.list()) {
-            requireAccount(account);
-            if (!keep.has(name)) await folder.remove(name).catch(() => {});
-        }
+export type OfflineRecoveryReport = {
+    copies: BrowserCopy[];
+    registeredOrphans: number;
+    opfsOrphans: number;
+    manifest: 'disabled' | 'current' | 'partial' | 'unavailable';
+};
+
+// Validate authenticated records independently of their envelope. Do not trust
+// path, account, driver, status, extra keys or arbitrary metadata from disk.
+function recoveryRecords(
+    records: unknown[],
+    account: number,
+): StoredBrowserCopy[] {
+    const ids = new Set<number>();
+    const paths = new Set<string>();
+    return records.map((value) => {
+        if (!value || typeof value !== 'object')
+            throw new Error('Invalid offline recovery records.');
+        const row = value as StoredBrowserCopy;
+        if (
+            row.account !== account ||
+            row.storage_driver !== 'local' ||
+            typeof row.path !== 'string' ||
+            !managedCopyPath.test(row.path) ||
+            !validOfflineFingerprint(row.fingerprint) ||
+            typeof row.saved_at !== 'string' ||
+            !Number.isFinite(Date.parse(row.saved_at)) ||
+            typeof row.original_missing !== 'boolean' ||
+            ids.has(row.id) ||
+            paths.has(row.path)
+        )
+            throw new Error('Invalid offline recovery records.');
+        const snapshot = sanitizeBrowserSnapshot(row);
+        ids.add(row.id);
+        paths.add(row.path);
+        return {
+            ...snapshot,
+            account,
+            storage_driver: 'local',
+            path: row.path,
+            saved_at: row.saved_at,
+            original_missing: row.original_missing,
+            fingerprint: row.fingerprint,
+        };
     });
 }
+
+async function syncRecoveryManifest(
+    account: number,
+    check: () => void,
+    code?: string,
+    removedPaths: string[] = [],
+): Promise<OfflineRecoveryReport['manifest']> {
+    check();
+    if (!code && !(await localFilesystemStorage.recoveryEnabled(account)))
+        return 'disabled';
+    const rows = (await accountRows(account)).filter(
+        (row) => row.storage_driver === 'local',
+    );
+    const records = recoveryRecords(
+        rows.filter((row) => validOfflineFingerprint(row.fingerprint)),
+        account,
+    );
+    if (!code) {
+        // Never overwrite the only recovery index after partial catalog loss.
+        const prior = await localFilesystemStorage
+            .manifestRecords(account)
+            .catch((cause) => {
+                if (
+                    cause instanceof DOMException &&
+                    cause.name === 'NotFoundError'
+                )
+                    return null;
+                throw cause;
+            });
+        // Preserve records missing from the catalog, including records skipped
+        // during partial restore. Only an explicit successful removal retires
+        // their exact path. A replacement must itself have a fingerprint.
+        for (const row of recoveryRecords(prior ?? [], account)) {
+            if (
+                !removedPaths.includes(row.path) &&
+                !records.some((current) => current.id === row.id)
+            )
+                records.push(row);
+        }
+        records.sort((a, b) => a.id - b.id);
+        if (prior && JSON.stringify(prior) === JSON.stringify(records))
+            return 'current';
+    }
+    check();
+    records.sort((a, b) => a.id - b.id);
+    await localFilesystemStorage.writeManifest(
+        account,
+        recoveryRecords(records, account),
+        code,
+    );
+    check();
+    return 'current';
+}
+
+// Called under the account lock after local mutations. An unavailable manifest
+// does not roll back a committed copy. Settings expose the repair state.
+async function updateRecoveryAfterMutation(
+    account: number,
+    removedPaths: string[] = [],
+): Promise<void> {
+    try {
+        await syncRecoveryManifest(
+            account,
+            catalogGuard(account),
+            undefined,
+            removedPaths,
+        );
+    } catch {
+        /* Reconcile/refresh reports an unavailable manifest. */
+    }
+}
+
+async function baselineLegacyCopies(
+    account: number,
+    check: () => void,
+): Promise<void> {
+    for (const row of await accountRows(account)) {
+        check();
+        if (validOfflineFingerprint(row.fingerprint)) continue;
+        try {
+            const folder = await offlineStorageDriver(row.storage_driver).open(
+                account,
+            );
+            const file = await folder.read(row.path);
+            if (file.size !== row.size) continue;
+            const fingerprint = await offlineFingerprint(file, check);
+            check();
+            await catalog('readwrite', (store) => {
+                check();
+                return store.put({ ...row, fingerprint });
+            });
+        } catch {
+            check();
+        }
+    }
+}
+
+async function privateOrphanPaths(
+    account: number,
+    rows: BrowserCopy[],
+    check: () => void,
+): Promise<string[]> {
+    if (!defaultOfflineStorageDriver.available()) return [];
+    const keep = new Set(
+        rows
+            .filter((row) => row.storage_driver === 'opfs')
+            .map((row) => row.path),
+    );
+    const folder = await defaultOfflineStorageDriver.open(account);
+    const paths: string[] = [];
+    for await (const name of folder.list()) {
+        check();
+        if (keep.has(name) || !managedCopyPath.test(name)) continue;
+        try {
+            await folder.read(name);
+            paths.push(name);
+        } catch {
+            check();
+        }
+    }
+    return paths;
+}
+
+export async function inspectOfflineRecovery(
+    account: number,
+    refreshManifest = false,
+): Promise<OfflineRecoveryReport> {
+    const check = catalogGuard(account);
+    return navigator.locks.request(`roxifile-browser-${account}`, async () => {
+        check();
+        if (refreshManifest) await baselineLegacyCopies(account, check);
+        const copies = await listBrowserCopies(account);
+        const registered =
+            await localFilesystemStorage.registeredPaths(account);
+        const known = new Set(
+            copies
+                .filter((row) => row.storage_driver === 'local')
+                .map((row) => row.path),
+        );
+        let manifest: OfflineRecoveryReport['manifest'] = 'disabled';
+        try {
+            if (await localFilesystemStorage.recoveryEnabled(account)) {
+                manifest = refreshManifest
+                    ? await syncRecoveryManifest(account, check)
+                    : 'current';
+                const records = recoveryRecords(
+                    (await localFilesystemStorage.manifestRecords(account)) ??
+                        [],
+                    account,
+                );
+                for (const row of records) known.add(row.path);
+                if (
+                    copies.some(
+                        (row) =>
+                            row.storage_driver === 'local' &&
+                            (!row.available ||
+                                !records.some(
+                                    (record) =>
+                                        record.id === row.id &&
+                                        record.path === row.path &&
+                                        record.fingerprint === row.fingerprint,
+                                )),
+                    ) ||
+                    records.some(
+                        (row) =>
+                            !copies.some(
+                                (current) =>
+                                    current.storage_driver === 'local' &&
+                                    current.id === row.id &&
+                                    current.path === row.path,
+                            ),
+                    )
+                )
+                    manifest = 'partial';
+            }
+        } catch {
+            manifest = 'unavailable';
+        }
+        check();
+        const opfsOrphans = (
+            await privateOrphanPaths(account, copies, check).catch(() => [])
+        ).length;
+        check();
+        return {
+            copies,
+            registeredOrphans: registered.filter((path) => !known.has(path))
+                .length,
+            opfsOrphans,
+            manifest,
+        };
+    });
+}
+
+const reconciliations = new Map<number, Promise<void>>();
+export async function reconcileBrowserCopies(account: number): Promise<void> {
+    const pending = reconciliations.get(account);
+    if (pending) return pending;
+    const check = catalogGuard(account);
+    const work = navigator.locks
+        .request(`roxifile-browser-${account}`, async () => {
+            check();
+            await baselineLegacyCopies(account, check);
+            // Reconciliation is non-destructive. Even private OPFS orphans
+            // may be surviving bytes after catalog-only loss; require confirmation.
+            await updateRecoveryAfterMutation(account);
+            await listBrowserCopies(account);
+            check();
+        })
+        .then(() => {});
+    reconciliations.set(account, work);
+    try {
+        await work;
+        check();
+        announce();
+    } finally {
+        if (reconciliations.get(account) === work)
+            reconciliations.delete(account);
+    }
+}
+
+export async function enableOfflineRecovery(
+    account: number,
+    code: string,
+): Promise<void> {
+    const check = catalogGuard(account);
+    await navigator.locks.request(`roxifile-browser-${account}`, async () => {
+        check();
+        await baselineLegacyCopies(account, check);
+        await syncRecoveryManifest(account, check, code);
+    });
+}
+
+export async function recoverOfflineCatalog(
+    account: number,
+    code: string,
+): Promise<{ restored: number; skipped: number }> {
+    const check = catalogGuard(account);
+    // Start picker directly within the user gesture, before waiting on Web Locks.
+    const prepared = await localFilesystemStorage.prepareRecovery(
+        account,
+        code,
+    );
+    check();
+    const records = recoveryRecords(prepared.records, account);
+    return navigator.locks.request(`roxifile-browser-${account}`, async () => {
+        check();
+        const current = (await accountRows(account)).filter(
+            (row) => row.storage_driver === 'local',
+        );
+        if (
+            current.some(
+                (copy) =>
+                    !records.some(
+                        (row) => row.id === copy.id && row.path === copy.path,
+                    ),
+            )
+        )
+            throw new Error(
+                'Existing local catalog conflicts with recovery. Preserve both copies.',
+            );
+        const verified: StoredBrowserCopy[] = [];
+        let skipped = 0;
+        for (const row of records) {
+            check();
+            const existing = current.find((copy) => copy.id === row.id);
+            if (
+                current.some(
+                    (copy) => copy.path === row.path && copy.id !== row.id,
+                )
+            )
+                throw new Error(
+                    'Existing local catalog conflicts with recovery. Preserve both copies.',
+                );
+            if (
+                existing &&
+                (existing.path !== row.path ||
+                    existing.fingerprint !== row.fingerprint ||
+                    !sameMigrationMetadata(existing, row))
+            )
+                throw new Error(
+                    'Existing local catalog conflicts with recovery. Preserve both copies.',
+                );
+            try {
+                const file = await prepared.read(row.path);
+                if (
+                    file.size !== row.size ||
+                    (await offlineFingerprint(file, check)) !== row.fingerprint
+                ) {
+                    skipped++;
+                    continue;
+                }
+                verified.push(row);
+            } catch {
+                check();
+                skipped++;
+            }
+        }
+        // Only verified, authenticated paths become owned. Do not claim
+        // missing or renamed paths or unrelated files from an imported manifest.
+        check();
+        await prepared.adopt(
+            verified.map((row) => ({
+                path: row.path,
+                size: row.size,
+                fingerprint: row.fingerprint!,
+            })),
+        );
+        check();
+        for (const row of verified) {
+            check();
+            await catalog('readwrite', (store) => {
+                check();
+                return store.put(row);
+            });
+        }
+        announce();
+        return { restored: verified.length, skipped };
+    });
+}
+
+export async function cleanRegisteredOfflineOrphans(
+    account: number,
+    confirmed: boolean,
+): Promise<number> {
+    if (confirmed !== true)
+        throw new Error('Confirm removal of registered orphan files first.');
+    const check = catalogGuard(account);
+    return navigator.locks.request(`roxifile-browser-${account}`, async () => {
+        check();
+        const rows = await accountRows(account);
+        const keep = new Set(
+            rows
+                .filter((row) => row.storage_driver === 'local')
+                .map((row) => row.path),
+        );
+        if (await localFilesystemStorage.recoveryEnabled(account)) {
+            const records =
+                await localFilesystemStorage.manifestRecords(account);
+            for (const row of recoveryRecords(records ?? [], account))
+                keep.add(row.path);
+        }
+        const registered =
+            await localFilesystemStorage.registeredPaths(account);
+        const folder = await localFilesystemStorage.driver.open(account);
+        let removed = 0;
+        for (const path of registered) {
+            check();
+            if (keep.has(path)) continue;
+            await folder.remove(path);
+            removed++;
+        }
+        check();
+        announce();
+        return removed;
+    });
+}
+
+export async function cleanPrivateOfflineOrphans(
+    account: number,
+    confirmed: boolean,
+): Promise<number> {
+    if (confirmed !== true)
+        throw new Error('Confirm removal of registered orphan files first.');
+    const check = catalogGuard(account);
+    return navigator.locks.request(`roxifile-browser-${account}`, async () => {
+        check();
+        const paths = await privateOrphanPaths(
+            account,
+            await accountRows(account),
+            check,
+        );
+        if (!paths.length) return 0;
+        const folder = await defaultOfflineStorageDriver.open(account);
+        let removed = 0;
+        for (const path of paths) {
+            check();
+            await folder.read(path);
+            check();
+            await folder.remove(path);
+            removed++;
+        }
+        check();
+        announce();
+        return removed;
+    });
+}
+
 export async function installOfflineShell(): Promise<void> {
     if (!('serviceWorker' in navigator))
         throw new Error(
@@ -644,6 +1144,11 @@ export async function saveBrowserCopy(
                     requireAccount(account);
                     if (!(await folder.validate(path, snapshot.size)))
                         throw new Error('Incomplete browser copy. Refresh it while online.');
+                    const fingerprint = await offlineFingerprint(await folder.read(path), () => {
+                        requireAccount(account);
+                        if (browserLogoutEpoch(account) !== epoch) controller.abort();
+                        controller.signal.throwIfAborted();
+                    });
                     const old = (await catalog('readonly', (store) =>
                         store.get([account, snapshot.id, driver.id]),
                     )) as StoredBrowserCopy | undefined;
@@ -658,6 +1163,7 @@ export async function saveBrowserCopy(
                             path,
                             saved_at: new Date().toISOString(),
                             original_missing: false,
+                            fingerprint,
                         } satisfies StoredBrowserCopy),
                     );
                     committed = true;
@@ -667,6 +1173,7 @@ export async function saveBrowserCopy(
                             .then((directory) => directory.remove(old.path))
                             .catch(() => {});
                     }
+                    if (driver.id === 'local') await updateRecoveryAfterMutation(account);
                     announce();
                 } finally {
                     if (!committed)
@@ -846,6 +1353,9 @@ async function runOfflineMigration(
                                 'Source copy is incomplete. It was preserved.',
                             );
 
+                        const fingerprint = await offlineFingerprint(original, check);
+                        if (validOfflineFingerprint(current.fingerprint) && current.fingerprint !== fingerprint)
+                            throw new Error('Offline copy contents changed. Restore or refresh the copy.');
                         const verify = async (path: string) => {
                             report('verifying', 0);
                             const copied = await to.read(path);
@@ -877,6 +1387,8 @@ async function runOfflineMigration(
                         };
 
                         if (existing) {
+                            if (validOfflineFingerprint(existing.fingerprint) && existing.fingerprint !== fingerprint)
+                                throw new Error('Destination bytes do not match the source. Both copies are preserved.');
                             if (!sameMigrationMetadata(current, existing))
                                 throw new Error(
                                     'Destination has a different snapshot. Both copies are preserved.',
@@ -890,6 +1402,7 @@ async function runOfflineMigration(
                                 await catalog('readwrite', (store) =>
                                     store.delete(copyKey(current)),
                                 );
+                                if (source === 'local') await updateRecoveryAfterMutation(account, [current.path]);
                                 result.removed++;
                             } else {
                                 result.verified++;
@@ -920,9 +1433,11 @@ async function runOfflineMigration(
                                     path,
                                     saved_at: current.saved_at,
                                     original_missing: current.original_missing,
+                                    fingerprint,
                                 } satisfies StoredBrowserCopy);
                             });
                             committed = true;
+                            if (destination === 'local') await updateRecoveryAfterMutation(account);
                             result.copied++;
                         } finally {
                             if (!committed)
@@ -1010,6 +1525,7 @@ export async function removeBrowserCopy(
                 if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
             });
             await catalog('readwrite', store => store.delete(copyKey(row)));
+            if (row.storage_driver === 'local') await updateRecoveryAfterMutation(account, [row.path]);
         }
     });
     announce();
@@ -1024,8 +1540,10 @@ export async function markBrowserOriginalMissing(
         requireAccount(account);
         for (const row of (await accountRows(account)).filter(row => row.id === id)) {
             requireAccount(account);
-            await catalog('readwrite', store => store.put({ ...row, original_missing: missing }));
+            if (row.original_missing !== missing)
+                await catalog('readwrite', store => store.put({ ...row, original_missing: missing }));
         }
+        await updateRecoveryAfterMutation(account);
     });
     announce();
 }

@@ -335,14 +335,29 @@ window.ready=true;
                     const removedLocal=await workflow.removeVerifiedMigrationSources(7,'local',true,signal,()=>{});
                     const migratedText=await (await workflow.readBrowserCopy(7,96)).text();
                     await workflow.removeBrowserCopy(7,96);
+                    settings.setPreferredOfflineDriver(7,'local','ready');
+                    await workflow.saveBrowserCopy(7,{...snapshot,id:95},new Response('hello'),signal,()=>{});
+                    const code=await local.prepareRecoveryCode(7);
+                    await workflow.enableOfflineRecovery(7,code);
+                    for (const name of ['roxifile-browser-downloads','roxifile-local-filesystem']) {
+                        await new Promise((resolve,reject)=>{
+                            const request=indexedDB.deleteDatabase(name);
+                            request.onsuccess=resolve;request.onerror=()=>reject(request.error);
+                            request.onblocked=()=>reject(new Error('Recovery database remained open'));
+                        });
+                    }
+                    const recovered=await workflow.recoverOfflineCatalog(7,code);
+                    const recoveredText=await (await workflow.readBrowserCopy(7,95)).text();
+                    await workflow.removeBrowserCopy(7,95);
+                    settings.setPreferredOfflineDriver(7,'opfs','ready');
                     return {status,text,remaining:await Array.fromAsync(reopened.list()),count:rows.length,preferred,opfs,fallback,blocked,
-                        migration:{copied:migrated.copied,verified:resumed.verified,both,removed:removed.removed,reversed:reversed.copied,removedLocal:removedLocal.removed,text:migratedText}};
+                        migration:{copied:migrated.copied,verified:resumed.verified,both,removed:removed.removed,reversed:reversed.copied,removedLocal:removedLocal.removed,text:migratedText},recovery:{...recovered,text:recoveredText}};
                 } finally {
                     if(picker)Object.defineProperty(window,'showDirectoryPicker',picker);
                     else delete window.showDirectoryPicker;
                 }
             })()`);
-            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [], count: 2, preferred: 'world', opfs: 'hello', fallback: 'hello', blocked: true, migration: { copied: 1, verified: 1, both: 2, removed: 1, reversed: 1, removedLocal: 1, text: 'hello' } });
+            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [], count: 2, preferred: 'world', opfs: 'hello', fallback: 'hello', blocked: true, migration: { copied: 1, verified: 1, both: 2, removed: 1, reversed: 1, removedLocal: 1, text: 'hello' }, recovery: { restored: 1, skipped: 0, text: 'hello' } });
             await evaluate('workflow.installOfflineShell()');
             const saved = await evaluate(
                 `(async()=>{Object.defineProperty(navigator.storage,'persist',{configurable:true,value:async()=>false});const result=await transfer.downloadToBrowser(7,1,new AbortController().signal,()=>{});return {text:await (await workflow.readBrowserCopy(7,1)).text(),rows:await workflow.listBrowserCopies(7),persistent:result.persistent};})()`,

@@ -5,7 +5,9 @@ import {
     removeBrowserCopy, logoutBrowserCopies, retainBrowserCopies, setBrowserAccount,
     selectedDownloadDriver, preferredBrowserCopies, availableBrowserCopyIds,
     migrateOfflineCopies, removeVerifiedMigrationSources,
+    inspectOfflineRecovery, enableOfflineRecovery, recoverOfflineCatalog, cleanRegisteredOfflineOrphans, cleanPrivateOfflineOrphans, reconcileBrowserCopies,
 } from '../../resources/js/lib/browserDownloads.ts';
+import { parseRecoveryCode, recoveryManifestName, sealRecoveryManifest, offlineFingerprint } from '../../resources/js/lib/offlineRecoveryManifest.ts';
 import { localFilesystemStorage } from '../../resources/js/lib/localFilesystemStorage.ts';
 import { preferredOfflineDriver, setPreferredOfflineDriver } from '../../resources/js/lib/offlineStorageSettings.ts';
 
@@ -117,6 +119,7 @@ function setup(context) {
                 try { return await current; } finally { if (locks.get(name) === current) locks.delete(name); }
             }} },
         isSecureContext: true,
+        location: {origin: 'https://roxifile.test'},
         showDirectoryPicker: async () => local,
         window: new EventTarget(),
     };
@@ -496,4 +499,337 @@ test('a failed destination write or read-back mismatch never publishes a migrate
     assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
     managed.getFileHandle = originalHandle;
     assert.equal((await migrate('opfs')).copied, 1);
+});
+
+async function localSetup(context) {
+    const env = setup(context);
+    await localFilesystemStorage.select(7);
+    setPreferredOfflineDriver(7, 'local', 'ready');
+    const managed = [...env.local.entries.values()].find(
+        (entry) => entry.entries,
+    );
+    return { ...env, managed };
+}
+
+function loseBrowserData(db) {
+    db.databases.delete('roxifile-browser-downloads');
+    db.databases.delete('roxifile-local-filesystem');
+    setPreferredOfflineDriver(7, 'opfs', 'ready');
+}
+
+test('reconciliation distinguishes same-size modifications, missing files, possible renames and disconnected permission states', async (context) => {
+    const { local, managed } = await localSetup(context);
+    await save('hello');
+    await save('world', { id: 2 });
+    await save('third', { id: 3 });
+    const rows = await listBrowserCopies(7);
+    const first = rows.find((row) => row.id === 1);
+    const second = rows.find((row) => row.id === 2);
+    const third = rows.find((row) => row.id === 3);
+    managed.entries.set(first.path, new File(['wrong'], first.path));
+    managed.entries.set('renamed.data', managed.entries.get(second.path));
+    managed.entries.delete(second.path);
+    managed.entries.delete(third.path);
+    const states = new Map(
+        (await listBrowserCopies(7)).map((row) => [row.id, row]),
+    );
+    assert.equal(states.get(1).health, 'modified');
+    assert.equal(states.get(2).health, 'renamed');
+    assert.equal(states.get(3).health, 'missing');
+    assert.ok(
+        [...states.values()].every(
+            (row) => !row.available && !row.original_missing,
+        ),
+    );
+    await assert.rejects(readBrowserCopy(7, 1), /contents changed/);
+    local.permission = 'denied';
+    assert.ok(
+        (await listBrowserCopies(7)).every(
+            (row) => row.health === 'permission-denied',
+        ),
+    );
+    local.permission = 'granted';
+    local.entries.clear();
+    assert.ok(
+        (await listBrowserCopies(7)).every(
+            (row) => row.health === 'disconnected',
+        ),
+    );
+});
+
+test('encrypted manifest updates automatically and restores only matching records after both browser databases are lost', async (context) => {
+    const { db, managed } = await localSetup(context);
+    await save('hello', { name: 'private-name.txt' });
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const binding = parseRecoveryCode(code);
+    const name = recoveryManifestName(binding);
+    const encrypted = await managed.entries.get(name).text();
+    assert.ok(!encrypted.includes('private-name.txt'));
+    assert.ok(!encrypted.includes(binding.secret));
+    await save('world', { id: 2 });
+    await save('third', { id: 3 });
+    const original = await listBrowserCopies(7);
+    const changed = original.find((row) => row.id === 2);
+    const missing = original.find((row) => row.id === 3);
+    managed.entries.set(changed.path, new File(['wrong'], changed.path));
+    managed.entries.delete(missing.path);
+    managed.entries.set('personal.txt', new File(['keep'], 'personal.txt'));
+    loseBrowserData(db);
+    const restored = await recoverOfflineCatalog(7, code);
+    assert.deepEqual(restored, { restored: 1, skipped: 2 });
+    assert.equal(preferredOfflineDriver(7), 'opfs');
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+    assert.equal((await listBrowserCopies(7)).length, 1);
+    assert.deepEqual(await localFilesystemStorage.registeredPaths(7), [
+        original.find((row) => row.id === 1).path,
+    ]);
+    // Refresh must not discard skipped recovery records; restoring the original
+    // bytes later allows a second attempt without overwriting existing copies.
+    await inspectOfflineRecovery(7, true);
+    managed.entries.set(changed.path, new File(['world'], changed.path));
+    managed.entries.set(missing.path, new File(['third'], missing.path));
+    assert.deepEqual(await recoverOfflineCatalog(7, code), {
+        restored: 3,
+        skipped: 0,
+    });
+    assert.equal((await listBrowserCopies(7)).length, 3);
+    assert.equal(await managed.entries.get('personal.txt').text(), 'keep');
+});
+
+test('wrong account, origin, code, or tampered encrypted manifest never adopts filesystem paths', async (context) => {
+    const { db, managed } = await localSetup(context);
+    await save('hello');
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const binding = parseRecoveryCode(code);
+    const name = recoveryManifestName(binding);
+    const file = managed.entries.get(name);
+    loseBrowserData(db);
+    setBrowserAccount(8);
+    await assert.rejects(recoverOfflineCatalog(8, code), /authenticated/);
+    assert.deepEqual(await localFilesystemStorage.registeredPaths(8), []);
+    setBrowserAccount(7);
+    location.origin = 'https://other.example';
+    await assert.rejects(recoverOfflineCatalog(7, code), /authenticated/);
+    location.origin = 'https://roxifile.test';
+    const wrong = code.slice(0, -1) + (code.endsWith('0') ? '1' : '0');
+    await assert.rejects(recoverOfflineCatalog(7, wrong), /authenticated/);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    bytes[bytes.length - 1] ^= 1;
+    managed.entries.set(name, new File([bytes], name));
+    await assert.rejects(recoverOfflineCatalog(7, code), /authenticated/);
+    assert.deepEqual(await listBrowserCopies(7), []);
+    assert.deepEqual(await localFilesystemStorage.registeredPaths(7), []);
+    assert.equal(await localFilesystemStorage.status(7), 'unconfigured');
+});
+
+test('authenticated but malformed recovery records cannot claim traversal paths, duplicates or other accounts', async (context) => {
+    const { db, managed } = await localSetup(context);
+    await save('hello');
+    const row = (await listBrowserCopies(7))[0];
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const binding = parseRecoveryCode(code);
+    const name = recoveryManifestName(binding);
+    loseBrowserData(db);
+    for (const records of [
+        [{ ...row, path: '../personal.txt' }],
+        [row, row],
+        [{ ...row, account: 8 }],
+        [{ ...row, storage_driver: 'opfs' }],
+    ]) {
+        const sealed = await sealRecoveryManifest(
+            7,
+            binding.directory,
+            binding,
+            records,
+        );
+        managed.entries.set(name, new File([sealed], name));
+        await assert.rejects(
+            recoverOfflineCatalog(7, code),
+            /Invalid offline recovery records/,
+        );
+        assert.deepEqual(await listBrowserCopies(7), []);
+        assert.deepEqual(await localFilesystemStorage.registeredPaths(7), []);
+    }
+});
+
+test('confirmed orphan cleanup preserves manifest-only records, unknown files and renamed data', async (context) => {
+    const { db, managed } = await localSetup(context);
+    await save('hello');
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const original = (await listBrowserCopies(7))[0];
+    const folder = await localFilesystemStorage.driver.open(7);
+    const orphan = crypto.randomUUID();
+    await folder.write(orphan, {
+        stream: new Blob(['orphan']).stream(),
+        size: 6,
+        signal: new AbortController().signal,
+        progress: () => {},
+    });
+    managed.entries.set('unknown.txt', new File(['keep'], 'unknown.txt'));
+    // Simulate catalog-only data loss. The manifest still owns the original.
+    db.databases.delete('roxifile-browser-downloads');
+    const report = await inspectOfflineRecovery(7, true);
+    assert.equal(report.registeredOrphans, 1);
+    await assert.rejects(cleanRegisteredOfflineOrphans(7, false), /Confirm/);
+    assert.equal(await cleanRegisteredOfflineOrphans(7, true), 1);
+    assert.ok(!managed.entries.has(orphan));
+    assert.ok(managed.entries.has(original.path));
+    assert.equal(await managed.entries.get('unknown.txt').text(), 'keep');
+    assert.deepEqual(await recoverOfflineCatalog(7, code), {
+        restored: 1,
+        skipped: 0,
+    });
+});
+
+test('manifest follows explicit source removals and logout never removes unrelated local files', async (context) => {
+    const { managed } = await localSetup(context);
+    await save('hello');
+    await save('world', { id: 2 });
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    await removeBrowserCopy(7, 1);
+    const records = await localFilesystemStorage.manifestRecords(7);
+    assert.deepEqual(
+        records.map((row) => row.id),
+        [2],
+    );
+    managed.entries.set('personal.txt', new File(['keep'], 'personal.txt'));
+    await logoutBrowserCopies(7);
+    assert.deepEqual([...managed.entries.keys()], ['personal.txt']);
+    setBrowserAccount(7);
+    assert.equal(await localFilesystemStorage.recoveryEnabled(7), false);
+    assert.deepEqual(await listBrowserCopies(7), []);
+});
+
+test('legacy copies acquire an integrity baseline and later same-size changes are rejected', async (context) => {
+    const { db, managed } = await localSetup(context);
+    await save('hello');
+    const store = db.databases
+        .get('roxifile-browser-downloads')
+        .stores.get('driverCopies').rows;
+    const row = [...store.values()][0];
+    delete row.fingerprint;
+    assert.equal((await listBrowserCopies(7))[0].health, 'unverified');
+    await reconcileBrowserCopies(7);
+    const verified = (await listBrowserCopies(7))[0];
+    assert.equal(verified.health, 'ready');
+    assert.equal(
+        verified.fingerprint,
+        await offlineFingerprint(new Blob(['hello']), () => {}),
+    );
+    managed.entries.set(row.path, new File(['wrong'], row.path));
+    await reconcileBrowserCopies(7);
+    assert.equal((await listBrowserCopies(7))[0].health, 'modified');
+});
+
+test('recovery preserves encrypted vault details and allows a verified moved directory to reconnect', async (context) => {
+    const { local, managed } = await localSetup(context);
+    const ciphertext = Uint8Array.of(4, 255, 17, 128, 0);
+    await save(ciphertext, {
+        encryption_mode: 'contents_and_metadata',
+        encryption_header: 'header',
+        connection_id: 2,
+        metadata_protected: true,
+        storage_name: 'opaque',
+        protected_metadata: {
+            version: 1,
+            salt: 'salt',
+            iv: 'iv',
+            ciphertext: 'sealed-metadata',
+        },
+        vault_envelope: {
+            version: 1,
+            iterations: 600000,
+            salt: 'salt',
+            password: { iv: 'iv', ciphertext: 'wrapped' },
+            recovery: { iv: 'iv', ciphertext: 'wrapped' },
+        },
+    });
+    const before = (await listBrowserCopies(7))[0];
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const newParent = directory();
+    const [name] = local.entries.keys();
+    local.entries.delete(name);
+    newParent.entries.set(name, managed);
+    assert.equal(await localFilesystemStorage.status(7), 'missing-directory');
+    globalThis.showDirectoryPicker = async () => newParent;
+    assert.deepEqual(await recoverOfflineCatalog(7, code), {
+        restored: 1,
+        skipped: 0,
+    });
+    assert.equal(await localFilesystemStorage.status(7), 'ready');
+    const after = (await listBrowserCopies(7))[0];
+    assert.deepEqual(after.vault_envelope, before.vault_envelope);
+    assert.deepEqual(after.protected_metadata, before.protected_metadata);
+    assert.equal(after.name, 'Protected file');
+    assert.deepEqual(
+        new Uint8Array(await (await readBrowserCopy(7, 1)).arrayBuffer()),
+        ciphertext,
+    );
+});
+
+test('an unavailable authenticated manifest blocks orphan cleanup rather than discarding recovery data', async (context) => {
+    const { managed } = await localSetup(context);
+    await save('hello');
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const name = recoveryManifestName(parseRecoveryCode(code));
+    const folder = await localFilesystemStorage.driver.open(7);
+    const orphan = crypto.randomUUID();
+    await folder.write(orphan, {
+        stream: new Blob(['orphan']).stream(),
+        size: 6,
+        signal: new AbortController().signal,
+        progress: () => {},
+    });
+    const tampered = new File(['untrusted'], name);
+    managed.entries.set(name, tampered);
+    const report = await inspectOfflineRecovery(7, true);
+    assert.equal(report.manifest, 'unavailable');
+    await assert.rejects(cleanRegisteredOfflineOrphans(7, true), /manifest/);
+    assert.equal(managed.entries.get(name), tampered);
+    assert.ok(managed.entries.has(orphan));
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+});
+
+test('private OPFS orphan bytes survive reconciliation and are cleaned only after explicit confirmation', async (context) => {
+    const { root, db } = setup(context);
+    await save('hello');
+    const row = (await listBrowserCopies(7))[0];
+    const privateFolder = root.entries
+        .get('roxifile-browser-copies')
+        .entries.get('7');
+    const unknown = 'legacy-unidentified';
+    privateFolder.entries.set(unknown, new File(['keep'], unknown));
+    db.databases.delete('roxifile-browser-downloads');
+    await reconcileBrowserCopies(7);
+    assert.ok(privateFolder.entries.has(row.path));
+    assert.equal((await inspectOfflineRecovery(7)).opfsOrphans, 1);
+    await assert.rejects(cleanPrivateOfflineOrphans(7, false), /Confirm/);
+    assert.equal(await cleanPrivateOfflineOrphans(7, true), 1);
+    assert.equal(await privateFolder.entries.get(unknown).text(), 'keep');
+});
+
+test('recovery account switch while the directory picker is open does not adopt a folder', async (context) => {
+    const { db, local } = await localSetup(context);
+    await save('hello');
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    loseBrowserData(db);
+    globalThis.showDirectoryPicker = async () => {
+        setBrowserAccount(8);
+        return local;
+    };
+    await assert.rejects(
+        recoverOfflineCatalog(7, code),
+        /active account changed/,
+    );
+    assert.deepEqual(await listBrowserCopies(8), []);
+    setBrowserAccount(7);
+    assert.deepEqual(await localFilesystemStorage.registeredPaths(7), []);
 });

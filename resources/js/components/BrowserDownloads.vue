@@ -25,12 +25,27 @@ import {
     retainsBrowserCopies,
     setBrowserAccount,
     type BrowserCopy,
+    type OfflineCopyHealth,
 } from '@/lib/browserDownloads';
 const props = withDefaults(
     defineProps<{ account: number; offline?: boolean; fileId?: number }>(),
     { offline: false },
 );
 const { locale, t } = useLocalization();
+const healthLabels: Record<OfflineCopyHealth, import('@/lib/localization.js').TranslationKey> = {
+    ready: 'Offline ready',
+    unverified: 'Offline copy not yet verified',
+    missing: 'Offline file is missing',
+    modified: 'Offline file contents changed',
+    renamed: 'Possible renamed offline file; restore its original name',
+    'permission-denied': 'Permission denied',
+    disconnected: 'Offline storage disconnected',
+};
+async function reconcileAndReload(): Promise<void> {
+    if (browserAccount() !== props.account) return;
+    await reconcileBrowserCopies(props.account).catch(() => {});
+    await reload();
+}
 const copies = ref<BrowserCopy[]>([]);
 const visibleCopies = computed(() =>
     fileBrowserCopies(copies.value, props.fileId),
@@ -245,6 +260,7 @@ onMounted(async () => {
         await reload();
         await checkOriginals();
         window.addEventListener('online', checkOriginals);
+        window.addEventListener('focus', reconcileAndReload);
     } catch (cause) {
         error.value = message(cause);
     } finally {
@@ -255,6 +271,7 @@ onBeforeUnmount(() => {
     closePreview();
     unsubscribe?.();
     window.removeEventListener('online', checkOriginals);
+    window.removeEventListener('focus', reconcileAndReload);
     for (const job of jobs.value.values()) job.controller.abort();
 });
 defineExpose({ save });
@@ -342,9 +359,7 @@ defineExpose({ save });
                 </div>
                 <p class="text-muted-foreground text-sm">
                     {{
-                        copy.available
-                            ? t('Offline ready')
-                            : t('Unavailable: missing or incomplete')
+                        t(copy.health ? healthLabels[copy.health] : copy.available ? 'Offline ready' : 'Unavailable: missing or incomplete')
                     }}
                     · {{ t(copy.storage_driver === 'local' ? 'Local File System' : 'Browser Storage') }} · {{ t('Saved :date', { date: formatDate(copy.saved_at, locale) }) }} ·
                     {{ formatFileSize(copy.size, locale) }}

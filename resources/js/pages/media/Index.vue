@@ -918,6 +918,7 @@ onMounted(() => {
     window.addEventListener('offline', updateConnection);
     unsubscribe = onBrowserCopiesChanged(() => void refreshCopies());
     void refreshCopies();
+    window.addEventListener('focus', refreshCopies);
     cachePlaylists();
     void installOfflineShell()
         .then(() => {
@@ -926,6 +927,7 @@ onMounted(() => {
         .catch(() => {});
 });
 onBeforeUnmount(() => {
+    window.removeEventListener('focus', refreshCopies);
     stopTabFrames();
     tabIcon?.restore();
     unsubscribe?.();

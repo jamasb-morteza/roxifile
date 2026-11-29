@@ -23,7 +23,15 @@ import {
     browserStorageAvailable,
     retainBrowserCopies,
     retainsBrowserCopies,
-    listBrowserCopies,
+    inspectOfflineRecovery,
+    enableOfflineRecovery,
+    recoverOfflineCatalog,
+    cleanRegisteredOfflineOrphans,
+    cleanPrivateOfflineOrphans,
+    type OfflineRecoveryReport,
+    type OfflineCopyHealth,
+    browserLogoutEpoch,
+    browserAccount,
     onBrowserCopiesChanged,
     migrateOfflineCopies,
     removeVerifiedMigrationSources,
@@ -71,6 +79,112 @@ const notice = ref<TranslationKey | null>(null);
 let generation = 0;
 let disposed = false;
 let stopCopiesChanged: (() => void) | undefined;
+let recoveryEpoch = browserLogoutEpoch(account.value);
+
+const recoveryReport = ref<OfflineRecoveryReport>();
+const recoveryCode = ref('');
+const recoveryCodeSaved = ref(false);
+const restoreCode = ref('');
+const recoveryNotice = ref('');
+const recoveryError = ref('');
+const confirmOrphans = ref(false);
+const confirmPrivateOrphans = ref(false);
+const healthLabels: Record<OfflineCopyHealth, TranslationKey> = {
+    ready: 'Offline ready',
+    unverified: 'Offline copy not yet verified',
+    missing: 'Offline file is missing',
+    modified: 'Offline file contents changed',
+    renamed: 'Possible renamed offline file; restore its original name',
+    'permission-denied': 'Permission denied',
+    disconnected: 'Offline storage disconnected',
+};
+const unhealthyCopies = computed(
+    () =>
+        recoveryReport.value?.copies.filter(
+            (copy) => copy.health && copy.health !== 'ready',
+        ) ?? [],
+);
+
+function recoveryAction(
+    action: (id: number, valid: () => boolean) => Promise<void>,
+): void {
+    recoveryNotice.value = '';
+    recoveryError.value = '';
+    void perform(async (id, valid) => {
+        try {
+            await action(id, valid);
+        } catch (cause) {
+            if (valid())
+                recoveryError.value =
+                    cause instanceof Error
+                        ? t(cause.message as TranslationKey)
+                        : t('Offline recovery failed.');
+        }
+    });
+}
+
+function generateRecoveryCode(): void {
+    recoveryAction(async (id, valid) => {
+        const code = await localFilesystemStorage.prepareRecoveryCode(id);
+        if (!valid()) return;
+        recoveryCode.value = code;
+        recoveryCodeSaved.value = false;
+    });
+}
+function activateRecovery(): void {
+    if (!recoveryCodeSaved.value || !recoveryCode.value) return;
+    const code = recoveryCode.value;
+    recoveryAction(async (id, valid) => {
+        await enableOfflineRecovery(id, code);
+        if (!valid()) return;
+        recoveryCode.value = '';
+        recoveryCodeSaved.value = false;
+        recoveryNotice.value = t(
+            'Encrypted offline recovery manifest enabled.',
+        );
+    });
+}
+function restoreRecovery(): void {
+    const code = restoreCode.value.trim();
+    if (!code) return;
+    recoveryAction(async (id, valid) => {
+        // Invoke the directory picker directly from this user gesture.
+        const result = await recoverOfflineCatalog(id, code);
+        if (!valid()) return;
+        restoreCode.value = '';
+        recoveryNotice.value = t(
+            ':restored copies restored; :skipped missing or changed copies skipped.',
+            {
+                restored: formatNumber(result.restored, locale.value),
+                skipped: formatNumber(result.skipped, locale.value),
+            },
+        );
+    });
+}
+function cleanPrivateOrphans(): void {
+    if (!confirmPrivateOrphans.value) return;
+    confirmPrivateOrphans.value = false;
+    recoveryAction(async (id, valid) => {
+        const count = await cleanPrivateOfflineOrphans(id, true);
+        if (valid())
+            recoveryNotice.value = t(
+                ':count registered orphan entries cleaned.',
+                { count: formatNumber(count, locale.value) },
+            );
+    });
+}
+function cleanOrphans(): void {
+    if (!confirmOrphans.value) return;
+    confirmOrphans.value = false;
+    recoveryAction(async (id, valid) => {
+        const count = await cleanRegisteredOfflineOrphans(id, true);
+        if (valid())
+            recoveryNotice.value = t(
+                ':count registered orphan entries cleaned.',
+                { count: formatNumber(count, locale.value) },
+            );
+    });
+}
 
 const migrationSource = ref<OfflineStorageDriverId>('opfs');
 const migrationRequest = shallowRef<AbortController>();
@@ -177,10 +291,11 @@ async function refresh(): Promise<void> {
     directoryName.value = null;
     reconnect.value = null;
     usage.value = null;
+    recoveryReport.value = undefined;
 
     try {
         const [catalog, connection] = await Promise.allSettled([
-            listBrowserCopies(id),
+            inspectOfflineRecovery(id, true),
             (async () => {
                 const status = await localFilesystemStorage.status(id);
                 const name = await localFilesystemStorage.directoryName(id);
@@ -193,8 +308,10 @@ async function refresh(): Promise<void> {
             })(),
         ]);
         if (!valid()) return;
-        if (catalog.status === 'fulfilled')
-            usage.value = summarizeOfflineUsage(catalog.value);
+        if (catalog.status === 'fulfilled') {
+            recoveryReport.value = catalog.value;
+            usage.value = summarizeOfflineUsage(catalog.value.copies);
+        }
         if (connection.status === 'fulfilled') {
             localStatus.value = connection.value.status;
             directoryName.value = connection.value.name;
@@ -287,10 +404,30 @@ function updateRetention(): void {
 }
 
 function refreshOnFocus(): void {
+    if (
+        browserAccount() !== account.value ||
+        browserLogoutEpoch(account.value) !== recoveryEpoch
+    ) {
+        recoveryEpoch = browserLogoutEpoch(account.value);
+        recoveryCode.value = '';
+        restoreCode.value = '';
+        recoveryCodeSaved.value = false;
+        confirmOrphans.value = false;
+        confirmPrivateOrphans.value = false;
+    }
     void refresh();
 }
 
 watch(account, () => {
+    recoveryEpoch = browserLogoutEpoch(account.value);
+    recoveryCode.value = '';
+    recoveryCodeSaved.value = false;
+    restoreCode.value = '';
+    recoveryNotice.value = '';
+    recoveryError.value = '';
+    recoveryReport.value = undefined;
+    confirmOrphans.value = false;
+    confirmPrivateOrphans.value = false;
     migrationRequest.value?.abort();
     migrationRequest.value = undefined;
     migrationResult.value = undefined;
@@ -310,6 +447,8 @@ onMounted(() => {
     void refresh();
 });
 onUnmounted(() => {
+    recoveryCode.value = '';
+    restoreCode.value = '';
     migrationRequest.value?.abort();
     disposed = true;
     generation++;
@@ -879,6 +1018,311 @@ onUnmounted(() => {
                         </div>
                     </DialogContent>
                 </Dialog>
+            </CardContent>
+        </Card>
+        <Card>
+            <CardHeader>
+                <CardTitle class="text-base">{{
+                    t('Offline reconciliation and recovery')
+                }}</CardTitle>
+                <CardDescription>{{
+                    t(
+                        'Check saved bytes and recover a local catalog after browser data loss. No Telegram originals are changed.',
+                    )
+                }}</CardDescription>
+            </CardHeader>
+            <CardContent class="space-y-4">
+                <p v-if="recoveryReport" class="text-sm">
+                    {{ t('Recovery manifest') }}:
+                    <Badge variant="outline">{{
+                        t(
+                            recoveryReport.manifest === 'current'
+                                ? 'Encrypted manifest ready'
+                                : recoveryReport.manifest === 'disabled'
+                                  ? 'Recovery not enabled'
+                                  : recoveryReport.manifest === 'partial'
+                                    ? 'Recovery manifest has missing or unverified copies'
+                                    : 'Recovery manifest unavailable; reconnect or refresh',
+                        )
+                    }}</Badge>
+                </p>
+                <p
+                    v-if="recoveryError"
+                    role="alert"
+                    class="text-destructive text-sm"
+                >
+                    {{ recoveryError }}
+                </p>
+                <p v-if="recoveryNotice" role="status" class="text-sm">
+                    {{ recoveryNotice }}
+                </p>
+                <div
+                    v-if="unhealthyCopies.length"
+                    class="space-y-2 rounded-lg border p-3"
+                >
+                    <p class="font-medium text-sm">
+                        {{
+                            t(':count offline copies need attention', {
+                                count: formatNumber(
+                                    unhealthyCopies.length,
+                                    locale,
+                                ),
+                            })
+                        }}
+                    </p>
+                    <ul class="max-h-56 space-y-2 overflow-y-auto text-sm">
+                        <li
+                            v-for="copy in unhealthyCopies"
+                            :key="`${copy.id}:${copy.storage_driver}`"
+                        >
+                            <bdi>{{
+                                copy.metadata_protected
+                                    ? t('Protected file')
+                                    : copy.name
+                            }}</bdi>
+                            ·
+                            {{
+                                t(
+                                    copy.storage_driver === 'local'
+                                        ? 'Local File System'
+                                        : 'Browser Storage',
+                                )
+                            }}
+                            · {{ t(healthLabels[copy.health!]) }}
+                            <p
+                                v-if="copy.health === 'renamed'"
+                                class="text-muted-foreground break-all text-xs"
+                            >
+                                {{ t('Expected managed filename') }}:
+                                <bdi>{{ copy.path }}</bdi>
+                            </p>
+                        </li>
+                    </ul>
+                </div>
+                <p class="text-muted-foreground text-sm">
+                    {{
+                        t(
+                            'Legacy copies are fingerprinted from their current bytes. This does not verify them against the Telegram original. Renamed files are not automatically adopted.',
+                        )
+                    }}
+                </p>
+                <div class="space-y-2 border-t pt-4">
+                    <p class="font-medium text-sm">
+                        {{ t('Protect your local recovery manifest') }}
+                    </p>
+                    <p class="text-muted-foreground text-sm">
+                        {{
+                            t(
+                                'Save the recovery code outside this browser before enabling recovery. It unlocks the encrypted catalog, not your vault. Without the code, browser data loss cannot be recovered.',
+                            )
+                        }}
+                    </p>
+                    <Button
+                        v-if="
+                            !recoveryCode &&
+                            recoveryReport?.manifest === 'disabled'
+                        "
+                        variant="outline"
+                        :disabled="busy || loading || localStatus !== 'ready'"
+                        @click="generateRecoveryCode"
+                        >{{ t('Generate recovery code') }}</Button
+                    >
+                    <div
+                        v-if="recoveryCode"
+                        class="space-y-2 rounded-lg border p-3"
+                    >
+                        <label
+                            class="text-sm font-medium"
+                            for="offline-recovery-code"
+                            >{{ t('Recovery code') }}</label
+                        >
+                        <textarea
+                            id="offline-recovery-code"
+                            :value="recoveryCode"
+                            readonly
+                            dir="ltr"
+                            class="bg-background w-full rounded-md border p-2 font-mono text-xs"
+                            rows="3"
+                            @focus="
+                                ($event.target as HTMLTextAreaElement).select()
+                            "
+                        />
+                        <label class="flex items-start gap-2 text-sm"
+                            ><input
+                                v-model="recoveryCodeSaved"
+                                type="checkbox"
+                            />{{
+                                t(
+                                    'I saved this code somewhere safe outside the browser.',
+                                )
+                            }}</label
+                        >
+                        <Button
+                            :disabled="!recoveryCodeSaved || busy || loading"
+                            @click="activateRecovery"
+                            >{{ t('Enable encrypted recovery') }}</Button
+                        >
+                        <Button
+                            variant="outline"
+                            :disabled="busy"
+                            @click="
+                                recoveryCode = '';
+                                recoveryCodeSaved = false;
+                            "
+                            >{{ t('Cancel') }}</Button
+                        >
+                    </div>
+                </div>
+                <div class="space-y-2 border-t pt-4">
+                    <p class="font-medium text-sm">
+                        {{ t('Recover existing local copies') }}
+                    </p>
+                    <p class="text-muted-foreground text-sm">
+                        {{
+                            t(
+                                'Enter your saved code and choose the original parent directory. Only authenticated records with matching file bytes are restored. Your current download preference is unchanged.',
+                            )
+                        }}
+                    </p>
+                    <label for="offline-restore-code" class="text-sm">{{
+                        t('Recovery code')
+                    }}</label>
+                    <input
+                        id="offline-restore-code"
+                        v-model="restoreCode"
+                        type="password"
+                        autocomplete="off"
+                        spellcheck="false"
+                        dir="ltr"
+                        class="bg-background w-full rounded-md border p-2 text-sm"
+                        :disabled="busy"
+                    />
+                    <Button
+                        variant="outline"
+                        :disabled="
+                            busy ||
+                            loading ||
+                            !restoreCode.trim() ||
+                            localStatus === 'unsupported'
+                        "
+                        @click="restoreRecovery"
+                        >{{ t('Choose folder and recover catalog') }}</Button
+                    >
+                </div>
+                <div class="space-y-2 border-t pt-4">
+                    <p class="text-sm">
+                        {{
+                            t(':count registered orphan entries', {
+                                count: formatNumber(
+                                    recoveryReport?.registeredOrphans ?? 0,
+                                    locale,
+                                ),
+                            })
+                        }}
+                    </p>
+                    <p class="text-muted-foreground text-sm">
+                        {{
+                            t(
+                                'Cleanup removes only registered paths not referenced by the catalog or authenticated manifest. Unknown files and renamed files are never removed.',
+                            )
+                        }}
+                    </p>
+                    <Button
+                        variant="outline"
+                        :disabled="
+                            busy ||
+                            loading ||
+                            localStatus !== 'ready' ||
+                            !recoveryReport?.registeredOrphans ||
+                            recoveryReport.manifest === 'unavailable'
+                        "
+                        @click="confirmOrphans = true"
+                        >{{ t('Clean registered orphans') }}</Button
+                    >
+                    <Dialog v-model:open="confirmOrphans">
+                        <DialogContent>
+                            <DialogHeader>
+                                <DialogTitle>{{
+                                    t('Remove registered orphan files?')
+                                }}</DialogTitle>
+                                <DialogDescription>{{
+                                    t(
+                                        'Only registered, unreferenced paths in the managed local folder will be removed. Unknown files, recovery records and Telegram originals are preserved.',
+                                    )
+                                }}</DialogDescription>
+                            </DialogHeader>
+                            <div class="flex justify-end gap-2">
+                                <Button
+                                    variant="outline"
+                                    @click="confirmOrphans = false"
+                                    >{{ t('Cancel') }}</Button
+                                >
+                                <Button
+                                    variant="destructive"
+                                    :disabled="busy || loading"
+                                    @click="cleanOrphans"
+                                    >{{ t('Confirm orphan cleanup') }}</Button
+                                >
+                            </div>
+                        </DialogContent>
+                    </Dialog>
+                </div>
+                <div class="space-y-2 border-t pt-4">
+                    <p class="text-sm">
+                        {{
+                            t(':count unreferenced Browser Storage files', {
+                                count: formatNumber(
+                                    recoveryReport?.opfsOrphans ?? 0,
+                                    locale,
+                                ),
+                            })
+                        }}
+                    </p>
+                    <p class="text-muted-foreground text-sm">
+                        {{
+                            t(
+                                'Unreferenced browser files may be surviving data after catalog loss. They are not automatically removed.',
+                            )
+                        }}
+                    </p>
+                    <Button
+                        variant="outline"
+                        :disabled="
+                            busy || loading || !recoveryReport?.opfsOrphans
+                        "
+                        @click="confirmPrivateOrphans = true"
+                        >{{ t('Clean Browser Storage orphans') }}</Button
+                    >
+                    <Dialog v-model:open="confirmPrivateOrphans">
+                        <DialogContent>
+                            <DialogHeader>
+                                <DialogTitle>{{
+                                    t(
+                                        'Remove unreferenced Browser Storage files?',
+                                    )
+                                }}</DialogTitle>
+                                <DialogDescription>{{
+                                    t(
+                                        'This permanently removes unreferenced files with managed identifiers from the private browser storage of this account. Cataloged copies and Telegram originals are preserved.',
+                                    )
+                                }}</DialogDescription>
+                            </DialogHeader>
+                            <div class="flex justify-end gap-2">
+                                <Button
+                                    variant="outline"
+                                    @click="confirmPrivateOrphans = false"
+                                    >{{ t('Cancel') }}</Button
+                                >
+                                <Button
+                                    variant="destructive"
+                                    :disabled="busy || loading"
+                                    @click="cleanPrivateOrphans"
+                                    >{{ t('Confirm orphan cleanup') }}</Button
+                                >
+                            </div>
+                        </DialogContent>
+                    </Dialog>
+                </div>
             </CardContent>
         </Card>
     </div>

@@ -106,11 +106,13 @@ onMounted(() => {
     unsubscribe = onBrowserCopiesChanged(() => void refresh());
     void refresh();
     window.addEventListener('online', syncHistory);
+    window.addEventListener('focus', refresh);
     void syncHistory();
 });
 onBeforeUnmount(() => {
     unsubscribe?.();
     window.removeEventListener('online', syncHistory);
+    window.removeEventListener('focus', refresh);
 });
 </script>
 
