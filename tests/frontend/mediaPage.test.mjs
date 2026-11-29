@@ -32,7 +32,7 @@ void test('media library keeps one shared player dock across library and playlis
     assert.match(page, /<aside[\s\S]*aria-label="Playlists"[\s\S]*<\/aside>/);
     assert.match(
         page,
-        /sticky bottom-0[^"]*"\s*>\s*<MediaPlayback[^>]*\bdocked\b/,
+        /lg:col-span-2[^"]*"\s*>\s*<MediaPlayback[^>]*\bdocked\b/,
     );
     assert.equal(page.match(/<MediaPlayback\b/g)?.length, 1);
 });
@@ -149,4 +149,17 @@ void test('library history records playing events without changing how tracks ar
     assert.match(player, /await readBrowserCopy\(props.account, copy.id\)/);
     assert.match(page, /Recently played/);
     assert.match(page, /Most played/);
+});
+
+void test('chat playlist shares one compact header and uses the available grid row above the player', () => {
+    const page = readFileSync(new URL('../../resources/js/pages/media/Index.vue', import.meta.url), 'utf8');
+    const playlist = readFileSync(new URL('../../resources/js/components/ChatMusicPlaylist.vue', import.meta.url), 'utf8');
+    const layout = readFileSync(new URL('../../resources/js/layouts/app/AppSidebarLayout.vue', import.meta.url), 'utf8');
+    assert.match(page, /lg:grid-rows-\[minmax\(0,1fr\)_auto\]/);
+    assert.match(page, /v-if="!activeChatPlaylist"/);
+    assert.match(page, /activeChatPlaylist \? 'flex flex-col overflow-hidden'/);
+    assert.match(layout, /lg:h-\[calc\(100dvh-1rem\)\]/);
+    assert.match(playlist, /ref="list"[^>]*flex-1[^>]*overflow-y-auto/);
+    assert.match(playlist, /searchOpen \? 'w-\[min\(38vw,15rem\)\]' : 'w-0'/);
+    assert.doesNotMatch(page, /sticky bottom-0[^"]*lg:col-span-2/);
 });

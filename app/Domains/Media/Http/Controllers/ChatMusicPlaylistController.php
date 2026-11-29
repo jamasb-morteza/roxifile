@@ -23,7 +23,7 @@ class ChatMusicPlaylistController
 
     public function tracks(Request $request, int $playlist, SyncChatMusic $music): JsonResponse
     {
-        return response()->json(['tracks' => $music->tracks($request->user(), $playlist)])->header('Cache-Control', 'private, no-store');
+        return response()->json($music->tracks($request->user(), $playlist))->header('Cache-Control', 'private, no-store');
     }
 
     public function stream(Request $request, int $track, SyncChatMusic $music): Response

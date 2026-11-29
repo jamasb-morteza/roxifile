@@ -66,19 +66,17 @@ class SyncChatMusic
                     DB::table('media_tracks')->upsert([[
                         'media_source_id' => $source->id, 'telegram_message_id' => $message,
                         'name' => $track['name'], 'mime_type' => $track['mime_type'], 'size' => $track['size'],
-                        'details' => json_encode($track['details'], JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now(),
-                    ]], ['media_source_id', 'telegram_message_id'], ['name', 'mime_type', 'size', 'details', 'updated_at']);
+                        'published_at' => $track['published_at'] ?? null, 'details' => json_encode($track['details'], JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now(),
+                    ]], ['media_source_id', 'telegram_message_id'], ['name', 'mime_type', 'size', 'published_at', 'details', 'updated_at']);
                     $id = DB::table('media_tracks')->where('media_source_id', $source->id)->where('telegram_message_id', $message)->value('id');
                     DB::table('media_playlist_tracks')->upsert([['media_playlist_id' => $playlist, 'media_track_id' => $id, 'position' => 0]], ['media_playlist_id', 'media_track_id'], ['position']);
                 }
                 $complete = (bool) $page['complete'];
-                // Keep the incremental lower bound unchanged until the last page.
-                $latest = $source->history_complete && ! $complete ? (int) $source->latest_message_id : max((int) $source->latest_message_id, (int) $page['latest']);
-                if ($complete) {
-                    $latest = max($latest, (int) DB::table('media_tracks')->where('media_source_id', $source->id)->max('telegram_message_id'));
-                }
+                $highWater = max((int) $source->sync_high_water, (int) $page['latest']);
                 DB::table('media_sources')->where('id', $source->id)->update([
-                    'sync_offset' => $complete ? 0 : $page['next_offset'], 'latest_message_id' => $latest,
+                    'sync_offset' => $complete ? 0 : $page['next_offset'],
+                    'latest_message_id' => $complete ? max((int) $source->latest_message_id, $highWater) : $source->latest_message_id,
+                    'sync_high_water' => $complete ? 0 : $highWater,
                     'history_complete' => $source->history_complete || $complete, 'updated_at' => now(),
                 ]);
 
@@ -93,8 +91,10 @@ class SyncChatMusic
     {
         $source = $this->source($user, $playlist);
 
-        return DB::table('media_tracks')->where('media_source_id', $source->id)->orderByDesc('telegram_message_id')->get()
-            ->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'details' => json_decode($track->details ?? 'null', true)])->all();
+        $tracks = DB::table('media_tracks')->where('media_source_id', $source->id)->orderByDesc('telegram_message_id')->get()
+            ->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true)])->all();
+
+        return ['tracks' => $tracks, 'complete' => (bool) $source->history_complete && (int) $source->sync_offset === 0];
     }
 
     public function stream(User $user, int $id, bool $head, ?string $range): Response

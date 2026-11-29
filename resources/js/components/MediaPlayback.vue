@@ -2,6 +2,7 @@
 import {
     ArrowDown,
     ArrowUp,
+    Crosshair,
     Headphones,
     X,
     ListMusic,
@@ -45,6 +46,7 @@ import { mediaTrackMayUseRemote } from '@/lib/mediaDownloads';
 type Track = {
     id: number;
     name: string;
+    filename?: string;
     mime_type: string;
     encrypted?: boolean;
     streamable?: boolean;
@@ -65,6 +67,8 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
     played: [trackId: number];
+    state: [id: number | null, playing: boolean, filename: string | null];
+    focus: [id: number];
 }>();
 const current = ref<Track | null>(null);
 const mime = ref('');
@@ -112,6 +116,14 @@ const queuedTracks = computed(() =>
 const queueTracks = new Map<number, Track>();
 const media = ref<HTMLMediaElement | null>(null);
 const controls = ref<InstanceType<typeof MediaControls> | null>(null);
+watch([current, media], ([track, element], _, cleanup) => {
+    const notify = (event?: Event) => emit('state', track?.id ?? null, event ? event.type === 'playing' : !!element && !element.paused && !element.ended && element.readyState >= 3, track?.filename ?? track?.name ?? null);
+    const events = ['playing', 'pause', 'ended', 'waiting', 'emptied', 'error'] as const;
+    for (const event of events) element?.addEventListener(event, notify);
+    notify();
+    cleanup(() => { for (const event of events) element?.removeEventListener(event, notify); });
+}, { flush: 'post', immediate: true });
+
 const locked = ref<BrowserCopy | null>(null);
 const password = ref('');
 const recovery = ref(false);
@@ -832,6 +844,7 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                 </p>
             </div>
             <div class="flex items-center gap-1 rounded-full border bg-background/70 p-1">
+            <Button v-if="docked && current" variant="ghost" size="icon" aria-label="Focus current track" title="Focus current track" @click="emit('focus', current.id)"><Crosshair class="size-4" /></Button>
             <Button
                 variant="ghost"
                 size="icon"

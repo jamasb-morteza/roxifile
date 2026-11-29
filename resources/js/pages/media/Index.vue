@@ -2,6 +2,7 @@
 import { useLocalization } from '@/composables/useLocalization';
 import { Head, router, useHttp, usePage } from '@inertiajs/vue3';
 import {
+    AudioLines,
     ArrowDown,
     ArrowUp,
     CloudDownload,
@@ -19,13 +20,14 @@ import {
     Trash2,
     X,
 } from '@lucide/vue';
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { toast } from 'vue-sonner';
 import MediaExportDialog from '@/components/MediaExportDialog.vue';
 import MediaCover from '@/components/MediaCover.vue';
 import MediaDiscovery from '@/components/MediaDiscovery.vue';
 import ChatMusicDiscovery from '@/components/ChatMusicDiscovery.vue';
 import ChatMusicPlaylist from '@/components/ChatMusicPlaylist.vue';
+import { createTabIconController, mediaTabIcon, mediaTabTitle, nextTabFrame, tabFrameInterval } from '@/lib/mediaTabTitle';
 import { chatPlaybackId, chatStreamUrl, type ChatTrack } from '@/lib/chatMusic';
 import MediaTrackDetails from '@/components/MediaTrackDetails.vue';
 import MediaSmartPlaylistForm from '@/components/MediaSmartPlaylistForm.vue';
@@ -182,6 +184,60 @@ const activePlaylist = computed(() =>
     props.playlists.find((playlist) => playlist.id === selected.value),
 );
 const chatDiscoveryOpen = ref(false);
+const chatPlaylist = ref<InstanceType<typeof ChatMusicPlaylist> | null>(null);
+const currentTrackId = ref<number | null>(null);
+const isPlaying = ref(false);
+const currentFilename = ref<string | null>(null);
+const tabFrame = ref(0);
+let tabFrameTimer: ReturnType<typeof setInterval> | undefined;
+const browserTitle = computed(() => mediaTabTitle(currentFilename.value));
+let tabIcon: ReturnType<typeof createTabIconController> | undefined;
+function updateTabIcon(): void {
+    tabIcon?.update(mediaTabIcon(currentFilename.value, isPlaying.value, tabFrame.value));
+}
+watch([currentFilename, isPlaying, tabFrame], updateTabIcon, { flush: 'post' });
+function stopTabFrames(): void {
+    clearInterval(tabFrameTimer);
+    tabFrameTimer = undefined;
+    tabFrame.value = 0;
+}
+watch(isPlaying, (playing) => {
+    stopTabFrames();
+    if (!playing || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    tabFrameTimer = setInterval(() => {
+        tabFrame.value = nextTabFrame(tabFrame.value);
+    }, tabFrameInterval);
+});
+const chatPlaybackPlaylist = ref<number | null>(null);
+function playbackState(id: number | null, playing: boolean, filename: string | null): void {
+    currentFilename.value = filename;
+    currentTrackId.value = id;
+    isPlaying.value = playing;
+}
+async function focusPlayingTrack(id: number): Promise<void> {
+    if (id < 0) {
+        if (chatPlaybackPlaylist.value === null || !props.playlists.some(p => p.id === chatPlaybackPlaylist.value)) return;
+        selected.value = chatPlaybackPlaylist.value;
+        await nextTick();
+        void chatPlaylist.value?.focusTrack(Math.abs(id));
+        return;
+    }
+    search.value = '';
+    activeTag.value = null;
+    discoveryQuery.value = '';
+    discoveryGroup.value = null;
+    if (!visibleTracks.value.some(track => track.id === id)) {
+        selected.value = props.playlists.find(p => !p.media_source_id && p.file_ids.includes(id))?.id ?? (copyIds.value.has(id) && offlineMode.value ? 'offline' : props.tracks.find(t => t.id === id)?.favorite ? 'favorites' : null);
+    }
+    await nextTick();
+    const row = document.getElementById('media-track-' + id);
+    if (row) {
+        const viewport = row.closest<HTMLElement>('[data-media-track-list]');
+        if (viewport) viewport.scrollTo({ top: viewport.scrollTop + row.getBoundingClientRect().top - viewport.getBoundingClientRect().top - (viewport.clientHeight - row.offsetHeight) / 2, behavior: 'instant' });
+        row.focus({ preventScroll: true });
+    } else toast.info('This track is not visible in the library.');
+}
+
 const initialChatSync = ref<number | null>(null);
 const activeChatPlaylist = computed(() => activePlaylist.value?.media_source_id ? activePlaylist.value : undefined);
 function chatCreated(id: number): void {
@@ -190,9 +246,11 @@ function chatCreated(id: number): void {
 }
 function playChat(id: number, tracks: ChatTrack[]): void {
     if (offlineMode.value) return;
+    chatPlaybackPlaylist.value = activeChatPlaylist.value?.id ?? null;
     player.value?.play(chatPlaybackId(id), tracks.map(track => ({
         id: chatPlaybackId(track.id),
         name: track.details?.title || track.name,
+        filename: track.name,
         mime_type: track.mime_type,
         streamable: true,
     })));
@@ -711,6 +769,8 @@ watch(
     },
 );
 onMounted(() => {
+    tabIcon = createTabIconController(document);
+    updateTabIcon();
     updateConnection();
     window.addEventListener('online', updateConnection);
     window.addEventListener('offline', updateConnection);
@@ -724,6 +784,8 @@ onMounted(() => {
         .catch(() => {});
 });
 onBeforeUnmount(() => {
+    stopTabFrames();
+    tabIcon?.restore();
     unsubscribe?.();
     window.removeEventListener('online', updateConnection);
     window.removeEventListener('offline', updateConnection);
@@ -736,10 +798,10 @@ const { t } = useLocalization();
 <template>
     <div
         :data-media-theme="mediaTheme"
-        class="bg-background text-foreground grid min-h-[calc(100dvh-7rem)] w-full rounded-2xl border lg:grid-cols-[14rem_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)_auto]"
+        class="bg-background text-foreground grid min-h-[calc(100dvh-7rem)] w-full rounded-2xl border lg:h-full lg:min-h-0 lg:flex-1 lg:grid-cols-[14rem_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)_auto] lg:overflow-hidden"
     >
-        <Head title="Media Player" />
-        <aside class="bg-muted/40 border-b p-4 rounded-tl-2xl lg:border-r lg:border-b-0">
+        <Head :title="browserTitle" />
+        <aside class="bg-muted/40 border-b p-4 rounded-tl-2xl lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:border-r lg:border-b-0">
             <h1 class="mb-5 flex items-center gap-3 text-lg font-semibold tracking-tight">
                 <Music2
                     class="size-9 rounded-xl bg-primary/15 p-2 text-primary"
@@ -959,8 +1021,9 @@ const { t } = useLocalization();
                 </DialogContent>
             </Dialog>
         </aside>
-        <main class="min-w-0 space-y-5 p-4 sm:p-6">
+        <main class="min-w-0 min-h-0 p-3 sm:p-4" :class="activeChatPlaylist ? 'flex flex-col overflow-hidden' : 'space-y-5 lg:overflow-y-auto lg:overscroll-contain'">
             <header
+                v-if="!activeChatPlaylist"
                 class="flex flex-wrap items-center justify-between gap-4 rounded-xl border bg-linear-to-br from-primary/10 via-card to-card p-5"
             >
                 <h2 class="text-3xl font-bold tracking-tight">
@@ -992,7 +1055,7 @@ const { t } = useLocalization();
                     >
                 </div>
             </header>
-            <ChatMusicPlaylist v-if="activeChatPlaylist" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :offline="offlineMode" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
+            <ChatMusicPlaylist ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
             <template v-else>
             <div
                 v-if="selected === null && !offlineMode"
@@ -1444,10 +1507,14 @@ const { t } = useLocalization();
                             : 'Select a discovery folder to find your media.'
                 }}
             </p>
-            <ul v-else class="divide-y rounded-xl border bg-card/40">
+            <ul v-else data-media-track-list aria-label="Music tracks" tabindex="0" class="max-h-[clamp(14rem,calc(100dvh-25rem),48rem)] min-w-0 divide-y overflow-x-hidden overflow-y-auto overscroll-y-contain rounded-xl border bg-card/40 [scrollbar-gutter:stable] focus-visible:outline-primary">
                 <li
                     v-for="(track, position) in visibleTracks"
                     :key="track.id"
+                    :id="'media-track-' + track.id"
+                    tabindex="-1"
+                    :aria-current="currentTrackId === track.id ? 'true' : undefined"
+                    :class="currentTrackId === track.id && 'bg-primary/10 ring-1 ring-inset ring-primary/30'"
                     class="hover:bg-muted/60 flex flex-wrap items-center gap-2 px-3 py-2 transition-colors"
                 >
                     <input
@@ -1461,8 +1528,7 @@ const { t } = useLocalization();
                         variant="secondary"
                         :aria-label="'Play ' + mediaTrackName(track)"
                         @click="player?.play(track.id)"
-                        ><Play class="size-4"
-                    /></Button>
+                        ><AudioLines v-if="currentTrackId === track.id && isPlaying" class="size-4 text-primary motion-safe:animate-pulse" aria-label="Playing" /><Play v-else class="size-4" /></Button>
                     <DropdownMenu>
                         <DropdownMenuTrigger as-child>
                             <Button
@@ -1742,7 +1808,7 @@ const { t } = useLocalization();
             </template>
         </main>
         <div
-            class="bg-background sticky bottom-0 z-10 min-w-0 self-end rounded-b-2xl border-t shadow-lg lg:col-span-2"
+            class="bg-background relative z-10 min-w-0 self-end rounded-b-2xl border-t shadow-lg lg:col-span-2 lg:max-h-[48dvh] lg:overflow-y-auto lg:overscroll-contain"
         >
             <MediaPlayback
                 ref="player"
@@ -1757,6 +1823,8 @@ const { t } = useLocalization();
                 "
                 :remote-encrypted="remoteEncrypted"
                 @played="recordPlayback"
+                @state="playbackState"
+                @focus="focusPlayingTrack"
             />
         </div>
     </div>

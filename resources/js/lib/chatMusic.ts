@@ -1,6 +1,6 @@
 export type MusicConnection = { id: number; name: string; shared: boolean };
 export type MusicChat = { id: string; name: string; type: 'private' | 'group' | 'supergroup' | 'channel' };
-export type ChatTrack = { id: number; name: string; mime_type: string; size: number; details: { title?: string | null; artist?: string | null; duration?: number | null } | null };
+export type ChatTrack = { id: number; name: string; mime_type: string; size: number; published_at?: number | null; details: { title?: string | null; artist?: string | null; duration?: number | null } | null };
 
 // Negative IDs reserve a separate namespace in the existing playback queue.
 export function chatPlaybackId(id: number): number { return -id; }

@@ -23,7 +23,7 @@ class ChatMusicSyncTest extends TestCase
         $account = TelegramAccount::factory()->forUser($user)->create(['status' => 'connected']);
         $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'telegram_account_id' => $account->id, 'method' => 'personal']);
         $chat = -1000000000123;
-        $track = fn ($id) => ['telegram_message_id' => $id, 'name' => "Song {$id}.mp3", 'mime_type' => 'audio/mpeg', 'size' => 10, 'details' => ['title' => 'Song']];
+        $track = fn ($id) => ['telegram_message_id' => $id, 'name' => "Song {$id}.mp3", 'mime_type' => 'audio/mpeg', 'size' => 10, 'published_at' => 1500000000, 'details' => ['title' => 'Song']];
         Http::fake([
             '*/dialogs' => Http::response(['chats' => [['id' => (string) $chat, 'name' => 'Music', 'type' => 'channel']]]),
             '*/search/0/0' => Http::response(['tracks' => [$track(10)], 'latest' => 10, 'next_offset' => 10, 'complete' => false]),
@@ -38,7 +38,7 @@ class ChatMusicSyncTest extends TestCase
         $this->postJson("/media/chat-playlists/{$id}/sync")->assertOk()->assertExactJson(['complete' => false, 'count' => 1]);
         $this->postJson("/media/chat-playlists/{$id}/sync")->assertOk()->assertExactJson(['complete' => true, 'count' => 2]);
         $this->postJson("/media/chat-playlists/{$id}/sync")->assertOk()->assertExactJson(['complete' => true, 'count' => 3]);
-        $this->getJson("/media/chat-playlists/{$id}/tracks")->assertOk()->assertJsonCount(3, 'tracks')->assertJsonPath('tracks.0.name', 'Song 12.mp3');
+        $this->getJson("/media/chat-playlists/{$id}/tracks")->assertOk()->assertJsonCount(3, 'tracks')->assertJsonPath('tracks.0.name', 'Song 12.mp3')->assertJsonPath('tracks.0.published_at', 1500000000)->assertJsonPath('complete', true);
         $this->withoutVite()->get('/media')->assertInertia(fn (AssertableInertia $page) => $page
             ->where('playlists.0.id', $id)->where('playlists.0.media_source_id', DB::table('media_sources')->value('id'))->etc());
         $this->patchJson("/media/playlists/{$id}", ['smart_rules' => ['favorite_only' => true]])->assertUnprocessable();
@@ -67,5 +67,34 @@ class ChatMusicSyncTest extends TestCase
         $this->assertNull($reader->track($message, 2, fn ($id) => $id));
         $message['media']['document']['attributes'][0]['voice'] = true;
         $this->assertNull($reader->track($message, 1, fn ($id) => $id));
+    }
+
+    public function test_history_advances_even_through_pages_without_audio(): void
+    {
+        $reader = new MusicMessageReader;
+        $rpc = function ($method, $args) {
+            $this->assertSame('messages.getHistory', $method);
+
+            return ['messages' => match ($args['offset_id']) {
+                0 => [['id' => 10, 'peer_id' => 1], ['id' => 9, 'peer_id' => 1]],
+                9 => [['id' => 8, 'peer_id' => 1, 'date' => 1500000000, 'media' => ['document' => ['mime_type' => 'audio/mpeg', 'size' => 100, 'attributes' => []]]]],
+                default => [],
+            }];
+        };
+        $page = $reader->search(1, 0, 0, $rpc, fn ($id) => $id);
+        $this->assertSame([], $page['tracks']);
+        $this->assertSame(9, $page['next_offset']);
+        $this->assertFalse($page['complete']);
+        $page = $reader->search(1, 9, 0, $rpc, fn ($id) => $id);
+        $this->assertSame(1500000000, $page['tracks'][0]['published_at']);
+        $this->assertFalse($page['complete']);
+        $this->assertTrue($reader->search(1, 8, 0, $rpc, fn ($id) => $id)['complete']);
+        $this->assertTrue($reader->search(1, 9, 8, $rpc, fn ($id) => $id)['complete']);
+    }
+
+    public function test_repeated_history_cursor_is_not_marked_complete(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        (new MusicMessageReader)->search(1, 10, 0, fn () => ['messages' => [['id' => 10]]], fn ($id) => $id);
     }
 }
