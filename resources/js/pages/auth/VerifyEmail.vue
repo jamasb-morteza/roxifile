@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Form, Head, router, usePage } from '@inertiajs/vue3';
+import { Form, Head, Link, router, usePage } from '@inertiajs/vue3';
 import { ref } from 'vue';
 import { useLocalization } from '@/composables/useLocalization';
 import { logoutBrowserCopies } from '@/lib/browserDownloads';
@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import { logout } from '@/routes';
 import { send } from '@/routes/verification';
+import InputError from '@/components/InputError.vue';
 
 const { t } = useLocalization();
 
@@ -14,7 +15,7 @@ defineOptions({
     layout: {
         title: 'Email verification',
         description:
-            'Please verify your email address by clicking on the link we just emailed to you.',
+            'Verify your email address to use sharing and collaboration.',
     },
 });
 
@@ -32,6 +33,7 @@ async function signOut(): Promise<void> {
 }
 defineProps<{
     status?: string;
+    mailAvailable: boolean;
 }>();
 </script>
 
@@ -48,13 +50,21 @@ defineProps<{
     <Form
         v-bind="send.form()"
         class="space-y-6 text-center"
-        v-slot="{ processing }"
+        v-slot="{ processing, errors }"
     >
-        <Button :disabled="processing" variant="secondary">
+        <p v-if="!mailAvailable" class="text-muted-foreground text-sm">{{ t('Email delivery is not configured. Ask an administrator to verify your account.') }}</p>
+        <InputError :message="errors.email" />
+        <Button v-if="mailAvailable" :disabled="processing" variant="secondary">
             <Spinner v-if="processing" />
             {{ t('Resend verification email') }}
         </Button>
 
+        <div class="flex flex-wrap justify-center gap-3 text-sm">
+            <Link href="/dashboard" class="underline">{{ t('Dashboard') }}</Link>
+            <Link href="/settings/profile" class="underline">{{ t('Profile settings') }}</Link>
+            <Link v-if="page.props.auth.user.is_super_admin" href="/settings/users" class="underline">{{ t('Users') }}</Link>
+            <Link v-if="page.props.auth.user.is_super_admin" href="/settings/mail" class="underline">{{ t('Email / SMTP') }}</Link>
+        </div>
         <p v-if="logoutError" role="alert">{{ logoutError }}</p>
         <button
             type="button"

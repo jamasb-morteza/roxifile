@@ -16,8 +16,6 @@ class WorkspaceController
 
     public function index(Request $request): Response
     {
-        abort_if($request->user()->email_verified_at === null, 403);
-
         return Inertia::render('workspaces/Index', $this->workspaces->index($request->user()))->toResponse($request);
     }
 

@@ -15,7 +15,7 @@ Route::middleware('guest')->prefix('auth/google')->name('auth.google.')->group(f
     Route::get('callback', [GoogleAuthenticationController::class, 'callback'])->name('callback');
 });
 
-Route::middleware(['auth', 'verified'])->group(function () {
+Route::middleware(['auth'])->group(function () {
     Route::get('dashboard', ListeningDashboardController::class)->name('dashboard');
 });
 

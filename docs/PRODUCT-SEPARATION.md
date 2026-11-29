@@ -1,0 +1,3 @@
+# Future product separation (P3 / low priority)
+
+Defer until the current RoxiFile roadmap is stable. Split into two standalone Laravel repositories and deployments: RoxiFile (file management, collaboration, sync, basic media preview) and RoxiMedia (specialized media library, playlists, discovery and playback). Both own their authentication, Telegram integration, database, workers, dependencies, tests and release cycle. Do not create a shared RoxiCore package, monorepo, submodule or worktree. Prefer independent evolution even where initial implementation is duplicated. Plan dependency audit, non-destructive data migration/export and release validation before removing features from RoxiFile.

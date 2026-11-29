@@ -22,6 +22,7 @@ class UserManagementController
                     'id' => $user->id,
                     'name' => $user->name,
                     'email' => $user->email,
+                    'email_verified' => $user->hasVerifiedEmail(),
                     'role' => $user->isSuperAdmin() ? 'super_admin' : 'user',
                     'deleting' => $user->deletion_requested_at !== null,
                     'connections_count' => $user->telegram_connections_count,
@@ -41,6 +42,13 @@ class UserManagementController
     public function update(ManageUserRequest $request, User $user, ManageUsers $action): RedirectResponse
     {
         $action->update($request->user(), $user, $request->toDto());
+
+        return back();
+    }
+
+    public function verifyEmail(Request $request, User $user, ManageUsers $action): RedirectResponse
+    {
+        $action->verifyEmail($request->user(), $user);
 
         return back();
     }

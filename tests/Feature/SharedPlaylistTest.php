@@ -223,8 +223,10 @@ class SharedPlaylistTest extends TestCase
         $source = $this->source($owner);
         $this->postJson('/shared-playlists', ['source_playlist_id' => $source, ...$this->settings(['may_share' => false])])->assertUnprocessable();
         $url = $this->publish($owner, $source, ['visibility' => 'public']);
-        $this->actingAs(User::factory()->unverified()->create())->get($url)->assertForbidden();
-        $this->get('/shared-playlists')->assertForbidden();
+        $this->actingAs(User::factory()->unverified()->create())->get($url)->assertRedirect(route('verification.notice'));
+        $this->get('/shared-playlists')->assertRedirect(route('verification.notice'));
+        $this->getJson($url)->assertForbidden();
+        $this->postJson('/shared-playlists', [])->assertForbidden();
         auth()->logout();
         $this->app['auth']->forgetGuards();
         $this->get($url)->assertRedirect(route('login'));

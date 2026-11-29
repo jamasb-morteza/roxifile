@@ -6,9 +6,13 @@ use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\Tag;
+use App\Domains\Identity\Services\AuthenticationMail;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Database\Factories\UserFactory;
+use Illuminate\Auth\Notifications\ResetPassword;
+use Illuminate\Auth\Notifications\VerifyEmail;
+use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Attributes\Hidden;
 use Illuminate\Database\Eloquent\Attributes\UseFactory;
@@ -18,9 +22,12 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 use Laravel\Fortify\Contracts\PasskeyUser;
 use Laravel\Fortify\PasskeyAuthenticatable;
 use Laravel\Fortify\TwoFactorAuthenticatable;
+use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 
 /**
  * @property Carbon|null $deletion_requested_at
@@ -49,7 +56,7 @@ use Laravel\Fortify\TwoFactorAuthenticatable;
 #[UseFactory(UserFactory::class)]
 #[Fillable(['name', 'email', 'password', 'is_super_admin', 'locale'])]
 #[Hidden(['password', 'two_factor_secret', 'two_factor_recovery_codes', 'remember_token'])]
-class User extends Authenticatable implements PasskeyUser
+class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
 {
     /** @use HasFactory<UserFactory> */
     use HasFactory, Notifiable, PasskeyAuthenticatable, TwoFactorAuthenticatable;
@@ -69,6 +76,34 @@ class User extends Authenticatable implements PasskeyUser
             'connection_limit' => 'integer',
             'two_factor_confirmed_at' => 'datetime',
         ];
+    }
+
+    public function sendEmailVerificationNotification(): void
+    {
+        $mail = app(AuthenticationMail::class);
+        $resend = request()->routeIs('verification.send');
+
+        if (! $mail->available()) {
+            if ($resend) {
+                throw ValidationException::withMessages(['email' => __('Email delivery is not configured. Ask an administrator to verify your account.')]);
+            }
+
+            return;
+        }
+
+        try {
+            $mail->send(fn () => $this->notify(new VerifyEmail));
+        } catch (TransportExceptionInterface) {
+            Log::warning('Verification email delivery failed.');
+            if ($resend) {
+                throw ValidationException::withMessages(['email' => __('Email delivery failed. Please contact an administrator.')]);
+            }
+        }
+    }
+
+    public function sendPasswordResetNotification(#[\SensitiveParameter] $token): void
+    {
+        app(AuthenticationMail::class)->send(fn () => $this->notify(new ResetPassword($token)));
     }
 
     /**

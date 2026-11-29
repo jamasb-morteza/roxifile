@@ -2,6 +2,7 @@
 import { Head, Link, useForm, usePage } from '@inertiajs/vue3';
 import { ref } from 'vue';
 import { toast } from 'vue-sonner';
+import { useLocalization } from '@/composables/useLocalization';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
@@ -12,13 +13,20 @@ import InputError from '@/components/InputError.vue';
 import * as routes from '@/routes/settings/users';
 import { index as connectionsIndex } from '@/routes/settings/connections';
 
-type User = { id: number; name: string; email: string; role: 'super_admin' | 'user'; deleting: boolean; connections_count: number; connection_limit: number | null; effective_connection_limit: number | null };
+type User = { id: number; name: string; email: string; email_verified: boolean; role: 'super_admin' | 'user'; deleting: boolean; connections_count: number; connection_limit: number | null; effective_connection_limit: number | null };
 defineProps<{ default_connection_limit: number; users: { data: User[]; prev_page_url: string | null; next_page_url: string | null; current_page: number; last_page: number; total: number } }>();
 defineOptions({ layout: { breadcrumbs: [{ title: 'Users', href: routes.index() }] } });
 const page = usePage();
+const { t } = useLocalization();
 const open = ref(false);
 const selected = ref<User | null>(null);
 const removal = ref<User | null>(null);
+const verification = ref<User | null>(null);
+const verifyForm = useForm({});
+function verifyEmail(): void {
+    if (!verification.value) return;
+    verifyForm.post(`/settings/users/${verification.value.id}/verify-email`, { preserveScroll: true, onSuccess: () => { verification.value = null; toast.success(t('Email verified.')); } });
+}
 const form = useForm({ name: '', email: '', role: 'user' as User['role'], password: '', password_confirmation: '', connection_limit: '' as string | number });
 const deleteForm = useForm({ user: '' });
 
@@ -75,6 +83,7 @@ function remove(): void {
                             <div class="flex flex-wrap items-center gap-2">
                                 <span class="font-medium break-all">{{ user.name }}</span>
                                 <Badge :variant="user.role === 'super_admin' ? 'default' : 'secondary'">{{ user.role === 'super_admin' ? 'SuperAdmin' : 'User' }}</Badge>
+                                <Badge :variant="user.email_verified ? 'secondary' : 'outline'">{{ user.email_verified ? t('Email verified') : t('Unverified email') }}</Badge>
                                 <Badge v-if="user.deleting" variant="destructive">Deleting</Badge>
                             </div>
                             <p class="text-muted-foreground break-all text-sm">{{ user.email }}</p>
@@ -82,6 +91,7 @@ function remove(): void {
                             <p v-if="user.role === 'user'" class="text-muted-foreground text-xs">{{ user.connection_limit === null ? 'Default limit' : 'Custom limit' }}</p>
                         </div>
                         <div v-if="!user.deleting" class="flex flex-wrap gap-2">
+                            <Button v-if="!user.email_verified" size="sm" variant="outline" @click="verification = user">{{ t('Verify email') }}</Button>
                             <Button size="sm" variant="outline" @click="edit(user)">Edit</Button>
                             <Button v-if="user.role !== 'super_admin'" size="sm" variant="destructive" @click="deleteForm.clearErrors(); removal = user">Delete</Button>
                         </div>
@@ -120,6 +130,12 @@ function remove(): void {
                     </template>
                     <div class="flex justify-end gap-2"><Button type="button" variant="outline" @click="open = false">Cancel</Button><Button type="submit" :disabled="form.processing">Save</Button></div>
                 </form>
+            </DialogContent>
+        </Dialog>
+        <Dialog :open="verification !== null" @update:open="(value) => { if (!value) verification = null; }">
+            <DialogContent>
+                <DialogHeader><DialogTitle>{{ t('Verify email manually?') }}</DialogTitle><DialogDescription>Confirm that {{ verification?.email }} belongs to {{ verification?.name }}. This grants access to collaboration features without sending a verification email.</DialogDescription></DialogHeader>
+                <div class="flex justify-end gap-2"><Button variant="outline" @click="verification = null">Cancel</Button><Button :disabled="verifyForm.processing" @click="verifyEmail">{{ t('Verify email') }}</Button></div>
             </DialogContent>
         </Dialog>
         <Dialog :open="removal !== null" @update:open="(value) => { if (!value) removal = null; }">

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Link, usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
-import { Bot, Palette, ShieldCheck, UserRound, Users, Network } from '@lucide/vue';
+import { Bot, Palette, ShieldCheck, UserRound, Users, Network, Mail } from '@lucide/vue';
 import { toUrl } from '@/lib/utils';
 import { useCurrentUrl } from '@/composables/useCurrentUrl';
 import { edit as editAppearance } from '@/routes/appearance';
@@ -37,6 +37,7 @@ const sidebarNavItems = computed<(NavItem & { icon: NonNullable<NavItem['icon']>
     },
     ...(page.props.auth.user.is_super_admin === true ? [
         { title: 'Users', href: usersIndex(), icon: Users },
+        { title: 'Email / SMTP', href: '/settings/mail', icon: Mail },
         { title: 'Connections', href: connectionsIndex(), icon: Network },
         { title: 'Proxies', href: proxiesIndex(), icon: Network },
     ] : []),

@@ -6,6 +6,7 @@ use App\Domains\Identity\Actions\DeleteUserProfile;
 use App\Domains\Identity\Actions\UpdateUserProfile;
 use App\Domains\Identity\Http\Requests\Settings\ProfileDeleteRequest;
 use App\Domains\Identity\Http\Requests\Settings\ProfileUpdateRequest;
+use App\Domains\Identity\Services\AuthenticationMail;
 use Illuminate\Contracts\Auth\MustVerifyEmail;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -21,6 +22,7 @@ class ProfileController
     {
         return Inertia::render('settings/Profile', [
             'mustVerifyEmail' => $request->user() instanceof MustVerifyEmail,
+            'mailAvailable' => app(AuthenticationMail::class)->available(),
             'status' => $request->session()->get('status'),
         ]);
     }

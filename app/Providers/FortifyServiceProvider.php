@@ -9,6 +9,7 @@ use App\Domains\Identity\Http\Responses\PasskeyLoginResponse;
 use App\Domains\Identity\Http\Responses\RegisterResponse;
 use App\Domains\Identity\Http\Responses\TwoFactorLoginResponse;
 use App\Domains\Identity\Http\Responses\VerifyEmailResponse;
+use App\Domains\Identity\Services\AuthenticationMail;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -78,6 +79,7 @@ class FortifyServiceProvider extends ServiceProvider
 
         Fortify::verifyEmailView(fn (Request $request) => Inertia::render('auth/VerifyEmail', [
             'status' => $request->session()->get('status'),
+            'mailAvailable' => app(AuthenticationMail::class)->available(),
         ]));
 
         Fortify::registerView(fn () => Inertia::render('auth/Register', [

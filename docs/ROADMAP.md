@@ -13,6 +13,10 @@ This is the living planning document for RoxiFile: the complete roadmap, impleme
 - Existing tests are evidence for the behavior they cover, not proof of full end-to-end compatibility. Separate feature completion from release acceptance.
 - Keep implementation work on the existing branch unless a new worktree is explicitly requested. Commit each coherent completed feature independently.
 
+## Email delivery and collaboration access
+
+- [x] **AUTH-01:** Native email verification, password-confirmed administrator manual verification, encrypted SMTP override and test email; verification middleware for workspaces, file requests and shared playlists. Public file links retain their existing access rules. Actual external SMTP delivery and browser QA remain to be validated.
+
 ## Future product separation (P3)
 
 - [ ] **ARCH-01:** Separate RoxiFile and RoxiMedia into fully independent products, without a shared core. Deferred / low priority. See [product separation plan](PRODUCT-SEPARATION.md).

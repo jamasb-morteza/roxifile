@@ -63,6 +63,7 @@ use App\Domains\Telegram\Http\Controllers\TelegramWorkerStatusController;
 use App\Domains\Telegram\Http\Controllers\UpdateBotCredentialsController;
 use App\Domains\Telegram\Http\Controllers\UpdateTelegramConnectionController;
 use App\Domains\Telegram\Http\Controllers\VerifyTelegramConnectionController;
+use App\Http\Middleware\RequireVerifiedSharingAccount;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('s/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-shares.')->group(function (): void {
@@ -95,7 +96,7 @@ Route::middleware(['auth'])->group(function (): void {
     Route::put('media/tracks/{file}/tags', [SetMediaTagsController::class, 'file'])->whereNumber('file')->name('media.tracks.tags');
     Route::put('media/chat-tracks/{track}/tags', [SetMediaTagsController::class, 'track'])->whereNumber('track')->name('media.chat-tracks.tags');
     Route::put('media/playlists/{playlist}/tags', [SetMediaTagsController::class, 'playlist'])->whereNumber('playlist')->name('media.playlists.tags');
-    Route::prefix('shared-playlists')->name('shared-playlists.')->group(function (): void {
+    Route::prefix('shared-playlists')->middleware(RequireVerifiedSharingAccount::class)->name('shared-playlists.')->group(function (): void {
         Route::get('/', [SharedPlaylistController::class, 'index'])->name('index');
         Route::post('/', [SharedPlaylistController::class, 'store'])->middleware('throttle:10,1,playlist-create')->name('store');
         Route::get('candidates', [SharedPlaylistController::class, 'candidates'])->middleware('throttle:30,1,playlist-candidates')->name('candidates');
@@ -128,7 +129,7 @@ Route::middleware(['auth'])->group(function (): void {
 
     Route::post('media/tracks/{file}/playback', [MediaLibraryController::class, 'playback'])->name('media.tracks.playback');
 
-    Route::prefix('workspaces')->name('workspaces.')->group(function (): void {
+    Route::prefix('workspaces')->middleware(RequireVerifiedSharingAccount::class)->name('workspaces.')->group(function (): void {
         Route::get('/', [WorkspaceController::class, 'index'])->name('index');
         Route::post('/', [WorkspaceController::class, 'store'])->middleware('throttle:10,1,workspace-create')->name('store');
         Route::prefix('{workspace}')->whereNumber('workspace')->group(function (): void {
@@ -148,11 +149,13 @@ Route::middleware(['auth'])->group(function (): void {
             Route::post('files/{file}/download', [WorkspaceController::class, 'download'])->whereNumber('file')->middleware('throttle:30,1,workspace-download')->name('files.download');
         });
     });
-    Route::get('file-requests', [FileRequestController::class, 'index'])->name('file-requests.index');
-    Route::post('file-requests', [FileRequestController::class, 'store'])->middleware('throttle:10,1,file-request-create')->name('file-requests.store');
-    Route::put('file-requests/{fileRequest}', [FileRequestController::class, 'update'])->whereNumber('fileRequest')->name('file-requests.update');
-    Route::delete('file-requests/{fileRequest}', [FileRequestController::class, 'revoke'])->whereNumber('fileRequest')->name('file-requests.revoke');
-    Route::get('file-requests/{fileRequest}/submissions', [FileRequestController::class, 'submissions'])->whereNumber('fileRequest')->name('file-requests.submissions');
+    Route::middleware(RequireVerifiedSharingAccount::class)->group(function (): void {
+        Route::get('file-requests', [FileRequestController::class, 'index'])->name('file-requests.index');
+        Route::post('file-requests', [FileRequestController::class, 'store'])->middleware('throttle:10,1,file-request-create')->name('file-requests.store');
+        Route::put('file-requests/{fileRequest}', [FileRequestController::class, 'update'])->whereNumber('fileRequest')->name('file-requests.update');
+        Route::delete('file-requests/{fileRequest}', [FileRequestController::class, 'revoke'])->whereNumber('fileRequest')->name('file-requests.revoke');
+        Route::get('file-requests/{fileRequest}/submissions', [FileRequestController::class, 'submissions'])->whereNumber('fileRequest')->name('file-requests.submissions');
+    });
     Route::get('shares', [FileShareController::class, 'index'])->name('shares.index');
     Route::post('shares', [FileShareController::class, 'store'])->middleware('throttle:20,1')->name('shares.store');
     Route::put('shares/{share}', [FileShareController::class, 'update'])->whereNumber('share')->name('shares.update');

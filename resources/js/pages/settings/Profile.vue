@@ -22,7 +22,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { edit } from '@/routes/profile';
-import { send } from '@/routes/verification';
+import { notice } from '@/routes/verification';
 
 defineOptions({
     layout: {
@@ -135,28 +135,11 @@ const { t } = useLocalization();
                             class="mt-0.5 size-4 shrink-0 text-amber-500"
                         />
                         <div class="text-muted-foreground text-sm">
-                            Your email address is unverified.
-                            <Link
-                                :href="send()"
-                                as="button"
-                                class="text-primary underline-offset-4 hover:underline"
-                            >
-                                <span class="inline-flex items-center gap-1">
-                                    Re-send the verification email
-                                    <Send class="size-3" />
-                                </span>
+                            <p>{{ t('Your email address is unverified.') }}</p>
+                            <p v-if="!page.props.mailAvailable">{{ t('Email delivery is not configured. Ask an administrator to verify your account.') }}</p>
+                            <Link :href="notice()" class="text-primary inline-flex items-center gap-1 underline-offset-4 hover:underline">
+                                {{ t('Email verification') }} <Send class="size-3" />
                             </Link>
-
-                            <div
-                                v-if="
-                                    page.props.status ===
-                                    'verification-link-sent'
-                                "
-                                class="mt-1 font-medium text-emerald-600 dark:text-emerald-400"
-                            >
-                                A new verification link has been sent to your
-                                email address.
-                            </div>
                         </div>
                     </div>
 

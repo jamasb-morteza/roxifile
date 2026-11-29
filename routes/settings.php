@@ -1,5 +1,6 @@
 <?php
 
+use App\Domains\Identity\Http\Controllers\Settings\MailSettingsController;
 use App\Domains\Identity\Http\Controllers\Settings\ProfileController;
 use App\Domains\Identity\Http\Controllers\Settings\SecurityController;
 use App\Domains\Identity\Http\Controllers\Settings\UserManagementController;
@@ -20,7 +21,15 @@ Route::middleware(['auth'])->group(function () {
         Route::get('/', [UserManagementController::class, 'index'])->name('index');
         Route::post('/', [UserManagementController::class, 'store'])->name('store');
         Route::patch('{user}', [UserManagementController::class, 'update'])->name('update');
+        Route::post('{user}/verify-email', [UserManagementController::class, 'verifyEmail'])->name('verify-email');
         Route::delete('{user}', [UserManagementController::class, 'destroy'])->name('destroy');
+    });
+
+    Route::prefix('settings/mail')->name('settings.mail.')->middleware(['can:manage-users', RequirePassword::class])->group(function () {
+        Route::get('/', [MailSettingsController::class, 'index'])->name('index');
+        Route::put('/', [MailSettingsController::class, 'update'])->name('update');
+        Route::delete('/', [MailSettingsController::class, 'destroy'])->name('destroy');
+        Route::post('test', [MailSettingsController::class, 'test'])->middleware('throttle:3,1')->name('test');
     });
 
     Route::prefix('settings/connections')->name('settings.connections.')->middleware(['can:administer-telegram-connections', RequirePassword::class])->group(function () {
@@ -66,7 +75,7 @@ Route::middleware(['auth'])->group(function () {
     });
 });
 
-Route::middleware(['auth', 'verified'])->group(function () {
+Route::middleware(['auth'])->group(function () {
     Route::delete('settings/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');
 
     Route::get('settings/security', [SecurityController::class, 'edit'])

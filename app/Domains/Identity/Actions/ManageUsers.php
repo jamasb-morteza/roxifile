@@ -4,7 +4,9 @@ namespace App\Domains\Identity\Actions;
 
 use App\Domains\Identity\Data\ManageUserData;
 use App\Domains\Identity\Models\User;
+use Illuminate\Auth\Events\Verified;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 
 class ManageUsers
@@ -51,6 +53,20 @@ class ManageUsers
                 $user->email_verified_at = null;
             }
             $user->save();
+        });
+    }
+
+    public function verifyEmail(User $actor, User $target): void
+    {
+        DB::transaction(function () use ($actor, $target): void {
+            [$admin, $user] = $this->lockUsers($actor, $target);
+            $this->assertAdmin($admin);
+            abort_if($user->deletion_requested_at !== null, 409);
+
+            if (! $user->hasVerifiedEmail() && $user->markEmailAsVerified()) {
+                event(new Verified($user));
+                Log::info('Email manually verified by administrator.', ['actor_id' => $admin->id, 'user_id' => $user->id]);
+            }
         });
     }
 

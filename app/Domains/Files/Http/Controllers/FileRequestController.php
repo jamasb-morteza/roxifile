@@ -12,8 +12,6 @@ class FileRequestController
 {
     public function index(Request $request, ManageFileRequests $requests): Response
     {
-        abort_if($request->user()->email_verified_at === null, 403);
-
         return Inertia::render('file-requests/Index', $requests->listing($request->user()))->toResponse($request)->header('Cache-Control', 'private, no-store')->header('Referrer-Policy', 'no-referrer');
     }
 
