@@ -1,22 +1,23 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { AudioLines, CheckCircle2, CloudDownload, Crosshair, Ellipsis, Radio, ListPlus, ListMusic, LoaderCircle, Music2, Pause, Play, RefreshCw, Search, Trash2, WifiOff, X } from '@lucide/vue';
+import { AudioLines, CheckCircle2, CloudDownload, Crosshair, Ellipsis, Radio, ListPlus, ListMusic, LoaderCircle, Music2, Pause, Play, RefreshCw, Search, Trash2, Tag, WifiOff, X } from '@lucide/vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '@/components/ui/dropdown-menu';
-import type { MediaPlaylist } from '@/lib/browserDownloads';
+import type { MediaPlaylist, MediaTag } from '@/lib/browserDownloads';
 import MediaPagination from '@/components/MediaPagination.vue';
 import MediaDownloadProgress from '@/components/MediaDownloadProgress.vue';
 import { mediaPageSize } from '@/lib/mediaPagination';
 import { chatPlaybackId, musicRequest, type ChatTrack, type ChatTrackPage, type ChatQueueTrack } from '@/lib/chatMusic';
 
-const props = defineProps<{ id: number; name: string; offline: boolean; connected: boolean; offlineReady: boolean; offlineUrl: string; initialSync: boolean; currentId: number | null; playing: boolean; savedIds: ReadonlySet<number>; downloading: boolean; downloadId?: number; downloadPercent?: number; cancellingDownload?: boolean; destinations: MediaPlaylist[]; mutating: boolean }>();
-const emit = defineEmits<{ play: [id: number, tracks: ChatQueueTrack[]]; remove: []; ready: []; toggleOffline: []; catalog: [id: number, tracks: ChatTrack[], count: number]; download: [track: ChatTrack]; add: [track: ChatTrack, playlist: number]; removeOffline: [track: ChatTrack]; cancelDownload: [] }>();
+const props = defineProps<{ id: number; name: string; offline: boolean; connected: boolean; offlineReady: boolean; offlineUrl: string; initialSync: boolean; currentId: number | null; playing: boolean; savedIds: ReadonlySet<number>; downloading: boolean; downloadId?: number; downloadPercent?: number; cancellingDownload?: boolean; destinations: MediaPlaylist[]; mutating: boolean; tagOptions: MediaTag[]; playlistTags: MediaTag[] }>();
+const emit = defineEmits<{ play: [id: number, tracks: ChatQueueTrack[]]; remove: []; ready: []; toggleOffline: []; catalog: [id: number, tracks: ChatTrack[], count: number]; download: [track: ChatTrack]; add: [track: ChatTrack, playlist: number]; removeOffline: [track: ChatTrack]; cancelDownload: []; editTags: [track: ChatTrack]; editPlaylistTags: [] }>();
 const tracks = shallowRef<ChatTrack[]>([]);
 const page = ref(1);
 const perPage = ref(50);
 const total = ref(0);
 const appliedSearch = ref('');
+const tagId = ref<number | null>(null);
 const preparing = ref(false);
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let pendingLoad: AbortController | undefined;
@@ -50,6 +51,7 @@ async function focusTrack(id: number) {
     clearTimeout(searchTimer);
     search.value = '';
     appliedSearch.value = '';
+    tagId.value = null;
     if (!await load(id)) return;
     await nextTick();
     const row = list.value?.querySelector<HTMLElement>('[data-chat-track-id="' + id + '"]');
@@ -58,10 +60,17 @@ async function focusTrack(id: number) {
     viewport.scrollTo({ top: viewport.scrollTop + row.getBoundingClientRect().top - viewport.getBoundingClientRect().top - (viewport.clientHeight - row.offsetHeight) / 2, behavior: 'instant' });
     row.focus({ preventScroll: true });
 }
-defineExpose({ focusTrack });
+async function refreshTags() { cachedQueue = undefined; await load(); }
+defineExpose({ focusTrack, refreshTags });
 
 const controller = new AbortController();
 const filtered = computed(() => tracks.value);
+function changeTag(): void {
+    pendingQueue?.abort();
+    cachedQueue = undefined;
+    page.value = 1;
+    void load(undefined, true);
+}
 function changePage(value: number): void {
     page.value = value;
     void load(undefined, true);
@@ -83,14 +92,16 @@ watch(search, (value) => {
 });
 async function playTrack(id: number): Promise<void> {
     if (preparing.value || loading.value) return;
-    const query = appliedSearch.value;
+    const params = new URLSearchParams({ search: appliedSearch.value });
+    if (tagId.value !== null) params.set('tag_id', String(tagId.value));
+    const query = params.toString();
     preparing.value = true;
     error.value = '';
     const request = new AbortController();
     pendingQueue = request;
     try {
         if (!cachedQueue || cachedQueue.search !== query || cachedQueue.count !== count.value) {
-            const result = await musicRequest<{queue: ChatQueueTrack[]}>('/media/chat-playlists/' + props.id + '/queue?' + new URLSearchParams({search: query}), undefined, request.signal);
+            const result = await musicRequest<{queue: ChatQueueTrack[]}>('/media/chat-playlists/' + props.id + '/queue?' + query, undefined, request.signal);
             cachedQueue = { search: query, count: count.value, rows: result.queue };
         }
         if (!request.signal.aborted) emit('play', id, cachedQueue.rows);
@@ -112,6 +123,7 @@ async function load(focusId?: number, resetScroll = false, silent = false): Prom
     pendingLoad = request;
     if (!silent) { loading.value = true; error.value = ''; }
     const params = new URLSearchParams({ page: String(page.value), per_page: String(perPage.value), search: appliedSearch.value });
+    if (tagId.value !== null) params.set('tag_id', String(tagId.value));
     if (focusId !== undefined) params.set('focus_id', String(focusId));
     try {
         const result = await musicRequest<ChatTrackPage>('/media/chat-playlists/' + props.id + '/tracks?' + params, undefined, request.signal);
@@ -189,6 +201,11 @@ onBeforeUnmount(() => { controller.abort(); pendingLoad?.abort(); pendingQueue?.
                     </div>
                     <Button v-if="searchOpen" variant="ghost" size="icon" class="size-7 shrink-0" aria-label="Close search" title="Close search" @click="toggleSearch"><X class="size-3.5" /></Button>
                 </div>
+                <select v-if="tagOptions.length" v-model="tagId" class="bg-background h-8 max-w-36 rounded-md border px-2 text-xs" aria-label="Filter tracks by tag" :disabled="offline" @change="changeTag">
+                    <option :value="null">All tags</option>
+                    <option v-for="tag in tagOptions" :key="tag.id" :value="tag.id">{{ tag.name }}</option>
+                </select>
+                <Button variant="ghost" size="icon" class="size-8" aria-label="Playlist tags" title="Playlist tags" :disabled="offline" @click="emit('editPlaylistTags')"><Tag class="size-4" /></Button>
                 <div class="mx-0.5 h-5 w-px bg-border" aria-hidden="true" />
                 <Button size="icon" class="size-8" aria-label="Play all" title="Play all" :disabled="offline || loading || preparing || !filtered.length" @click="playTrack(filtered[0].id)"><LoaderCircle v-if="preparing" class="size-4 animate-spin" /><Play v-else class="size-4" /></Button>
                 <Button v-if="syncing" variant="ghost" size="icon" class="size-8" aria-label="Pause sync" title="Pause sync" :disabled="paused" @click="paused = true"><Pause class="size-4" /></Button>
@@ -199,6 +216,9 @@ onBeforeUnmount(() => { controller.abort(); pendingLoad?.abort(); pendingQueue?.
                 <Button variant="ghost" size="icon" class="size-8 hover:text-destructive" aria-label="Delete playlist" title="Delete playlist" :disabled="syncing || offline" @click="confirmDelete = !confirmDelete"><Trash2 class="size-4" /></Button>
             </div>
         </header>
+        <div v-if="playlistTags.length" class="flex flex-wrap gap-1">
+            <span v-for="tag in playlistTags" :key="tag.id" class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs"><span v-if="tag.color" class="size-2 rounded-full" :style="{ backgroundColor: tag.color }" />{{ tag.name }}</span>
+        </div>
         <div v-if="confirmDelete" class="flex shrink-0 flex-wrap items-center gap-2 rounded-lg border p-2 text-sm"><span class="flex-1">Remove this playlist? Telegram messages will remain untouched.</span><Button variant="outline" size="sm" @click="confirmDelete = false">Cancel</Button><Button variant="destructive" size="sm" @click="emit('remove'); confirmDelete = false">Delete playlist</Button></div>
         <p v-if="offline" class="shrink-0 rounded-lg border p-2 text-xs text-muted-foreground">Connect to the internet to stream or sync Telegram music.</p>
         <div v-if="downloading && !filtered.some(track => chatPlaybackId(track.id) === downloadId)" class="flex shrink-0 items-center justify-end gap-2 text-xs text-muted-foreground" role="status">
@@ -222,6 +242,7 @@ onBeforeUnmount(() => { controller.abort(); pendingLoad?.abort(); pendingQueue?.
                 <DropdownMenu>
                     <DropdownMenuTrigger as-child><Button variant="ghost" size="icon" class="size-8 shrink-0" aria-label="Add to playlist" title="Track actions" :disabled="offline || mutating"><Ellipsis class="size-4" /></Button></DropdownMenuTrigger>
                     <DropdownMenuContent align="end" class="max-h-72 overflow-y-auto min-w-48">
+                        <DropdownMenuItem @select="emit('editTags', track)"><Tag class="size-4" /> Manage tags</DropdownMenuItem>
                         <div class="px-2 py-1.5 text-xs font-medium text-muted-foreground">Add to playlist</div>
                         <DropdownMenuItem v-for="playlist in destinations" :key="playlist.id" :disabled="playlist.chat_track_ids?.includes(track.id)" @select="emit('add', track, playlist.id)"><ListPlus class="size-4" /><span class="flex-1 truncate">{{ playlist.name }}</span><CheckCircle2 v-if="playlist.chat_track_ids?.includes(track.id)" class="size-4 text-emerald-500" /></DropdownMenuItem>
                         <DropdownMenuItem v-if="!destinations.length" disabled>Create a manual playlist first</DropdownMenuItem>
@@ -229,9 +250,12 @@ onBeforeUnmount(() => { controller.abort(); pendingLoad?.abort(); pendingQueue?.
                     </DropdownMenuContent>
                 </DropdownMenu>
                 </div>
+                <div v-if="track.tags?.length" class="flex flex-wrap gap-1 pb-2 ps-12">
+                    <span v-for="tag in track.tags" :key="tag.id" class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs"><span v-if="tag.color" class="size-2 rounded-full" :style="{ backgroundColor: tag.color }" />{{ tag.name }}</span>
+                </div>
                 <MediaDownloadProgress v-if="downloading && downloadId === chatPlaybackId(track.id)" :percent="downloadPercent" :cancelling="cancellingDownload" class="mb-2" @cancel="emit('cancelDownload')" />
             </div>
-            <p v-if="!filtered.length && !loading && !syncing" class="p-10 text-center text-sm text-muted-foreground">{{ search ? 'No matching tracks.' : 'No music yet. Sync this chat to discover tracks.' }}</p>
+            <p v-if="!filtered.length && !loading && !syncing" class="p-10 text-center text-sm text-muted-foreground">{{ search || tagId !== null ? 'No matching tracks.' : 'No music yet. Sync this chat to discover tracks.' }}</p>
         </div>
         <MediaPagination :page="page" :size="perPage" :total="total" :loading="loading" @page="changePage" @size="changeSize" />
     </section>

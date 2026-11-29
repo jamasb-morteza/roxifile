@@ -52,6 +52,8 @@ type Tag = {
     name: string;
     files_count: number;
     directories_count: number;
+    chat_tracks_count: number;
+    playlists_count: number;
     color: string | null;
     icon: string | null;
     description: string | null;
@@ -313,6 +315,8 @@ function filterFiles(tag: Tag): void {
                             t('Files')
                         }}</TableHead>
                         <TableHead class="hidden sm:table-cell">{{ t('Folders') }}</TableHead>
+                        <TableHead class="hidden md:table-cell">{{ t('Chat tracks') }}</TableHead>
+                        <TableHead class="hidden md:table-cell">{{ t('Playlists') }}</TableHead>
                         <TableHead class="w-24 text-right">Actions</TableHead>
                     </TableRow>
                 </TableHeader>
@@ -359,6 +363,8 @@ function filterFiles(tag: Tag): void {
                         <TableCell class="hidden sm:table-cell">
                             <Badge variant="secondary">{{ tag.directories_count }}</Badge>
                         </TableCell>
+                        <TableCell class="hidden md:table-cell">{{ tag.chat_tracks_count }}</TableCell>
+                        <TableCell class="hidden md:table-cell">{{ tag.playlists_count }}</TableCell>
                         <TableCell class="text-right">
                             <div class="flex justify-end gap-1">
                                 <Button
@@ -764,7 +770,7 @@ function filterFiles(tag: Tag): void {
                     <DialogTitle>Delete tag</DialogTitle>
                     <DialogDescription>
                         Delete “{{ deleteTarget?.name }}”? It will be removed
-                        from {{ deleteTarget?.files_count ?? 0 }} file(s) and {{ deleteTarget?.directories_count ?? 0 }} folder(s). The files and folders themselves are not affected. {{ t("Child tags move to the deleted tag’s parent.") }}
+                        from {{ deleteTarget?.files_count ?? 0 }} file(s) and {{ deleteTarget?.directories_count ?? 0 }} folder(s). It will also be removed from {{ deleteTarget?.chat_tracks_count ?? 0 }} chat track(s) and {{ deleteTarget?.playlists_count ?? 0 }} playlist(s). The items themselves are not affected. {{ t("Child tags move to the deleted tag’s parent.") }}
                     </DialogDescription>
                 </DialogHeader>
                 <DialogFooter class="mt-4">

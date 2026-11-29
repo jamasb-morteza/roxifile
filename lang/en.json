@@ -416,5 +416,14 @@
   "One or more selected files are unavailable.": "One or more selected files are unavailable.",
   "Some changes could not be saved. Review the selected files before retrying.": "Some changes could not be saved. Review the selected files before retrying.",
   "File tags updated": "File tags updated",
-  "Selected files": "Selected files"
+  "Selected files": "Selected files",
+  "Manage tags": "Manage tags",
+  "Tags saved": "Tags saved",
+  "Could not save your change.": "Could not save your change.",
+  "Playlist tags": "Playlist tags",
+  "Filter playlists by tag": "Filter playlists by tag",
+  "Chat tracks": "Chat tracks",
+  "All tags": "All tags",
+  "Playlists": "Playlists",
+  "Create": "Create"
 }

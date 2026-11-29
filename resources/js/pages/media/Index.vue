@@ -30,6 +30,9 @@ import MediaCover from '@/components/MediaCover.vue';
 import MediaDiscovery from '@/components/MediaDiscovery.vue';
 import ChatMusicDiscovery from '@/components/ChatMusicDiscovery.vue';
 import ChatMusicPlaylist from '@/components/ChatMusicPlaylist.vue';
+import MediaTagEditor from '@/components/MediaTagEditor.vue';
+import type { MediaTag } from '@/lib/browserDownloads';
+import { file as fileTags, track as chatTags, playlist as playlistTags } from '@/actions/App/Domains/Media/Http/Controllers/SetMediaTagsController';
 import MediaPagination from '@/components/MediaPagination.vue';
 import InlineDownloadProgress from '@/components/MediaDownloadProgress.vue';
 import { lastMediaPage, mediaPageSize } from '@/lib/mediaPagination';
@@ -116,7 +119,6 @@ import {
 } from '@/routes/media/playlists';
 import { playback, update as updateTrack } from '@/routes/media/tracks';
 import { index as filesIndex, streamDownload } from '@/routes/files';
-import { attach, detach } from '@/routes/files/tags';
 
 type Track = {
     id: number;
@@ -130,10 +132,11 @@ type Track = {
     discovered: boolean;
     favorite: boolean;
     rating: number | null;
-    tags: { id: number; name: string }[];
+    tags: MediaTag[];
     details?: MediaDetails | null;
 };
 const props = defineProps<{
+    tagOptions: MediaTag[];
     directoryId: number | null;
     directories: { id: number; path: string }[];
     artwork: { id: number; name: string }[];
@@ -170,8 +173,18 @@ const folderName = ref('');
 const folderParent = ref<number | null>(null);
 const confirmFolderDeletion = ref(false);
 const deleteConfirmationOpen = ref(false);
-const tagEditor = ref<number | null>(null);
-const tagName = ref('');
+const mediaTagOpen = ref(false);
+const mediaTagTarget = ref<{ title: string; url: string; tags: MediaTag[] }>({ title: '', url: '', tags: [] });
+function editMediaTags(kind: 'file' | 'chat' | 'playlist', id: number, title: string, tags: MediaTag[]): void {
+    if (offlineMode.value) return;
+    mediaTagTarget.value = { title, url: kind === 'file' ? fileTags.url(id) : kind === 'chat' ? chatTags.url(Math.abs(id)) : playlistTags.url(id), tags };
+    mediaTagOpen.value = true;
+}
+function mediaTagsSaved(): void {
+    router.reload({ only: ['tracks', 'chatTracks', 'playlists', 'tagOptions'] });
+    void chatPlaylist.value?.refreshTags();
+}
+const playlistTagFilter = ref<number | null>(null);
 const exportIds = ref<number[]>([]);
 const exportOpen = ref(false);
 const exportNames = computed(
@@ -286,10 +299,10 @@ async function addChatToPlaylist(track: ChatTrack, playlist: number, remove = fa
 }
 const manualChatTracks = computed<Track[]>(() => (props.chatTracks ?? []).map(track => ({
     ...track, id: chatPlaybackId(track.id), filename: track.name, encrypted: false, protected: false,
-    streamable: true, discovered: false, favorite: false, rating: null, tags: [],
+    streamable: true, discovered: false, favorite: false, rating: null, tags: track.tags ?? [],
 })));
 function chatMetadata(id: number): ChatTrack | undefined {
-    return chatCatalog.get(id) ?? props.chatTracks?.find(track => chatPlaybackId(track.id) === id);
+    return props.chatTracks?.find(track => chatPlaybackId(track.id) === id) ?? chatCatalog.get(id);
 }
 function changeMixedMembership(id: number, playlist: number, remove = false): void {
     const track = chatMetadata(id);
@@ -392,15 +405,17 @@ const offlineTracks = computed(() => {
     }));
 });
 const activeTag = ref<number | null>(null);
-const availableTags = computed(() =>
-    Array.from(
-        new Map(
-            props.tracks
-                .flatMap((track) => track.tags)
-                .map((tag) => [tag.id, tag]),
-        ).values(),
-    ),
-);
+const availableTags = computed(() => offlineMode.value
+    ? Array.from(new Map(offlineTracks.value.flatMap(track => track.tags).map(tag => [tag.id, tag])).values())
+    : props.tagOptions);
+function matchesMediaTagQuery(track: Track, query: string): boolean {
+    return track.tags.some(tag => {
+        const option = props.tagOptions.find(item => item.id === tag.id);
+        return [tag.name, ...(option?.aliases ?? [])].some(name => name.toLocaleLowerCase().includes(query));
+    });
+}
+const playlistTagOptions = computed(() => props.tagOptions.filter(tag => props.playlists.some(playlist => playlist.tags?.some(item => item.id === tag.id))));
+
 
 const search = ref('');
 const discoveryQuery = ref('');
@@ -434,7 +449,7 @@ const matchingTracks = computed(() => {
         (track) =>
             (!offlineMode.value || copyIds.value.has(track.id)) &&
             (!query ||
-                mediaTrackName(track).toLocaleLowerCase().includes(query)) &&
+                mediaTrackName(track).toLocaleLowerCase().includes(query) || matchesMediaTagQuery(track, query)) &&
             (activeTag.value === null ||
                 track.tags.some((tag) => tag.id === activeTag.value)),
     );
@@ -957,6 +972,7 @@ const { t } = useLocalization();
                 <Button variant="ghost" class="justify-start gap-3 rounded-lg text-primary" :disabled="offlineMode" @click="chatDiscoveryOpen = true"><Send class="size-4" /> Chat Music Discovery</Button>
             </nav>
             <ChatMusicDiscovery v-model:open="chatDiscoveryOpen" @created="chatCreated" />
+            <MediaTagEditor v-model:open="mediaTagOpen" :title="mediaTagTarget.title" :url="mediaTagTarget.url" :tags="mediaTagTarget.tags" :options="tagOptions" @saved="mediaTagsSaved" />
             <h2
                 class="text-muted-foreground mt-5 mb-2 text-xs font-semibold tracking-wider uppercase"
             >
@@ -966,8 +982,15 @@ const { t } = useLocalization();
                 aria-label="Playlists"
                 class="flex flex-wrap gap-1 lg:flex-col"
             >
+                <label v-if="playlistTagOptions.length" class="flex items-center gap-2 text-xs text-muted-foreground">
+                    <Tag class="size-3.5" />
+                    <select v-model="playlistTagFilter" class="bg-background min-w-0 flex-1 rounded-md border p-1.5" :aria-label="t('Filter playlists by tag')">
+                        <option :value="null">{{ t('All tags') }}</option>
+                        <option v-for="tag in playlistTagOptions" :key="tag.id" :value="tag.id">{{ tag.name }}</option>
+                    </select>
+                </label>
                 <template
-                    v-for="entry in navigation"
+                    v-for="entry in navigation.filter(item => item.kind === 'folder' || playlistTagFilter === null || playlistMap.get(item.id)?.tags?.some(tag => tag.id === playlistTagFilter))"
                     :key="entry.kind + entry.id"
                 >
                     <Button
@@ -1143,7 +1166,7 @@ const { t } = useLocalization();
                     >
                 </div>
             </header>
-            <ChatMusicPlaylist ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
+            <ChatMusicPlaylist :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
             <template v-else>
             <div
                 v-if="selected === null && !offlineMode"
@@ -1269,6 +1292,10 @@ const { t } = useLocalization();
                     >Edit smart playlist rules</Button
                 >
             </div>
+            <Button v-if="activePlaylist && !offlineMode" size="sm" variant="outline" @click="editMediaTags('playlist', activePlaylist.id, activePlaylist.name, activePlaylist.tags ?? [])"><Tag class="size-4" />{{ t('Playlist tags') }}</Button>
+            <div v-if="activePlaylist?.tags?.length" class="flex flex-wrap gap-1">
+                <span v-for="tag in activePlaylist.tags" :key="tag.id" class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs"><span v-if="tag.color" class="size-2 rounded-full" :style="{ backgroundColor: tag.color }" />{{ tag.name }}</span>
+            </div>
             <Dialog v-model:open="smartPlaylistOpen">
                 <DialogContent class="max-h-[90dvh] overflow-y-auto">
                     <DialogTitle>{{
@@ -1283,6 +1310,7 @@ const { t } = useLocalization();
                     <MediaSmartPlaylistForm
                         v-if="smartPlaylistOpen"
                         :playlist="smartPlaylistBeingEdited"
+                        :tag-options="tagOptions"
                         @save="saveSmartPlaylist"
                     />
                 </DialogContent>
@@ -1655,26 +1683,8 @@ const { t } = useLocalization();
                                 :key="tag.id"
                                 class="inline-flex gap-1 rounded-full border px-2"
                             >
-                                {{ tag.name }}
-                                <button
-                                    v-if="
-                                        !offlineMode && tracksById.has(track.id)
-                                    "
-                                    :disabled="mutationPending"
-                                    :aria-label="'Remove tag ' + tag.name"
-                                    @click="
-                                        submit(
-                                            'delete',
-                                            detach.url({
-                                                file: track.id,
-                                                tag: tag.id,
-                                            }),
-                                            {},
-                                        )
-                                    "
-                                >
-                                    <X class="size-3" />
-                                </button>
+                                <span v-if="tag.color" class="size-2 self-center rounded-full" :style="{ backgroundColor: tag.color }" />{{ tag.name }}
+
                             </span>
                         </div>
                     </div>
@@ -1771,20 +1781,10 @@ const { t } = useLocalization();
                         </option>
                     </select>
                     <Button
-                        v-if="
-                            !offlineMode &&
-                            !track.protected &&
-                            tracksById.has(track.id)
-                        "
-                        size="icon"
-                        variant="ghost"
-                        aria-label="Tag track"
-                        @click="
-                            tagEditor = track.id;
-                            tagName = '';
-                        "
-                        ><Tag class="size-4"
-                    /></Button>
+                        v-if="!offlineMode && !track.protected && (track.id < 0 ? chatMetadata(track.id) : tracksById.has(track.id))"
+                        size="icon" variant="ghost" :aria-label="t('Manage tags')" :title="t('Manage tags')"
+                        @click="editMediaTags(track.id < 0 ? 'chat' : 'file', track.id, mediaTrackName(track), track.tags)"
+                    ><Tag class="size-4" /></Button>
                     <Button
                         v-if="
                             track.id > 0 && activePlaylist &&
@@ -1806,30 +1806,7 @@ const { t } = useLocalization();
                         "
                         ><X class="size-4"
                     /></Button>
-                    <form
-                        v-if="tagEditor === track.id && !offlineMode"
-                        class="flex w-full gap-2"
-                        @submit.prevent="
-                            submit(
-                                'post',
-                                attach.url(track.id),
-                                { tags: [tagName] },
-                                () => {
-                                    tagEditor = null;
-                                },
-                            )
-                        "
-                    >
-                        <Input
-                            v-model="tagName"
-                            aria-label="Tag name"
-                            maxlength="50"
-                            required
-                        />
-                        <Button type="submit" :disabled="mutationPending"
-                            >Add tag</Button
-                        >
-                    </form>
+
                     <InlineDownloadProgress v-if="downloadRequest && downloadProgress?.id === track.id" :percent="downloadProgress.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" :cancelling="cancellingDownload" class="basis-full" @cancel="cancelDownloads" />
                 </li>
             </ul>

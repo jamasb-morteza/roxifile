@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Domains\Files\Models\Tag;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
@@ -161,5 +162,51 @@ class ChatMusicSyncTest extends TestCase
     {
         $this->expectException(\RuntimeException::class);
         (new MusicMessageReader)->search(1, 10, 0, fn () => ['messages' => [['id' => 10]]], fn ($id) => $id);
+    }
+
+    public function test_chat_track_and_playlist_tags_filter_pages_and_queue_and_drive_smart_playlists(): void
+    {
+        $user = User::factory()->create();
+        $account = TelegramAccount::factory()->forUser($user)->create(['status' => 'connected']);
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'telegram_account_id' => $account->id, 'method' => 'personal']);
+        $chat = -1000000000123;
+        $track = fn ($id) => ['telegram_message_id' => $id, 'name' => "Song {$id}.mp3", 'mime_type' => 'audio/mpeg', 'size' => 10, 'details' => ['title' => 'Song']];
+        Http::fake([
+            '*/dialogs' => Http::response(['chats' => [['id' => (string) $chat, 'name' => 'Music', 'type' => 'channel']]]),
+            '*/search/0/0' => Http::response(['tracks' => [$track(10), $track(5)], 'latest' => 10, 'next_offset' => 5, 'complete' => true]),
+        ]);
+        $this->withoutVite()->actingAs($user);
+        $playlist = $this->postJson('/media/chat-playlists', ['account_id' => $account->id, 'chat_id' => $chat])->assertCreated()->json('id');
+        $this->postJson("/media/chat-playlists/{$playlist}/sync")->assertOk();
+        $trackId = DB::table('media_tracks')->where('telegram_message_id', 5)->value('id');
+        $tag = $this->postJson('/tags', ['name' => 'Focus', 'aliases' => ['coding'], 'color' => '#123456'])->assertCreated()->json('tag.id');
+        $target = Tag::factory()->forUser($user)->create(['name' => 'Work']);
+        $foreign = Tag::factory()->create();
+
+        $this->putJson("/media/chat-tracks/{$trackId}/tags", ['tag_ids' => [$tag]])->assertOk()->assertJsonPath('tags.0.id', $tag);
+        $this->putJson("/media/playlists/{$playlist}/tags", ['tag_ids' => [$tag]])->assertOk();
+        $this->putJson("/media/chat-tracks/{$trackId}/tags", ['tag_ids' => [$foreign->id]])->assertUnprocessable();
+        $this->getJson("/media/chat-playlists/{$playlist}/tracks?tag_id={$tag}")->assertOk()
+            ->assertJsonPath('count', 2)->assertJsonPath('total', 1)->assertJsonPath('tracks.0.tags.0.color', '#123456');
+        $this->getJson("/media/chat-playlists/{$playlist}/tracks?search=coding")->assertOk()->assertJsonPath('total', 1);
+        $this->getJson("/media/chat-playlists/{$playlist}/queue?tag_id={$tag}")->assertOk()->assertJsonCount(1, 'queue')->assertJsonPath('queue.0.0', $trackId);
+        $smart = $this->postJson('/media/playlists', ['name' => 'Coding', 'smart_rules' => ['tag_id' => $tag]])->assertCreated()->json('id');
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('playlists.0.tags.0.id', $tag)->where('playlists.1.chat_track_ids', [$trackId])
+            ->where('chatTracks.0.tags.0.id', $tag)->etc());
+        $this->getJson('/tags')->assertJsonPath('tags.0.chat_tracks_count', 1)->assertJsonPath('tags.0.playlists_count', 1);
+        $this->actingAs(User::factory()->create())->putJson("/media/playlists/{$playlist}/tags", ['tag_ids' => []])->assertNotFound();
+        $this->putJson("/media/chat-tracks/{$trackId}/tags", ['tag_ids' => []])->assertNotFound();
+        $this->actingAs($user)->patchJson('/tags/'.$tag, ['name' => $target->name])->assertOk();
+        $this->assertDatabaseHas('media_track_tags', ['media_track_id' => $trackId, 'tag_id' => $target->id]);
+        $this->assertDatabaseHas('media_playlist_tags', ['media_playlist_id' => $playlist, 'tag_id' => $target->id]);
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page->where('playlists.1.smart_rules.tag_id', $target->id)->where('playlists.1.chat_track_ids', [$trackId])->etc());
+        $connection->update(['status' => 'disabled']);
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page->where('playlists.1.track_count', 0)->etc());
+        $this->putJson("/media/chat-tracks/{$trackId}/tags", ['tag_ids' => []])->assertNotFound();
+        $this->deleteJson('/tags/'.$target->id)->assertOk();
+        $this->assertDatabaseCount('media_track_tags', 0);
+        $this->assertDatabaseCount('media_playlist_tags', 0);
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page->where('playlists.1.track_count', 0)->etc());
     }
 }

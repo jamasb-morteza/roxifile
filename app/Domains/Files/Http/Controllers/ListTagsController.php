@@ -3,6 +3,7 @@
 namespace App\Domains\Files\Http\Controllers;
 
 use App\Domains\Files\Models\Tag;
+use App\Domains\Media\Actions\ManageMediaTags;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -22,10 +23,13 @@ class ListTagsController
             ->orderBy('name')
             ->get();
 
+        $usage = app(ManageMediaTags::class)->usageCounts($request->user()->id);
         $payload = $tags->map(fn (Tag $t): array => [
             ...$t->organizationData(),
             'files_count' => $t->files_count,
             'directories_count' => $t->directories_count,
+            'chat_tracks_count' => (int) ($usage['chat_tracks_count'][$t->id] ?? 0),
+            'playlists_count' => (int) ($usage['playlists_count'][$t->id] ?? 0),
         ])->all();
 
         if ($request->expectsJson()) {

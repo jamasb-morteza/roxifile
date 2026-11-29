@@ -1,7 +1,7 @@
-import type { BrowserSnapshot } from './browserDownloads';
+import type { BrowserSnapshot, MediaTag } from './browserDownloads';
 export type MusicConnection = { id: number; name: string; shared: boolean };
 export type MusicChat = { id: string; name: string; type: 'private' | 'group' | 'supergroup' | 'channel' };
-export type ChatTrack = { id: number; name: string; mime_type: string; size: number; published_at?: number | null; details: { title?: string | null; artist?: string | null; duration?: number | null } | null };
+export type ChatTrack = { tags?: MediaTag[]; id: number; name: string; mime_type: string; size: number; published_at?: number | null; details: { title?: string | null; artist?: string | null; duration?: number | null } | null };
 
 export type ChatQueueTrack = [id: number, filename: string, mime: string, title: string | null];
 export type ChatTrackPage = { tracks: ChatTrack[]; count: number; total: number; page: number; per_page: number; last_page: number; complete: boolean };
@@ -32,7 +32,7 @@ export function playlistPlaybackIds(playlist: { file_ids: number[]; chat_track_i
 
 export function chatBrowserSnapshot(track: ChatTrack): BrowserSnapshot {
     return { id: chatPlaybackId(track.id), media_source: 'telegram-chat', name: track.name, storage_name: track.name,
-        mime_type: track.mime_type, size: track.size, directory_path: '', description: null, tags: [], connection_id: null,
+        mime_type: track.mime_type, size: track.size, directory_path: '', description: null, tags: track.tags ?? [], connection_id: null,
         encryption_mode: 'none', encryption_header: null, metadata_protected: false, protected_metadata: null, vault_envelope: null };
 }
 

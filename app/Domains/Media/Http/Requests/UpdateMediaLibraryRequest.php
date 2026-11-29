@@ -54,7 +54,8 @@ class UpdateMediaLibraryRequest extends FormRequest
             default => [
                 'name' => [$this->isMethod('post') ? 'required' : 'sometimes', 'string', 'max:100'],
                 'cover_file_id' => $artwork,
-                'smart_rules' => ['sometimes', 'array:tag,minimum_rating,favorite_only,metadata,minimum_plays', 'min:1', 'prohibits:file_ids,ordered_file_ids,add_file_ids,add_file_id,remove_file_id'],
+                'smart_rules' => ['sometimes', 'array:tag,tag_id,minimum_rating,favorite_only,metadata,minimum_plays', 'min:1', 'prohibits:file_ids,ordered_file_ids,add_file_ids,add_file_id,remove_file_id'],
+                'smart_rules.tag_id' => ['sometimes', 'nullable', 'integer', Rule::exists('tags', 'id')->where($owned)],
                 'smart_rules.tag' => ['sometimes', 'nullable', 'string', 'max:255'],
                 'smart_rules.minimum_rating' => ['sometimes', 'nullable', 'integer', 'between:1,10'],
                 'smart_rules.favorite_only' => ['sometimes', 'boolean'],

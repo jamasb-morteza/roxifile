@@ -37,6 +37,7 @@ use App\Domains\Files\Http\Controllers\UploadFileController;
 use App\Domains\Media\Http\Controllers\ChatMusicDiscoveryController;
 use App\Domains\Media\Http\Controllers\ChatMusicPlaylistController;
 use App\Domains\Media\Http\Controllers\MediaLibraryController;
+use App\Domains\Media\Http\Controllers\SetMediaTagsController;
 use App\Domains\Telegram\Http\Controllers\ConfigureConnectionEncryptionController;
 use App\Domains\Telegram\Http\Controllers\ConfirmRoxiProvisioningController;
 use App\Domains\Telegram\Http\Controllers\CreateBotConnectionController;
@@ -67,6 +68,9 @@ Route::middleware(['auth'])->group(function (): void {
     Route::get('media/chat-tracks/{track}/stream', [ChatMusicPlaylistController::class, 'stream'])->whereNumber('track')->name('media.chat-tracks.stream');
     Route::get('media/chat-discovery/connections', [ChatMusicDiscoveryController::class, 'index'])->name('media.chat-discovery.connections');
     Route::get('media/chat-discovery/connections/{account}/chats', [ChatMusicDiscoveryController::class, 'chats'])->whereNumber('account')->middleware('throttle:10,1')->name('media.chat-discovery.chats');
+    Route::put('media/tracks/{file}/tags', [SetMediaTagsController::class, 'file'])->whereNumber('file')->name('media.tracks.tags');
+    Route::put('media/chat-tracks/{track}/tags', [SetMediaTagsController::class, 'track'])->whereNumber('track')->name('media.chat-tracks.tags');
+    Route::put('media/playlists/{playlist}/tags', [SetMediaTagsController::class, 'playlist'])->whereNumber('playlist')->name('media.playlists.tags');
     Route::get('media', [MediaLibraryController::class, 'index'])->name('media.index');
     Route::patch('media/library', [MediaLibraryController::class, 'directory'])->name('media.library');
     Route::post('media/playlists', [MediaLibraryController::class, 'store'])->name('media.playlists.store');

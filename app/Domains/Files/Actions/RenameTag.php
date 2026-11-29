@@ -5,6 +5,7 @@ namespace App\Domains\Files\Actions;
 use App\Domains\Files\Data\QueueTelegramMetadataData;
 use App\Domains\Files\Models\Tag;
 use App\Domains\Identity\Models\User;
+use App\Domains\Media\Actions\ManageMediaTags;
 use Illuminate\Support\Facades\DB;
 
 class RenameTag
@@ -33,6 +34,7 @@ class RenameTag
                 $tag->update($metadata);
 
                 if ($aliases !== null) {
+                    app(ManageMediaTags::class)->preserveSmartTagRules($tag);
                     $this->manageTagAliases->replace($tag, $aliases);
                 }
 
@@ -59,6 +61,7 @@ class RenameTag
                 $directoryIds = $tag->directories()->withTrashed()->where('directories.user_id', $tag->user_id)->pluck('directories.id');
                 $existing->directories()->syncWithoutDetaching($directoryIds);
                 $tag->directories()->detach();
+                app(ManageMediaTags::class)->transferTag($tag->id, $existing->id);
                 $this->manageTagAliases->merge($tag, $existing);
                 Tag::query()->where('user_id', $tag->user_id)->where('parent_id', $tag->id)->update(['parent_id' => $existing->id]);
                 $tag->update(['parent_id' => null]);
@@ -71,6 +74,7 @@ class RenameTag
                 return $existing->refresh()->load('aliases');
             }
 
+            app(ManageMediaTags::class)->preserveSmartTagRules($tag);
             $tag->update(['name' => $newName, ...$metadata]);
             if ($aliases !== null) {
                 $this->manageTagAliases->replace($tag, array_values(array_filter($aliases, fn (string $alias): bool => $alias !== $newName)));

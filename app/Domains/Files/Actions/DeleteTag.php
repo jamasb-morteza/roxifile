@@ -5,6 +5,7 @@ namespace App\Domains\Files\Actions;
 use App\Domains\Files\Data\QueueTelegramMetadataData;
 use App\Domains\Files\Models\Tag;
 use App\Domains\Identity\Models\User;
+use App\Domains\Media\Actions\ManageMediaTags;
 use Illuminate\Support\Facades\DB;
 
 class DeleteTag
@@ -19,7 +20,9 @@ class DeleteTag
             $files = $tag->files()->get();
             $tag->files()->detach();
             $tag->directories()->detach();
+            app(ManageMediaTags::class)->preserveSmartTagRules($tag);
             $tag->aliases()->delete();
+            app(ManageMediaTags::class)->transferTag($tag->id);
             $tag->delete();
             foreach ($files as $file) {
                 app(QueueTelegramMetadata::class)->handle(new QueueTelegramMetadataData($file->id, $file->status, $file->telegram_message_id));

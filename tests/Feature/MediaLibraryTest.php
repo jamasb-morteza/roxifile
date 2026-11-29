@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
+use App\Domains\Files\Models\Tag;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramConnection;
@@ -351,5 +352,30 @@ class MediaLibraryTest extends TestCase
         $this->deleteJson('/media/playlists/'.$id)->assertNotFound();
         $this->assertDatabaseHas('media_playlists', ['id' => $id, 'user_id' => $owner->id]);
         $this->patchJson('/media/tracks/'.$track->id, ['favorite' => true])->assertForbidden();
+    }
+
+    public function test_file_track_tags_reuse_file_manager_tags_and_smart_rules_match_canonical_id(): void
+    {
+        $user = User::factory()->create();
+        $directory = Directory::factory()->forUser($user)->create();
+        $file = File::factory()->uploaded()->create(['user_id' => $user->id, 'directory_id' => $directory->id, 'file_type' => 'audio']);
+        $tag = Tag::factory()->forUser($user)->create(['name' => 'Focus']);
+        $foreign = Tag::factory()->create();
+        $this->withoutVite()->actingAs($user);
+        $this->patchJson('/media/library', ['directory_id' => $directory->id])->assertOk();
+        $this->putJson('/media/tracks/'.$file->id.'/tags', ['tag_ids' => [$tag->id]])->assertOk()->assertJsonPath('tags.0.id', $tag->id);
+        $this->assertDatabaseHas('file_tags', ['file_id' => $file->id, 'tag_id' => $tag->id]);
+        $this->putJson('/media/tracks/'.$file->id.'/tags', ['tag_ids' => [$foreign->id]])->assertUnprocessable();
+        $this->postJson('/media/playlists', ['name' => 'Focus', 'smart_rules' => ['tag_id' => $tag->id]])->assertCreated();
+        $this->patchJson('/tags/'.$tag->id, ['name' => 'Renamed'])->assertOk();
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('tracks.0.tags.0.name', 'Renamed')->where('playlists.0.file_ids', [$file->id])->etc());
+        $this->putJson('/media/tracks/'.$file->id.'/tags', ['tag_ids' => []])->assertOk();
+        $this->assertDatabaseMissing('file_tags', ['file_id' => $file->id]);
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page->where('playlists.0.file_ids', [])->etc());
+
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => 'contents_and_metadata']);
+        $protected = File::factory()->uploaded()->create(['user_id' => $user->id, 'telegram_connection_id' => $connection->id, 'file_type' => 'audio']);
+        $this->putJson('/media/tracks/'.$protected->id.'/tags', ['tag_ids' => [$tag->id]])->assertUnprocessable()->assertJsonValidationErrors('file');
     }
 }

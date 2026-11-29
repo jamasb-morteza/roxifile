@@ -17,6 +17,7 @@ class SyncChatMusic
         private readonly AuthorizeMusicDiscovery $access,
         private readonly DiscoverMusicChats $discovery,
         private readonly TransferChatMusic $transfer,
+        private readonly ManageMediaTags $mediaTags,
     ) {}
 
     public function create(User $user, int $account, int $chat): int
@@ -98,30 +99,42 @@ class SyncChatMusic
         }
     }
 
-    private function trackQuery(object $source, string $search): Builder
+    private function trackQuery(object $source, string $search, ?int $tagId = null): Builder
     {
         $query = DB::table('media_tracks')->where('media_source_id', $source->id);
+        if ($tagId !== null) {
+            $query->whereExists(fn (Builder $tags) => $tags->selectRaw('1')->from('media_track_tags as mt')
+                ->join('tags', 'tags.id', '=', 'mt.tag_id')->whereColumn('mt.media_track_id', 'media_tracks.id')
+                ->where('tags.user_id', $source->user_id)->whereNull('tags.deleted_at')->where('tags.id', $tagId));
+        }
         if ($search !== '') {
             // Treat search text literally, including SQL wildcard characters.
             $pattern = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($search)).'%';
             $grammar = DB::connection()->getQueryGrammar();
             $columns = ['name', 'details->title', 'details->artist'];
-            $query->where(function (Builder $scope) use ($columns, $grammar, $pattern): void {
+            $query->where(function (Builder $scope) use ($columns, $grammar, $pattern, $source): void {
                 foreach ($columns as $column) {
                     $scope->orWhereRaw('LOWER('.$grammar->wrap($column).") LIKE ? ESCAPE '!'", [$pattern]);
                 }
+                $scope->orWhereExists(fn (Builder $tags) => $tags->selectRaw('1')->from('media_track_tags as mt')
+                    ->join('tags', 'tags.id', '=', 'mt.tag_id')->whereColumn('mt.media_track_id', 'media_tracks.id')
+                    ->where('tags.user_id', $source->user_id)->whereNull('tags.deleted_at')
+                    ->where(fn (Builder $names) => $names->whereRaw("LOWER(tags.name) LIKE ? ESCAPE '!'", [$pattern])
+                        ->orWhereExists(fn (Builder $aliases) => $aliases->selectRaw('1')->from('tag_aliases as a')
+                            ->whereColumn('a.tag_id', 'tags.id')->where('a.user_id', $source->user_id)
+                            ->whereRaw("LOWER(a.name) LIKE ? ESCAPE '!'", [$pattern]))));
             });
         }
 
         return $query;
     }
 
-    public function tracks(User $user, int $playlist, int $page = 1, int $perPage = 50, string $search = '', ?int $focusId = null): array
+    public function tracks(User $user, int $playlist, int $page = 1, int $perPage = 50, string $search = '', ?int $focusId = null, ?int $tagId = null): array
     {
         $source = $this->source($user, $playlist);
-        $query = $this->trackQuery($source, $search);
+        $query = $this->trackQuery($source, $search, $tagId);
         $total = $query->count();
-        $count = $search === '' ? $total : DB::table('media_tracks')->where('media_source_id', $source->id)->count();
+        $count = $search === '' && $tagId === null ? $total : DB::table('media_tracks')->where('media_source_id', $source->id)->count();
         $lastPage = max(1, (int) ceil($total / $perPage));
         if ($focusId !== null) {
             $message = (clone $query)->where('id', $focusId)->value('telegram_message_id');
@@ -130,19 +143,20 @@ class SyncChatMusic
         }
         $page = max(1, min($lastPage, $page));
         $tracks = $query->orderByDesc('telegram_message_id')->forPage($page, $perPage)
-            ->get(['id', 'name', 'mime_type', 'size', 'published_at', 'details'])
-            ->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true)])->all();
+            ->get(['id', 'name', 'mime_type', 'size', 'published_at', 'details']);
+        $tags = $this->mediaTags->trackTags($user->id, $tracks->pluck('id')->map(intval(...))->all());
+        $tracks = $tracks->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true), 'tags' => $tags->get($track->id, [])])->all();
 
         return ['tracks' => $tracks, 'count' => $count, 'total' => $total, 'page' => $page, 'per_page' => $perPage, 'last_page' => $lastPage, 'complete' => (bool) $source->history_complete && (int) $source->sync_offset === 0];
     }
 
-    public function queue(User $user, int $playlist, string $search): array
+    public function queue(User $user, int $playlist, string $search, ?int $tagId = null): array
     {
         $source = $this->source($user, $playlist);
 
         // Only fetched on playback, not when browsing pages; no file sizes,
         // dates, or other metadata are needed by the playback queue.
-        return $this->trackQuery($source, $search)->orderByDesc('telegram_message_id')
+        return $this->trackQuery($source, $search, $tagId)->orderByDesc('telegram_message_id')
             ->get(['id', 'name', 'mime_type', 'details->title as title'])
             ->map(fn ($track) => [(int) $track->id, $track->name, $track->mime_type, $track->title])->all();
     }

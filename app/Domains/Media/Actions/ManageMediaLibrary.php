@@ -4,6 +4,7 @@ namespace App\Domains\Media\Actions;
 
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
+use App\Domains\Files\Models\Tag;
 use App\Domains\Media\Data\UpdateMediaLibraryData;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Runtime\TelegramDownloadStreamToken;
@@ -14,6 +15,8 @@ use Illuminate\Validation\ValidationException;
 
 class ManageMediaLibrary
 {
+    public function __construct(private readonly ManageMediaTags $mediaTags) {}
+
     /** @return array<string, mixed> */
     public function browse(int $userId): array
     {
@@ -41,6 +44,10 @@ class ManageMediaLibrary
                 'file_ids' => json_decode($playlist->file_ids, true, flags: JSON_THROW_ON_ERROR),
                 'smart_rules' => $playlist->smart_rules === null ? null : json_decode($playlist->smart_rules, true, flags: JSON_THROW_ON_ERROR),
             ]);
+        $playlistTags = $this->mediaTags->playlistTags($userId, $playlists->pluck('id')->all());
+        $playlists = $playlists->map(fn (array $playlist): array => [...$playlist, 'tags' => $playlistTags->get($playlist['id'], [])]);
+        $tagOptions = Tag::query()->where('user_id', $userId)->with('aliases')->orderBy('name')->get()
+            ->map(fn (Tag $tag): array => $tag->organizationData());
         $folders = $this->folders($userId)->orderBy('id')->get(['id', 'name', 'parent_id'])->map(fn (object $folder): array => [
             'id' => (int) $folder->id,
             'name' => $folder->name,
@@ -51,10 +58,16 @@ class ManageMediaLibrary
         $recent = (clone $history)->orderByDesc('last_playback_id')->limit(10)->get();
         $most = $history->orderByDesc('play_count')->orderByDesc('last_playback_id')->limit(10)->get();
         $historyIds = $recent->pluck('file_id')->merge($most->pluck('file_id'))->unique();
+        $tagLookup = [];
+        foreach ($tagOptions as $tag) {
+            foreach ([$tag['name'], ...$tag['aliases']] as $name) {
+                $tagLookup[$name] = $tag['id'];
+            }
+        }
         $hasSmartPlaylists = $playlists->contains(fn (array $playlist): bool => $playlist['smart_rules'] !== null);
         $tracks = File::query()->where('user_id', $userId)->where('status', 'uploaded')->where(fn ($query) => $query->whereIn('file_type', ['audio', 'video'])->orWhereNotNull('encryption_header'))
             ->when(! $hasSmartPlaylists, fn ($scope) => $scope->where(fn ($query) => $query->whereIntegerInRaw('directory_id', $directoryIds)->orWhereIntegerInRaw('id', $playlists->pluck('file_ids')->flatten()->unique()->values())->orWhereIntegerInRaw('id', $preferences->where('favorite', true)->keys())->orWhereIntegerInRaw('id', $historyIds)))
-            ->with(['tags:id,name', 'connection:id,encryption_mode,method'])->orderBy('name')->orderBy('id')->get()
+            ->with(['tags:id,name,color,icon', 'connection:id,encryption_mode,method'])->orderBy('name')->orderBy('id')->get()
             ->map(fn (File $file): array => [
                 'id' => $file->id,
                 'name' => $file->name,
@@ -68,7 +81,7 @@ class ManageMediaLibrary
                     && $file->size > 0
                     && $file->size <= TelegramDownloadStreamToken::MAX_FILE_BYTES,
                 'discovered' => in_array($file->directory_id, $directoryIds, true),
-                'tags' => $file->tags->map(fn ($tag): array => ['id' => $tag->id, 'name' => $tag->name]),
+                'tags' => $file->connection?->encryption_mode === 'contents_and_metadata' ? collect() : $file->tags->map(fn ($tag): array => ['id' => $tag->id, 'name' => $tag->name, 'color' => $tag->color, 'icon' => $tag->icon]),
                 'favorite' => (bool) ($preferences->get($file->id)->favorite ?? false),
                 'rating' => isset($preferences[$file->id]->rating) ? (int) $preferences[$file->id]->rating : null,
             ]);
@@ -77,9 +90,12 @@ class ManageMediaLibrary
             $plays = $playlists->contains(fn (array $playlist): bool => isset($playlist['smart_rules']['minimum_plays']))
                 ? $this->playbackHistoryQuery($userId)->pluck('play_count', 'file_id')
                 : collect();
-            $playlists = $playlists->map(function (array $playlist) use ($tracks, $plays): array {
+            $playlists = $playlists->map(function (array $playlist) use ($tracks, $plays, $tagLookup): array {
                 $rules = $playlist['smart_rules'];
                 if ($rules !== null) {
+                    if (! isset($rules['tag_id']) && isset($rules['tag'])) {
+                        $rules['tag_id'] = $tagLookup[$rules['tag']] ?? 0;
+                    }
                     $playlist['file_ids'] = $tracks
                         ->filter(fn (array $track): bool => $this->matchesSmartPlaylist($track, $rules, (int) ($plays[$track['id']] ?? 0)))
                         ->pluck('id')->values()->all();
@@ -98,17 +114,46 @@ class ManageMediaLibrary
             ->where('p.user_id', $userId)->where('s.user_id', $userId)
             ->orderBy('pt.position')->orderByDesc('t.telegram_message_id')
             ->get(['pt.media_playlist_id', 'pt.media_track_id'])->groupBy('media_playlist_id');
-        $playlists = $playlists->map(function (array $playlist) use ($memberships): array {
+        $smartTagIds = $playlists->filter(fn (array $playlist): bool => $playlist['smart_rules'] !== null
+            && ! ($playlist['smart_rules']['favorite_only'] ?? false)
+            && ! isset($playlist['smart_rules']['minimum_rating']) && ! isset($playlist['smart_rules']['minimum_plays']))
+            ->map(fn (array $playlist) => $playlist['smart_rules']['tag_id'] ?? $tagLookup[$playlist['smart_rules']['tag'] ?? ''] ?? null)->filter()->unique()->values();
+        $smartChat = collect();
+        if ($smartTagIds->isNotEmpty()) {
+            $smartChat = DB::table('media_tracks as t')->join('media_sources as s', 's.id', '=', 't.media_source_id')
+                ->join('media_track_tags as mt', 'mt.media_track_id', '=', 't.id')
+                ->join('tags', 'tags.id', '=', 'mt.tag_id')
+                ->where('s.user_id', $userId)->where('tags.user_id', $userId)->whereNull('tags.deleted_at')
+                ->whereIn('mt.tag_id', $smartTagIds)
+                ->whereExists(fn (Builder $query) => $query->selectRaw('1')->from('media_playlist_tracks as pt')
+                    ->join('media_playlists as p', 'p.id', '=', 'pt.media_playlist_id')
+                    ->whereColumn('pt.media_track_id', 't.id')->where('p.user_id', $userId))
+                ->orderBy('t.name')->orderBy('t.id')->get(['t.id', 't.details', 'mt.tag_id', 't.media_source_id', 's.telegram_account_id', 's.chat_id']);
+            $smartChat = $this->mediaTags->accessibleTracks($userId, $smartChat)->groupBy('tag_id');
+        }
+        $playlists = $playlists->map(function (array $playlist) use ($memberships, $smartChat, $tagLookup): array {
             $playlist['chat_track_ids'] = $memberships->get($playlist['id'], collect())->pluck('media_track_id')->map(intval(...))->all();
+            $rules = $playlist['smart_rules'];
+            $tagId = $rules['tag_id'] ?? $tagLookup[$rules['tag'] ?? ''] ?? null;
+            if ($rules !== null && $tagId !== null && ! ($rules['favorite_only'] ?? false) && ! isset($rules['minimum_rating']) && ! isset($rules['minimum_plays'])) {
+                $playlist['chat_track_ids'] = $smartChat->get($tagId, collect())->filter(function (object $track) use ($rules): bool {
+                    $metadata = $rules['metadata'] ?? null;
+                    $details = json_decode($track->details ?? '{}', true) ?? [];
+                    $searchable = implode(' ', array_intersect_key($details, array_flip(['title', 'artist', 'album', 'genre'])));
+
+                    return $metadata === null || str_contains(mb_strtolower($searchable), mb_strtolower($metadata));
+                })->pluck('id')->map(intval(...))->all();
+            }
             $playlist['track_count'] = count($playlist['file_ids']) + count($playlist['chat_track_ids']);
 
             return $playlist;
         });
         $manualTrackIds = $playlists->whereNull('media_source_id')->pluck('chat_track_ids')->flatten()->unique();
+        $chatTags = $this->mediaTags->trackTags($userId, $manualTrackIds->values()->all());
         $chatTracks = DB::table('media_tracks')->whereIn('id', $manualTrackIds)->get()
             ->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type,
                 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at,
-                'details' => json_decode($track->details ?? 'null', true)]);
+                'details' => json_decode($track->details ?? 'null', true), 'tags' => $chatTags->get($track->id, [])]);
 
         $artwork = File::query()->where('user_id', $userId)->where('status', 'uploaded')->where('file_type', 'image')
             ->whereNull('encryption_header')->whereIn('mime_type', File::ARTWORK_MIME_TYPES)
@@ -116,6 +161,7 @@ class ManageMediaLibrary
 
         return [
             'artwork' => $artwork,
+            'tagOptions' => $tagOptions,
             'directoryId' => $directoryId,
             'directories' => $directories,
             'playlists' => $playlists,
@@ -167,7 +213,8 @@ class ManageMediaLibrary
         $details = $track['details'] ?? [];
         $searchable = implode(' ', array_intersect_key($details, array_flip(['title', 'artist', 'album', 'genre'])));
 
-        return (($rules['tag'] ?? null) === null || $track['tags']->contains('name', $rules['tag']))
+        return (! isset($rules['tag_id']) || $track['tags']->contains('id', $rules['tag_id']))
+            && (! isset($rules['tag']) || isset($rules['tag_id']) || $track['tags']->contains('name', $rules['tag']))
             && ($track['rating'] ?? 0) >= ($rules['minimum_rating'] ?? 0)
             && (! ($rules['favorite_only'] ?? false) || $track['favorite'])
             && ($metadata === null || str_contains(mb_strtolower($searchable), mb_strtolower($metadata)))

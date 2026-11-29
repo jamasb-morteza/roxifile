@@ -21,3 +21,11 @@ test('chat snapshots are distinct from file manager copies and cached playlist I
     assert.deepEqual(fileBrowserCopies([snapshot, {...snapshot, id: 42}]).map(copy => copy.id), [42]);
     assert.deepEqual(playlistPlaybackIds({file_ids: [42], chat_track_ids: [42, 43]}), [42, -42, -43]);
 });
+
+test('chat music offline snapshots retain canonical track tags', async () => {
+    const { sanitizeBrowserSnapshot } = await import('../../resources/js/lib/browserDownloads.ts');
+    const tags = [{ id: 7, name: 'Focus', color: '#123456' }];
+    const snapshot = chatBrowserSnapshot({ id: 42, name: 'Song.mp3', mime_type: 'audio/mpeg', size: 10, details: null, tags });
+    assert.equal(sanitizeBrowserSnapshot(snapshot).tags[0].id, 7);
+    assert.equal(sanitizeBrowserSnapshot(snapshot).tags[0].name, 'Focus');
+});

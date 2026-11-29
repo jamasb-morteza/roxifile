@@ -238,7 +238,10 @@ function requireAccount(account: number): void {
             'The active account changed. Reopen Browser downloads.',
         );
 }
+export type MediaTag = { id: number; name: string; color?: string | null; icon?: string | null; aliases?: string[] };
+
 export type MediaSmartRules = {
+    tag_id?: number | null;
     tag?: string | null;
     minimum_rating?: number | null;
     favorite_only?: boolean;
@@ -247,6 +250,7 @@ export type MediaSmartRules = {
 };
 
 export type MediaPlaylist = {
+    tags?: MediaTag[];
     media_source_id?: number | null;
     chat_track_ids?: number[];
     track_count?: number;
