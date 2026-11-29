@@ -14,6 +14,7 @@ import {
     Bookmark,
     LayoutGrid,
     Music2,
+    ListMusic,
     Tags,
 } from '@lucide/vue';
 import { computed } from 'vue';
@@ -34,6 +35,7 @@ import {
     SidebarMenuItem,
 } from '@/components/ui/sidebar';
 import { dashboard, documentation } from '@/routes';
+import { index as sharedPlaylistsIndex } from '@/routes/shared-playlists';
 import { index as mediaIndex } from '@/routes/media';
 import { index as filesIndex } from '@/routes/files';
 import { index as workspacesIndex } from '@/routes/workspaces';
@@ -108,6 +110,11 @@ const mainNavItems = computed<NavItem[]>(() => [
         title: t('Tags'),
         href: tagsIndex(),
         icon: Tags,
+    },
+    {
+        title: t('Shared playlists'),
+        href: sharedPlaylistsIndex(),
+        icon: ListMusic,
     },
     {
         title: t('Sharing'),

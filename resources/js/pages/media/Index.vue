@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { index as sharedPlaylistsIndex } from '@/routes/shared-playlists';
 import { useLocalization } from '@/composables/useLocalization';
 import { Head, router, useHttp, usePage } from '@inertiajs/vue3';
 import {
@@ -1184,6 +1185,7 @@ const { t } = useLocalization();
                     >
                 </div>
             </header>
+            <Button v-if="activeChatPlaylist && !offlineMode" size="sm" variant="outline" @click="router.get(sharedPlaylistsIndex.url(), {source_playlist_id:activeChatPlaylist.id})">{{ t('Share playlist') }}</Button>
             <ChatMusicPlaylist :preference-pending="mutationPending" @preference="(id, changes) => saveTrackPreference(-id, changes)" :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
             <template v-else>
             <div
@@ -1310,6 +1312,7 @@ const { t } = useLocalization();
                     >Edit smart playlist rules</Button
                 >
             </div>
+            <Button v-if="activePlaylist && !activePlaylist.smart_rules && !offlineMode" size="sm" variant="outline" @click="router.get(sharedPlaylistsIndex.url(), {source_playlist_id:activePlaylist.id})">{{ t('Share playlist') }}</Button>
             <Button v-if="activePlaylist && !offlineMode" size="sm" variant="outline" @click="editMediaTags('playlist', activePlaylist.id, activePlaylist.name, activePlaylist.tags ?? [])"><Tag class="size-4" />{{ t('Playlist tags') }}</Button>
             <div v-if="activePlaylist?.tags?.length" class="flex flex-wrap gap-1">
                 <span v-for="tag in activePlaylist.tags" :key="tag.id" class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs"><span v-if="tag.color" class="size-2 rounded-full" :style="{ backgroundColor: tag.color }" />{{ tag.name }}</span>

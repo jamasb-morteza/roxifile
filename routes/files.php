@@ -44,6 +44,7 @@ use App\Domains\Media\Http\Controllers\ChatMusicDiscoveryController;
 use App\Domains\Media\Http\Controllers\ChatMusicPlaylistController;
 use App\Domains\Media\Http\Controllers\MediaLibraryController;
 use App\Domains\Media\Http\Controllers\SetMediaTagsController;
+use App\Domains\Media\Http\Controllers\SharedPlaylistController;
 use App\Domains\Telegram\Http\Controllers\ConfigureConnectionEncryptionController;
 use App\Domains\Telegram\Http\Controllers\ConfirmRoxiProvisioningController;
 use App\Domains\Telegram\Http\Controllers\CreateBotConnectionController;
@@ -94,6 +95,27 @@ Route::middleware(['auth'])->group(function (): void {
     Route::put('media/tracks/{file}/tags', [SetMediaTagsController::class, 'file'])->whereNumber('file')->name('media.tracks.tags');
     Route::put('media/chat-tracks/{track}/tags', [SetMediaTagsController::class, 'track'])->whereNumber('track')->name('media.chat-tracks.tags');
     Route::put('media/playlists/{playlist}/tags', [SetMediaTagsController::class, 'playlist'])->whereNumber('playlist')->name('media.playlists.tags');
+    Route::prefix('shared-playlists')->name('shared-playlists.')->group(function (): void {
+        Route::get('/', [SharedPlaylistController::class, 'index'])->name('index');
+        Route::post('/', [SharedPlaylistController::class, 'store'])->middleware('throttle:10,1,playlist-create')->name('store');
+        Route::get('candidates', [SharedPlaylistController::class, 'candidates'])->middleware('throttle:30,1,playlist-candidates')->name('candidates');
+        Route::prefix('{token}')->where(['token' => '[a-f0-9]{64}'])->group(function (): void {
+            Route::get('/', [SharedPlaylistController::class, 'show'])->name('show');
+            Route::put('/', [SharedPlaylistController::class, 'update'])->name('update');
+            Route::delete('/', [SharedPlaylistController::class, 'revoke'])->name('revoke');
+            Route::post('members', [SharedPlaylistController::class, 'member'])->middleware('throttle:20,1,playlist-member')->name('members.store');
+            Route::delete('members/{member}', [SharedPlaylistController::class, 'removeMember'])->whereNumber('member')->name('members.destroy');
+            Route::post('entries', [SharedPlaylistController::class, 'add'])->middleware('throttle:20,1,playlist-add')->name('entries.store');
+            Route::delete('entries/unavailable', [SharedPlaylistController::class, 'prune'])->name('entries.prune');
+            Route::put('entries/order', [SharedPlaylistController::class, 'order'])->name('entries.order');
+            Route::delete('entries/{entry}', [SharedPlaylistController::class, 'remove'])->whereNumber('entry')->name('entries.destroy');
+            Route::post('reaction', [SharedPlaylistController::class, 'reaction'])->name('reaction');
+            Route::post('clone', [SharedPlaylistController::class, 'clone'])->middleware('throttle:10,1,playlist-clone')->name('clone');
+            Route::post('entries/{entry}/prepare', [SharedPlaylistController::class, 'prepare'])->whereNumber('entry')->middleware('throttle:30,1,playlist-prepare')->name('entries.prepare');
+            Route::get('entries/{entry}/status', [SharedPlaylistController::class, 'status'])->whereNumber('entry')->middleware('throttle:120,1,playlist-status')->name('entries.status');
+            Route::get('entries/{entry}/stream', [SharedPlaylistController::class, 'stream'])->whereNumber('entry')->middleware('throttle:120,1,playlist-stream')->name('entries.stream');
+        });
+    });
     Route::get('media', [MediaLibraryController::class, 'index'])->name('media.index');
     Route::patch('media/library', [MediaLibraryController::class, 'directory'])->name('media.library');
     Route::post('media/playlists', [MediaLibraryController::class, 'store'])->name('media.playlists.store');
