@@ -31,9 +31,10 @@ class ManageMediaLibrary
             }
         }
 
-        $playlists = DB::table('media_playlists')->where('user_id', $userId)->orderBy('id')->get(['id', 'name', 'file_ids', 'folder_id', 'cover_file_id', 'smart_rules'])
+        $playlists = DB::table('media_playlists')->where('user_id', $userId)->orderBy('id')->get(['id', 'name', 'file_ids', 'folder_id', 'cover_file_id', 'smart_rules', 'media_source_id'])
             ->map(fn (object $playlist): array => [
                 'id' => (int) $playlist->id,
+                'media_source_id' => $playlist->media_source_id === null ? null : (int) $playlist->media_source_id,
                 'name' => $playlist->name,
                 'cover_file_id' => $playlist->cover_file_id === null ? null : (int) $playlist->cover_file_id,
                 'folder_id' => $playlist->folder_id === null ? null : (int) $playlist->folder_id,
@@ -191,8 +192,11 @@ class ManageMediaLibrary
             $playlist = $query->lockForUpdate()->first();
             abort_if($playlist === null, 404);
             $changes = $data->changes;
-            if ($playlist->smart_rules !== null && array_intersect_key($changes, array_flip(['file_ids', 'ordered_file_ids', 'add_file_ids', 'add_file_id', 'remove_file_id'])) !== []) {
-                throw ValidationException::withMessages(['file_ids' => 'Edit the smart playlist rules to change its tracks.']);
+            if ($playlist->media_source_id !== null && isset($changes['smart_rules'])) {
+                throw ValidationException::withMessages(['smart_rules' => 'Telegram playlists cannot become smart playlists.']);
+            }
+            if (($playlist->smart_rules !== null || $playlist->media_source_id !== null) && array_intersect_key($changes, array_flip(['file_ids', 'ordered_file_ids', 'add_file_ids', 'add_file_id', 'remove_file_id'])) !== []) {
+                throw ValidationException::withMessages(['file_ids' => 'This playlist manages its tracks automatically.']);
             }
 
             $savedIds = json_decode($playlist->file_ids, true, flags: JSON_THROW_ON_ERROR);
@@ -229,8 +233,16 @@ class ManageMediaLibrary
 
     public function deletePlaylist(UpdateMediaLibraryData $data, int $playlistId): void
     {
-        $deleted = DB::table('media_playlists')->where('user_id', $data->userId)->where('id', $playlistId)->delete();
-        abort_if($deleted === 0, 404);
+        DB::transaction(function () use ($data, $playlistId): void {
+            $this->lockFolderChanges($data->userId);
+            $query = DB::table('media_playlists')->where('user_id', $data->userId)->where('id', $playlistId);
+            $playlist = $query->lockForUpdate()->first();
+            abort_if($playlist === null, 404);
+            $query->delete();
+            if ($playlist->media_source_id !== null) {
+                DB::table('media_sources')->where('user_id', $data->userId)->where('id', $playlist->media_source_id)->delete();
+            }
+        });
     }
 
     public function saveFolder(UpdateMediaLibraryData $data, ?int $folderId = null): int

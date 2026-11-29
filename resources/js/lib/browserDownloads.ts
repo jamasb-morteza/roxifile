@@ -243,6 +243,7 @@ export type MediaSmartRules = {
 };
 
 export type MediaPlaylist = {
+    media_source_id?: number | null;
     id: number;
     name: string;
     file_ids: number[];

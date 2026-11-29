@@ -10,6 +10,7 @@ use App\Domains\Telegram\Runtime\MusicMessageReader;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Inertia\Testing\AssertableInertia;
 use Tests\TestCase;
 
 class ChatMusicSyncTest extends TestCase
@@ -38,6 +39,9 @@ class ChatMusicSyncTest extends TestCase
         $this->postJson("/media/chat-playlists/{$id}/sync")->assertOk()->assertExactJson(['complete' => true, 'count' => 2]);
         $this->postJson("/media/chat-playlists/{$id}/sync")->assertOk()->assertExactJson(['complete' => true, 'count' => 3]);
         $this->getJson("/media/chat-playlists/{$id}/tracks")->assertOk()->assertJsonCount(3, 'tracks')->assertJsonPath('tracks.0.name', 'Song 12.mp3');
+        $this->withoutVite()->get('/media')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('playlists.0.id', $id)->where('playlists.0.media_source_id', DB::table('media_sources')->value('id'))->etc());
+        $this->patchJson("/media/playlists/{$id}", ['smart_rules' => ['favorite_only' => true]])->assertUnprocessable();
         $this->assertDatabaseCount('files', 0);
         $this->assertDatabaseCount('media_playlist_tracks', 3);
         $trackId = DB::table('media_tracks')->where('telegram_message_id', 10)->value('id');
@@ -49,6 +53,10 @@ class ChatMusicSyncTest extends TestCase
         $connection->update(['status' => 'disabled']);
         $this->getJson("/media/chat-tracks/{$trackId}/stream")->assertNotFound();
         $this->getJson("/media/chat-playlists/{$id}/tracks")->assertNotFound();
+        $this->deleteJson("/media/playlists/{$id}")->assertNoContent();
+        $this->assertDatabaseCount('media_sources', 0);
+        $this->assertDatabaseCount('media_tracks', 0);
+        $this->assertDatabaseCount('media_playlist_tracks', 0);
     }
 
     public function test_music_reader_excludes_voice_and_other_peers(): void

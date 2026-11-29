@@ -14,6 +14,7 @@ import {
     Play,
     Plus,
     Search,
+    Send,
     Tag,
     Trash2,
     X,
@@ -23,6 +24,9 @@ import { toast } from 'vue-sonner';
 import MediaExportDialog from '@/components/MediaExportDialog.vue';
 import MediaCover from '@/components/MediaCover.vue';
 import MediaDiscovery from '@/components/MediaDiscovery.vue';
+import ChatMusicDiscovery from '@/components/ChatMusicDiscovery.vue';
+import ChatMusicPlaylist from '@/components/ChatMusicPlaylist.vue';
+import { chatPlaybackId, chatStreamUrl, type ChatTrack } from '@/lib/chatMusic';
 import MediaTrackDetails from '@/components/MediaTrackDetails.vue';
 import MediaSmartPlaylistForm from '@/components/MediaSmartPlaylistForm.vue';
 import MediaThemePicker from '@/components/MediaThemePicker.vue';
@@ -177,8 +181,30 @@ let unsubscribe: (() => void) | undefined;
 const activePlaylist = computed(() =>
     props.playlists.find((playlist) => playlist.id === selected.value),
 );
+const chatDiscoveryOpen = ref(false);
+const initialChatSync = ref<number | null>(null);
+const activeChatPlaylist = computed(() => activePlaylist.value?.media_source_id ? activePlaylist.value : undefined);
+function chatCreated(id: number): void {
+    initialChatSync.value = id;
+    router.reload({ only: ['playlists'], onSuccess: () => { selected.value = id; } });
+}
+function playChat(id: number, tracks: ChatTrack[]): void {
+    if (offlineMode.value) return;
+    player.value?.play(chatPlaybackId(id), tracks.map(track => ({
+        id: chatPlaybackId(track.id),
+        name: track.details?.title || track.name,
+        mime_type: track.mime_type,
+        streamable: true,
+    })));
+}
+function deleteChatPlaylist(): void {
+    const playlist = activeChatPlaylist.value;
+    if (!playlist) return;
+    player.value?.stop();
+    submit('delete', destroyPlaylist.url(playlist.id), {}, () => { selected.value = null; });
+}
 const manualPlaylists = computed(() =>
-    props.playlists.filter((playlist) => !playlist.smart_rules),
+    props.playlists.filter((playlist) => !playlist.smart_rules && !playlist.media_source_id),
 );
 const smartPlaylistOpen = ref(false);
 const smartPlaylistBeingEdited = ref<MediaPlaylist>();
@@ -576,9 +602,15 @@ async function refreshCopies(): Promise<void> {
 }
 
 async function remotePlaybackUrl(id: number, signal: AbortSignal): Promise<string> {
+    if (id < 0) return chatStreamUrl(id);
     return tracksById.value.get(id)?.streamable
         ? streamDownload({ file: id }).url
         : preparedDownloadUrl(id, signal, true);
+}
+
+async function fallbackPlaybackUrl(id: number, signal: AbortSignal): Promise<string> {
+    if (id < 0) throw new Error('Telegram music is unavailable. Try again online.');
+    return preparedDownloadUrl(id, signal, true);
 }
 
 async function remoteEncrypted(id: number, signal: AbortSignal) {
@@ -650,7 +682,7 @@ function updateConnection(): void {
 }
 function cachePlaylists(): void {
     try {
-        cacheMediaPlaylists(account, props.playlists);
+        cacheMediaPlaylists(account, props.playlists.filter(playlist => !playlist.media_source_id));
     } catch {
         toast.error('Playlists could not be cached for offline use.');
     }
@@ -770,7 +802,9 @@ const { t } = useLocalization();
                 >
                     <Search class="size-4" /> {{ t('Discover') }}
                 </Button>
+                <Button variant="ghost" class="justify-start gap-3 rounded-lg text-primary" :disabled="offlineMode" @click="chatDiscoveryOpen = true"><Send class="size-4" /> Chat Music Discovery</Button>
             </nav>
+            <ChatMusicDiscovery v-model:open="chatDiscoveryOpen" @created="chatCreated" />
             <h2
                 class="text-muted-foreground mt-5 mb-2 text-xs font-semibold tracking-wider uppercase"
             >
@@ -816,7 +850,7 @@ const { t } = useLocalization();
                         }"
                         @click="selected = entry.id"
                     >
-                        <ListMusic class="size-4 shrink-0" /><span
+                        <Send v-if="playlists.find(p => p.id === entry.id)?.media_source_id" class="size-4 shrink-0 text-primary" /><ListMusic v-else class="size-4 shrink-0" /><span
                             class="truncate"
                             >{{ entry.name }}</span
                         >
@@ -958,6 +992,8 @@ const { t } = useLocalization();
                     >
                 </div>
             </header>
+            <ChatMusicPlaylist v-if="activeChatPlaylist" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :offline="offlineMode" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
+            <template v-else>
             <div
                 v-if="selected === null && !offlineMode"
                 class="grid gap-4 md:grid-cols-2"
@@ -1703,6 +1739,7 @@ const { t } = useLocalization();
                     @saved="onTrackDetailsSaved"
                 />
             </Dialog>
+            </template>
         </main>
         <div
             class="bg-background sticky bottom-0 z-10 min-w-0 self-end rounded-b-2xl border-t shadow-lg lg:col-span-2"
@@ -1716,7 +1753,7 @@ const { t } = useLocalization();
                 :offline="offlineMode"
                 :remote-url="remotePlaybackUrl"
                 :fallback-remote-url="
-                    (id, signal) => preparedDownloadUrl(id, signal, true)
+                    fallbackPlaybackUrl
                 "
                 :remote-encrypted="remoteEncrypted"
                 @played="recordPlayback"
