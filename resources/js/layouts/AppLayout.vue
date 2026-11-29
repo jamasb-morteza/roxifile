@@ -6,6 +6,7 @@ import {
     browserCatalogAvailable,
     reconcileBrowserCopies,
 } from '@/lib/browserDownloads';
+import { startForegroundPinSync } from '@/lib/offlinePinTransfer';
 import AppLayout from '@/layouts/app/AppSidebarLayout.vue';
 import type { BreadcrumbItem } from '@/types';
 
@@ -15,11 +16,18 @@ function reconcile(): void {
     if (id && browserCatalogAvailable())
         void reconcileBrowserCopies(Number(id)).catch(() => {});
 }
+let stopPins: (() => void) | undefined;
 onMounted(() => {
+    stopPins = startForegroundPinSync(() =>
+        page.props.auth.user?.id ? Number(page.props.auth.user.id) : null,
+    );
     reconcile();
     window.addEventListener('focus', reconcile);
 });
-onUnmounted(() => window.removeEventListener('focus', reconcile));
+onUnmounted(() => {
+    stopPins?.();
+    window.removeEventListener('focus', reconcile);
+});
 watch(
     () => page.props.auth.user?.id,
     (id) => {

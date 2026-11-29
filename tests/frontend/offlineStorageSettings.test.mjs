@@ -209,3 +209,18 @@ test('recovery settings expose explicit code saving, directory restore and separ
         assert.notEqual(persian[key], english[key], key);
     }
 });
+
+test('selective pin controls are wired to files, media and the settings manager with localized budget and confirmation', () => {
+    const read = path => readFileSync(new URL('../../resources/js/'+path,import.meta.url),'utf8');
+    assert.match(read('pages/files/Index.vue'), /OfflinePinButton[^>]+kind="folder"/);
+    assert.match(read('pages/files/Index.vue'), /OfflinePinButton[^>]+kind="file"/);
+    assert.match(read('pages/media/Index.vue'), /OfflinePinButton[^>]+kind="playlist"/);
+    assert.match(read('pages/media/Index.vue'), /OfflinePinButton[^>]+kind="favorites"/);
+    assert.match(read('pages/settings/OfflineStorage.vue'), /<OfflinePinManager :account="account"/);
+    assert.match(read('components/OfflinePinManager.vue'), /freeUnpinnedOfflineSpace\([\s\S]*?true/);
+    for(const key of ['Pin for offline sync','Selective offline sync','Sync pins now','Pause offline sync','Offline storage budget','Free up space','Confirm offline removal']) {
+        assert.ok(english[key],key);
+        assert.ok(persian[key],key);
+        assert.notEqual(english[key],persian[key],key);
+    }
+});

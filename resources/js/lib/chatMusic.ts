@@ -37,7 +37,7 @@ export function chatBrowserSnapshot(track: ChatTrack): BrowserSnapshot {
         encryption_mode: 'none', encryption_header: null, metadata_protected: false, protected_metadata: null, vault_envelope: null };
 }
 
-export async function saveChatMusicOffline(account: number, track: ChatTrack, signal: AbortSignal, progress: (bytes: number, total: number) => void, expectedDriver?: OfflineStorageDriverId) {
+export async function saveChatMusicOffline(account: number, track: ChatTrack, signal: AbortSignal, progress: (bytes: number, total: number) => void, expectedDriver?: OfflineStorageDriverId, pinOnly = false) {
     const { installOfflineShell, saveBrowserCopy, selectedDownloadDriver, browserAccount, browserLogoutEpoch } = await import('./browserDownloads');
     const epoch = browserLogoutEpoch(account);
     const driver = await selectedDownloadDriver(account);
@@ -52,7 +52,7 @@ export async function saveChatMusicOffline(account: number, track: ChatTrack, si
         signal.throwIfAborted();
         if (browserAccount() !== account || browserLogoutEpoch(account) !== epoch)
             throw new Error('The active account changed. Reopen Browser downloads.');
-        return await saveBrowserCopy(account, chatBrowserSnapshot(track), response, signal, bytes => progress(bytes, track.size), driver);
+        return await saveBrowserCopy(account, chatBrowserSnapshot(track), response, signal, bytes => progress(bytes, track.size), driver, pinOnly);
     } finally {
         await response.body?.cancel().catch(() => {});
     }

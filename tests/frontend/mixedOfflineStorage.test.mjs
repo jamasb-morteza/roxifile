@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {
     listBrowserCopies, saveBrowserCopy, resolveBrowserCopy, readBrowserCopy,
     removeBrowserCopy, logoutBrowserCopies, retainBrowserCopies, setBrowserAccount,
-    selectedDownloadDriver, preferredBrowserCopies, availableBrowserCopyIds,
+    selectedDownloadDriver, preferredBrowserCopies, availableBrowserCopyIds, freeUnpinnedOfflineSpace, cacheMediaPlaylists, cachedMediaPlaylists,
     migrateOfflineCopies, removeVerifiedMigrationSources,
     inspectOfflineRecovery, enableOfflineRecovery, recoverOfflineCatalog, cleanRegisteredOfflineOrphans, cleanPrivateOfflineOrphans, reconcileBrowserCopies,
 } from '../../resources/js/lib/browserDownloads.ts';
 import { parseRecoveryCode, recoveryManifestName, sealRecoveryManifest, offlineFingerprint } from '../../resources/js/lib/offlineRecoveryManifest.ts';
+import { readPins, setOfflinePin, setPinBudget, setPinPaused, pinMembers, mutatePins } from '../../resources/js/lib/offlinePinState.ts';
+import { runOfflinePinSync } from '../../resources/js/lib/offlinePinSync.ts';
 import { localFilesystemStorage } from '../../resources/js/lib/localFilesystemStorage.ts';
 import { preferredOfflineDriver, setPreferredOfflineDriver } from '../../resources/js/lib/offlineStorageSettings.ts';
 
@@ -832,4 +834,359 @@ test('recovery account switch while the directory picker is open does not adopt 
     assert.deepEqual(await listBrowserCopies(8), []);
     setBrowserAccount(7);
     assert.deepEqual(await localFilesystemStorage.registeredPaths(7), []);
+});
+
+function pinDependencies(members, downloads = [], resolveOverride) {
+    return {
+        resolve:
+            resolveOverride ??
+            (async (pin) => members[pin.kind + ':' + pin.id] ?? []),
+        list: () => listBrowserCopies(7),
+        driver: () => selectedDownloadDriver(7),
+        async download(member, driver, signal, progress) {
+            downloads.push(member.id);
+            const details =
+                member.id < 0
+                    ? { media_source: 'telegram-chat', mime_type: 'audio/mpeg' }
+                    : {};
+            const data = 'x'.repeat(member.size);
+            await saveBrowserCopy(
+                7,
+                { ...snapshot, id: member.id, size: member.size, ...details },
+                new Response(data),
+                signal,
+                (bytes) => progress(bytes, member.size),
+                driver,
+                true,
+            );
+        },
+    };
+}
+
+test('overlapping file folder and playlist pins download once and membership changes never delete saved snapshots', async (context) => {
+    setup(context);
+    await setOfflinePin(7, 'file', 1, true);
+    await setOfflinePin(7, 'folder', 9, true);
+    await setOfflinePin(7, 'playlist', 8, true);
+    const members = {
+        'file:1': [{ id: 1, size: 5 }],
+        'folder:9': [
+            { id: 1, size: 5 },
+            { id: 2, size: 5 },
+        ],
+        'playlist:8': [{ id: 2, size: 5 }],
+    };
+    const downloads = [];
+    const deps = pinDependencies(members, downloads);
+    const signal = new AbortController().signal;
+    const progress = [];
+    const first = await runOfflinePinSync(7, signal, deps, (update) =>
+        progress.push(update),
+    );
+    assert.equal(first.saved, 2);
+    assert.deepEqual(downloads, [1, 2]);
+    assert.deepEqual([...pinMembers(readPins(7))], [1, 2]);
+    assert.ok(
+        progress.some(
+            (update) => update.phase === 'download' && update.bytes === 5,
+        ),
+    );
+    members['folder:9'] = [{ id: 3, size: 5 }];
+    members['playlist:8'] = [];
+    const second = await runOfflinePinSync(7, signal, deps, () => {});
+    assert.equal(second.saved, 1);
+    assert.equal(second.reused, 1);
+    assert.deepEqual(downloads, [1, 2, 3]);
+    assert.equal((await listBrowserCopies(7)).length, 3);
+    await setOfflinePin(7, 'file', 1, false);
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'xxxxx');
+    assert.deepEqual([...pinMembers(readPins(7))], [3]);
+});
+
+test('failed membership resolution retains previous protection and does not download stale members', async (context) => {
+    setup(context);
+    await setOfflinePin(7, 'folder', 4, true);
+    const signal = new AbortController().signal;
+    await runOfflinePinSync(
+        7,
+        signal,
+        pinDependencies({ 'folder:4': [{ id: 1, size: 5 }] }),
+        () => {},
+    );
+    const row = (await listBrowserCopies(7))[0];
+    await removeBrowserCopy(7, 1);
+    const downloads = [];
+    const result = await runOfflinePinSync(
+        7,
+        signal,
+        pinDependencies({}, downloads, async () => {
+            throw new Error('Offline selection is no longer available.');
+        }),
+        () => {},
+    );
+    assert.equal(result.failures.length, 1);
+    assert.deepEqual(downloads, []);
+    assert.deepEqual(readPins(7).pins[0].members, [1]);
+    assert.equal(readPins(7).pins[0].status, 'unavailable');
+    await assert.rejects(
+        freeUnpinnedOfflineSpace(7, row, true),
+        /Sync or unpin/,
+    );
+});
+
+test('budget blocks writes and migration without discarding old copies and permits explicit free up after unpin', async (context) => {
+    const { local } = setup(context);
+    await save('hello');
+    await localFilesystemStorage.select(7);
+    await setPinBudget(7, 9);
+    await assert.rejects(save('world', { id: 2 }), /budget reached/);
+    const migration = await migrateOfflineCopies(
+        7,
+        'opfs',
+        new AbortController().signal,
+        () => {},
+    );
+    assert.equal(migration.copied, 0);
+    assert.match(migration.failures[0].message, /budget reached/);
+    await setOfflinePin(7, 'file', 1, true);
+    const row = (await listBrowserCopies(7))[0];
+    await assert.rejects(
+        freeUnpinnedOfflineSpace(7, row, true),
+        /Sync or unpin/,
+    );
+    await setOfflinePin(7, 'file', 1, false);
+    await assert.rejects(freeUnpinnedOfflineSpace(7, row, false), /Confirm/);
+    assert.equal(await freeUnpinnedOfflineSpace(7, row, true), 5);
+    assert.deepEqual(await listBrowserCopies(7), []);
+    await save('world', { id: 2 });
+    assert.equal(await (await readBrowserCopy(7, 2)).text(), 'world');
+    assert.equal(local.entries.size, 1);
+});
+
+test('pin sync budget preflight avoids oversized network transfer and reuses a verified copy in either driver', async (context) => {
+    setup(context);
+    await localFilesystemStorage.select(7);
+    setPreferredOfflineDriver(7, 'local', 'ready');
+    await save('hello');
+    setPreferredOfflineDriver(7, 'opfs', 'ready');
+    await setOfflinePin(7, 'favorites', 0, true);
+    await setPinBudget(7, 10);
+    const downloads = [];
+    const result = await runOfflinePinSync(
+        7,
+        new AbortController().signal,
+        pinDependencies(
+            {
+                'favorites:0': [
+                    { id: 1, size: 5 },
+                    { id: 2, size: 6 },
+                    { id: 3, size: 5 },
+                ],
+            },
+            downloads,
+        ),
+        () => {},
+    );
+    assert.deepEqual(downloads, [3]);
+    assert.equal(result.reused, 1);
+    assert.equal(result.saved, 1);
+    assert.match(result.failures[0].message, /budget reached/);
+    assert.equal(
+        (await listBrowserCopies(7)).find((row) => row.id === 3).storage_driver,
+        'opfs',
+    );
+});
+
+test('pause and cancellation preserve completed downloads and resume only missing members', async (context) => {
+    setup(context);
+    await setOfflinePin(7, 'playlist', 1, true);
+    const members = {
+        'playlist:1': [
+            { id: 1, size: 5 },
+            { id: 2, size: 5 },
+        ],
+    };
+    const controller = new AbortController();
+    const deps = pinDependencies(members);
+    const result = await runOfflinePinSync(
+        7,
+        controller.signal,
+        deps,
+        (update) => {
+            if (
+                update.id === 2 &&
+                update.phase === 'download' &&
+                update.bytes === 0
+            )
+                controller.abort();
+        },
+    );
+    assert.equal(result.cancelled, true);
+    assert.equal((await listBrowserCopies(7)).length, 1);
+    await setPinPaused(7, true);
+    const paused = await runOfflinePinSync(
+        7,
+        new AbortController().signal,
+        deps,
+        () => {},
+    );
+    assert.equal(paused.cancelled, true);
+    await setPinPaused(7, false);
+    const resumed = await runOfflinePinSync(
+        7,
+        new AbortController().signal,
+        deps,
+        () => {},
+    );
+    assert.equal(resumed.saved, 1);
+    assert.equal(resumed.reused, 1);
+    assert.equal((await listBrowserCopies(7)).length, 2);
+});
+
+test('pin-only saves recheck membership and deduplicate concurrent manual copies under the catalog lock', async (context) => {
+    setup(context);
+    await save('hello');
+    await setOfflinePin(7, 'file', 1, true);
+    const row = (await listBrowserCopies(7))[0];
+    await saveBrowserCopy(
+        7,
+        snapshot,
+        new Response('world'),
+        new AbortController().signal,
+        () => {},
+        'opfs',
+        true,
+    );
+    assert.equal((await listBrowserCopies(7))[0].path, row.path);
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+    await setOfflinePin(7, 'file', 1, false);
+    await assert.rejects(
+        saveBrowserCopy(
+            7,
+            snapshot,
+            new Response('world'),
+            new AbortController().signal,
+            () => {},
+            'opfs',
+            true,
+        ),
+        /membership changed/,
+    );
+});
+
+test('pin state is account-scoped, persists IDs only and follows explicit logout retention', async (context) => {
+    const { values } = setup(context);
+    await setOfflinePin(7, 'folder', 4, true);
+    await setPinBudget(7, 42);
+    await mutatePins(7, (state) => {
+        state.pins[0].members = [1, -2];
+        state.pins[0].status = 'current';
+    });
+    const encoded = values.get('roxifile.offline-pins.7');
+    assert.deepEqual(JSON.parse(encoded).pins[0].members, [1, -2]);
+    assert.ok(!encoded.includes('name'));
+    setBrowserAccount(8);
+    assert.deepEqual(readPins(8).pins, []);
+    assert.throws(() => readPins(7), /active account changed/);
+    setBrowserAccount(7);
+    retainBrowserCopies(7, true);
+    await logoutBrowserCopies(7);
+    assert.equal(readPins(7).budget, 42);
+    retainBrowserCopies(7, false);
+    await logoutBrowserCopies(7);
+    setBrowserAccount(7);
+    assert.deepEqual(readPins(7), { pins: [], budget: null, paused: true });
+});
+
+test('account changes or an unpin during membership resolution cannot publish stale selection', async (context) => {
+    setup(context);
+    await setOfflinePin(7, 'folder', 4, true);
+    const signal = new AbortController().signal;
+    let downloads = [];
+    const result = await runOfflinePinSync(
+        7,
+        signal,
+        pinDependencies({}, downloads, async () => {
+            await setOfflinePin(7, 'folder', 4, false);
+            return [{ id: 1, size: 5 }];
+        }),
+        () => {},
+    );
+    assert.equal(result.saved, 0);
+    assert.deepEqual(downloads, []);
+    await setOfflinePin(7, 'file', 1, true);
+    await assert.rejects(
+        runOfflinePinSync(
+            7,
+            signal,
+            pinDependencies({}, downloads, async () => {
+                setBrowserAccount(8);
+                return [{ id: 1, size: 5 }];
+            }),
+            () => {},
+        ),
+        /active account changed/,
+    );
+    assert.deepEqual(readPins(8).pins, []);
+    assert.deepEqual(await listBrowserCopies(8), []);
+});
+
+test('chat pins preserve negative IDs and invalid member metadata cannot start downloads', async (context) => {
+    setup(context);
+    await setOfflinePin(7, 'chat', 2, true);
+    const signal = new AbortController().signal;
+    const invalid = await runOfflinePinSync(
+        7,
+        signal,
+        pinDependencies({ 'chat:2': [{ id: -2, size: 5 }] }),
+        () => {},
+    );
+    assert.equal(invalid.saved, 0);
+    assert.match(invalid.failures[0].message, /Invalid offline pin membership/);
+    const member = {
+        id: -2,
+        size: 5,
+        track: {
+            id: 2,
+            name: 'track.mp3',
+            size: 5,
+            mime_type: 'audio/mpeg',
+            details: null,
+        },
+    };
+    const valid = await runOfflinePinSync(
+        7,
+        signal,
+        pinDependencies({ 'chat:2': [member] }),
+        () => {},
+    );
+    assert.equal(valid.saved, 1);
+    assert.equal((await listBrowserCopies(7))[0].id, -2);
+});
+
+test('offline playlist playback sees reconciled pin membership without revisiting media', async context => {
+    setup(context);
+    const playlist={id:8,name:'Mix',file_ids:[1],chat_track_ids:[2]};
+    cacheMediaPlaylists(7,[playlist]);
+    await setOfflinePin(7,'playlist',8,true);
+    await mutatePins(7,state=>{state.pins[0].members=[3,1,-4];state.pins[0].status='current';});
+    assert.deepEqual(cachedMediaPlaylists(7),[{...playlist,file_ids:[3,1],chat_track_ids:[4]}]);
+    await setOfflinePin(7,'playlist',8,false);
+    assert.deepEqual(cachedMediaPlaylists(7),[playlist]);
+});
+
+test('pinned encrypted file writes preserve ciphertext and protected snapshot metadata', async context => {
+    setup(context);
+    await setOfflinePin(7,'file',1,true);
+    await localFilesystemStorage.select(7);
+    setPreferredOfflineDriver(7,'local','ready');
+    const ciphertext=Uint8Array.of(4,255,0,11,7);
+    const snapshotEncrypted={...snapshot,encryption_mode:'contents_and_metadata',encryption_header:'header',connection_id:2,metadata_protected:true,storage_name:'opaque',protected_metadata:{version:1,salt:'salt',iv:'iv',ciphertext:'sealed'},vault_envelope:{version:1,iterations:600000,salt:'salt',password:{iv:'iv',ciphertext:'wrapped'},recovery:{iv:'iv',ciphertext:'wrapped'}}};
+    await saveBrowserCopy(7,snapshotEncrypted,new Response(ciphertext),new AbortController().signal,()=>{},'local',true);
+    const row=(await listBrowserCopies(7))[0];
+    assert.equal(row.name,'Protected file');
+    assert.equal(row.storage_driver,'local');
+    assert.deepEqual(row.protected_metadata,snapshotEncrypted.protected_metadata);
+    assert.deepEqual(new Uint8Array(await (await readBrowserCopy(7,1)).arrayBuffer()),ciphertext);
+    assert.ok(!JSON.stringify(readPins(7)).includes('sealed'));
 });

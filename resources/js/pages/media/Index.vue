@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OfflinePinButton from '@/components/OfflinePinButton.vue';
 import { index as sharedPlaylistsIndex } from '@/routes/shared-playlists';
 import { useLocalization } from '@/composables/useLocalization';
 import type { TranslationKey } from '@/lib/localization.js';
@@ -1205,6 +1206,10 @@ const { t } = useLocalization();
                     >
                 </div>
             </header>
+            <div v-if="!offlineMode && (activePlaylist || activeChatPlaylist || selected === 'favorites')" class="flex flex-wrap gap-2">
+                <OfflinePinButton v-if="activePlaylist || activeChatPlaylist" :account="account" kind="playlist" :id="(activePlaylist || activeChatPlaylist)!.id" />
+                <OfflinePinButton v-else :account="account" kind="favorites" :id="0" />
+            </div>
             <Button v-if="activeChatPlaylist && !offlineMode" size="sm" variant="outline" @click="router.get(sharedPlaylistsIndex.url(), {source_playlist_id:activeChatPlaylist.id})">{{ t('Share playlist') }}</Button>
             <ChatMusicPlaylist :preference-pending="mutationPending" @preference="(id, changes) => saveTrackPreference(-id, changes)" :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
             <template v-else>
@@ -1771,6 +1776,7 @@ const { t } = useLocalization();
                         :disabled="!!downloadRequest || copyIds.has(track.id)"
                         @click="saveOffline([track.id])"
                         ><CheckCircle2 v-if="copyIds.has(track.id)" class="size-4" /><CloudDownload v-else class="size-4" /></Button>
+                    <OfflinePinButton v-if="!offlineMode" :account="account" :kind="track.id < 0 ? 'chat' : 'file'" :id="Math.abs(track.id)" compact />
                     <MediaTrackPreferences
                         :favorite="track.favorite" :rating="track.rating"
                         :disabled="offlineMode || mutationPending || (track.id > 0 ? !tracksById.has(track.id) : !chatMetadata(track.id))"

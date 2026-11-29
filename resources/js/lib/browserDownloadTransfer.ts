@@ -73,7 +73,8 @@ export async function downloadToBrowser(
     signal: AbortSignal,
     progress: (bytes: number, total: number) => void,
     expectedDriver?: OfflineStorageDriverId,
-): Promise<{ persistent: boolean }> {
+    pinOnly = false,
+): Promise<{ persistent: boolean; reused?: boolean }> {
     const epoch = browserLogoutEpoch(account);
     const driver = await selectedDownloadDriver(account);
     if (expectedDriver && driver !== expectedDriver)
@@ -116,7 +117,7 @@ export async function downloadToBrowser(
         if (browserAccount() !== account || browserLogoutEpoch(account) !== epoch)
             throw new Error('The active account changed. Reopen Browser downloads.');
         return await saveBrowserCopy(account, file, response, signal, (bytes) =>
-            progress(bytes, file.size), driver,
+            progress(bytes, file.size), driver, pinOnly,
         );
     } finally {
         await response.body?.cancel().catch(() => {});

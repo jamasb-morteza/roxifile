@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OfflinePinButton from '@/components/OfflinePinButton.vue';
 import { Head, Link, router, useHttp, usePage, usePoll } from '@inertiajs/vue3';
 import { useLocalization } from '@/composables/useLocalization';
 import {
@@ -3337,6 +3338,7 @@ const { t } = useLocalization();
                                 formatDate(dir.updated_at)
                             }}</TableCell>
                             <TableCell @click.stop>
+                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="folder" :id="dir.id" compact />
                                 <EntryMenu
                                     kind="directory"
                                     :in-trash="filters.trash"
@@ -3463,6 +3465,7 @@ const { t } = useLocalization();
                                             <Trash2 class="size-4" />
                                         </Button>
                                     </div>
+                                    <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="file" :id="file.id" compact />
                                     <EntryMenu
                                         kind="file"
                                         :in-trash="filters.trash"
@@ -3503,6 +3506,7 @@ const { t } = useLocalization();
                                 class="size-8 fill-amber-400 text-amber-500"
                             />
                             <span @click.stop>
+                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="folder" :id="dir.id" compact />
                                 <EntryMenu
                                     kind="directory"
                                     :in-trash="filters.trash"
@@ -3558,6 +3562,7 @@ const { t } = useLocalization();
                                 class="text-muted-foreground size-8"
                             />
                             <span @click.stop>
+                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="file" :id="file.id" compact />
                                 <EntryMenu
                                     kind="file"
                                     :in-trash="filters.trash"

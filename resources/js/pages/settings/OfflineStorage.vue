@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OfflinePinManager from '@/components/OfflinePinManager.vue';
 import { Head, usePage } from '@inertiajs/vue3';
 import { FolderOpen, HardDrive, RefreshCw } from '@lucide/vue';
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
@@ -1325,5 +1326,6 @@ onUnmounted(() => {
                 </div>
             </CardContent>
         </Card>
+        <OfflinePinManager :account="account" />
     </div>
 </template>

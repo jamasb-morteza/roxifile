@@ -22,6 +22,7 @@ use App\Domains\Files\Http\Controllers\ListFilesController;
 use App\Domains\Files\Http\Controllers\ListTagsController;
 use App\Domains\Files\Http\Controllers\MoveDirectoryController;
 use App\Domains\Files\Http\Controllers\MoveFileController;
+use App\Domains\Files\Http\Controllers\OfflinePinMembersController;
 use App\Domains\Files\Http\Controllers\PrepareDownloadController;
 use App\Domains\Files\Http\Controllers\PublicFileRequestController;
 use App\Domains\Files\Http\Controllers\PublicFileShareController;
@@ -117,6 +118,7 @@ Route::middleware(['auth'])->group(function (): void {
             Route::get('entries/{entry}/stream', [SharedPlaylistController::class, 'stream'])->whereNumber('entry')->middleware('throttle:120,1,playlist-stream')->name('entries.stream');
         });
     });
+    Route::get('offline/pin-members/{kind}/{id}', OfflinePinMembersController::class)->whereIn('kind', ['file', 'folder', 'playlist', 'favorites', 'chat'])->whereNumber('id')->middleware('throttle:120,1')->name('offline.pin-members');
     Route::get('media', [MediaLibraryController::class, 'index'])->name('media.index');
     Route::patch('media/library', [MediaLibraryController::class, 'directory'])->name('media.library');
     Route::post('media/playlists', [MediaLibraryController::class, 'store'])->name('media.playlists.store');

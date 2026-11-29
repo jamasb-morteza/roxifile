@@ -1,3 +1,4 @@
+import { assertPinBudget, clearOfflinePins, pinMembers, readPins } from './offlinePinState.ts';
 import {
     browserAccount,
     browserLogoutEpoch,
@@ -300,7 +301,18 @@ export function cachedMediaPlaylists(account: number): MediaPlaylist[] {
                 saved.epoch !== browserLogoutEpoch(account))
         )
             return [];
-        return Array.isArray(saved.playlists) ? saved.playlists : [];
+        if (!Array.isArray(saved.playlists)) return [];
+        const playlists = saved.playlists as MediaPlaylist[];
+        // A pinned playlist can be reconciled on any active page, not just Media.
+        // Its current persisted membership overrides stale cached page props.
+        let pins: ReturnType<typeof readPins>['pins'] = [];
+        try { pins = readPins(account).pins.filter(pin => pin.kind === 'playlist' &&
+            (pin.status === 'current' || (pin.status === 'unavailable' && pin.members.length))); } catch { /* Keep the previous offline playlist cache. */ }
+        return playlists.map(playlist => {
+            const pin = pins.find(item => item.id === playlist.id);
+            return pin ? {...playlist, file_ids:pin.members.filter(id=>id>0),
+                chat_track_ids:pin.members.filter(id=>id<0).map(id=>-id)} : playlist;
+        });
     } catch {
         return [];
     }
@@ -1095,7 +1107,8 @@ export async function saveBrowserCopy(
     signal: AbortSignal,
     progress: (bytes: number) => void,
     selected?: OfflineStorageDriverId,
-): Promise<{ persistent: boolean }> {
+    pinOnly = false,
+): Promise<{ persistent: boolean; reused?: boolean }> {
     snapshot = sanitizeBrowserSnapshot(snapshot);
     requireAccount(account);
     if (!response.ok || !response.body)
@@ -1120,9 +1133,12 @@ export async function saveBrowserCopy(
     try {
         const id = await selectedDownloadDriver(account);
         if (selected && selected !== id)
-            throw new Error('Offline storage preference changed. Retry the download.');
+            throw new Error(
+                'Offline storage preference changed. Retry the download.',
+            );
         const driver = offlineStorageDriver(id);
         const persistent = await driver.persist();
+        let reused = false;
         await navigator.locks.request(
             `roxifile-browser-${account}`,
             { signal: controller.signal },
@@ -1130,7 +1146,50 @@ export async function saveBrowserCopy(
                 requireAccount(account);
                 controller.signal.throwIfAborted();
                 if (preferredOfflineDriver(account) !== driver.id)
-                    throw new Error('Offline storage preference changed. Retry the download.');
+                    throw new Error(
+                        'Offline storage preference changed. Retry the download.',
+                    );
+                const rows = await accountRows(account);
+                if (pinOnly) {
+                    const state = readPins(account);
+                    if (state.paused || !pinMembers(state).has(snapshot.id))
+                        throw new Error(
+                            'Offline pin membership changed. Sync again.',
+                        );
+                    // Recheck under the same account lock as manual saves.
+                    for (const row of rows.filter(
+                        (row) => row.id === snapshot.id,
+                    )) {
+                        try {
+                            const file = await (
+                                await offlineStorageDriver(
+                                    row.storage_driver,
+                                ).open(account)
+                            ).read(row.path);
+                            if (
+                                file.size === row.size &&
+                                (!validOfflineFingerprint(row.fingerprint) ||
+                                    (await offlineFingerprint(file, () =>
+                                        controller.signal.throwIfAborted(),
+                                    )) === row.fingerprint)
+                            ) {
+                                requireAccount(account);
+                                if (browserLogoutEpoch(account) !== epoch)
+                                    controller.abort();
+                                controller.signal.throwIfAborted();
+                                reused = true;
+                                return;
+                            }
+                        } catch {
+                            controller.signal.throwIfAborted();
+                        }
+                    }
+                }
+                assertPinBudget(
+                    account,
+                    rows.reduce((sum, row) => sum + row.size, 0),
+                    snapshot.size,
+                );
                 const folder = await driver.open(account);
                 const path = crypto.randomUUID();
                 let committed = false;
@@ -1143,20 +1202,54 @@ export async function saveBrowserCopy(
                     });
                     requireAccount(account);
                     if (!(await folder.validate(path, snapshot.size)))
-                        throw new Error('Incomplete browser copy. Refresh it while online.');
-                    const fingerprint = await offlineFingerprint(await folder.read(path), () => {
-                        requireAccount(account);
-                        if (browserLogoutEpoch(account) !== epoch) controller.abort();
-                        controller.signal.throwIfAborted();
-                    });
+                        throw new Error(
+                            'Incomplete browser copy. Refresh it while online.',
+                        );
+                    const fingerprint = await offlineFingerprint(
+                        await folder.read(path),
+                        () => {
+                            requireAccount(account);
+                            if (browserLogoutEpoch(account) !== epoch)
+                                controller.abort();
+                            controller.signal.throwIfAborted();
+                        },
+                    );
                     const old = (await catalog('readonly', (store) =>
                         store.get([account, snapshot.id, driver.id]),
                     )) as StoredBrowserCopy | undefined;
                     requireAccount(account);
-                    if (browserLogoutEpoch(account) !== epoch) controller.abort();
+                    if (browserLogoutEpoch(account) !== epoch)
+                        controller.abort();
                     controller.signal.throwIfAborted();
-                    await catalog('readwrite', (store) =>
-                        store.put({
+                    if (
+                        pinOnly &&
+                        (readPins(account).paused ||
+                            !pinMembers(readPins(account)).has(snapshot.id))
+                    )
+                        throw new Error(
+                            'Offline pin membership changed. Sync again.',
+                        );
+                    assertPinBudget(
+                        account,
+                        rows.reduce((sum, row) => sum + row.size, 0),
+                        snapshot.size,
+                    );
+                    await catalog('readwrite', (store) => {
+                        requireAccount(account);
+                        if (browserLogoutEpoch(account) !== epoch)
+                            controller.abort();
+                        controller.signal.throwIfAborted();
+                        if (pinOnly) {
+                            const state = readPins(account);
+                            if (
+                                state.paused ||
+                                !pinMembers(state).has(snapshot.id)
+                            )
+                                throw new Error(
+                                    'Offline pin membership changed. Sync again.',
+                                );
+                        }
+                        return store.put({
                             ...snapshot,
                             account,
                             storage_driver: driver.id,
@@ -1164,8 +1257,8 @@ export async function saveBrowserCopy(
                             saved_at: new Date().toISOString(),
                             original_missing: false,
                             fingerprint,
-                        } satisfies StoredBrowserCopy),
-                    );
+                        } satisfies StoredBrowserCopy);
+                    });
                     committed = true;
                     if (old) {
                         await offlineStorageDriver(old.storage_driver)
@@ -1173,15 +1266,15 @@ export async function saveBrowserCopy(
                             .then((directory) => directory.remove(old.path))
                             .catch(() => {});
                     }
-                    if (driver.id === 'local') await updateRecoveryAfterMutation(account);
+                    if (driver.id === 'local')
+                        await updateRecoveryAfterMutation(account);
                     announce();
                 } finally {
-                    if (!committed)
-                        await folder.remove(path).catch(() => {});
+                    if (!committed) await folder.remove(path).catch(() => {});
                 }
             },
         );
-        return { persistent };
+        return reused ? { persistent, reused: true } : { persistent };
     } finally {
         await response.body?.cancel().catch(() => {});
         active.delete(controller);
@@ -1189,6 +1282,7 @@ export async function saveBrowserCopy(
         window.removeEventListener('storage', accountChanged);
     }
 }
+
 export type OfflineMigrationProgress = {
     id: number;
     position: number;
@@ -1410,6 +1504,7 @@ async function runOfflineMigration(
                             return;
                         }
 
+                        assertPinBudget(account,(await accountRows(account)).reduce((sum,row)=>sum+row.size,0),snapshot.size);
                         await ensureMigrationSpace(destination, snapshot.size);
                         check();
                         const path = crypto.randomUUID();
@@ -1547,6 +1642,53 @@ export async function markBrowserOriginalMissing(
     });
     announce();
 }
+export async function freeUnpinnedOfflineSpace(
+    account: number,
+    exact: BrowserCopy,
+    confirmed: boolean,
+): Promise<number> {
+    if (confirmed !== true)
+        throw new Error('Confirm removal of the offline copy first.');
+    const check = catalogGuard(account);
+    return navigator.locks.request(`roxifile-browser-${account}`, async () => {
+        check();
+        const state = readPins(account);
+        if (
+            state.pins.some((pin) => pin.status !== 'current') ||
+            pinMembers(state).has(exact.id)
+        )
+            throw new Error(
+                'Sync or unpin this selection before freeing space.',
+            );
+        const row = (await accountRows(account)).find(
+            (row) =>
+                row.id === exact.id &&
+                row.storage_driver === exact.storage_driver &&
+                row.path === exact.path &&
+                row.saved_at === exact.saved_at,
+        );
+        if (!row) throw new Error('Offline copy changed. Refresh and retry.');
+        const folder = await offlineStorageDriver(row.storage_driver).open(
+            account,
+        );
+        check();
+        const latest = readPins(account);
+        if (
+            latest.pins.some((pin) => pin.status !== 'current') ||
+            pinMembers(latest).has(row.id)
+        )
+            throw new Error(
+                'Sync or unpin this selection before freeing space.',
+            );
+        await folder.remove(row.path);
+        await catalog('readwrite', (store) => store.delete(copyKey(row)));
+        if (row.storage_driver === 'local')
+            await updateRecoveryAfterMutation(account, [row.path]);
+        announce();
+        return row.size;
+    });
+}
+
 export async function logoutBrowserCopies(account: number): Promise<void> {
     const retain = retainsBrowserCopies(account);
     const key = logoutKey(account);
@@ -1569,6 +1711,7 @@ export async function logoutBrowserCopies(account: number): Promise<void> {
         if (!browserCatalogAvailable()) {
             if (globalThis.indexedDB && (await accountRows(account)).length)
                 throw new Error('Browser file storage is unavailable; saved copies could not be cleared.');
+            clearOfflinePins(account);
             if (browserAccount() === account) localStorage.removeItem(accountKey);
             return;
         }
@@ -1600,6 +1743,7 @@ export async function logoutBrowserCopies(account: number): Promise<void> {
             for (const row of opfsRows)
                 await catalog('readwrite', store => store.delete(copyKey(row)));
             check();
+            clearOfflinePins(account);
             if (browserAccount() === account) localStorage.removeItem(accountKey);
         });
     } finally {
