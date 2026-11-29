@@ -315,3 +315,21 @@ test('an empty directory binding can be changed explicitly without deleting prev
     assert.equal(await root.entries.get(original).entries.get('personal.txt').text(), 'keep');
     assert.deepEqual(records.get(7).paths, []);
 });
+
+test('an open directory cannot redirect writes to a replacement empty binding', async (context) => {
+    const { storage, records } = setup(context);
+    await storage.select(7);
+    const opened = await storage.driver.open(7);
+    const replacement = fakeDirectory();
+    globalThis.showDirectoryPicker = async () => replacement;
+    await storage.select(7);
+    await assert.rejects(
+        opened.write(crypto.randomUUID(), bytes('new')),
+        /directory changed/,
+    );
+    assert.deepEqual(records.get(7).paths, []);
+    assert.equal(
+        replacement.entries.get(records.get(7).directory).entries.size,
+        0,
+    );
+});

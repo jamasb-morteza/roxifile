@@ -284,14 +284,22 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
         async persist() { return (await navigator.storage?.persist?.().catch(() => false)) ?? false; },
         async open(account) {
             const check = accountGuard(account);
-            await useDirectory(account, check, async () => {});
-            const read = (path: string) => useDirectory(account, check, async (connection, folder) => {
+            const directory = await useDirectory(account, check, async (connection) => connection.directory);
+            // Bind opened directories to the selected handle. Another tab may
+            // replace an empty binding, but must never redirect an open writer.
+            const useBoundDirectory = <T>(action: (connection: Connection, folder: FileSystemDirectoryHandle) => Promise<T>): Promise<T> =>
+                useDirectory(account, check, async (connection, folder) => {
+                    if (connection.directory !== directory)
+                        throw new Error('The local offline directory changed. Reopen Offline storage.');
+                    return action(connection, folder);
+                });
+            const read = (path: string) => useBoundDirectory(async (connection, folder) => {
                 validPath(path);
                 if (!connection.paths.includes(path))
                     throw new DOMException('Unknown offline copy.', 'NotFoundError');
                 return (await folder.getFileHandle(path)).getFile();
             });
-            const remove = (path: string) => useDirectory(account, check, async (connection, folder) => {
+            const remove = (path: string) => useBoundDirectory(async (connection, folder) => {
                 validPath(path);
                 if (!connection.paths.includes(path)) return;
                 await removeManagedFile(folder, path, check);
@@ -308,7 +316,7 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
                     }
                 },
                 async *list() {
-                    const paths = await useDirectory(account, check, async (connection, folder) => {
+                    const paths = await useBoundDirectory(async (connection, folder) => {
                         const owned = new Set(connection.paths);
                         const paths: string[] = [];
                         for await (const name of (folder as unknown as { keys(): AsyncIterable<string> }).keys()) {
@@ -322,7 +330,7 @@ export function createLocalFilesystemStorage(store: ConnectionStore = indexedCon
                         yield path;
                     }
                 },
-                write: (path, options) => useDirectory(account, check, async (connection, folder) => {
+                write: (path, options) => useBoundDirectory(async (connection, folder) => {
                     validPath(path);
                     options.signal.throwIfAborted();
                     if (connection.paths.includes(path))

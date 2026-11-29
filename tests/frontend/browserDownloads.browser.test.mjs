@@ -325,13 +325,24 @@ window.ready=true;
                     Object.defineProperty(window,'showDirectoryPicker',{configurable:true,value:async()=>root});
                     settings.setPreferredOfflineDriver(7,'opfs','ready');
                     await workflow.removeBrowserCopy(7,97);
-                    return {status,text,remaining:await Array.fromAsync(reopened.list()),count:rows.length,preferred,opfs,fallback,blocked};
+                    // Migration uses only saved bytes and native catalog transactions.
+                    await workflow.saveBrowserCopy(7,{...snapshot,id:96},new Response('hello'),signal,()=>{});
+                    const migrated=await workflow.migrateOfflineCopies(7,'opfs',signal,()=>{});
+                    const resumed=await workflow.migrateOfflineCopies(7,'opfs',signal,()=>{});
+                    const both=(await workflow.listBrowserCopies(7)).filter(row=>row.id===96).length;
+                    const removed=await workflow.removeVerifiedMigrationSources(7,'opfs',true,signal,()=>{});
+                    const reversed=await workflow.migrateOfflineCopies(7,'local',signal,()=>{});
+                    const removedLocal=await workflow.removeVerifiedMigrationSources(7,'local',true,signal,()=>{});
+                    const migratedText=await (await workflow.readBrowserCopy(7,96)).text();
+                    await workflow.removeBrowserCopy(7,96);
+                    return {status,text,remaining:await Array.fromAsync(reopened.list()),count:rows.length,preferred,opfs,fallback,blocked,
+                        migration:{copied:migrated.copied,verified:resumed.verified,both,removed:removed.removed,reversed:reversed.copied,removedLocal:removedLocal.removed,text:migratedText}};
                 } finally {
                     if(picker)Object.defineProperty(window,'showDirectoryPicker',picker);
                     else delete window.showDirectoryPicker;
                 }
             })()`);
-            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [], count: 2, preferred: 'world', opfs: 'hello', fallback: 'hello', blocked: true });
+            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [], count: 2, preferred: 'world', opfs: 'hello', fallback: 'hello', blocked: true, migration: { copied: 1, verified: 1, both: 2, removed: 1, reversed: 1, removedLocal: 1, text: 'hello' } });
             await evaluate('workflow.installOfflineShell()');
             const saved = await evaluate(
                 `(async()=>{Object.defineProperty(navigator.storage,'persist',{configurable:true,value:async()=>false});const result=await transfer.downloadToBrowser(7,1,new AbortController().signal,()=>{});return {text:await (await workflow.readBrowserCopy(7,1)).text(),rows:await workflow.listBrowserCopies(7),persistent:result.persistent};})()`,

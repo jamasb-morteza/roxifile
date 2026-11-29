@@ -13,6 +13,7 @@ import {
 import type { OfflineStorageDriverId } from './offlineStorage.ts';
 import { preferredOfflineDriver } from './offlineStorageSettings.ts';
 import { localFilesystemStorage } from './localFilesystemStorage.ts';
+import { equalOfflineBytes } from './offlineCopyVerification.ts';
 
 export type BrowserSnapshot = {
     id: number;
@@ -681,6 +682,311 @@ export async function saveBrowserCopy(
         window.removeEventListener('storage', accountChanged);
     }
 }
+export type OfflineMigrationProgress = {
+    id: number;
+    position: number;
+    count: number;
+    phase: 'copying' | 'verifying';
+    bytes: number;
+    total: number;
+};
+
+export type OfflineMigrationResult = {
+    copied: number;
+    verified: number;
+    removed: number;
+    skipped: number;
+    failures: { id: number; message: string }[];
+    cancelled: boolean;
+};
+
+function migrationTarget(
+    source: OfflineStorageDriverId,
+): OfflineStorageDriverId {
+    if (source === 'opfs') return 'local';
+    if (source === 'local') return 'opfs';
+    throw new Error('Unknown offline storage driver.');
+}
+
+function sameMigrationMetadata(
+    a: StoredBrowserCopy,
+    b: StoredBrowserCopy,
+): boolean {
+    return (
+        a.original_missing === b.original_missing &&
+        JSON.stringify(sanitizeBrowserSnapshot(a)) ===
+            JSON.stringify(sanitizeBrowserSnapshot(b))
+    );
+}
+
+async function ensureMigrationSpace(
+    destination: OfflineStorageDriverId,
+    bytes: number,
+): Promise<void> {
+    if (destination !== 'opfs') return;
+    const estimate = await navigator.storage
+        .estimate?.()
+        .catch(() => undefined);
+    if (
+        typeof estimate?.quota === 'number' &&
+        typeof estimate.usage === 'number' &&
+        bytes > Math.max(0, estimate.quota - estimate.usage)
+    )
+        throw new Error('Not enough Browser Storage space for this copy.');
+}
+
+async function runOfflineMigration(
+    account: number,
+    source: OfflineStorageDriverId,
+    removeSources: boolean,
+    signal: AbortSignal,
+    progress: (update: OfflineMigrationProgress) => void,
+): Promise<OfflineMigrationResult> {
+    requireAccount(account);
+    const epoch = browserLogoutEpoch(account);
+    const destination = migrationTarget(source);
+    if (
+        !browserCatalogAvailable() ||
+        !offlineStorageDriver(source).available() ||
+        !offlineStorageDriver(destination).available() ||
+        (await localFilesystemStorage.status(account).catch(() => null)) !==
+            'ready'
+    )
+        throw new Error(
+            'Connect both storage drivers before migrating copies.',
+        );
+
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const accountChanged = () => {
+        if (
+            browserAccount() !== account ||
+            browserLogoutEpoch(account) !== epoch ||
+            localStorage.getItem(logoutKey(account))
+        )
+            abort();
+    };
+    const check = () => {
+        accountChanged();
+        controller.signal.throwIfAborted();
+        requireAccount(account);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    window.addEventListener('storage', accountChanged);
+    active.add(controller);
+    if (signal.aborted) abort();
+    const result: OfflineMigrationResult = {
+        copied: 0,
+        verified: 0,
+        removed: 0,
+        skipped: 0,
+        failures: [],
+        cancelled: false,
+    };
+
+    try {
+        check();
+        const rows = (await accountRows(account)).filter(
+            (row) => row.storage_driver === source,
+        );
+        check();
+        if (!rows.length) return result;
+        // Open both drivers once to pin the local binding for this batch.
+        const from = await offlineStorageDriver(source).open(account);
+        const to = await offlineStorageDriver(destination).open(account);
+        check();
+        for (const [index, planned] of rows.entries()) {
+            if (controller.signal.aborted) break;
+            const report = (
+                phase: OfflineMigrationProgress['phase'],
+                bytes: number,
+            ) => {
+                check();
+                progress({
+                    id: planned.id,
+                    position: index + 1,
+                    count: rows.length,
+                    phase,
+                    bytes,
+                    total: planned.size,
+                });
+                check();
+            };
+            try {
+                await navigator.locks.request(
+                    `roxifile-browser-${account}`,
+                    { signal: controller.signal },
+                    async () => {
+                        check();
+                        const current = (await catalog('readonly', (store) =>
+                            store.get(copyKey(planned)),
+                        )) as StoredBrowserCopy | undefined;
+                        check();
+                        if (
+                            !current ||
+                            current.path !== planned.path ||
+                            current.saved_at !== planned.saved_at
+                        )
+                            throw new Error(
+                                'Source copy changed. Refresh and retry migration.',
+                            );
+                        const snapshot = sanitizeBrowserSnapshot(current);
+                        const existing = (await catalog('readonly', (store) =>
+                            store.get([account, current.id, destination]),
+                        )) as StoredBrowserCopy | undefined;
+                        check();
+                        if (removeSources && !existing) {
+                            result.skipped++;
+                            return;
+                        }
+                        const original = await from.read(current.path);
+                        check();
+                        if (original.size !== snapshot.size)
+                            throw new Error(
+                                'Source copy is incomplete. It was preserved.',
+                            );
+
+                        const verify = async (path: string) => {
+                            report('verifying', 0);
+                            const copied = await to.read(path);
+                            if (
+                                !(await equalOfflineBytes(
+                                    original,
+                                    copied,
+                                    check,
+                                    (bytes) => report('verifying', bytes),
+                                ))
+                            )
+                                throw new Error(
+                                    'Destination bytes do not match the source. Both copies are preserved.',
+                                );
+                            // Detect common external edits between the initial read and commit.
+                            const latest = await from.read(current.path);
+                            const latestTarget = await to.read(path);
+                            check();
+                            if (
+                                latest.size !== original.size ||
+                                latest.lastModified !== original.lastModified ||
+                                latestTarget.size !== copied.size ||
+                                latestTarget.lastModified !==
+                                    copied.lastModified
+                            )
+                                throw new Error(
+                                    'A copy changed during verification. Retry migration.',
+                                );
+                        };
+
+                        if (existing) {
+                            if (!sameMigrationMetadata(current, existing))
+                                throw new Error(
+                                    'Destination has a different snapshot. Both copies are preserved.',
+                                );
+                            await verify(existing.path);
+                            check();
+                            if (removeSources) {
+                                // The destination was verified in this same account lock.
+                                // Never remove a source based on a stale progress result.
+                                await from.remove(current.path);
+                                await catalog('readwrite', (store) =>
+                                    store.delete(copyKey(current)),
+                                );
+                                result.removed++;
+                            } else {
+                                result.verified++;
+                            }
+                            return;
+                        }
+
+                        await ensureMigrationSpace(destination, snapshot.size);
+                        check();
+                        const path = crypto.randomUUID();
+                        let committed = false;
+                        try {
+                            report('copying', 0);
+                            await to.write(path, {
+                                stream: original.stream(),
+                                size: snapshot.size,
+                                signal: controller.signal,
+                                progress: (bytes) => report('copying', bytes),
+                            });
+                            await verify(path);
+                            check();
+                            await catalog('readwrite', (store) => {
+                                check();
+                                return store.put({
+                                    ...snapshot,
+                                    account,
+                                    storage_driver: destination,
+                                    path,
+                                    saved_at: current.saved_at,
+                                    original_missing: current.original_missing,
+                                } satisfies StoredBrowserCopy);
+                            });
+                            committed = true;
+                            result.copied++;
+                        } finally {
+                            if (!committed)
+                                await to.remove(path).catch(() => {});
+                        }
+                    },
+                );
+            } catch (cause) {
+                if (controller.signal.aborted) break;
+                result.failures.push({
+                    id: planned.id,
+                    message:
+                        cause instanceof DOMException &&
+                        cause.name === 'QuotaExceededError'
+                            ? 'Not enough space for this offline copy.'
+                            : cause instanceof DOMException &&
+                                cause.name === 'NotAllowedError'
+                              ? 'Connect both storage drivers before migrating copies.'
+                              : cause instanceof Error
+                                ? cause.message
+                                : 'Offline copy migration failed.',
+                });
+            }
+        }
+        result.cancelled = controller.signal.aborted;
+        return result;
+    } catch (cause) {
+        if (!controller.signal.aborted) throw cause;
+        return { ...result, cancelled: true };
+    } finally {
+        active.delete(controller);
+        signal.removeEventListener('abort', abort);
+        window.removeEventListener('storage', accountChanged);
+        announce();
+    }
+}
+
+// Resume by re-running the same direction: committed destination rows are
+// verified and reused, while a partial file is copied again from its source.
+export function migrateOfflineCopies(
+    account: number,
+    source: OfflineStorageDriverId,
+    signal: AbortSignal,
+    progress: (update: OfflineMigrationProgress) => void,
+): Promise<OfflineMigrationResult> {
+    return runOfflineMigration(account, source, false, signal, progress);
+}
+
+// Deliberately separate from migration. Only explicitly confirmed removal of
+// a matching, freshly verified destination is permitted.
+export function removeVerifiedMigrationSources(
+    account: number,
+    source: OfflineStorageDriverId,
+    confirmed: boolean,
+    signal: AbortSignal,
+    progress: (update: OfflineMigrationProgress) => void,
+): Promise<OfflineMigrationResult> {
+    if (confirmed !== true)
+        return Promise.reject(
+            new Error('Confirm removal of verified source copies first.'),
+        );
+    return runOfflineMigration(account, source, true, signal, progress);
+}
+
 export async function removeBrowserCopy(
     account: number,
     id: number,

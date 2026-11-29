@@ -152,3 +152,27 @@ test('offline settings navigation and UI expose localized explicit actions witho
         assert.notEqual(persian[key], english[key], key);
     }
 });
+
+test('migration settings expose both directions, cancellation and a distinct localized removal confirmation', () => {
+    const source = readFileSync(new URL('../../resources/js/pages/settings/OfflineStorage.vue', import.meta.url), 'utf8');
+    assert.match(source, /@click="selectMigrationSource\('opfs'\)"/);
+    assert.match(source, /@click="selectMigrationSource\('local'\)"/);
+    assert.match(source, /@click="startMigration\(\)"/);
+    assert.match(source, /@click="migrationRequest\?\.abort\(\)"/);
+    assert.match(source, /<Dialog v-model:open="confirmRemoval">[\s\S]*?@click="startMigration\(true\)"/);
+    assert.match(source, /if \(removeSources && !confirmRemoval.value\) return/);
+    for (const key of [
+        'Migrate existing offline copies',
+        'Browser Storage to Local File System',
+        'Local File System to Browser Storage',
+        'Copy or resume migration',
+        'Verifying offline bytes…',
+        'Migration paused. Run the same direction again to resume.',
+        'Remove verified source copies?',
+        'Confirm source removal',
+    ]) {
+        assert.ok(english[key], key);
+        assert.ok(persian[key], key);
+        assert.notEqual(persian[key], english[key], key);
+    }
+});

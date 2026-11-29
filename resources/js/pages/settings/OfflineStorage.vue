@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { Head, usePage } from '@inertiajs/vue3';
 import { FolderOpen, HardDrive, RefreshCw } from '@lucide/vue';
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+    Dialog,
+    DialogContent,
+    DialogDescription,
+    DialogHeader,
+    DialogTitle,
+} from '@/components/ui/dialog';
 import {
     Card,
     CardContent,
@@ -18,6 +25,10 @@ import {
     retainsBrowserCopies,
     listBrowserCopies,
     onBrowserCopiesChanged,
+    migrateOfflineCopies,
+    removeVerifiedMigrationSources,
+    type OfflineMigrationProgress,
+    type OfflineMigrationResult,
 } from '@/lib/browserDownloads';
 import {
     localFilesystemStorage,
@@ -60,6 +71,79 @@ const notice = ref<TranslationKey | null>(null);
 let generation = 0;
 let disposed = false;
 let stopCopiesChanged: (() => void) | undefined;
+
+const migrationSource = ref<OfflineStorageDriverId>('opfs');
+const migrationRequest = shallowRef<AbortController>();
+const migrationProgress = ref<OfflineMigrationProgress>();
+const migrationResult = ref<OfflineMigrationResult>();
+const migrationError = ref<TranslationKey | null>(null);
+const confirmRemoval = ref(false);
+const migrationReady = computed(
+    () =>
+        opfsAvailable.value &&
+        localStatus.value === 'ready' &&
+        !!usage.value?.[migrationSource.value].count,
+);
+const migrationSourceName = computed<TranslationKey>(() =>
+    migrationSource.value === 'opfs' ? 'Browser Storage' : 'Local File System',
+);
+const migrationDestinationName = computed<TranslationKey>(() =>
+    migrationSource.value === 'opfs' ? 'Local File System' : 'Browser Storage',
+);
+
+function selectMigrationSource(source: OfflineStorageDriverId): void {
+    if (busy.value || loading.value) return;
+    migrationSource.value = source;
+    migrationResult.value = undefined;
+    migrationProgress.value = undefined;
+    migrationError.value = null;
+}
+
+function startMigration(removeSources = false): void {
+    if (!migrationReady.value || busy.value || loading.value) return;
+    // Only the confirm dialog's destructive action can enter removal mode.
+    if (removeSources && !confirmRemoval.value) return;
+    confirmRemoval.value = false;
+    const source = migrationSource.value;
+    void perform(async (id, valid) => {
+        const request = new AbortController();
+        migrationRequest.value = request;
+        migrationProgress.value = undefined;
+        migrationResult.value = undefined;
+        migrationError.value = null;
+        const update = (progress: OfflineMigrationProgress) => {
+            if (!valid()) request.abort();
+            else migrationProgress.value = progress;
+        };
+        try {
+            const result = removeSources
+                ? await removeVerifiedMigrationSources(
+                      id,
+                      source,
+                      true,
+                      request.signal,
+                      update,
+                  )
+                : await migrateOfflineCopies(
+                      id,
+                      source,
+                      request.signal,
+                      update,
+                  );
+            if (valid()) migrationResult.value = result;
+        } catch (cause) {
+            if (valid())
+                migrationError.value = request.signal.aborted
+                    ? 'Migration paused. Run the same direction again to resume.'
+                    : ((cause instanceof Error
+                          ? cause.message
+                          : 'Offline copy migration failed.') as TranslationKey);
+        } finally {
+            if (migrationRequest.value === request)
+                migrationRequest.value = undefined;
+        }
+    });
+}
 
 const statusLabels: Record<LocalFilesystemStatus, TranslationKey> = {
     unsupported: 'Local filesystem is not supported',
@@ -207,6 +291,12 @@ function refreshOnFocus(): void {
 }
 
 watch(account, () => {
+    migrationRequest.value?.abort();
+    migrationRequest.value = undefined;
+    migrationResult.value = undefined;
+    migrationProgress.value = undefined;
+    migrationError.value = null;
+    confirmRemoval.value = false;
     generation++;
     busy.value = false;
     error.value = null;
@@ -220,6 +310,7 @@ onMounted(() => {
     void refresh();
 });
 onUnmounted(() => {
+    migrationRequest.value?.abort();
     disposed = true;
     generation++;
     stopCopiesChanged?.();
@@ -441,8 +532,17 @@ onUnmounted(() => {
         </Card>
 
         <label class="flex items-start gap-3 rounded-lg border p-4 text-sm">
-            <input v-model="retainCopies" type="checkbox" :disabled="busy || loading" @change="updateRetention" />
-            {{ t('Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.') }}
+            <input
+                v-model="retainCopies"
+                type="checkbox"
+                :disabled="busy || loading"
+                @change="updateRetention"
+            />
+            {{
+                t(
+                    'Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.',
+                )
+            }}
         </label>
 
         <Card>
@@ -532,6 +632,253 @@ onUnmounted(() => {
                         )
                     }}
                 </p>
+            </CardContent>
+        </Card>
+        <Card>
+            <CardHeader>
+                <CardTitle class="text-base">{{
+                    t('Migrate existing offline copies')
+                }}</CardTitle>
+                <CardDescription>{{
+                    t(
+                        'Copy saved files and music between storage drivers without downloading them again. Your download preference is not changed.',
+                    )
+                }}</CardDescription>
+            </CardHeader>
+            <CardContent class="space-y-4">
+                <div
+                    class="flex flex-wrap gap-2"
+                    role="group"
+                    :aria-label="t('Migration direction')"
+                >
+                    <Button
+                        :variant="
+                            migrationSource === 'opfs' ? 'default' : 'outline'
+                        "
+                        :aria-pressed="migrationSource === 'opfs'"
+                        :disabled="busy || loading"
+                        @click="selectMigrationSource('opfs')"
+                    >
+                        {{ t('Browser Storage to Local File System') }}
+                    </Button>
+                    <Button
+                        :variant="
+                            migrationSource === 'local' ? 'default' : 'outline'
+                        "
+                        :aria-pressed="migrationSource === 'local'"
+                        :disabled="busy || loading"
+                        @click="selectMigrationSource('local')"
+                    >
+                        {{ t('Local File System to Browser Storage') }}
+                    </Button>
+                </div>
+                <p v-if="usage" class="text-muted-foreground text-sm">
+                    {{
+                        t(':count source copies', {
+                            count: formatNumber(
+                                usage[migrationSource].count,
+                                locale,
+                            ),
+                        })
+                    }}
+                    ·
+                    {{ formatFileSize(usage[migrationSource].bytes, locale) }}
+                </p>
+                <p
+                    v-if="!migrationReady && !loading"
+                    class="text-muted-foreground text-sm"
+                >
+                    {{
+                        t(
+                            'Connect both storage drivers and save at least one source copy to migrate.',
+                        )
+                    }}
+                </p>
+                <p class="text-muted-foreground text-sm">
+                    {{
+                        t(
+                            'Completed files are verified and reused when you resume. An interrupted file restarts from the beginning. Different destination snapshots are never overwritten.',
+                        )
+                    }}
+                </p>
+                <div class="flex flex-wrap gap-2">
+                    <Button
+                        :disabled="busy || loading || !migrationReady"
+                        @click="startMigration()"
+                        >{{ t('Copy or resume migration') }}</Button
+                    >
+                    <Button
+                        v-if="migrationRequest"
+                        variant="outline"
+                        @click="migrationRequest?.abort()"
+                        >{{ t('Cancel') }}</Button
+                    >
+                </div>
+                <div
+                    v-if="migrationRequest && migrationProgress"
+                    class="space-y-2"
+                    role="status"
+                >
+                    <p class="text-sm">
+                        {{
+                            t(
+                                migrationProgress.phase === 'copying'
+                                    ? 'Copying offline bytes…'
+                                    : 'Verifying offline bytes…',
+                            )
+                        }}
+                        ·
+                        {{ formatNumber(migrationProgress.position, locale) }} /
+                        {{ formatNumber(migrationProgress.count, locale) }}
+                    </p>
+                    <progress
+                        class="w-full"
+                        :value="migrationProgress.bytes"
+                        :max="migrationProgress.total || 1"
+                    />
+                    <p class="text-muted-foreground text-xs">
+                        {{ formatFileSize(migrationProgress.bytes, locale) }} /
+                        {{ formatFileSize(migrationProgress.total, locale) }}
+                    </p>
+                </div>
+                <p
+                    v-if="migrationError"
+                    role="alert"
+                    class="text-destructive text-sm"
+                >
+                    {{ t(migrationError) }}
+                </p>
+                <div
+                    v-if="migrationResult"
+                    class="space-y-2 rounded-lg border p-3 text-sm"
+                    role="status"
+                >
+                    <p>
+                        {{
+                            t(':count copies transferred', {
+                                count: formatNumber(
+                                    migrationResult.copied,
+                                    locale,
+                                ),
+                            })
+                        }}
+                    </p>
+                    <p>
+                        {{
+                            t(':count existing copies verified', {
+                                count: formatNumber(
+                                    migrationResult.verified,
+                                    locale,
+                                ),
+                            })
+                        }}
+                    </p>
+                    <p>
+                        {{
+                            t(':count source copies removed', {
+                                count: formatNumber(
+                                    migrationResult.removed,
+                                    locale,
+                                ),
+                            })
+                        }}
+                    </p>
+                    <p v-if="migrationResult.skipped">
+                        {{
+                            t(':count copies skipped without a destination', {
+                                count: formatNumber(
+                                    migrationResult.skipped,
+                                    locale,
+                                ),
+                            })
+                        }}
+                    </p>
+                    <p v-if="migrationResult.cancelled">
+                        {{
+                            t(
+                                'Migration paused. Run the same direction again to resume.',
+                            )
+                        }}
+                    </p>
+                    <div
+                        v-if="migrationResult.failures.length"
+                        class="text-destructive space-y-1"
+                    >
+                        <p>
+                            {{
+                                t(':count copies could not be processed', {
+                                    count: formatNumber(
+                                        migrationResult.failures.length,
+                                        locale,
+                                    ),
+                                })
+                            }}
+                        </p>
+                        <ul
+                            class="max-h-40 list-inside list-disc overflow-y-auto"
+                        >
+                            <li
+                                v-for="failure in migrationResult.failures"
+                                :key="failure.id"
+                            >
+                                <bdi
+                                    >#{{
+                                        formatNumber(failure.id, locale)
+                                    }}</bdi
+                                >
+                                — {{ t(failure.message as TranslationKey) }}
+                            </li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="space-y-2 border-t pt-4">
+                    <p class="text-muted-foreground text-sm">
+                        {{
+                            t(
+                                'Source copies are kept unless you explicitly remove verified matching copies. The destination is checked again before each removal.',
+                            )
+                        }}
+                    </p>
+                    <Button
+                        variant="outline"
+                        :disabled="busy || loading || !migrationReady"
+                        @click="confirmRemoval = true"
+                        >{{ t('Remove verified source copies') }}</Button
+                    >
+                </div>
+                <Dialog v-model:open="confirmRemoval">
+                    <DialogContent>
+                        <DialogHeader>
+                            <DialogTitle>{{
+                                t('Remove verified source copies?')
+                            }}</DialogTitle>
+                            <DialogDescription>{{
+                                t(
+                                    'Delete matching offline copies from :source only after verifying their bytes and metadata in :destination. Different, missing or inaccessible destinations will not be removed from the source. Telegram originals are not affected.',
+                                    {
+                                        source: t(migrationSourceName),
+                                        destination: t(
+                                            migrationDestinationName,
+                                        ),
+                                    },
+                                )
+                            }}</DialogDescription>
+                        </DialogHeader>
+                        <div class="flex flex-wrap justify-end gap-2">
+                            <Button
+                                variant="outline"
+                                @click="confirmRemoval = false"
+                                >{{ t('Cancel') }}</Button
+                            >
+                            <Button
+                                variant="destructive"
+                                :disabled="busy || loading || !migrationReady"
+                                @click="startMigration(true)"
+                                >{{ t('Confirm source removal') }}</Button
+                            >
+                        </div>
+                    </DialogContent>
+                </Dialog>
             </CardContent>
         </Card>
     </div>
