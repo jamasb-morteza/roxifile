@@ -55,6 +55,7 @@ type Tag = {
     icon: string | null;
     description: string | null;
     category: string | null;
+    parent_id: number | null;
 };
 
 type Props = {
@@ -99,6 +100,7 @@ const emptyTag = () => ({
     icon: null as string | null,
     description: '',
     category: '',
+    parent_id: null as number | null,
 });
 const search = ref('');
 const categoryFilter = ref('');
@@ -111,13 +113,29 @@ const categories = computed(() =>
         ),
     ].sort(),
 );
+const tagsById = computed(() => new Map(props.tags.map(tag => [tag.id, tag])));
+function ancestors(tag: Tag): Tag[] {
+    const result: Tag[] = [];
+    const seen = new Set([tag.id]);
+    let parent = tag.parent_id === null ? undefined : tagsById.value.get(tag.parent_id);
+    while (parent && !seen.has(parent.id)) {
+        result.unshift(parent);
+        seen.add(parent.id);
+        parent = parent.parent_id === null ? undefined : tagsById.value.get(parent.parent_id);
+    }
+    return result;
+}
+function tagPath(tag: Tag): string {
+    return [...ancestors(tag), tag].map(item => item.name).join(' / ');
+}
+const sortedTags = computed(() => [...props.tags].sort((a, b) => tagPath(a).localeCompare(tagPath(b))));
 const visibleTags = computed(() => {
     const query = search.value.trim().toLocaleLowerCase();
-    return props.tags.filter(
+    return sortedTags.value.filter(
         (tag) =>
             (!categoryFilter.value || tag.category === categoryFilter.value) &&
             (!query ||
-                [tag.name, tag.category, tag.description].some((value) =>
+                [tagPath(tag), tag.category, tag.description].some((value) =>
                     value?.toLocaleLowerCase().includes(query),
                 )),
     );
@@ -167,6 +185,7 @@ function openRename(tag: Tag): void {
     renameForm.icon = tag.icon;
     renameForm.description = tag.description ?? '';
     renameForm.category = tag.category ?? '';
+    renameForm.parent_id = tag.parent_id;
     renameOpen.value = true;
 }
 
@@ -301,6 +320,7 @@ function filterFiles(tag: Tag): void {
                         <TableCell>
                             <button
                                 class="flex items-center gap-2 font-medium hover:underline"
+                                :style="{ marginInlineStart: Math.min(ancestors(tag).length, 8) * 16 + 'px' }"
                                 :title="'Show files tagged “' + tag.name + '”'"
                                 @click="filterFiles(tag)"
                             >
@@ -309,6 +329,7 @@ function filterFiles(tag: Tag): void {
                                     class="text-muted-foreground size-4 shrink-0"
                                     :style="{ color: tag.color ?? undefined }"
                                 />
+                                <span v-if="tag.parent_id !== null" class="text-muted-foreground text-xs">↳</span>
                                 {{ tag.name }}
                                 <Badge v-if="tag.category" variant="outline">{{
                                     tag.category
@@ -396,6 +417,14 @@ function filterFiles(tag: Tag): void {
                         </p>
                     </div>
                     <div class="mt-4 grid gap-3">
+                        <div class="space-y-1">
+                            <Label for="create-parent">{{ t('Parent tag') }}</Label>
+                            <select id="create-parent" v-model="createForm.parent_id" class="border-input bg-background h-9 w-full rounded-md border px-3 text-sm">
+                                <option :value="null">{{ t('No parent (root tag)') }}</option>
+                                <option v-for="parent in sortedTags" :key="parent.id" :value="parent.id">{{ tagPath(parent) }}</option>
+                            </select>
+                            <p v-if="createForm.errors.parent_id" class="text-destructive text-xs">{{ createForm.errors.parent_id }}</p>
+                        </div>
                         <div class="space-y-1">
                             <Label for="create-category">{{
                                 t('Category')
@@ -549,6 +578,14 @@ function filterFiles(tag: Tag): void {
                     </div>
                     <div class="mt-4 grid gap-3">
                         <div class="space-y-1">
+                            <Label for="edit-parent">{{ t('Parent tag') }}</Label>
+                            <select id="edit-parent" v-model="renameForm.parent_id" class="border-input bg-background h-9 w-full rounded-md border px-3 text-sm">
+                                <option :value="null">{{ t('No parent (root tag)') }}</option>
+                                <option v-for="parent in sortedTags.filter(item => item.id !== renameTarget?.id && !ancestors(item).some(parent => parent.id === renameTarget?.id))" :key="parent.id" :value="parent.id">{{ tagPath(parent) }}</option>
+                            </select>
+                            <p v-if="renameForm.errors.parent_id" class="text-destructive text-xs">{{ renameForm.errors.parent_id }}</p>
+                        </div>
+                        <div class="space-y-1">
                             <Label for="edit-category">{{
                                 t('Category')
                             }}</Label>
@@ -697,7 +734,7 @@ function filterFiles(tag: Tag): void {
                     <DialogDescription>
                         Delete “{{ deleteTarget?.name }}”? It will be removed
                         from {{ deleteTarget?.files_count ?? 0 }} file(s). The
-                        files themselves are not affected.
+                        files themselves are not affected. {{ t("Child tags move to the deleted tag’s parent.") }}
                     </DialogDescription>
                 </DialogHeader>
                 <DialogFooter class="mt-4">

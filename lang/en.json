@@ -385,5 +385,10 @@
   "Matching tags will be merged. The existing tag keeps its appearance and details.": "Matching tags will be merged. The existing tag keeps its appearance and details.",
   "Any selected tag (OR)": "Any selected tag (OR)",
   "All selected tags (AND)": "All selected tags (AND)",
-  "Exclude selected tags (NOT)": "Exclude selected tags (NOT)"
+  "Exclude selected tags (NOT)": "Exclude selected tags (NOT)",
+  "Parent tag": "Parent tag",
+  "No parent (root tag)": "No parent (root tag)",
+  "Child tags move to the deleted tag’s parent.": "Child tags move to the deleted tag’s parent.",
+  "A tag cannot be its own ancestor.": "A tag cannot be its own ancestor.",
+  "The selected parent tag is unavailable.": "The selected parent tag is unavailable."
 }

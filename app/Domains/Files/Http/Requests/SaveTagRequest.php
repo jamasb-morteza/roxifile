@@ -27,11 +27,17 @@ class SaveTagRequest extends FormRequest
             'icon' => ['sometimes', 'nullable', Rule::in(Tag::ICONS)],
             'description' => ['sometimes', 'nullable', 'string', 'max:500'],
             'category' => ['sometimes', 'nullable', 'string', 'max:64'],
+            'parent_id' => ['sometimes', 'nullable', 'integer', 'min:1'],
         ];
     }
 
     public function toDto(): TagData
     {
-        return new TagData($this->validated('name'), $this->safe()->only(['color', 'icon', 'description', 'category']));
+        $metadata = $this->safe()->only(['color', 'icon', 'description', 'category', 'parent_id']);
+        if (isset($metadata['parent_id'])) {
+            $metadata['parent_id'] = (int) $metadata['parent_id'];
+        }
+
+        return new TagData($this->validated('name'), $metadata);
     }
 }

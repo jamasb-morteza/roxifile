@@ -239,4 +239,39 @@ class TagsSearchTest extends TestCase
 
         $this->getJson('/files?tag_mode=invalid')->assertUnprocessable()->assertJsonValidationErrors('tag_mode');
     }
+
+    public function test_tag_hierarchy_supports_moving_and_rejects_cycles_and_foreign_parents(): void
+    {
+        $root = Tag::factory()->create(['user_id' => $this->user->id]);
+        $foreign = Tag::factory()->create();
+        $child = $this->actingAs($this->user)->postJson('/tags', ['name' => 'child', 'parent_id' => $root->id])
+            ->assertCreated()->assertJsonPath('tag.parent_id', $root->id)->json('tag.id');
+
+        $this->patchJson('/tags/'.$root->id, ['name' => $root->name, 'parent_id' => $child])
+            ->assertUnprocessable()->assertJsonValidationErrors('parent_id');
+        $this->patchJson('/tags/'.$child, ['name' => 'child', 'parent_id' => $child])
+            ->assertUnprocessable()->assertJsonValidationErrors('parent_id');
+        $this->postJson('/tags', ['name' => 'foreign-child', 'parent_id' => $foreign->id])
+            ->assertUnprocessable()->assertJsonValidationErrors('parent_id');
+        $this->assertDatabaseHas('tags', ['id' => $child, 'parent_id' => $root->id]);
+        $this->patchJson('/tags/'.$child, ['name' => 'child', 'parent_id' => null])
+            ->assertOk()->assertJsonPath('tag.parent_id', null);
+    }
+
+    public function test_deleting_a_parent_promotes_its_children_and_merge_preserves_hierarchy(): void
+    {
+        $root = Tag::factory()->create(['user_id' => $this->user->id]);
+        $source = Tag::factory()->create(['user_id' => $this->user->id, 'parent_id' => $root->id]);
+        $child = Tag::factory()->create(['user_id' => $this->user->id, 'parent_id' => $source->id]);
+        $target = Tag::factory()->create(['user_id' => $this->user->id, 'parent_id' => $root->id]);
+
+        $this->actingAs($this->user)->patchJson('/tags/'.$source->id, ['name' => $child->name])
+            ->assertUnprocessable()->assertJsonValidationErrors('parent_id');
+        $this->patchJson('/tags/'.$source->id, ['name' => $target->name])->assertOk();
+        $this->assertDatabaseHas('tags', ['id' => $child->id, 'parent_id' => $target->id]);
+        $this->deleteJson('/tags/'.$target->id)->assertOk();
+        $this->assertDatabaseHas('tags', ['id' => $child->id, 'parent_id' => $root->id]);
+        $this->deleteJson('/tags/'.$root->id)->assertOk();
+        $this->assertDatabaseHas('tags', ['id' => $child->id, 'parent_id' => null]);
+    }
 }

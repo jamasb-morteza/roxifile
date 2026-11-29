@@ -9,7 +9,9 @@ use Illuminate\Support\Facades\DB;
 
 class RenameTag
 {
-    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string} $metadata */
+    public function __construct(private readonly ValidateTagParent $validateTagParent) {}
+
+    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string, parent_id?: ?int} $metadata */
     public function handle(Tag $tag, string $newName, array $metadata = []): Tag
     {
         $newName = trim($newName);
@@ -21,6 +23,9 @@ class RenameTag
         return DB::transaction(function () use ($tag, $newName, $metadata): Tag {
             User::query()->whereKey($tag->user_id)->lockForUpdate()->firstOrFail();
             $tag = Tag::query()->lockForUpdate()->findOrFail($tag->id);
+            if (array_key_exists('parent_id', $metadata)) {
+                $this->validateTagParent->handle($tag->user_id, $metadata['parent_id'], $tag->id);
+            }
             if ($tag->name === $newName) {
                 $tag->update($metadata);
 
@@ -35,7 +40,8 @@ class RenameTag
                 ->first();
 
             if ($existing !== null) {
-                // Merge into the existing tag, then drop this one.
+                // Keep the target hierarchy; merging into a descendant would create a cycle.
+                $this->validateTagParent->handle($tag->user_id, $existing->parent_id, $tag->id);
                 $fileIds = $tag->files()->pluck('files.id');
 
                 if ($existing->trashed()) {
@@ -43,6 +49,8 @@ class RenameTag
                 }
                 $existing->files()->syncWithoutDetaching($fileIds);
                 $tag->files()->detach();
+                Tag::query()->where('user_id', $tag->user_id)->where('parent_id', $tag->id)->update(['parent_id' => $existing->id]);
+                $tag->update(['parent_id' => null]);
                 $tag->delete();
 
                 foreach ($files as $file) {

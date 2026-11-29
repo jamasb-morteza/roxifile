@@ -8,7 +8,9 @@ use Illuminate\Support\Facades\DB;
 
 class CreateTag
 {
-    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string} $metadata */
+    public function __construct(private readonly ValidateTagParent $validateTagParent) {}
+
+    /** @param array{color?: ?string, icon?: ?string, description?: ?string, category?: ?string, parent_id?: ?int} $metadata */
     public function handle(User $user, string $name, array $metadata = []): Tag
     {
         $name = trim($name);
@@ -23,7 +25,12 @@ class CreateTag
 
         return DB::transaction(function () use ($user, $name, $metadata): Tag {
             User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
-            $tag = $user->tags()->withTrashed()->firstOrCreate(['name' => $name], $metadata);
+            $tag = $user->tags()->withTrashed()->where('name', $name)->first();
+            if (array_key_exists('parent_id', $metadata)) {
+                $this->validateTagParent->handle($user->id, $metadata['parent_id'], $tag?->id);
+            }
+
+            $tag ??= $user->tags()->create(['name' => $name, ...$metadata]);
 
             if ($tag->trashed()) {
                 $tag->fill($metadata);

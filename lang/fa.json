@@ -385,5 +385,10 @@
   "Matching tags will be merged. The existing tag keeps its appearance and details.": "برچسب‌های هم‌نام ادغام می‌شوند و ظاهر و جزئیات برچسب مقصد حفظ خواهد شد.",
   "Any selected tag (OR)": "حداقل یکی از برچسب‌ها (یا)",
   "All selected tags (AND)": "همه برچسب‌ها (و)",
-  "Exclude selected tags (NOT)": "بدون برچسب‌های انتخاب‌شده (نقیض)"
+  "Exclude selected tags (NOT)": "بدون برچسب‌های انتخاب‌شده (نقیض)",
+  "Parent tag": "برچسب والد",
+  "No parent (root tag)": "بدون والد (برچسب اصلی)",
+  "Child tags move to the deleted tag’s parent.": "برچسب‌های فرزند به والد برچسب حذف‌شده منتقل می‌شوند.",
+  "A tag cannot be its own ancestor.": "برچسب نمی‌تواند والد خودش باشد.",
+  "The selected parent tag is unavailable.": "برچسب والد انتخاب‌شده در دسترس نیست."
 }

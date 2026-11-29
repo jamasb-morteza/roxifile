@@ -22,6 +22,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $icon
  * @property string|null $description
  * @property string|null $category
+ * @property int|null $parent_id
  * @property-read int $files_count
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
@@ -30,7 +31,7 @@ use Illuminate\Support\Carbon;
  * @property-read Collection<int, File> $files
  */
 #[UseFactory(TagFactory::class)]
-#[Fillable(['user_id', 'name', 'color', 'icon', 'description', 'category'])]
+#[Fillable(['user_id', 'name', 'color', 'icon', 'description', 'category', 'parent_id'])]
 class Tag extends Model
 {
     /** @use HasFactory<TagFactory> */
@@ -38,7 +39,7 @@ class Tag extends Model
 
     public const ICONS = ['tag', 'folder', 'music', 'image', 'file-text', 'briefcase', 'heart', 'star', 'book', 'code', 'archive', 'flag'];
 
-    /** @return array{id: int, name: string, color: ?string, icon: ?string, description: ?string, category: ?string} */
+    /** @return array{id: int, name: string, color: ?string, icon: ?string, description: ?string, category: ?string, parent_id: ?int} */
     public function organizationData(): array
     {
         return [
@@ -48,6 +49,7 @@ class Tag extends Model
             'icon' => $this->icon,
             'description' => $this->description,
             'category' => $this->category,
+            'parent_id' => $this->parent_id,
         ];
     }
 
