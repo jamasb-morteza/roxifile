@@ -14,7 +14,7 @@ class PlainSocketConnector implements SocketConnector
     {
         return \Amp\Socket\socketConnector()->connect(
             $uri,
-            ($context ?? new ConnectContext)->withoutTlsContext(),
+            $context ?? new ConnectContext,
             $cancellation,
         );
     }

@@ -25,7 +25,7 @@ class HttpProxySocketConnector implements SocketConnector
 
         $socket = \Amp\Socket\socketConnector()->connect(
             $this->proxyAddress,
-            ($context ?? new ConnectContext)->withoutTlsContext(),
+            $context ?? new ConnectContext,
             $cancellation,
         );
         $authority = $target['host'].':'.($target['port'] ?? 443);

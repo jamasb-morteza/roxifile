@@ -3,10 +3,12 @@
 namespace App\Domains\Telegram\Http\Controllers;
 
 use App\Domains\Telegram\Actions\ManageTelegramProxies;
+use App\Domains\Telegram\Actions\ProbeTelegramProxy;
 use App\Domains\Telegram\Http\Requests\ManageTelegramProxyRequest;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -49,6 +51,14 @@ class TelegramProxyController
         $action->delete($proxy);
 
         return back();
+    }
+
+    public function probe(Request $request, ProbeTelegramProxy $action): JsonResponse
+    {
+        $data = $request->validate(['telegram_proxy_id' => ['present', 'nullable', 'integer', 'exists:telegram_proxies,id']]);
+        $proxy = isset($data['telegram_proxy_id']) ? TelegramProxy::query()->findOrFail((int) $data['telegram_proxy_id']) : null;
+
+        return response()->json($action->handle($proxy))->header('Cache-Control', 'no-store');
     }
 
     public function setDefault(Request $request, ManageTelegramProxies $action): RedirectResponse

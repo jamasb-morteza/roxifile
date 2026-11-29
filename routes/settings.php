@@ -33,6 +33,7 @@ Route::middleware(['auth'])->group(function () {
         Route::get('/', [TelegramProxyController::class, 'index'])->name('index');
         Route::post('/', [TelegramProxyController::class, 'store'])->name('store');
         Route::put('default', [TelegramProxyController::class, 'setDefault'])->name('default');
+        Route::post('probe', [TelegramProxyController::class, 'probe'])->middleware('throttle:6,1')->name('probe');
         Route::patch('{proxy}', [TelegramProxyController::class, 'update'])->name('update');
         Route::delete('{proxy}', [TelegramProxyController::class, 'destroy'])->name('destroy');
     });
