@@ -14,6 +14,7 @@ use App\Domains\Files\Http\Controllers\DeleteFileController;
 use App\Domains\Files\Http\Controllers\DeleteTagController;
 use App\Domains\Files\Http\Controllers\DetachTagController;
 use App\Domains\Files\Http\Controllers\DownloadFileController;
+use App\Domains\Files\Http\Controllers\FileRequestController;
 use App\Domains\Files\Http\Controllers\FileShareController;
 use App\Domains\Files\Http\Controllers\ListDirectoriesController;
 use App\Domains\Files\Http\Controllers\ListFileOperationsController;
@@ -22,6 +23,7 @@ use App\Domains\Files\Http\Controllers\ListTagsController;
 use App\Domains\Files\Http\Controllers\MoveDirectoryController;
 use App\Domains\Files\Http\Controllers\MoveFileController;
 use App\Domains\Files\Http\Controllers\PrepareDownloadController;
+use App\Domains\Files\Http\Controllers\PublicFileRequestController;
 use App\Domains\Files\Http\Controllers\PublicFileShareController;
 use App\Domains\Files\Http\Controllers\PurgeDirectoryController;
 use App\Domains\Files\Http\Controllers\PurgeFileController;
@@ -68,6 +70,13 @@ Route::prefix('s/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-sha
     Route::post('files/{file}/prepare', [PublicFileShareController::class, 'prepare'])->whereNumber('file')->middleware('throttle:10,1,share-prepare')->name('prepare');
     Route::get('files/{file}/status', [PublicFileShareController::class, 'status'])->whereNumber('file')->middleware('throttle:60,1,share-status')->name('status');
     Route::post('files/{file}/download', [PublicFileShareController::class, 'download'])->whereNumber('file')->middleware('throttle:20,1,share-download')->name('download');
+});
+
+Route::prefix('r/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-file-requests.')->group(function (): void {
+    Route::get('/', [PublicFileRequestController::class, 'show'])->middleware('throttle:60,1,file-request-show')->name('show');
+    Route::post('unlock', [PublicFileRequestController::class, 'unlock'])->middleware('throttle:8,1,file-request-unlock')->name('unlock');
+    Route::post('submit', [PublicFileRequestController::class, 'submit'])->middleware('throttle:10,1,file-request-submit')->name('submit');
+    Route::get('receipts/{receipt}', [PublicFileRequestController::class, 'status'])->where('receipt', '[a-f0-9]{64}')->middleware('throttle:60,1,file-request-status')->name('status');
 });
 
 Route::middleware(['auth'])->group(function (): void {
@@ -117,6 +126,11 @@ Route::middleware(['auth'])->group(function (): void {
             Route::post('files/{file}/download', [WorkspaceController::class, 'download'])->whereNumber('file')->middleware('throttle:30,1,workspace-download')->name('files.download');
         });
     });
+    Route::get('file-requests', [FileRequestController::class, 'index'])->name('file-requests.index');
+    Route::post('file-requests', [FileRequestController::class, 'store'])->middleware('throttle:10,1,file-request-create')->name('file-requests.store');
+    Route::put('file-requests/{fileRequest}', [FileRequestController::class, 'update'])->whereNumber('fileRequest')->name('file-requests.update');
+    Route::delete('file-requests/{fileRequest}', [FileRequestController::class, 'revoke'])->whereNumber('fileRequest')->name('file-requests.revoke');
+    Route::get('file-requests/{fileRequest}/submissions', [FileRequestController::class, 'submissions'])->whereNumber('fileRequest')->name('file-requests.submissions');
     Route::get('shares', [FileShareController::class, 'index'])->name('shares.index');
     Route::post('shares', [FileShareController::class, 'store'])->middleware('throttle:20,1')->name('shares.store');
     Route::put('shares/{share}', [FileShareController::class, 'update'])->whereNumber('share')->name('shares.update');

@@ -3,6 +3,7 @@ import { Link, usePage } from '@inertiajs/vue3';
 import {
     HardDrive,
     Share2,
+    FileUp,
     Users,
     BookOpen,
     Files,
@@ -36,6 +37,7 @@ import { dashboard, documentation } from '@/routes';
 import { index as mediaIndex } from '@/routes/media';
 import { index as filesIndex } from '@/routes/files';
 import { index as workspacesIndex } from '@/routes/workspaces';
+import { index as fileRequestsIndex } from '@/routes/file-requests';
 import { index as sharesIndex } from '@/routes/shares';
 import { index as tagsIndex } from '@/routes/tags';
 import { connections as telegramConnections } from '@/routes/telegram';
@@ -111,6 +113,11 @@ const mainNavItems = computed<NavItem[]>(() => [
         title: t('Sharing'),
         href: sharesIndex(),
         icon: Share2,
+    },
+    {
+        title: t('File requests'),
+        href: fileRequestsIndex(),
+        icon: FileUp,
     },
     {
         title: t('Workspaces'),

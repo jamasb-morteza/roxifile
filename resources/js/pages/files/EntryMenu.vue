@@ -2,6 +2,7 @@
 import {
     Copy,
     Share2,
+    FileUp,
     Users,
     Download,
     Eye,
@@ -35,6 +36,7 @@ defineEmits<{
     open: [];
     share: [];
     workspace: [];
+    fileRequest: [];
     download: [];
     browserDownload: [];
     preview: [];
@@ -102,6 +104,7 @@ defineEmits<{
                     </DropdownMenuItem>
                 </template>
                 <DropdownMenuItem @select="$emit('share')"><Share2 class="size-4" />{{ t('Share') }}</DropdownMenuItem>
+                <DropdownMenuItem v-if="kind === 'directory'" @select="$emit('fileRequest')"><FileUp class="size-4" />{{ t('Request files') }}</DropdownMenuItem>
                 <DropdownMenuItem v-if="kind === 'directory'" @select="$emit('workspace')"><Users class="size-4" />{{ t('Create workspace') }}</DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem v-if="kind === 'directory'" data-test="edit-folder-tags" @select="$emit('tags')">
