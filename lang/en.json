@@ -857,5 +857,19 @@
   "Connections": "Connections",
   "Proxies": "Proxies",
   "Storage preferences are unavailable in this browser.": "Storage preferences are unavailable in this browser.",
-  "Connect the local offline directory first.": "Connect the local offline directory first."
+  "Connect the local offline directory first.": "Connect the local offline directory first.",
+  "Open playlist": "Open playlist",
+  "Play all": "Play all",
+  "Rename playlist": "Rename playlist",
+  "Playlist cover": "Playlist cover",
+  "Edit smart playlist rules": "Edit smart playlist rules",
+  "Sync music": "Sync music",
+  "Save playlist offline": "Save playlist offline",
+  "Export playlist": "Export playlist",
+  "Delete playlist": "Delete playlist",
+  "Playlist folder": "Playlist folder",
+  "Top level": "Top level",
+  "No cover": "No cover",
+  "Original files and saved browser copies will not be deleted.": "Original files and saved browser copies will not be deleted.",
+  "Playlist deleted": "Playlist deleted"
 }

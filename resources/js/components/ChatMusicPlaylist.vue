@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { AudioLines, CheckCircle2, CloudDownload, Crosshair, Ellipsis, Radio, ListPlus, ListMusic, LoaderCircle, Music2, Pause, Play, RefreshCw, Search, Trash2, Tag, WifiOff, X } from '@lucide/vue';
+import { AudioLines, CheckCircle2, CloudDownload, Crosshair, Ellipsis, Radio, ListPlus, ListMusic, LoaderCircle, Music2, Pause, Play, RefreshCw, Search, Share2, Trash2, Tag, WifiOff, X } from '@lucide/vue';
+import { useLocalization } from '@/composables/useLocalization';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '@/components/ui/dropdown-menu';
@@ -12,7 +13,8 @@ import { mediaPageSize } from '@/lib/mediaPagination';
 import { chatPlaybackId, musicRequest, type ChatTrack, type ChatTrackPage, type ChatQueueTrack } from '@/lib/chatMusic';
 
 const props = defineProps<{ id: number; name: string; offline: boolean; connected: boolean; offlineReady: boolean; offlineUrl: string; initialSync: boolean; currentId: number | null; playing: boolean; savedIds: ReadonlySet<number>; downloading: boolean; downloadId?: number; downloadPercent?: number; cancellingDownload?: boolean; destinations: MediaPlaylist[]; mutating: boolean; tagOptions: MediaTag[]; playlistTags: MediaTag[]; preferencePending: boolean }>();
-const emit = defineEmits<{ play: [id: number, tracks: ChatQueueTrack[]]; remove: []; ready: []; toggleOffline: []; catalog: [id: number, tracks: ChatTrack[], count: number]; download: [track: ChatTrack]; add: [track: ChatTrack, playlist: number]; removeOffline: [track: ChatTrack]; cancelDownload: []; editTags: [track: ChatTrack]; editPlaylistTags: []; preference: [id: number, changes: { favorite?: boolean; rating?: number | null }] }>();
+const emit = defineEmits<{ play: [id: number, tracks: ChatQueueTrack[]]; remove: []; ready: []; toggleOffline: []; catalog: [id: number, tracks: ChatTrack[], count: number]; download: [track: ChatTrack]; add: [track: ChatTrack, playlist: number]; removeOffline: [track: ChatTrack]; cancelDownload: []; editTags: [track: ChatTrack]; editPlaylistTags: []; share: []; preference: [id: number, changes: { favorite?: boolean; rating?: number | null }] }>();
+const { t } = useLocalization();
 const tracks = shallowRef<ChatTrack[]>([]);
 const page = ref(1);
 const perPage = ref(50);
@@ -62,7 +64,7 @@ async function focusTrack(id: number) {
     row.focus({ preventScroll: true });
 }
 async function refreshTags() { cachedQueue = undefined; await load(); }
-defineExpose({ focusTrack, refreshTags });
+defineExpose({ focusTrack, refreshTags, sync });
 
 const controller = new AbortController();
 const filtered = computed(() => tracks.value);
@@ -207,6 +209,7 @@ onBeforeUnmount(() => { controller.abort(); pendingLoad?.abort(); pendingQueue?.
                     <option v-for="tag in tagOptions" :key="tag.id" :value="tag.id">{{ tag.name }}</option>
                 </select>
                 <Button variant="ghost" size="icon" class="size-8" aria-label="Playlist tags" title="Playlist tags" :disabled="offline" @click="emit('editPlaylistTags')"><Tag class="size-4" /></Button>
+                <Button v-if="!offline" variant="ghost" size="icon" class="size-8" :aria-label="t('Share playlist')" :title="t('Share playlist')" @click="emit('share')"><Share2 class="size-4" /></Button>
                 <div class="mx-0.5 h-5 w-px bg-border" aria-hidden="true" />
                 <Button size="icon" class="size-8" aria-label="Play all" title="Play all" :disabled="offline || loading || preparing || !filtered.length" @click="playTrack(filtered[0].id)"><LoaderCircle v-if="preparing" class="size-4 animate-spin" /><Play v-else class="size-4" /></Button>
                 <Button v-if="syncing" variant="ghost" size="icon" class="size-8" aria-label="Pause sync" title="Pause sync" :disabled="paused" @click="paused = true"><Pause class="size-4" /></Button>

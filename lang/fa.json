@@ -857,5 +857,19 @@
   "Connections": "اتصال‌ها",
   "Proxies": "پروکسی‌ها",
   "Storage preferences are unavailable in this browser.": "تنظیمات ذخیره‌سازی در این مرورگر در دسترس نیست.",
-  "Connect the local offline directory first.": "ابتدا پوشه آفلاین محلی را متصل کنید."
+  "Connect the local offline directory first.": "ابتدا پوشه آفلاین محلی را متصل کنید.",
+  "Open playlist": "باز کردن پلی‌لیست",
+  "Play all": "پخش همه",
+  "Rename playlist": "تغییر نام پلی‌لیست",
+  "Playlist cover": "کاور پلی‌لیست",
+  "Edit smart playlist rules": "ویرایش قوانین پلی‌لیست هوشمند",
+  "Sync music": "همگام‌سازی موسیقی",
+  "Save playlist offline": "ذخیره آفلاین پلی‌لیست",
+  "Export playlist": "خروجی پلی‌لیست",
+  "Delete playlist": "حذف پلی‌لیست",
+  "Playlist folder": "پوشه پلی‌لیست",
+  "Top level": "سطح اصلی",
+  "No cover": "بدون کاور",
+  "Original files and saved browser copies will not be deleted.": "فایل‌های اصلی و نسخه‌های ذخیره‌شده در مرورگر حذف نمی‌شوند.",
+  "Playlist deleted": "پلی‌لیست حذف شد"
 }

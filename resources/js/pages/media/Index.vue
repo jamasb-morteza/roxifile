@@ -20,10 +20,16 @@ import {
     Plus,
     Search,
     Send,
+    Share2,
+    Pencil,
+    Image,
+    Settings2,
+    RefreshCw,
     Tag,
     Trash2,
     X,
 } from '@lucide/vue';
+import { ContextMenuRoot, ContextMenuTrigger, ContextMenuPortal, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuLabel } from 'reka-ui';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { toast } from 'vue-sonner';
 import MediaExportDialog from '@/components/MediaExportDialog.vue';
@@ -678,6 +684,124 @@ function reorderPlaylistTrack(trackId: number, direction: -1 | 1): void {
     }
 }
 
+const playlistMenuItemClass = 'flex cursor-default select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:shrink-0';
+
+function sharePlaylist(id: number): void {
+    if (offlineMode.value || !playlistMap.value.has(id)) return;
+    router.get(sharedPlaylistsIndex.url(), { source_playlist_id: id });
+}
+
+const playlistActionTarget = ref<MediaPlaylist>();
+const playlistAction = ref<'rename' | 'folder' | 'cover' | 'delete' | null>(null);
+const playlistActionName = ref('');
+const playlistActionFolder = ref<number | null>(null);
+const playlistActionCover = ref<number | null>(null);
+
+function openPlaylistAction(id: number, action: NonNullable<typeof playlistAction.value>): void {
+    const playlist = playlistMap.value.get(id);
+    if (!playlist || offlineMode.value || mutationPending.value) return;
+    playlistActionTarget.value = playlist;
+    playlistActionName.value = playlist.name;
+    playlistActionFolder.value = playlist.folder_id ?? null;
+    playlistActionCover.value = playlist.cover_file_id ?? null;
+    playlistAction.value = action;
+}
+
+function savePlaylistAction(): void {
+    const target = playlistActionTarget.value;
+    if (!target || !playlistAction.value || offlineMode.value || mutationPending.value) return;
+    const playlist = playlistMap.value.get(target.id);
+    if (!playlist) return;
+    const action = playlistAction.value;
+    const done = () => { playlistAction.value = null; };
+    if (action === 'delete') {
+        submit('delete', destroyPlaylist.url(playlist.id), {}, () => {
+            if (selected.value === playlist.id) selected.value = null;
+            if (chatPlaybackPlaylist.value === playlist.id) {
+                player.value?.stop();
+                chatPlaybackPlaylist.value = null;
+            }
+            done();
+            toast.success(t('Playlist deleted'));
+        });
+    } else if (action === 'rename' && playlistActionName.value.trim()) {
+        const title = playlistActionName.value.trim();
+        submit('patch', updatePlaylist.url(playlist.id), { name: title }, () => {
+            if (selected.value === playlist.id) name.value = title;
+            done();
+        });
+    } else if (action === 'folder') {
+        submit('patch', updatePlaylist.url(playlist.id), { folder_id: playlistActionFolder.value }, done);
+    } else if (action === 'cover') {
+        submit('patch', updatePlaylist.url(playlist.id), { cover_file_id: playlistActionCover.value }, done);
+    }
+}
+
+function playlistIds(id: number): number[] {
+    const playlist = playlistMap.value.get(id);
+    return playlist ? playlistPlaybackIds({ ...playlist, chat_track_ids: chatMemberships.value[id] ?? playlist.chat_track_ids }) : [];
+}
+
+function savePlaylistOffline(id: number): void {
+    void saveOffline(playlistIds(id));
+}
+
+function exportPlaylist(id: number): void {
+    const playlist = playlistMap.value.get(id);
+    if (playlist && !offlineMode.value) openExport(playlist.file_ids);
+}
+
+function editPlaylistTags(id: number): void {
+    const playlist = playlistMap.value.get(id);
+    if (playlist) editMediaTags('playlist', id, playlist.name, playlist.tags ?? []);
+}
+
+function editPlaylistRules(id: number): void {
+    const playlist = playlistMap.value.get(id);
+    if (playlist?.smart_rules && !offlineMode.value) openSmartPlaylist(playlist);
+}
+
+async function syncPlaylist(id: number): Promise<void> {
+    if (offlineMode.value || !playlistMap.value.get(id)?.media_source_id) return;
+    selected.value = id;
+    await nextTick();
+    if (selected.value === id) await chatPlaylist.value?.sync();
+}
+
+let playlistPlayRequest: AbortController | undefined;
+async function playPlaylist(id: number): Promise<void> {
+    const playlist = playlistMap.value.get(id);
+    if (!playlist || (playlist.media_source_id && offlineMode.value)) return;
+    playlistPlayRequest?.abort();
+    selected.value = id;
+    await nextTick();
+    if (selected.value !== id) return;
+    if (playlist.media_source_id) {
+        const request = new AbortController();
+        playlistPlayRequest = request;
+        requests.add(request);
+        try {
+            const queue = await resolveResumeTracks(id, request.signal);
+            if (!request.signal.aborted && selected.value === id && !offlineMode.value && queue.length) {
+                chatPlaybackPlaylist.value = id;
+                player.value?.play(queue[0].id, queue);
+            }
+        } catch (error) {
+            if (!request.signal.aborted) toast.error((error as Error).message);
+        } finally {
+            requests.delete(request);
+            if (playlistPlayRequest === request) playlistPlayRequest = undefined;
+        }
+        return;
+    }
+    const source = new Map((offlineMode.value ? offlineTracks.value : [...props.tracks, ...manualChatTracks.value]).map(track => [track.id, track]));
+    const queue = playlistIds(id).flatMap(trackId => source.get(trackId) ?? []);
+    if (queue.length) {
+        chatPlaybackPlaylist.value = null;
+        player.value?.play(queue[0].id, queue);
+    }
+}
+
 function deletePlaylist(): void {
     const playlist = activePlaylist.value;
     if (!playlist || offlineMode.value) return;
@@ -928,7 +1052,7 @@ onBeforeUnmount(() => {
     for (const request of requests) request.abort();
 });
 
-const { t } = useLocalization();
+const { t, direction } = useLocalization();
 </script>
 
 <template>
@@ -1040,25 +1164,53 @@ const { t } = useLocalization();
                             >{{ entry.name }}</span
                         >
                     </Button>
-                    <Button
-                        v-else
-                        variant="ghost"
-                        class="justify-start overflow-hidden"
-                        :style="{
-                            paddingInlineStart: `calc(0.75rem + ${Math.min(entry.depth, 6)} * 0.75rem)`,
-                        }"
-                        :aria-current="
-                            selected === entry.id ? 'page' : undefined
-                        "
-                        :class="{
-                            'bg-primary/15 text-primary font-semibold':
-                                selected === entry.id,
-                        }"
-                        @click="selected = entry.id"
-                    >
-                        <span v-if="playlistMap.get(entry.id)?.media_source_id" class="grid size-7 shrink-0 place-items-center rounded-lg border border-sky-400/25 bg-sky-500/10 text-sky-400" title="Telegram chat sync"><Radio class="size-4" /></span><ListMusic v-else class="size-4 shrink-0" /><span class="min-w-0 flex-1 truncate text-start">{{ entry.name }}</span>
-                        <span class="inline-flex shrink-0 items-center rounded-full border border-primary/20 bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-primary" :title="playlistCount(entry.id) + ' tracks'">{{ playlistCount(entry.id).toLocaleString() }}</span>
-                    </Button>
+                    <ContextMenuRoot v-else :dir="direction">
+                        <ContextMenuTrigger as-child>
+                            <Button
+                                variant="ghost"
+                                class="justify-start overflow-hidden"
+                                :style="{
+                                    paddingInlineStart: `calc(0.75rem + ${Math.min(entry.depth, 6)} * 0.75rem)`,
+                                }"
+                                :aria-current="
+                                    selected === entry.id ? 'page' : undefined
+                                "
+                                :class="{
+                                    'bg-primary/15 text-primary font-semibold':
+                                        selected === entry.id,
+                                }"
+                                :data-playlist-id="entry.id"
+                                @click="selected = entry.id"
+                            >
+                                <span v-if="playlistMap.get(entry.id)?.media_source_id" class="grid size-7 shrink-0 place-items-center rounded-lg border border-sky-400/25 bg-sky-500/10 text-sky-400" title="Telegram chat sync"><Radio class="size-4" /></span><ListMusic v-else class="size-4 shrink-0" /><span class="min-w-0 flex-1 truncate text-start">{{ entry.name }}</span>
+                                <span class="inline-flex shrink-0 items-center rounded-full border border-primary/20 bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-primary" :title="playlistCount(entry.id) + ' tracks'">{{ playlistCount(entry.id).toLocaleString() }}</span>
+                            </Button>
+                        </ContextMenuTrigger>
+                        <ContextMenuPortal>
+                            <ContextMenuContent
+                                data-playlist-context-menu
+                                class="z-50 max-h-[var(--reka-context-menu-content-available-height)] min-w-52 overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
+                            >
+                                <ContextMenuLabel class="max-w-64 truncate px-2 py-1.5 text-xs font-medium text-muted-foreground">{{ entry.name }}</ContextMenuLabel>
+                                <ContextMenuItem :class="playlistMenuItemClass" @select="selected = entry.id"><ListMusic class="size-4" />{{ t('Open playlist') }}</ContextMenuItem>
+                                <ContextMenuItem :class="playlistMenuItemClass" :disabled="!playlistCount(entry.id) || (offlineMode && (!!playlistMap.get(entry.id)?.media_source_id || !playlistIds(entry.id).some(id => copyIds.has(id))))" @select="playPlaylist(entry.id)"><Play class="size-4" />{{ t('Play all') }}</ContextMenuItem>
+                                <template v-if="!offlineMode">
+                                    <ContextMenuSeparator class="my-1 h-px bg-border" />
+                                    <ContextMenuItem :class="playlistMenuItemClass" @select="sharePlaylist(entry.id)"><Share2 class="size-4" />{{ t('Share playlist') }}</ContextMenuItem>
+                                    <ContextMenuItem :class="playlistMenuItemClass" :disabled="mutationPending" @select="openPlaylistAction(entry.id, 'rename')"><Pencil class="size-4" />{{ t('Rename playlist') }}</ContextMenuItem>
+                                    <ContextMenuItem :class="playlistMenuItemClass" :disabled="mutationPending" @select="openPlaylistAction(entry.id, 'folder')"><Folder class="size-4" />{{ t('Move to folder') }}</ContextMenuItem>
+                                    <ContextMenuItem :class="playlistMenuItemClass" :disabled="mutationPending" @select="openPlaylistAction(entry.id, 'cover')"><Image class="size-4" />{{ t('Playlist cover') }}</ContextMenuItem>
+                                    <ContextMenuItem :class="playlistMenuItemClass" :disabled="mutationPending" @select="editPlaylistTags(entry.id)"><Tag class="size-4" />{{ t('Playlist tags') }}</ContextMenuItem>
+                                    <ContextMenuItem v-if="playlistMap.get(entry.id)?.smart_rules" :class="playlistMenuItemClass" :disabled="mutationPending" @select="editPlaylistRules(entry.id)"><Settings2 class="size-4" />{{ t('Edit smart playlist rules') }}</ContextMenuItem>
+                                    <ContextMenuItem v-if="playlistMap.get(entry.id)?.media_source_id" :class="playlistMenuItemClass" @select="syncPlaylist(entry.id)"><RefreshCw class="size-4" />{{ t('Sync music') }}</ContextMenuItem>
+                                    <ContextMenuItem v-else :class="playlistMenuItemClass" :disabled="!!downloadRequest || !playlistIds(entry.id).some(id => !copyIds.has(id))" @select="savePlaylistOffline(entry.id)"><CloudDownload class="size-4" />{{ t('Save playlist offline') }}</ContextMenuItem>
+                                    <ContextMenuItem v-if="playlistMap.get(entry.id)?.file_ids.length" :class="playlistMenuItemClass" @select="exportPlaylist(entry.id)"><Send class="size-4" />{{ t('Export playlist') }}</ContextMenuItem>
+                                    <ContextMenuSeparator class="my-1 h-px bg-border" />
+                                    <ContextMenuItem :class="playlistMenuItemClass" class="text-destructive" :disabled="mutationPending" @select="openPlaylistAction(entry.id, 'delete')"><Trash2 class="size-4" />{{ t('Delete playlist') }}</ContextMenuItem>
+                                </template>
+                            </ContextMenuContent>
+                        </ContextMenuPortal>
+                    </ContextMenuRoot>
                 </template>
             </nav>
             <Dialog v-if="!offlineMode" v-model:open="folderDialogOpen">
@@ -1197,8 +1349,7 @@ const { t } = useLocalization();
                     >
                 </div>
             </header>
-            <Button v-if="activeChatPlaylist && !offlineMode" size="sm" variant="outline" @click="router.get(sharedPlaylistsIndex.url(), {source_playlist_id:activeChatPlaylist.id})">{{ t('Share playlist') }}</Button>
-            <ChatMusicPlaylist :preference-pending="mutationPending" @preference="(id, changes) => saveTrackPreference(-id, changes)" :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
+            <ChatMusicPlaylist :preference-pending="mutationPending" @preference="(id, changes) => saveTrackPreference(-id, changes)" :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @share="activeChatPlaylist && sharePlaylist(activeChatPlaylist.id)" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
             <template v-else>
             <div
                 v-if="selected === null && !offlineMode"
@@ -1241,7 +1392,7 @@ const { t } = useLocalization();
                     </p>
                 </section>
             </div>
-            <div class="flex flex-wrap items-center gap-3 rounded-xl border bg-card/50 p-3">
+            <div data-playlist-toolbar class="flex flex-wrap items-center gap-3 rounded-xl border bg-card/50 p-3">
             <MediaDiscovery
                 v-if="selected === 'discover'"
                 v-model:query="discoveryQuery"
@@ -1310,6 +1461,7 @@ const { t } = useLocalization();
                     </option>
                 </select>
             </label>
+            <Button v-if="activePlaylist && !offlineMode" size="icon" variant="ghost" class="ms-auto size-8" :title="t('Share playlist')" :aria-label="t('Share playlist')" @click="sharePlaylist(activePlaylist.id)"><Share2 class="size-4" /></Button>
             </div>
             <div class="flex flex-wrap items-center gap-2">
             <div v-if="!offlineMode" class="flex flex-wrap gap-2">
@@ -1324,30 +1476,11 @@ const { t } = useLocalization();
                     >Edit smart playlist rules</Button
                 >
             </div>
-            <Button v-if="activePlaylist && !offlineMode" size="sm" variant="outline" @click="router.get(sharedPlaylistsIndex.url(), {source_playlist_id:activePlaylist.id})">{{ t('Share playlist') }}</Button>
             <Button v-if="activePlaylist && !offlineMode" size="sm" variant="outline" @click="editMediaTags('playlist', activePlaylist.id, activePlaylist.name, activePlaylist.tags ?? [])"><Tag class="size-4" />{{ t('Playlist tags') }}</Button>
             <div v-if="activePlaylist?.tags?.length" class="flex flex-wrap gap-1">
                 <span v-for="tag in activePlaylist.tags" :key="tag.id" class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs"><span v-if="tag.color" class="size-2 rounded-full" :style="{ backgroundColor: tag.color }" />{{ tag.name }}</span>
             </div>
-            <Dialog v-model:open="smartPlaylistOpen">
-                <DialogContent class="max-h-[90dvh] overflow-y-auto">
-                    <DialogTitle>{{
-                        smartPlaylistBeingEdited
-                            ? 'Edit smart playlist'
-                            : 'Create smart playlist'
-                    }}</DialogTitle>
-                    <DialogDescription
-                        >Tracks must match every rule you set. Protected
-                        metadata stays in the vault.</DialogDescription
-                    >
-                    <MediaSmartPlaylistForm
-                        v-if="smartPlaylistOpen"
-                        :playlist="smartPlaylistBeingEdited"
-                        :tag-options="tagOptions"
-                        @save="saveSmartPlaylist"
-                    />
-                </DialogContent>
-            </Dialog>
+
             <form
                 v-if="!offlineMode"
                 class="flex max-w-sm items-center gap-2"
@@ -1800,17 +1933,7 @@ const { t } = useLocalization();
                 </li>
             </ul>
             <MediaPagination :page="mediaPage" :size="mediaPerPage" :total="visibleTracks.length" @page="changeMediaPage" @size="changeMediaSize" />
-            <Dialog v-model:open="exportOpen">
-                <MediaExportDialog
-                    v-if="exportOpen"
-                    :account="account"
-                    :ids="exportIds"
-                    :encrypted="
-                        exportIds.some((id) => tracksById.get(id)?.encrypted)
-                    "
-                    :names="exportNames"
-                />
-            </Dialog>
+
             <Dialog v-model:open="trackDetailsOpen">
                 <MediaTrackDetails
                     v-if="trackDetailsOpen && trackForDetails"
@@ -1823,6 +1946,52 @@ const { t } = useLocalization();
             </Dialog>
             </template>
         </main>
+        <Dialog v-model:open="smartPlaylistOpen">
+            <DialogContent class="max-h-[90dvh] overflow-y-auto">
+                <DialogTitle>{{
+                    smartPlaylistBeingEdited
+                        ? 'Edit smart playlist'
+                        : 'Create smart playlist'
+                }}</DialogTitle>
+                <DialogDescription
+                    >Tracks must match every rule you set. Protected
+                    metadata stays in the vault.</DialogDescription
+                >
+                <MediaSmartPlaylistForm
+                    v-if="smartPlaylistOpen"
+                    :playlist="smartPlaylistBeingEdited"
+                    :tag-options="tagOptions"
+                    @save="saveSmartPlaylist"
+                />
+            </DialogContent>
+        </Dialog>
+        <Dialog v-model:open="exportOpen">
+            <MediaExportDialog
+                v-if="exportOpen"
+                :account="account"
+                :ids="exportIds"
+                :encrypted="
+                    exportIds.some((id) => tracksById.get(id)?.encrypted)
+                "
+                :names="exportNames"
+            />
+        </Dialog>
+        <Dialog :open="playlistAction !== null" @update:open="value => { if (!value && !mutationPending) playlistAction = null; }">
+            <DialogContent v-if="playlistActionTarget">
+                <DialogTitle>{{ t(playlistAction === 'delete' ? 'Delete playlist' : playlistAction === 'rename' ? 'Rename playlist' : playlistAction === 'folder' ? 'Move to folder' : 'Playlist cover') }}</DialogTitle>
+                <DialogDescription>{{ playlistActionTarget.name }}</DialogDescription>
+                <form class="space-y-4" @submit.prevent="savePlaylistAction">
+                    <p v-if="playlistAction === 'delete'" class="text-sm text-muted-foreground">{{ t('Original files and saved browser copies will not be deleted.') }}</p>
+                    <label v-else-if="playlistAction === 'rename'" class="grid gap-1 text-sm">{{ t('Name') }}<Input v-model="playlistActionName" maxlength="100" required /></label>
+                    <label v-else-if="playlistAction === 'folder'" class="grid gap-1 text-sm">{{ t('Playlist folder') }}<select v-model="playlistActionFolder" class="w-full rounded-md border bg-background p-2"><option :value="null">{{ t('Top level') }}</option><option v-for="folder in folderOptions" :key="folder.id" :value="folder.id">{{ '　'.repeat(folder.depth) + folder.name }}</option></select></label>
+                    <label v-else class="grid gap-1 text-sm">{{ t('Playlist cover') }}<MediaCover :file-id="playlistActionCover" :alt="playlistActionTarget.name" /><select v-model="playlistActionCover" class="w-full rounded-md border bg-background p-2"><option :value="null">{{ t('No cover') }}</option><option v-for="cover in artwork" :key="cover.id" :value="cover.id">{{ cover.name }}</option></select></label>
+                    <DialogFooter>
+                        <Button type="button" variant="outline" :disabled="mutationPending" @click="playlistAction = null">{{ t('Cancel') }}</Button>
+                        <Button type="submit" :variant="playlistAction === 'delete' ? 'destructive' : 'default'" :disabled="mutationPending || offlineMode || (playlistAction === 'rename' && !playlistActionName.trim())">{{ t(playlistAction === 'delete' ? 'Delete playlist' : 'Save') }}</Button>
+                    </DialogFooter>
+                </form>
+            </DialogContent>
+        </Dialog>
         <div
             class="bg-background relative z-10 min-w-0 self-end rounded-b-2xl border-t shadow-lg lg:col-span-2 lg:max-h-[48dvh] lg:overflow-y-auto lg:overscroll-contain"
         >
