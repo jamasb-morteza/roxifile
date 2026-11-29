@@ -428,5 +428,14 @@
   "Create": "ایجاد",
   "Add to favorites": "افزودن به علاقه‌مندی‌ها",
   "Remove from favorites": "حذف از علاقه‌مندی‌ها",
-  "Rating": "امتیاز"
+  "Rating": "امتیاز",
+  "Listening statistics": "آمار شنیدن موسیقی",
+  "All-time activity in Media Player": "فعالیت ثبت‌شده در پخش‌کننده رسانه",
+  "Play time": "مدت پخش",
+  "Total plays": "تعداد کل پخش‌ها",
+  "Unique tracks played": "ترک‌های منحصربه‌فرد پخش‌شده",
+  "Play count": "تعداد پخش",
+  "hours": "ساعت",
+  "minutes": "دقیقه",
+  "seconds": "ثانیه"
 }

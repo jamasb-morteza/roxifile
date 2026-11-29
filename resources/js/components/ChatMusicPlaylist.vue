@@ -235,6 +235,7 @@ onBeforeUnmount(() => { controller.abort(); pendingLoad?.abort(); pendingQueue?.
                     <span class="grid size-10 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary"><AudioLines v-if="currentId === track.id && playing" class="size-5 motion-safe:animate-pulse" aria-label="Playing" /><template v-else><Music2 class="size-5 group-hover:hidden" /><Play class="hidden size-5 group-hover:block" /></template></span>
                     <span class="min-w-0 flex-1"><span class="block truncate text-sm font-medium">{{ track.details?.title || track.name }}</span><span class="block truncate text-xs text-muted-foreground">{{ track.details?.artist || track.name }}</span></span>
                     <span class="shrink-0 text-xs tabular-nums text-muted-foreground" title="Telegram message publication date">{{ date(track.published_at) }}</span>
+                    <span class="shrink-0 inline-flex items-center gap-1 text-xs tabular-nums text-muted-foreground" title="Play count"><Play class="size-3" />{{ (track.play_count ?? 0).toLocaleString() }}</span>
                     <span class="w-9 shrink-0 text-end text-xs tabular-nums text-muted-foreground">{{ duration(track.details?.duration) }}</span>
                 </button>
                 <MediaTrackPreferences :favorite="track.favorite ?? false" :rating="track.rating ?? null" :disabled="offline || preferencePending"

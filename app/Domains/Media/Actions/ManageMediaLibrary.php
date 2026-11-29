@@ -67,6 +67,7 @@ class ManageMediaLibrary
         $hasSmartPlaylists = $playlists->contains(fn (array $playlist): bool => $playlist['smart_rules'] !== null);
         $tracks = File::query()->where('user_id', $userId)->where('status', 'uploaded')->where(fn ($query) => $query->whereIn('file_type', ['audio', 'video'])->orWhereNotNull('encryption_header'))
             ->when(! $hasSmartPlaylists, fn ($scope) => $scope->where(fn ($query) => $query->whereIntegerInRaw('directory_id', $directoryIds)->orWhereIntegerInRaw('id', $playlists->pluck('file_ids')->flatten()->unique()->values())->orWhereIntegerInRaw('id', $preferences->where('favorite', true)->keys())->orWhereIntegerInRaw('id', $historyIds)))
+            ->select('files.*')->selectSub(DB::table('media_playback_events')->where('user_id', $userId)->whereColumn('file_id', 'files.id')->selectRaw('COUNT(*)'), 'play_count')
             ->with(['tags:id,name,color,icon', 'connection:id,encryption_mode,method'])->orderBy('name')->orderBy('id')->get()
             ->map(fn (File $file): array => [
                 'id' => $file->id,
@@ -82,6 +83,7 @@ class ManageMediaLibrary
                     && $file->size <= TelegramDownloadStreamToken::MAX_FILE_BYTES,
                 'discovered' => in_array($file->directory_id, $directoryIds, true),
                 'tags' => $file->connection?->encryption_mode === 'contents_and_metadata' ? collect() : $file->tags->map(fn ($tag): array => ['id' => $tag->id, 'name' => $tag->name, 'color' => $tag->color, 'icon' => $tag->icon]),
+                'play_count' => (int) $file->play_count,
                 'favorite' => (bool) ($preferences->get($file->id)->favorite ?? false),
                 'rating' => isset($preferences[$file->id]->rating) ? (int) $preferences[$file->id]->rating : null,
             ]);
@@ -153,11 +155,12 @@ class ManageMediaLibrary
         $manualTrackIds = $playlists->whereNull('media_source_id')->pluck('chat_track_ids')->flatten()
             ->merge($chatCandidates->filter(fn (object $track): bool => (bool) $track->favorite)->pluck('id'))->unique();
         $chatTags = $this->mediaTags->trackTags($userId, $manualTrackIds->values()->all());
-        $chatTracks = DB::table('media_tracks')->whereIn('id', $manualTrackIds)->get()
+        $chatTracks = DB::table('media_tracks')->whereIn('id', $manualTrackIds)->select('media_tracks.*')
+            ->selectSub(DB::table('media_chat_playback_events')->where('user_id', $userId)->whereColumn('media_track_id', 'media_tracks.id')->selectRaw('COUNT(*)'), 'play_count')->get()
             ->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type,
                 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at,
                 'details' => json_decode($track->details ?? 'null', true), 'tags' => $chatTags->get($track->id, []),
-                'favorite' => (bool) $track->favorite, 'rating' => $track->rating === null ? null : (int) $track->rating]);
+                'favorite' => (bool) $track->favorite, 'rating' => $track->rating === null ? null : (int) $track->rating, 'play_count' => (int) $track->play_count]);
 
         $artwork = File::query()->where('user_id', $userId)->where('status', 'uploaded')->where('file_type', 'image')
             ->whereNull('encryption_header')->whereIn('mime_type', File::ARTWORK_MIME_TYPES)
@@ -194,17 +197,7 @@ class ManageMediaLibrary
     {
         abort_unless((in_array($file->file_type->value, ['audio', 'video'], true) || $file->encryption_header !== null) && $file->status->value === 'uploaded', 404);
 
-        $eventId = $data->changes['event_id'] ?? null;
-        abort_if($eventId === null, 422);
-
-        DB::table('media_playback_events')->upsert([
-            [
-                'user_id' => $data->userId,
-                'file_id' => $file->id,
-                'event_id' => strtolower($eventId),
-                'played_at' => now(),
-            ],
-        ], ['user_id', 'event_id'], ['event_id']);
+        app(RecordMediaPlayback::class)->file($data, $file->id);
     }
 
     /**

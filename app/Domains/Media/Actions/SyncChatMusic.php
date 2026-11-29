@@ -143,9 +143,10 @@ class SyncChatMusic
         }
         $page = max(1, min($lastPage, $page));
         $tracks = $query->orderByDesc('telegram_message_id')->forPage($page, $perPage)
-            ->get(['id', 'name', 'mime_type', 'size', 'published_at', 'details', 'favorite', 'rating']);
+            ->select(['id', 'name', 'mime_type', 'size', 'published_at', 'details', 'favorite', 'rating'])
+            ->selectSub(DB::table('media_chat_playback_events')->where('user_id', $user->id)->whereColumn('media_track_id', 'media_tracks.id')->selectRaw('COUNT(*)'), 'play_count')->get();
         $tags = $this->mediaTags->trackTags($user->id, $tracks->pluck('id')->map(intval(...))->all());
-        $tracks = $tracks->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true), 'tags' => $tags->get($track->id, []), 'favorite' => (bool) $track->favorite, 'rating' => $track->rating === null ? null : (int) $track->rating])->all();
+        $tracks = $tracks->map(fn ($track) => ['id' => (int) $track->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'size' => (int) $track->size, 'published_at' => $track->published_at === null ? null : (int) $track->published_at, 'details' => json_decode($track->details ?? 'null', true), 'tags' => $tags->get($track->id, []), 'favorite' => (bool) $track->favorite, 'rating' => $track->rating === null ? null : (int) $track->rating, 'play_count' => (int) $track->play_count])->all();
 
         return ['tracks' => $tracks, 'count' => $count, 'total' => $total, 'page' => $page, 'per_page' => $perPage, 'last_page' => $lastPage, 'complete' => (bool) $source->history_complete && (int) $source->sync_offset === 0];
     }

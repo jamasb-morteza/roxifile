@@ -2,6 +2,7 @@
 
 use App\Domains\Identity\Http\Controllers\GoogleAuthenticationController;
 use App\Domains\Identity\Http\Controllers\UpdateLocaleController;
+use App\Domains\Media\Http\Controllers\ListeningDashboardController;
 use Illuminate\Support\Facades\Route;
 
 Route::inertia('/', 'Welcome')->name('home');
@@ -13,7 +14,7 @@ Route::middleware('guest')->prefix('auth/google')->name('auth.google.')->group(f
 });
 
 Route::middleware(['auth', 'verified'])->group(function () {
-    Route::inertia('dashboard', 'Dashboard')->name('dashboard');
+    Route::get('dashboard', ListeningDashboardController::class)->name('dashboard');
 });
 
 require __DIR__.'/settings.php';

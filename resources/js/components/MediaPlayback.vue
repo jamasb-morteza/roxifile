@@ -42,6 +42,7 @@ import {
     type RepeatMode,
 } from '@/lib/mediaQueue';
 
+import { listenedMilliseconds, type PlaybackSample } from '@/lib/mediaPlaybackHistory';
 import { crossfadeCandidate, crossfadeProgress } from '@/lib/mediaCrossfade';
 import { mediaTrackMayUseRemote } from '@/lib/mediaDownloads';
 
@@ -68,7 +69,8 @@ const props = defineProps<{
     ) => Promise<{ copy: BrowserCopy; load: () => Promise<StagedFile> }>;
 }>();
 const emit = defineEmits<{
-    played: [trackId: number];
+    played: [trackId: number, eventId: string, listenedMs: number];
+    listened: [trackId: number, eventId: string, listenedMs: number];
     state: [id: number | null, playing: boolean, filename: string | null];
     focus: [id: number];
 }>();
@@ -159,6 +161,36 @@ const password = ref('');
 const recovery = ref(false);
 let request: AbortController | undefined;
 let reportedPlayback = false;
+let listening: { account: number; trackId: number; eventId: string; total: number; sent: number; sample: PlaybackSample | null } | undefined;
+
+function sampleListening(flush = false, reset = false): void {
+    const session = listening;
+    const element = media.value;
+    if (!session || session.account !== props.account || !element || session.trackId !== current.value?.id) return;
+    if (element.getAttribute('src') !== source.value) {
+        session.sample = null;
+        return;
+    }
+    const sample: PlaybackSample = {
+        position: element.currentTime, clock: performance.now(), rate: element.playbackRate,
+        playing: !element.paused && !element.ended && !element.error && element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA,
+        seeking: element.seeking || reset,
+    };
+    session.total = Math.min(86400000, session.total + listenedMilliseconds(session.sample, sample));
+    session.sample = sample;
+    const duration = Math.floor(session.total);
+    if ((flush || duration - session.sent >= 15000) && duration > session.sent) {
+        session.sent = duration;
+        emit('listened', session.trackId, session.eventId, duration);
+    }
+}
+function flushListening(): void { sampleListening(true); }
+function seekListening(): void { sampleListening(true, true); }
+function finishListening(): void {
+    flushListening();
+    listening = undefined;
+}
+
 let release: (() => void) | undefined;
 let loadCiphertext: (() => Promise<StagedFile>) | undefined;
 const trackIndex = computed(() => queue.value.indexOf(current.value?.id ?? -1));
@@ -170,6 +202,7 @@ function setPlaybackElement(element: unknown, active: boolean): void {
 }
 
 function stop(): void {
+    finishListening();
     cancelCrossfade();
     request?.abort();
     request = undefined;
@@ -216,17 +249,22 @@ function recordPlaying(event: Event): void {
     if (event.target === media.value && media.value?.getAttribute('src') === source.value) {
         publishPlaybackState();
         reportPlayback();
+        sampleListening();
     }
 }
 
 function reportPlayback(): void {
     if (!current.value || !source.value || reportedPlayback) return;
     reportedPlayback = true;
-    emit('played', current.value.id);
+    listening = { account: props.account, trackId: current.value.id, eventId: crypto.randomUUID(), total: 0, sent: 0, sample: null };
+    emit('played', current.value.id, listening.eventId, 0);
+    sampleListening();
 }
 
 async function open(track: Track, preservePlayback = false): Promise<void> {
+    const previousSession = preservePlayback ? listening : undefined;
     stop();
+    if (previousSession) { listening = previousSession; listening.sample = null; }
     if (!preservePlayback) reportedPlayback = false;
     current.value = track;
     mime.value = track.mime_type;
@@ -302,6 +340,8 @@ async function fallbackToPreparedDownload(failedUrl: string): Promise<void> {
     const controller = request;
     const trackId = current.value.id;
     if (!controller || controller.signal.aborted) return;
+    flushListening();
+    if (listening) listening.sample = null;
     resumeAfterFallback = media.value?.currentTime ?? 0;
     busy.value = true;
     try {
@@ -480,6 +520,7 @@ function advance(ended = false): void {
         return;
     }
     if (ended && id === current.value.id && media.value) {
+        finishListening();
         media.value.currentTime = 0;
         reportedPlayback = false;
         void autoplay();
@@ -514,6 +555,7 @@ function cancelCrossfade(): void {
 
 function completeCrossfade(): void {
     if (!fading || !staged) return;
+    finishListening();
     const { outgoing, incoming, volume, frame } = fading;
     cancelAnimationFrame(frame);
     const previousRelease = release;
@@ -847,6 +889,8 @@ watch(crossfadeSeconds, (seconds) => {
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey));
 
 watch(() => props.account, reset);
+onMounted(() => window.addEventListener('pagehide', flushListening));
+onBeforeUnmount(() => window.removeEventListener('pagehide', flushListening));
 onBeforeUnmount(stop);
 defineExpose({ play, stop: reset, enqueue, enqueueSelection });
 </script>
@@ -1080,10 +1124,13 @@ defineExpose({ play, stop: reset, enqueue, enqueueSelection });
                 playsinline
                 @playing="recordPlaying"
                 @loadedmetadata="item.active && restorePlaybackPosition()"
-                @timeupdate="startCrossfade"
-                @pause="item.active && !media?.ended && interruptCrossfade()"
-                @seeking="item.active && interruptCrossfade()"
-                @ended="item.active && advance(true)"
+                @timeupdate="item.active && sampleListening(); startCrossfade($event)"
+                @pause="item.active && flushListening(); item.active && !media?.ended && interruptCrossfade()"
+                @seeking="item.active && seekListening(); item.active && interruptCrossfade()"
+                @seeked="item.active && sampleListening()"
+                @waiting="item.active && flushListening()"
+                @ratechange="item.active && sampleListening()"
+                @ended="item.active && flushListening(); item.active && advance(true)"
                 @error="item.active && fallbackToPreparedDownload(item.url)"
             />
         </MediaControls>

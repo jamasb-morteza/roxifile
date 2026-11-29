@@ -428,5 +428,14 @@
   "Create": "Create",
   "Add to favorites": "Add to favorites",
   "Remove from favorites": "Remove from favorites",
-  "Rating": "Rating"
+  "Rating": "Rating",
+  "Listening statistics": "Listening statistics",
+  "All-time activity in Media Player": "All-time activity in Media Player",
+  "Play time": "Play time",
+  "Total plays": "Total plays",
+  "Unique tracks played": "Unique tracks played",
+  "Play count": "Play count",
+  "hours": "hours",
+  "minutes": "minutes",
+  "seconds": "seconds"
 }

@@ -2,8 +2,10 @@
 
 namespace App\Domains\Media\Http\Controllers;
 
+use App\Domains\Media\Actions\RecordMediaPlayback;
 use App\Domains\Media\Actions\SyncChatMusic;
 use App\Domains\Media\Actions\UpdateChatTrackPreference;
+use App\Domains\Media\Http\Requests\RecordChatPlaybackRequest;
 use App\Domains\Media\Http\Requests\UpdateChatTrackPreferenceRequest;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -40,6 +42,13 @@ class ChatMusicPlaylistController
     public function membership(Request $request, int $playlist, int $track, SyncChatMusic $music): Response
     {
         $music->membership($request->user(), $playlist, $track, $request->isMethod('DELETE'));
+
+        return response()->noContent();
+    }
+
+    public function playback(RecordChatPlaybackRequest $request, int $track, RecordMediaPlayback $action): \Illuminate\Http\Response
+    {
+        $action->chat($request->toDto(), $track);
 
         return response()->noContent();
     }

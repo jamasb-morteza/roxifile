@@ -11,6 +11,7 @@ use App\Domains\Telegram\Runtime\MusicMessageReader;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia;
 use Tests\TestCase;
 
@@ -243,5 +244,33 @@ class ChatMusicSyncTest extends TestCase
         $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page->has('chatTracks', 0)->where('playlists.1.chat_track_ids', [])->etc());
         $connection->update(['status' => 'disabled']);
         $this->patchJson($path, ['rating' => 10])->assertNotFound();
+    }
+
+    public function test_chat_playback_counts_and_time_are_owner_scoped_and_visible_on_dashboard(): void
+    {
+        $user = User::factory()->create();
+        $account = TelegramAccount::factory()->forUser($user)->create(['status' => 'connected']);
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'telegram_account_id' => $account->id, 'method' => 'personal']);
+        $chat = -1000000000123;
+        Http::fake([
+            '*/dialogs' => Http::response(['chats' => [['id' => (string) $chat, 'name' => 'Music', 'type' => 'channel']]]),
+            '*/search/0/0' => Http::response(['tracks' => [['telegram_message_id' => 10, 'name' => 'Song.mp3', 'mime_type' => 'audio/mpeg', 'size' => 3, 'details' => []]], 'latest' => 10, 'next_offset' => 10, 'complete' => true]),
+        ]);
+        $this->withoutVite()->actingAs($user);
+        $playlist = $this->postJson('/media/chat-playlists', ['account_id' => $account->id, 'chat_id' => $chat])->assertCreated()->json('id');
+        $this->postJson("/media/chat-playlists/{$playlist}/sync")->assertOk();
+        $track = DB::table('media_tracks')->value('id');
+        $path = "/media/chat-tracks/{$track}/playback";
+        $event = ['event_id' => (string) Str::uuid()];
+        $this->postJson($path, [...$event, 'listened_ms' => 12000])->assertNoContent();
+        $this->postJson($path, [...$event, 'listened_ms' => 20000])->assertNoContent();
+        $this->postJson($path, [...$event, 'listened_ms' => 15000])->assertNoContent();
+        $this->getJson("/media/chat-playlists/{$playlist}/tracks")->assertOk()->assertJsonPath('tracks.0.play_count', 1);
+        $this->get('/dashboard')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('listening.play_count', 1)->where('listening.listened_ms', 20000)->where('listening.unique_tracks', 1)->etc());
+        $this->actingAs(User::factory()->create())->postJson($path, $event)->assertNotFound();
+        $this->actingAs($user);
+        $connection->update(['status' => 'disabled']);
+        $this->postJson($path, $event)->assertNotFound();
     }
 }

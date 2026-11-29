@@ -32,7 +32,7 @@ import ChatMusicDiscovery from '@/components/ChatMusicDiscovery.vue';
 import ChatMusicPlaylist from '@/components/ChatMusicPlaylist.vue';
 import MediaTagEditor from '@/components/MediaTagEditor.vue';
 import MediaTrackPreferences from '@/components/MediaTrackPreferences.vue';
-import { preference as updateChatPreference } from '@/routes/media/chat-tracks';
+import { preference as updateChatPreference, playback as chatPlayback } from '@/routes/media/chat-tracks';
 import type { MediaTag } from '@/lib/browserDownloads';
 import { file as fileTags, track as chatTags, playlist as playlistTags } from '@/actions/App/Domains/Media/Http/Controllers/SetMediaTagsController';
 import MediaPagination from '@/components/MediaPagination.vue';
@@ -132,6 +132,7 @@ type Track = {
     protected: boolean;
     streamable?: boolean;
     discovered: boolean;
+    play_count?: number;
     favorite: boolean;
     rating: number | null;
     tags: MediaTag[];
@@ -581,32 +582,40 @@ function saveTrackPreference(id: number, changes: { favorite?: boolean; rating?:
     });
 }
 
-async function syncPlaybackHistory(): Promise<void> {
+async function syncPlaybackHistory(refresh = true): Promise<void> {
     if (offlineMode.value || !connected.value) return;
     try {
         const synced = await syncMediaPlayback(
             window.localStorage,
             account,
-            (fileId) => playback.url(fileId),
+            (fileId) => fileId < 0 ? chatPlayback.url(-fileId) : playback.url(fileId),
         );
-        if (synced.length)
+        if (refresh && synced.length) {
             router.reload({ only: ['history', 'tracks', 'playlists', 'chatTracks'] });
+            if (synced.some(id => id < 0)) void chatPlaylist.value?.refreshTags();
+        }
     } catch {
         // Playback continues if browser storage is unavailable.
     }
 }
 
-function recordPlayback(trackId: number): void {
-    if (trackId < 1 || !tracksById.value.has(trackId)) return;
+function recordPlayback(trackId: number, eventId: string = crypto.randomUUID(), listenedMs = 0): void {
     try {
         queueMediaPlayback(window.localStorage, account, {
             fileId: trackId,
-            eventId: crypto.randomUUID(),
+            eventId,
+            listenedMs,
         });
     } catch {
         return;
     }
     void syncPlaybackHistory();
+}
+function recordListening(trackId: number, eventId: string, listenedMs: number): void {
+    try {
+        queueMediaPlayback(window.localStorage, account, { fileId: trackId, eventId, listenedMs });
+    } catch { return; }
+    void syncPlaybackHistory(false);
 }
 
 function changeDirectory(event: Event): void {
@@ -1683,6 +1692,7 @@ const { t } = useLocalization();
                         <div
                             class="text-muted-foreground mt-1 flex flex-wrap gap-1 text-xs"
                         >
+                            <span class="inline-flex items-center gap-1 tabular-nums" :title="t('Play count')"><Play class="size-3" />{{ track.play_count === undefined ? '—' : track.play_count.toLocaleString() }}</span>
                             <span v-if="track.published_at">{{ new Date(track.published_at * 1000).toLocaleDateString() }}</span>
                             <span v-if="copyIds.has(track.id)"
                                 >Saved offline</span
@@ -1814,6 +1824,7 @@ const { t } = useLocalization();
                 "
                 :remote-encrypted="remoteEncrypted"
                 @played="recordPlayback"
+                @listened="recordListening"
                 @state="playbackState"
                 @focus="focusPlayingTrack"
             />

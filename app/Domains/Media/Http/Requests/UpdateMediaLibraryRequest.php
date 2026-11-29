@@ -37,7 +37,7 @@ class UpdateMediaLibraryRequest extends FormRequest
                 'parent_id' => ['sometimes', 'nullable', 'integer'],
             ],
             'media.library' => ['directory_id' => ['present', 'nullable', 'integer', Rule::exists('directories', 'id')->where($owned)]],
-            'media.tracks.playback' => ['event_id' => ['required', 'uuid']],
+            'media.tracks.playback' => ['event_id' => ['required', 'uuid'], 'listened_ms' => ['sometimes', 'integer', 'between:0,86400000']],
             'media.tracks.update' => [
                 'favorite' => ['sometimes', 'boolean'],
                 'rating' => ['sometimes', 'nullable', 'integer', 'between:1,10'],

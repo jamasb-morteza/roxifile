@@ -378,4 +378,27 @@ class MediaLibraryTest extends TestCase
         $protected = File::factory()->uploaded()->create(['user_id' => $user->id, 'telegram_connection_id' => $connection->id, 'file_type' => 'audio']);
         $this->putJson('/media/tracks/'.$protected->id.'/tags', ['tag_ids' => [$tag->id]])->assertUnprocessable()->assertJsonValidationErrors('file');
     }
+
+    public function test_playback_time_is_cumulative_and_does_not_double_count_retries(): void
+    {
+        $user = User::factory()->create();
+        $file = File::factory()->uploaded()->create(['user_id' => $user->id, 'file_type' => 'audio']);
+        $otherFile = File::factory()->uploaded()->create(['user_id' => $user->id, 'file_type' => 'audio']);
+        $this->withoutVite()->actingAs($user);
+        $id = (string) Str::uuid();
+        $path = '/media/tracks/'.$file->id.'/playback';
+        foreach ([0, 15000, 25000, 15000, 25000] as $time) {
+            $this->postJson($path, ['event_id' => $id, 'listened_ms' => $time])->assertNoContent();
+        }
+        $this->postJson($path, ['event_id' => $id, 'listened_ms' => -1])->assertUnprocessable();
+        $this->postJson($path, ['event_id' => $id, 'listened_ms' => 86400001])->assertUnprocessable();
+        $this->postJson('/media/tracks/'.$otherFile->id.'/playback', ['event_id' => $id])->assertConflict();
+        $this->postJson($path, ['event_id' => (string) Str::uuid()])->assertNoContent();
+        $this->assertDatabaseCount('media_playback_events', 2);
+        $this->get('/media')->assertInertia(fn (AssertableInertia $page) => $page->where('tracks.0.play_count', 2)->etc());
+        $this->get('/dashboard')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('listening.play_count', 2)->where('listening.listened_ms', 25000)->where('listening.unique_tracks', 1)->etc());
+        $this->actingAs(User::factory()->create())->get('/dashboard')->assertInertia(fn (AssertableInertia $page) => $page
+            ->where('listening.play_count', 0)->where('listening.listened_ms', 0)->where('listening.unique_tracks', 0)->etc());
+    }
 }

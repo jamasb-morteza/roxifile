@@ -36,6 +36,7 @@ import {
     queueMediaPlayback,
 } from '@/lib/mediaPlaybackHistory';
 import { playback } from '@/routes/media/tracks';
+import { playback as chatPlayback } from '@/routes/media/chat-tracks';
 
 const props = defineProps<{ account: number }>();
 const mediaTheme = ref<MediaTheme>('default');
@@ -67,18 +68,18 @@ let unsubscribe: (() => void) | undefined;
 async function syncHistory(): Promise<void> {
     try {
         await syncMediaPlayback(window.localStorage, props.account, (fileId) =>
-            playback.url(fileId),
+            fileId < 0 ? chatPlayback.url(-fileId) : playback.url(fileId),
         );
     } catch {
         // Offline playback remains available if history cannot be synchronized.
     }
 }
-function recordPlayback(fileId: number): void {
-    if (fileId < 1) return;
+function recordPlayback(fileId: number, eventId: string = crypto.randomUUID(), listenedMs = 0): void {
     try {
         queueMediaPlayback(window.localStorage, props.account, {
             fileId,
-            eventId: crypto.randomUUID(),
+            eventId,
+            listenedMs,
         });
     } catch {
         return;
@@ -191,6 +192,7 @@ onBeforeUnmount(() => {
                 :copies="copies"
                 offline
                 @played="recordPlayback"
+                @listened="recordPlayback"
                 class="border-white/10 bg-[var(--media-theme-hero,#191f1c)]"
             />
             <ul v-if="tracks.length" class="divide-y divide-white/10">
