@@ -1,6 +1,6 @@
 # RoxiFile — Roadmap & Feature Requests
 
-Last reviewed: **2026-11-29** · Baseline: `74dacc0` (main).
+Last reviewed: **2026-11-29** · Baseline: `ccc07f9` (main).
 
 This is the living planning document for RoxiFile: the complete roadmap, implementation status, open feature requests, acceptance criteria, and release-validation debt. It consolidates the current working-tree README roadmap and the implemented features verified from repository history and targeted source inspection. The README is the public overview; use this file for detailed planning. This is a roadmap/backlog, not a replacement for the local per-issue tracker.
 
@@ -29,9 +29,9 @@ This is the living planning document for RoxiFile: the complete roadmap, impleme
 | Storage & identity | Shared Roxi/invite, bot and personal Telegram connections; multiple connections, connection limits, proxy CRUD and probes; worker status; authentication, roles and account security; English/Persian UI | Storage dashboard, reconciliation, backup, broader quota management |
 | Offline storage | Browser-managed OPFS/IndexedDB copies, encrypted bytes and metadata safeguards, offline player and chat music copies | File System Access API driver and migration (P0 OFFLINE-01–08); separate native agent later |
 | Tagging & organization | Advanced tags, categories, hierarchy, aliases, folder/file/music/playlist tagging, merge, bulk file tags, multi-tag modes, Tag Explorer, smart folders, saved searches and advanced condition builder | Duplicate-tag cleanup, stars/pins/custom metadata, automatic tagging; protected metadata remains client-side |
-| Music & playlists | Chat discovery/sync/streaming; paginated chat playlists; manual/smart playlists, playlist folders, queue, visualizer, crossfade, offline copies, favorites, ratings, tags; collaborative playlists, member roles, follow/like and public discovery for verified users | Canonical track identity, unified search/history, additional smart rules, artist/album pages, shared artwork and integrated shared playback |
-| Listening stats | Per-track play counts, actual playback duration, total plays and unique tracks on dashboard (both sources) | More listening insights, completion/skip analytics; no historical duration backfill |
-| Sharing & workspaces | Revocable links, verified-account recipients, password/expiry/limits, public page, Shared by me/with me; shared folder workspaces with six cumulative roles, delegated uploads, file editing, member management, comments, activity and unread indicators; public upload-only file requests with quotas, password, expiry and receipt status | Encrypted sharing, per-file comments, push/email notifications, delegated folder mutations, release validation |
+| Music & playlists | Chat discovery/sync/streaming; paginated chat playlists; manual/smart playlists, playlist folders, queue, visualizer, crossfade, offline copies, favorites, ratings, tags; collaborative playlists, member roles, follow/like, public discovery, opt-in guest listening, artwork, contributor-authorized track copies and smart snapshots | Canonical track identity, unified search/history, additional smart rules, artist/album pages, bulk cross-owner cloning, encrypted sharing and shared offline playback |
+| Listening stats | Per-track play counts, actual playback duration, total plays and unique tracks on dashboard (both sources and authenticated shared playback) | More listening insights, completion/skip analytics; no historical duration backfill |
+| Sharing & workspaces | Revocable links, verified-account recipients, password/expiry/limits, public page, Shared by me/with me; shared folder workspaces with six cumulative roles, delegated uploads, file editing, member management, comments, activity and unread indicators; public upload-only file requests with quotas, password, expiry and receipt status; independent recipient-owned file copies | Encrypted sharing, per-file comments, push/email notifications, delegated folder mutations, release validation |
 | APIs and search | Existing authenticated web JSON endpoints, keyword filters and PostgreSQL trigram search | Versioned REST API, OpenAPI, scoped tokens, webhooks, native semantic/embedding search |
 
 ### Completed delivery history
@@ -58,6 +58,11 @@ This is the living planning document for RoxiFile: the complete roadmap, impleme
 | 278a344 | Shared folder workspaces, six roles, delegated transfers, membership, discussion and unread activity |
 | 31a7d06 | Upload-only public file requests with atomic submission limits and private receipts |
 | 74dacc0 | Secure collaborative playlist sharing, scoped playback, contributions, ordering, likes and follows |
+| 3c29b87 | Independent recipient-owned file copies from authorized links and workspaces |
+| b1823cf | Authenticated shared playback statistics |
+| e4ea6f0 | Explicit manual snapshots of smart playlists |
+| c65716e | Opt-in anonymous playback, cover management and Open Graph preview metadata |
+| ccc07f9 | Contributor-authorized file and chat track copies |
 
 ## Prioritized implementation queue
 
@@ -66,13 +71,14 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 | Priority | Request / dependency | Status |
 | --- | --- | --- |
 | P0 | OFFLINE-01–08: browser local filesystem storage with OPFS fallback | Pending; next implementation priority |
-| P0 release gate | SHARE-QA-01–03, WORKSPACE-QA-01, REQUEST-QA-01, PLAYLIST-QA-01: browser QA, real Telegram transfers, independent penetration testing | Pending |
+| P0 release gate | SHARE-QA-01–03, WORKSPACE-QA-01, REQUEST-QA-01, COPY-QA-01, PLAYLIST-QA-01: browser QA, real Telegram transfers, independent penetration testing | Pending |
 | P1 | SHARE-SEC-01: secure encrypted file/folder sharing | Pending; requires reviewed client-side key design |
 | P1 | SHARE-SEC-02: preview/transfer semantics and recipient disclosure | Pending; existing enforcement in place |
 | P1 | SHARE-03 / SHARE-08: workspace role and membership foundation | Implemented (278a344); release QA pending |
 | P1 | SHARE-09: upload-only public file request links | Implemented (31a7d06); release QA pending |
-| P1 | SHARE-10, SHARE-11: authorized save-to-library and collaboration extensions | Pending |
-| P1 | PLAYLIST-03–08: collaborative playlist sharing and track-level authorization | Core implemented (74dacc0); artwork and broader cloning remain partial; release QA pending |
+| P1 | SHARE-10: authorized save-to-library | Implemented (3c29b87); release QA pending |
+| P1 | SHARE-11: collaboration extensions | Pending |
+| P1 | PLAYLIST-02–10: collaborative playlists, track copies, guests, artwork and smart snapshots | Implemented except full bulk cross-owner cloning and external preview/release validation |
 | P2 | Canonical music catalog, complete unified history and search; additional smart playlist rules | Partial |
 | P2 | File content indexing, native embeddings / hybrid search | Pending |
 | P2 | Versioned REST API and scoped credentials; automation and webhooks | Pending |
@@ -84,10 +90,11 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 ### SHARE-SEC-01 — Secure sharing of encrypted files and folders (P1)
 
 - [ ] **Status:** requested; not implemented.
-- **Current limitation:** files encrypted on the client cannot be shared; encrypted items are excluded from folder shares. Existing sharing must not expose vault envelopes, keys or plaintext.
+- **Current limitation:** files encrypted on the client cannot be shared; encrypted items are excluded from folder shares, shared playlists, guest streams and cross-owner copies. Existing sharing must not expose vault envelopes, keys or plaintext.
 - **Design scope:** define recipient-specific client-side key exchange/wrapping, authenticated key identity and recipient verification, optional guest-link key delivery, protected metadata handling, expiry/revocation, recovery and key rotation. Do not send plaintext keys or decrypted metadata to the server, logs, analytics or Telegram. Do not implement a custom cryptographic protocol without security review.
 - **Acceptance:** authorized recipients can decrypt only the explicitly shared content in their browser; unauthorized, expired and revoked access fails; encrypted bytes stay encrypted in transit/storage; guest and recipient access models have documented threat boundaries. Revocation blocks future server-mediated access but cannot revoke already copied keys or plaintext. Add negative, cross-user, recovery and browser compatibility tests.
 - **Dependencies:** existing client-side vault/encryption architecture, secure key-management design, SHARE-QA-03 security review.
+- **Additional playlist acceptance:** use a reviewed per-file content-key envelope for verified recipients, authenticate recipient device keys, deliver ciphertext through scoped access, decrypt only on the recipient device, and re-encrypt locally when making an independent copy into protected storage. Guest key delivery requires a separate explicit threat model. Never share a connection master key or enable plaintext server-side streaming as a shortcut. Keep all existing encrypted-track denial checks until this is implemented and reviewed.
 
 ### SHARE-SEC-02 — Preview semantics and transfer-limit UX (P1)
 
@@ -136,13 +143,20 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 - **Acceptance:** verify guest upload and progress across browsers, password grants, expiry, revocation, file size/count/aggregate limits, owner quota, bot limits, owner submission history, independent receipt access, real Telegram storage and worker failure recovery. Review concurrent quota reservation on PostgreSQL, rate limits, abuse and denial-of-service controls, unsafe files and filenames, token/receipt leakage, upload body limits and credential isolation. Apply SHARE-QA-01–03.
 - **Recorded automated results (31a7d06):** 9 focused tests / 127 assertions; 184 backend regression tests / 1520 assertions (1 skipped); 131 frontend tests passed (7 skipped); TypeScript, Pint, migration, build and Octane reload succeeded.
 
+### COPY-QA-01 — Independent library copy release validation (P0 release gate)
+
+- [ ] **Status:** implemented with automated authorization and fake-driver transfer tests; live Telegram and browser acceptance remain pending.
+- **Implemented (3c29b87, ccc07f9):** verified recipients select a connected unencrypted destination, folder and filename; reserve recipient-owned copy operations with UUID idempotency, storage/temp quota, audit, scoped source grants and worker reauthorization. For playlists only a track contributor can enable permanent copies. Cross-owner file and discovered chat-track copies create new files; no source Telegram IDs or private metadata are exposed.
+- **Boundaries:** each accepted share-link copy consumes a transfer even on later failure. Revocation or consent changes are rechecked before download/upload; already sent bytes and completed copies cannot be recalled. No encrypted destinations, bulk folder copy or full cross-owner playlist clone. Chat tracks use size/peer/message validation and do not have an existing content checksum.
+- **Acceptance:** controlled real Telegram source/destination tests, failure and retry, destination quotas, cancellation, concurrent reservations, source removal, permission revocation, browser destination UI and independent security review.
+
 ### PLAYLIST-QA-01 — Shared playlist release validation (P0 release gate)
 
-- [ ] **Status:** automated regression tests passed; browser, real Telegram and independent security validation are pending.
-- **Implemented (74dacc0):** private-by-default shared collections with expiring/revocable links; unlisted and discoverable visibility for verified users; immediate member invitations; listener/collaborator/owner roles; explicit contribution consent; cross-source file and chat track references; revision-aware ordering; follow/like; own-track clone; title/description Telegram link sharing; separate audio/video player; periodic refresh; unavailable reference cleanup.
-- **Current boundaries:** publishing a manual or synced Telegram playlist copies up to 1,000 eligible references, not bytes; later additions require explicit contribution. Smart and encrypted tracks are excluded. The original source playlist must still contain the track; source unavailability hides it and prevents subsequent playback. Deleting the initial source deletes the shared collection. Removal of a member removes their contributions; public/unlisted visibility may still allow listening. Visibility expansion is blocked while other users’ contributions remain. Follow is not an independent access grant; revocation/expiry still apply. Existing bytes or ongoing streams cannot be recalled. File tracks use prepared downloads under the source owner’s quota; chat tracks use the source owner’s authorized worker stream. Shared playback currently uses a separate player and is not included in personal listening statistics, offline copies, or synchronized listening sessions. Artwork and cross-owner clone remain pending.
-- **Acceptance:** verify private invitations, public/unlisted discovery, member removal, widening visibility, mixed-source contribution, simultaneous ordering, source removal, expiry and revocation, safe range playback and seek, owner quotas, worker failures and authorization checks in real browsers and Telegram. Review abuse/resource exhaustion, cross-owner source authorization, token leakage, concurrent access, encryption boundary and PostgreSQL locking. No independent penetration test has been performed.
-- **Recorded automated results (74dacc0):** 6 focused tests / 199 assertions; 216 backend regression tests / 2387 assertions (1 skipped); 133 frontend tests passed (7 skipped); TypeScript, Pint, local PostgreSQL migration, build and Octane reload succeeded.
+- [ ] **Status:** automated backend regression passed; full Chromium regression has failures, and manual visual QA, live Telegram and independent security validation remain pending.
+- **Implemented:** original collaboration (74dacc0); authenticated listener statistics using existing playback events (b1823cf); smart playlist manual snapshots (e4ea6f0); owner-managed resized/re-encoded JPEG covers and opt-in anonymous player with Open Graph tags (c65716e); contributor-controlled independent per-track copies from both file and chat sources (ccc07f9).
+- **Current boundaries:** up to 1,000 eligible references; smart publication creates a separate manual source snapshot and does not follow future rule matches. Original encrypted content stays excluded. Guest access defaults off, requires non-private visibility and explicit consent for guest contributions. Expansion to guests or broader visibility is blocked while other users' contributions remain. Artwork is public only for guest-enabled access; Telegram may retain cached previews. Authenticated shared playback contributes to dashboard stats; guest playback has no personal account and offline event retry/history views are not unified. Independent track copies require contributor consent (unless copying own track), not simply listening permission. Full bulk cross-owner cloning, encrypted sharing, offline shared playback and synchronized listening remain pending.
+- **Acceptance:** verify cover/guest rendering, external Telegram preview, desktop/mobile and playback/range controls, private/member/guest boundaries, source changes, consent and quota checks, concurrent ordering and copy grants, abuse/resource exhaustion, source credential isolation and encryption boundary. Perform independent penetration testing and live Telegram transfer/playback tests before release.
+- **Recorded automated results (ccc07f9):** 238 backend tests passed / 2669 assertions (1 skipped), TypeScript, Pint, PostgreSQL migrations, production build and Octane/Telegram worker reload succeeded. Chromium frontend run: 143 passed, 4 failed, 0 skipped. Failures: browser snapshots stream download; encrypted browser copy UI query selector; media viewer chat-track count timeout; protected metadata rename UI timeout. These are unresolved; regression attribution has not been established. Do not claim browser acceptance or real Telegram transfer validation.
 
 ### Last recorded sharing validation
 
@@ -198,7 +212,7 @@ Out of scope: OS-level file watchers, always-on background transfers, automatic 
 - [x] **SHARE-06:** Workspace-wide discussion, collaboration activity and per-member unread indicators with polling, including member changes, delegated transfers and edits (278a344).
 - [ ] **SHARE-11:** Extend collaboration with file-specific threaded comments, push/email notifications, invitation acceptance, delegated subfolder rename/move/trash, per-folder ACL overrides where justified, and additional audit coverage. Do not expose protected descendants or owner credentials.
 - [x] **SHARE-07:** Send share URL via Telegram and provide a lightweight authorized preview/download page without exposing Telegram credentials. See 06d7aea.
-- [ ] **SHARE-10:** Allow recipients to save authorized shared files into their own library, with clear copy and storage accounting.
+- [x] **SHARE-10:** Save download-authorized shared files and workspace files into a verified recipient’s independent unencrypted library, with destination quota, copy grants and audit (3c29b87).
 
 Sharing should be private by default. Validate file permissions on every preview, download, upload, and mutation, including nested folder contents. Revoking a link must prevent future server-mediated access; it cannot recall copies already downloaded. Encrypted storage must retain its client-side trust boundary.
 
@@ -278,13 +292,15 @@ The native agent is not a dependency of the P0 browser-local filesystem mileston
 ### Playlist sharing and collaboration
 
 - [x] **PLAYLIST-03:** Share playlists through revocable, optionally expiring links (74dacc0).
-- [x] **PLAYLIST-04:** Private invitations, unlisted links, and opt-in public discovery within the verified RoxiFile user community (74dacc0). No anonymous listening.
+- [x] **PLAYLIST-04:** Private invitations, unlisted links, and opt-in public discovery within the verified RoxiFile user community (74dacc0). Guest listening is separately opt-in on public/unlisted collections (c65716e).
 - [x] **PLAYLIST-05:** Separate listener, collaborator and owner permissions; controlled contribution/removal and revision-checked ordering (74dacc0).
-- [ ] **PLAYLIST-06 (partial):** Follow and like are implemented; cloning only copies the requesting user’s own currently eligible track references into a private playlist (74dacc0). Authorized cross-owner cloning requires a separate copy/grant design; never silently broaden access.
-- [ ] **PLAYLIST-07 (partial):** Share a playlist to Telegram with title, description and link (74dacc0). Shared artwork and Telegram artwork previews remain pending.
+- [ ] **PLAYLIST-06 (partial):** Follow/like, own-track reference clone and independent per-track copies of other contributors’ explicitly authorized file/chat tracks are implemented (74dacc0, ccc07f9). Bulk cross-owner clone into a complete private playlist remains pending.
+- [ ] **PLAYLIST-07 (partial):** Telegram link sharing with title/description, and Open Graph image metadata for guest-enabled playlists (c65716e) are implemented; actual Telegram crawler preview and cache behavior require live validation.
 - [x] **PLAYLIST-08:** Collaborative playlists spanning multiple authorized Telegram sources and contributors; track/source authorization checked for playback (74dacc0).
 - [x] **PLAYLIST-01:** Playlist tags. See 9c8011c.
-- [ ] **PLAYLIST-02 (partial):** Shared playlist descriptions and opt-in public discovery are implemented (74dacc0); shared cover/artwork management remains pending.
+- [x] **PLAYLIST-02:** Shared descriptions, discovery and owner-managed JPEG artwork (c65716e).
+- [x] **PLAYLIST-09:** Include authorized shared listening in personal play count and listening duration (b1823cf).
+- [x] **PLAYLIST-10:** Publish a manual snapshot of current smart playlist results; no automatic publication of later matches (e4ea6f0).
 
 Sharing a playlist must never expose a Telegram session, account credentials, private chat access, or encrypted file contents. Playlist visibility and track-level streaming authorization must be checked independently. Access revocation, expiry, and source removal must be enforced when serving tracks, not just when rendering the playlist.
 

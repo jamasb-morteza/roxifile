@@ -44,11 +44,15 @@ Open **Sharing** to manage **Shared by me** and **Shared with me**, change acces
 | Permission | Access |
 | --- | --- |
 | Viewer | Preview supported safe formats |
-| Downloader | Preview and download |
+| Downloader | Preview, download and save to a personal library (verified users) |
 
-Each preview or download consumes one transfer. Preparation and status checks do not. Preview access does not guarantee prevention of copying. Revocation blocks future server-mediated access, not copies already received.
+Each preview, download or accepted library copy consumes one transfer. Preparation and status checks do not. Preview access does not guarantee prevention of copying. Revocation blocks future server-mediated access, not copies already received.
 
 **Encrypted files cannot currently be shared.** Folder sharing excludes encrypted files. Secure recipient key exchange and independent release security validation are planned.
+
+### Save shared files to my library
+
+On a download-authorized share or workspace file, choose **Save to my library**. Sign in with a verified account and select your own connected, unencrypted Telegram storage, destination folder and filename. The copy uses your storage and temporary-transfer quotas; follow its progress in File Manager. A completed copy is independent of the original. A queued copy rechecks its authorization before transfer; an accepted link copy consumes one transfer even on failure.
 
 ### Shared workspaces and collaboration
 
@@ -91,19 +95,21 @@ Smart playlists may use tags, metadata, ratings and favorites; some history-base
 
 ### Shared playlists and collaboration
 
-Choose **Share playlist** on a manual or synced Telegram playlist, or open **Shared playlists** in the sidebar. Enter a name, description, visibility and optional expiration, and confirm you have permission to share the selected music. The first 1,000 eligible track references are published to a separate collection. Future source additions are not published automatically; smart and encrypted tracks are excluded.
+Choose **Share playlist** from a manual, smart or synced Telegram playlist, or open **Shared playlists** in the sidebar. Name the collection, select visibility and optional expiry, and confirm permission to share the music. A smart playlist creates a separate manual source snapshot of current eligible tracks, up to 1,000 references. Later rule matches are not automatically published. Encrypted tracks remain excluded.
 
-Private playlists are accessible to invited members only. Unlisted playlists are accessible to verified RoxiFile users with the link. Public playlists appear in **Discover playlists** for verified users. All listening requires a verified account.
+Private playlists require invited membership. Unlisted and public playlists are accessible to verified RoxiFile users; public playlists appear in Discover playlists. The owner can separately opt in to **Allow guest listening without a RoxiFile account** for non-private playlists. Guest links support a dedicated player, not editing, liking or saving tracks. Contributors must explicitly consent when guests can listen.
 
 | Role | Access |
 | --- | --- |
 | Listener | Listen, like and follow |
-| Collaborator | Also add tracks from their own authorized playlists, remove entries and reorder tracks |
-| Owner | Also invite/remove members, change roles and settings, and revoke sharing |
+| Collaborator | Also add tracks from authorized sources, remove entries and reorder tracks |
+| Owner | Also invite/remove members, change roles/settings, manage cover and revoke sharing |
 
-Use the shared player for audio/video playback and the track list to navigate. Follow a playlist to find it in My shared playlists; following does not bypass access checks. Clone my tracks copies only your own eligible track references into your private library. Removing entries does not delete original files. Removing a member also removes their contributions. A public/unlisted playlist may still be accessible to former members as a listener.
+Use **Change shared artwork** to upload a JPEG, PNG or WebP cover (up to 4 MiB, maximum 3000 pixels per side); it is re-encoded as a JPEG. Guest-enabled links contain Open Graph preview metadata for Telegram; the external crawler may cache previews and has not yet been validated.
 
-Track access is checked again on each preparation and stream request. Removing a track from its original source, disabling the source or revoking the link prevents future shared access. Previously received bytes cannot be recalled. Shared artwork, anonymous listening, full cross-owner cloning, offline shared tracks and shared listening statistics are not supported yet.
+Authenticated listening contributes to the listener's Dashboard statistics. Follow does not bypass access checks. **Allow permanent copies** on your contributed track enables verified listeners to save an independent file into their own storage. Only that contributor can change the permission. **Save to my library** works for authorized file or chat tracks; Clone my tracks still clones only your own references. Removing a member removes their contributions, not completed copies. Revocation prevents subsequent server-mediated access, not previously received bytes.
+
+Encrypted sharing, bulk cross-owner playlist cloning and shared offline playback are not yet available.
 
 ## 6. Offline files and playback
 
