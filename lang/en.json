@@ -798,5 +798,15 @@
   "Choose a non-empty name that is not already used in this folder.": "Choose a non-empty name that is not already used in this folder.",
   "save_requested": "save_requested",
   "file_save_requested": "file_save_requested",
-  "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically.": "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically."
+  "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically.": "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically.",
+  "Allow guest listening without a RoxiFile account": "Allow guest listening without a RoxiFile account",
+  "Anyone with the guest link can listen and view the artwork. Telegram may cache previews.": "Anyone with the guest link can listen and view the artwork. Telegram may cache previews.",
+  "Confirm anonymous listening access before contributing tracks.": "Confirm anonymous listening access before contributing tracks.",
+  "Guest listening": "Guest listening",
+  "Open in RoxiFile": "Open in RoxiFile",
+  "Change shared artwork": "Change shared artwork",
+  "Remove shared artwork": "Remove shared artwork",
+  "Artwork processing is not available on this server.": "Artwork processing is not available on this server.",
+  "Choose a JPEG, PNG or WebP image up to 3000 pixels per side.": "Choose a JPEG, PNG or WebP image up to 3000 pixels per side.",
+  "The artwork image is invalid.": "The artwork image is invalid."
 }

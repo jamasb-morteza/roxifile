@@ -27,7 +27,7 @@ function changePage(next:number):void{router.get(routes.index.url(),{mine_page:t
         <div class="flex gap-2"><Button :variant="tab==='mine'?'default':'outline'" @click="tab='mine'"><Users class="size-4"/>{{ t('My shared playlists') }}</Button><Button :variant="tab==='public'?'default':'outline'" @click="tab='public'"><Globe class="size-4"/>{{ t('Discover playlists') }}</Button></div>
         <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             <Link v-for="item in listing.data" :key="item.id" :href="item.url" class="group flex gap-3 rounded-xl border bg-card p-4 hover:border-primary/50">
-                <div class="grid size-14 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary"><Music2 class="size-7"/></div>
+                <div class="grid size-14 shrink-0 place-items-center overflow-hidden rounded-lg bg-primary/10 text-primary"><img v-if="item.cover_url" :src="item.cover_url" alt="" class="size-full object-cover"/><Music2 v-else class="size-7"/></div>
                 <div class="min-w-0 flex-1 space-y-1"><h2 class="truncate font-semibold group-hover:text-primary">{{ item.name }}</h2><p class="line-clamp-2 text-xs text-muted-foreground">{{ item.description }}</p><Badge variant="outline"><Lock v-if="item.visibility==='private'" class="size-3"/>{{ t(item.visibility==='private'?'Invited members only':item.visibility==='unlisted'?'Unlisted playlist':'Public playlist') }}</Badge></div>
             </Link>
         </div>

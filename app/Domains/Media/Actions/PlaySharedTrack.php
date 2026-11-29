@@ -16,7 +16,7 @@ class PlaySharedTrack
 {
     public function __construct(private readonly ManageSharedPlaylists $shares, private readonly SharedPlaylistTracks $tracks, private readonly DownloadFile $downloads, private readonly TransferChatMusic $chat, private readonly TelegramTempStorage $storage) {}
 
-    public function authorized(User $actor, string $token, int $entry, bool $lock = false): array
+    public function authorized(?User $actor, string $token, int $entry, bool $lock = false): array
     {
         $share = $this->shares->resolve($actor, $token, $lock);
         $row = DB::table('shared_playlist_entries')->where('shared_playlist_id', $share->id)->where('id', $entry)->first();
@@ -27,7 +27,7 @@ class PlaySharedTrack
         return $this->tracks->resolve($row);
     }
 
-    public function prepare(User $actor, string $token, int $entry): array
+    public function prepare(?User $actor, string $token, int $entry): array
     {
         $track = $this->authorized($actor, $token, $entry);
         if ($track['file'] === null) {
@@ -45,7 +45,7 @@ class PlaySharedTrack
         });
     }
 
-    public function status(User $actor, string $token, int $entry): array
+    public function status(?User $actor, string $token, int $entry): array
     {
         $track = $this->authorized($actor, $token, $entry);
         if ($track['file'] === null) {
@@ -56,7 +56,7 @@ class PlaySharedTrack
         return ['ready' => $operation !== null && $this->downloads->isReady($operation), 'status' => $operation?->status->value];
     }
 
-    public function stream(User $actor, string $token, int $entry, Request $request): Response
+    public function stream(?User $actor, string $token, int $entry, Request $request): Response
     {
         $track = $this->authorized($actor, $token, $entry);
         if ($track['chat'] !== null) {

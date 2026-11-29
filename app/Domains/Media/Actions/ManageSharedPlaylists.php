@@ -20,14 +20,17 @@ class ManageSharedPlaylists
         abort_if($actor->email_verified_at === null || $actor->deletion_requested_at !== null, 403);
     }
 
-    public function resolve(User $actor, string $token, bool $lock = false, bool $ownerManagement = false): object
+    public function resolve(?User $actor, string $token, bool $lock = false, bool $ownerManagement = false): object
     {
-        $this->verified($actor);
+        if ($actor !== null) {
+            $this->verified($actor);
+        }
         $share = DB::table('shared_playlists')->where('token_hash', hash('sha256', $token))->when($lock, fn ($q) => $q->lockForUpdate())->first();
         abort_if($share === null || $share->revoked_at !== null, 404);
-        $owner = (int) $share->user_id === $actor->id;
+        $owner = $actor !== null && (int) $share->user_id === $actor->id;
         abort_unless(User::query()->whereKey($share->user_id)->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->exists(), 404);
-        $member = DB::table('shared_playlist_members')->where('shared_playlist_id', $share->id)->where('user_id', $actor->id)->value('role');
+        abort_if($actor === null && (! $share->allow_guests || $share->visibility === 'private'), 404);
+        $member = $actor === null ? null : DB::table('shared_playlist_members')->where('shared_playlist_id', $share->id)->where('user_id', $actor->id)->value('role');
         abort_if(! $owner && $member === null && $share->visibility === 'private', 404);
         abort_if(! ($owner && $ownerManagement) && $share->expires_at !== null && now()->gte(Carbon::parse($share->expires_at)), 404);
         $share->role = $owner ? 'owner' : ($member ?? 'listener');
@@ -57,7 +60,8 @@ class ManageSharedPlaylists
 
         return DB::transaction(function () use ($actor, $data, $token): array {
             $values = $data->attributes;
-            $attributes = ['name' => $values['name'], 'description' => $values['description'] ?? null, 'visibility' => $values['visibility'], 'expires_at' => empty($values['expires_at']) ? null : Carbon::parse($values['expires_at'])->utc(), 'updated_at' => now()];
+            $guests = $values['visibility'] !== 'private' && ($values['allow_guests'] ?? false);
+            $attributes = ['allow_guests' => $guests, 'name' => $values['name'], 'description' => $values['description'] ?? null, 'visibility' => $values['visibility'], 'expires_at' => empty($values['expires_at']) ? null : Carbon::parse($values['expires_at'])->utc(), 'updated_at' => now()];
             if ($token === null) {
                 User::query()->whereKey($actor->id)->lockForUpdate()->firstOrFail();
                 if (DB::table('shared_playlists')->where('user_id', $actor->id)->whereNull('revoked_at')->count() >= 50) {
@@ -77,7 +81,10 @@ class ManageSharedPlaylists
                 $share = $this->resolve($actor, $token, true, true);
                 $this->ownerAllowed($share);
                 $visibility = ['private' => 0, 'unlisted' => 1, 'public' => 2];
-                if ($visibility[$values['visibility']] > $visibility[$share->visibility]
+                if (! array_key_exists('allow_guests', $values)) {
+                    $attributes['allow_guests'] = $values['visibility'] !== 'private' && (bool) $share->allow_guests;
+                }
+                if (($visibility[$values['visibility']] > $visibility[$share->visibility] || ($attributes['allow_guests'] && ! $share->allow_guests))
                     && DB::table('shared_playlist_entries')->where('shared_playlist_id', $share->id)->where('user_id', '!=', $actor->id)->exists()) {
                     throw ValidationException::withMessages(['visibility' => __('Remove contributed tracks before expanding playlist visibility.')]);
                 }
@@ -133,6 +140,9 @@ class ManageSharedPlaylists
             $share = $this->resolve($actor, $token, true);
             $this->editAllowed($share);
             $v = $data->attributes;
+            if ($share->allow_guests && ! ($v['may_share_with_guests'] ?? false)) {
+                throw ValidationException::withMessages(['may_share_with_guests' => __('Confirm anonymous listening access before contributing tracks.')]);
+            }
             $this->tracks->append($share, $actor, $v['source_playlist_id'], $v['file_ids'], $v['chat_track_ids']);
             $this->bump($share);
         });
@@ -243,15 +253,29 @@ class ManageSharedPlaylists
         $active = fn ($q) => $q->whereNull('s.expires_at')->orWhere('s.expires_at', '>', now());
         $member = fn ($q) => $q->selectRaw('1')->from('shared_playlist_members as m')->whereColumn('m.shared_playlist_id', 's.id')->where('m.user_id', $actor->id);
         $mine = (clone $base)->where(fn ($q) => $q->where('s.user_id', $actor->id)->orWhere(fn ($q) => $q->where($active)->whereExists($member))->orWhere(fn ($q) => $q->where($active)->where('s.visibility', '!=', 'private')->whereExists(fn ($r) => $r->selectRaw('1')->from('shared_playlist_reactions as r')->whereColumn('r.shared_playlist_id', 's.id')->where('r.user_id', $actor->id)->where('r.following', true))))
-            ->orderByDesc('s.id')->paginate(30, ['s.*'], 'mine_page')->through(fn ($row) => $this->serialize($row));
-        $public = (clone $base)->where('s.visibility', 'public')->where($active)->orderByDesc('s.id')->paginate(30, ['s.*'], 'public_page')->through(fn ($row) => $this->serialize($row));
+            ->orderByDesc('s.id')->paginate(30, ['s.id', 's.name', 's.description', 's.visibility', 's.allow_guests', 's.expires_at', 's.encrypted_token', DB::raw('CASE WHEN s.cover_jpeg IS NULL THEN 0 ELSE 1 END AS has_cover')], 'mine_page')->through(fn ($row) => $this->serialize($row));
+        $public = (clone $base)->where('s.visibility', 'public')->where($active)->orderByDesc('s.id')->paginate(30, ['s.id', 's.name', 's.description', 's.visibility', 's.allow_guests', 's.expires_at', 's.encrypted_token', DB::raw('CASE WHEN s.cover_jpeg IS NULL THEN 0 ELSE 1 END AS has_cover')], 'public_page')->through(fn ($row) => $this->serialize($row));
 
         return ['mine' => $mine, 'publicPlaylists' => $public, 'sources' => $this->sourceOptions($actor, true)];
     }
 
+    public function setCover(User $actor, string $token, ?string $jpeg): void
+    {
+        DB::transaction(function () use ($actor, $token, $jpeg): void {
+            $share = $this->resolve($actor, $token, true, true);
+            $this->ownerAllowed($share);
+            DB::table('shared_playlists')->where('id', $share->id)->update(['cover_jpeg' => $jpeg, 'updated_at' => now()]);
+        });
+    }
+
     public function serialize(object $row): array
     {
-        return ['id' => (int) $row->id, 'name' => $row->name, 'description' => $row->description, 'visibility' => $row->visibility, 'expires_at' => $row->expires_at === null ? null : Carbon::parse($row->expires_at)->toIso8601String(), 'url' => route('shared-playlists.show', Crypt::decryptString($row->encrypted_token))];
+        $token = Crypt::decryptString($row->encrypted_token);
+        $guests = (bool) $row->allow_guests && $row->visibility !== 'private';
+
+        return ['allow_guests' => $guests, 'guest_url' => $guests ? route('shared-playlist-extras.guest.show', $token) : null,
+            'cover_url' => (($row->cover_jpeg ?? null) !== null || (bool) ($row->has_cover ?? false)) ? route('shared-playlist-extras.cover.show', $token) : null,
+            'id' => (int) $row->id, 'name' => $row->name, 'description' => $row->description, 'visibility' => $row->visibility, 'expires_at' => $row->expires_at === null ? null : Carbon::parse($row->expires_at)->toIso8601String(), 'url' => route('shared-playlists.show', $token)];
     }
 
     public function show(User $actor, string $token): array

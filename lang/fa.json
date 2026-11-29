@@ -798,5 +798,15 @@
   "Choose a non-empty name that is not already used in this folder.": "نام غیرخالی و غیرتکراری در این پوشه انتخاب کنید.",
   "save_requested": "درخواست ذخیره در کتابخانه",
   "file_save_requested": "درخواست ذخیره فایل در کتابخانه",
-  "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically.": "حداکثر هزار ترک واجد شرایط کپی می‌شود. پلی‌لیست هوشمند یک Snapshot دستی مستقل ایجاد می‌کند؛ ترک‌های رمزگذاری‌شده و تطابق‌های آینده خودکار منتشر نمی‌شوند."
+  "Copies up to 1,000 eligible tracks. Smart playlists create a separate manual snapshot; encrypted tracks and future rule matches are not published automatically.": "حداکثر هزار ترک واجد شرایط کپی می‌شود. پلی‌لیست هوشمند یک Snapshot دستی مستقل ایجاد می‌کند؛ ترک‌های رمزگذاری‌شده و تطابق‌های آینده خودکار منتشر نمی‌شوند.",
+  "Allow guest listening without a RoxiFile account": "اجازه پخش مهمان بدون حساب RoxiFile",
+  "Anyone with the guest link can listen and view the artwork. Telegram may cache previews.": "هر فرد دارای لینک مهمان می‌تواند گوش کند و کاور را ببیند. تلگرام ممکن است پیش‌نمایش را کش کند.",
+  "Confirm anonymous listening access before contributing tracks.": "قبل از مشارکت ترک، دسترسی شنوندگان ناشناس را تأیید کنید.",
+  "Guest listening": "پخش مهمان",
+  "Open in RoxiFile": "باز کردن در RoxiFile",
+  "Change shared artwork": "تغییر کاور اشتراکی",
+  "Remove shared artwork": "حذف کاور اشتراکی",
+  "Artwork processing is not available on this server.": "پردازش کاور در این سرور در دسترس نیست.",
+  "Choose a JPEG, PNG or WebP image up to 3000 pixels per side.": "تصویر JPEG، PNG یا WebP با حداکثر ۳۰۰۰ پیکسل در هر ضلع انتخاب کنید.",
+  "The artwork image is invalid.": "تصویر کاور نامعتبر است."
 }

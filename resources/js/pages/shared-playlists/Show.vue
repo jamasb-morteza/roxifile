@@ -13,6 +13,7 @@ import { workspaceRequest } from '@/lib/workspaces';
 import { moveSharedEntry, type SharedPlaylistDetail, type SharedCandidate, type SharedEntry, type SourcePlaylist } from '@/lib/sharedPlaylists';
 import * as routes from '@/routes/shared-playlists';
 import { playback as sharedPlayback } from '@/routes/shared-playlist-extras';
+import * as coverRoutes from '@/routes/shared-playlist-extras/cover';
 import { listenedMilliseconds, type PlaybackSample } from '@/lib/mediaPlaybackHistory';
 import * as entriesRoutes from '@/routes/shared-playlists/entries';
 import * as membersRoutes from '@/routes/shared-playlists/members';
@@ -21,6 +22,9 @@ const props=defineProps<{playlist:SharedPlaylistDetail;entries:SharedEntry[];mem
 const {t}=useLocalization();
 const settings=ref(false),pending=ref(false),error=ref(''),notice=ref('');
 const dialog=ref<'add'|'members'|'revoke'|'leave'|'remove'|'clone'|'prune'|null>(null);
+const coverFile=ref<HTMLInputElement|null>(null),coverVersion=ref(0),guestConsent=ref(false);
+const coverUrl=computed(()=>props.playlist.cover_url?props.playlist.cover_url+'?v='+coverVersion.value:null);
+async function uploadCover(event:Event):Promise<void>{const input=event.target as HTMLInputElement;const file=input.files?.[0];if(!file)return;const data=new FormData();data.append('cover',file);await mutate(coverRoutes.store.url(props.token),'POST',data,()=>{coverVersion.value++;refresh();});input.value='';}
 const removeTarget=ref<SharedEntry|null>(null), email=ref(''), role=ref<'listener'|'collaborator'>('listener');
 const source=ref<number|null>(null), candidates=ref<SharedCandidate[]>([]), chosen=ref<string[]>([]), consent=ref(false), loading=ref(false), search=ref('');
 let loadGeneration=0;
@@ -65,8 +69,8 @@ async function mutate(url:string,method:string,data?:object,after?:()=>void):Pro
     catch(reason){error.value=reason instanceof Error?reason.message:t('Could not save your change.');}
     finally{pending.value=false;}
 }
-async function copy():Promise<void>{try{await navigator.clipboard.writeText(props.playlist.url);toast.success(t('Link copied'));}catch{toast.error(t('Select and copy the link manually.'));}}
-function beginAdd():void{source.value=null;candidates.value=[];chosen.value=[];consent.value=false;search.value='';error.value='';dialog.value='add';}
+async function copy():Promise<void>{try{await navigator.clipboard.writeText(props.playlist.guest_url??props.playlist.url);toast.success(t('Link copied'));}catch{toast.error(t('Select and copy the link manually.'));}}
+function beginAdd():void{source.value=null;candidates.value=[];chosen.value=[];consent.value=false;guestConsent.value=false;search.value='';error.value='';dialog.value='add';}
 async function loadCandidates():Promise<void>{
     const generation=++loadGeneration;chosen.value=[];candidates.value=[];error.value='';
     if(source.value===null){loading.value=false;return;}
@@ -75,7 +79,7 @@ async function loadCandidates():Promise<void>{
     catch(reason){if(generation===loadGeneration)error.value=reason instanceof Error?reason.message:t('Could not load activity.');}
     finally{if(generation===loadGeneration)loading.value=false;}
 }
-function add():void{if(!consent.value||source.value===null)return;void mutate(entriesRoutes.store.url(props.token),'POST',{source_playlist_id:source.value,file_ids:chosen.value.filter(key=>key.startsWith('file:')).map(key=>Number(key.slice(5))),chat_track_ids:chosen.value.filter(key=>key.startsWith('chat:')).map(key=>Number(key.slice(5))),may_share:true},()=>{dialog.value=null;refresh();});}
+function add():void{if(!consent.value||source.value===null)return;void mutate(entriesRoutes.store.url(props.token),'POST',{source_playlist_id:source.value,file_ids:chosen.value.filter(key=>key.startsWith('file:')).map(key=>Number(key.slice(5))),chat_track_ids:chosen.value.filter(key=>key.startsWith('chat:')).map(key=>Number(key.slice(5))),may_share:true,...(props.playlist.allow_guests?{may_share_with_guests:guestConsent.value}:{})},()=>{dialog.value=null;refresh();});}
 function reorder(id:number,delta:-1|1):void{void mutate(entriesRoutes.order.url(props.token),'PUT',{entry_ids:moveSharedEntry(props.entries.map(item=>item.id),id,delta),revision:props.playlist.revision});}
 function invite():void{void mutate(membersRoutes.store.url(props.token),'POST',{email:email.value,role:role.value},()=>{email.value='';refresh();});}
 function changeMember(member:{email:string},value:string):void{void mutate(membersRoutes.store.url(props.token),'POST',{email:member.email,role:value});}
@@ -113,7 +117,7 @@ const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlis
     <div class="space-y-4 p-4 pb-36 md:p-6 md:pb-36">
         <header class="flex flex-wrap items-start gap-3 rounded-xl border bg-card p-4">
             <Button variant="ghost" size="icon" as-child><Link :href="routes.index()" :aria-label="t('Shared playlists')"><ArrowLeft class="size-4"/></Link></Button>
-            <div class="grid size-16 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary"><Music2 class="size-8"/></div>
+            <div class="grid size-16 shrink-0 place-items-center overflow-hidden rounded-xl bg-primary/10 text-primary"><img v-if="coverUrl" :src="coverUrl" alt="" class="size-full object-cover"/><Music2 v-else class="size-8"/></div>
             <div class="min-w-0 flex-1"><h1 class="break-words text-xl font-semibold">{{ playlist.name }}</h1><p class="text-sm text-muted-foreground">{{ playlist.description }}</p><div class="mt-1 flex flex-wrap gap-2"><Badge variant="outline">{{ t(playlist.role) }}</Badge><Badge variant="outline">{{ entries.length }} {{ t('Tracks') }}</Badge><span class="text-xs text-muted-foreground">{{ playlist.likes }} {{ t('Likes') }} · {{ playlist.followers }} {{ t('Followers') }}</span></div></div>
             <div class="flex flex-wrap gap-1">
                 <Button size="icon" variant="ghost" :aria-label="t('Copy link')" @click="copy"><Copy class="size-4"/></Button>
@@ -124,12 +128,16 @@ const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlis
         </header>
         <p v-if="playlist.expired" class="rounded-md border p-3 text-sm text-muted-foreground">{{ t('This playlist has expired.') }}</p>
         <div class="flex flex-wrap items-center gap-2">
+            <input ref="coverFile" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" @change="uploadCover"/>
+            <Button v-if="playlist.role==='owner'" variant="outline" size="sm" :disabled="pending" @click="coverFile?.click()">{{ t('Change shared artwork') }}</Button>
+            <Button v-if="playlist.role==='owner'&&playlist.cover_url" variant="ghost" size="sm" :disabled="pending" @click="mutate(coverRoutes.destroy.url(token),'DELETE')">{{ t('Remove shared artwork') }}</Button>
+            <Button v-if="playlist.guest_url&&!playlist.expired" as-child variant="outline" size="sm"><a :href="playlist.guest_url" target="_blank" rel="noopener noreferrer">{{ t('Guest listening') }}</a></Button>
             <Button v-if="canEdit" size="sm" @click="beginAdd"><Plus class="size-4"/>{{ t('Add tracks') }}</Button>
             <Button v-if="playlist.role==='owner'" size="sm" variant="outline" @click="dialog='members';error=''"><Users class="size-4"/>{{ t('Members') }} · {{ members.length }}</Button>
             <Button v-if="!playlist.expired&&ownCount" size="sm" variant="outline" @click="dialog='clone';error=''">{{ t('Clone my tracks') }}</Button>
             <Button v-if="playlist.member&&playlist.role!=='owner'" size="sm" variant="outline" @click="dialog='leave';error=''">{{ t('Leave shared playlist') }}</Button>
             <Button v-if="playlist.role==='owner'" size="sm" variant="ghost" class="text-destructive" @click="dialog='revoke';error=''"><ShieldOff class="size-4"/>{{ t('Revoke shared playlist') }}</Button>
-            <Button v-if="!playlist.expired" as-child size="sm" variant="ghost"><a :href="'https://t.me/share/url?url='+encodeURIComponent(playlist.url)+'&text='+encodeURIComponent(playlist.name+(playlist.description?'\n'+playlist.description:''))" target="_blank" rel="noopener noreferrer">{{ t('Send via Telegram') }}</a></Button>
+            <Button v-if="!playlist.expired" as-child size="sm" variant="ghost"><a :href="'https://t.me/share/url?url='+encodeURIComponent(playlist.guest_url??playlist.url)+'&text='+encodeURIComponent(playlist.name+(playlist.description?'\n'+playlist.description:''))" target="_blank" rel="noopener noreferrer">{{ t('Send via Telegram') }}</a></Button>
         </div>
         <p v-if="error&&!dialog" role="alert" class="text-sm text-destructive">{{ error }}</p><p v-if="notice" role="status" class="text-sm text-muted-foreground">{{ notice }}</p>
         <div v-if="playlist.role==='owner'&&unavailable_count>0" class="flex flex-wrap items-center gap-2 rounded-md border p-3 text-sm"><span class="flex-1 text-muted-foreground">{{ unavailable_count }} {{ t('Unavailable tracks') }}</span><Button variant="outline" size="sm" @click="dialog='prune';error=''">{{ t('Remove unavailable tracks') }}</Button></div>
@@ -166,7 +174,8 @@ const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlis
                         <p v-if="!loading&&!filtered.length" class="p-3 text-sm text-muted-foreground">{{ t('No available tracks.') }}</p>
                     </div>
                     <label class="flex items-start gap-2 text-sm"><input v-model="consent" type="checkbox" required class="mt-1"/>{{ t('I have permission to share these tracks with the selected audience.') }}</label>
-                    <DialogFooter><Button type="submit" :disabled="pending||loading||!chosen.length||!consent">{{ t('Add tracks') }} · {{ chosen.length }}</Button></DialogFooter>
+                    <label v-if="playlist.allow_guests" class="flex items-start gap-2 text-sm"><input v-model="guestConsent" type="checkbox" required class="mt-1"/>{{ t('Confirm anonymous listening access before contributing tracks.') }}</label>
+                    <DialogFooter><Button type="submit" :disabled="pending||loading||!chosen.length||!consent||(playlist.allow_guests&&!guestConsent)">{{ t('Add tracks') }} · {{ chosen.length }}</Button></DialogFooter>
                 </form>
                 <template v-else-if="dialog==='members'">
                     <form class="flex flex-wrap gap-2" @submit.prevent="invite"><Input v-model="email" type="email" required :placeholder="t('Recipient email')" class="min-w-40 flex-1"/><select v-model="role" class="h-9 rounded-md border bg-background px-2"><option value="listener">{{ t('listener') }}</option><option value="collaborator">{{ t('collaborator') }}</option></select><Button type="submit" :disabled="pending"><UserPlus class="size-4"/>{{ t('Invite member') }}</Button></form>
