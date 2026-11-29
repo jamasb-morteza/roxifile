@@ -1,4 +1,9 @@
 import type { MetadataEnvelope, VaultEnvelope } from './contentsEncryption';
+import {
+    defaultOfflineStorageDriver,
+    offlineStorageDriver,
+} from './offlineStorage.ts';
+import type { OfflineStorageDriverId } from './offlineStorage.ts';
 
 export type BrowserSnapshot = {
     id: number;
@@ -19,11 +24,18 @@ export type BrowserSnapshot = {
 };
 export type BrowserCopy = BrowserSnapshot & {
     account: number;
+    storage_driver?: OfflineStorageDriverId;
     path: string;
     saved_at: string;
     original_missing: boolean;
     available?: boolean;
 };
+// Transient online media snapshots also use BrowserCopy, but persisted rows
+// always have a driver after the v2 catalog upgrade.
+type StoredBrowserCopy = BrowserCopy & {
+    storage_driver: OfflineStorageDriverId;
+};
+
 const accountKey = 'roxifile.browser-account';
 const changed = 'roxifile-browser-copies';
 const active = new Set<AbortController>();
@@ -298,17 +310,31 @@ export function cachedMediaPlaylists(account: number): MediaPlaylist[] {
 export function browserStorageAvailable(): boolean {
     return !!(
         globalThis.indexedDB &&
-        typeof navigator.storage?.getDirectory === 'function' &&
-        navigator.locks
+        defaultOfflineStorageDriver.available() &&
+        globalThis.navigator?.locks
     );
 }
 function database(): Promise<IDBDatabase> {
     return new Promise((resolve, reject) => {
-        const request = indexedDB.open('roxifile-browser-downloads', 1);
-        request.onupgradeneeded = () =>
-            request.result.createObjectStore('copies', {
-                keyPath: ['account', 'id'],
-            });
+        const request = indexedDB.open('roxifile-browser-downloads', 2);
+        request.onupgradeneeded = (event) => {
+            if (event.oldVersion === 0) {
+                request.result.createObjectStore('copies', {
+                    keyPath: ['account', 'id'],
+                });
+            } else if (event.oldVersion === 1) {
+                // Existing rows reference the original account-scoped OPFS paths.
+                const cursor = request.transaction!
+                    .objectStore('copies')
+                    .openCursor();
+                cursor.onsuccess = () => {
+                    const row = cursor.result;
+                    if (!row) return;
+                    row.update({ ...row.value, storage_driver: 'opfs' });
+                    row.continue();
+                };
+            }
+        };
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
     });
@@ -334,14 +360,6 @@ async function catalog<T>(
         db.close();
     }
 }
-async function directory(account: number): Promise<FileSystemDirectoryHandle> {
-    const root = await navigator.storage.getDirectory();
-    return (
-        await root.getDirectoryHandle('roxifile-browser-copies', {
-            create: true,
-        })
-    ).getDirectoryHandle(String(account), { create: true });
-}
 function announce(): void {
     window.dispatchEvent(new Event(changed));
 }
@@ -359,18 +377,29 @@ export async function listBrowserCopies(
     requireAccount(account);
     const rows = (await catalog('readonly', (store) =>
         store.getAll(),
-    )) as BrowserCopy[];
+    )) as StoredBrowserCopy[];
     requireAccount(account);
-    const folder = await directory(account);
+    const directories = new Map<
+        OfflineStorageDriverId,
+        ReturnType<typeof defaultOfflineStorageDriver.open>
+    >();
     const copies = await Promise.all(
         rows
             .filter((row) => row.account === account)
             .map(async (row) => {
                 try {
-                    const file = await (
-                        await folder.getFileHandle(row.path)
-                    ).getFile();
-                    return { ...row, available: file.size === row.size };
+                    let directory = directories.get(row.storage_driver);
+                    if (!directory) {
+                        directory = offlineStorageDriver(row.storage_driver).open(
+                            account,
+                        );
+                        directories.set(row.storage_driver, directory);
+                    }
+                    const folder = await directory;
+                    return {
+                        ...row,
+                        available: await folder.validate(row.path, row.size),
+                    };
                 } catch {
                     return { ...row, available: false };
                 }
@@ -413,15 +442,16 @@ export async function readBrowserCopy(
     requireAccount(account);
     const row = (await catalog('readonly', (store) =>
         store.get([account, id]),
-    )) as BrowserCopy | undefined;
+    )) as StoredBrowserCopy | undefined;
     if (!row)
         throw new Error(
             'This browser copy is missing. Save it again while online.',
         );
     try {
-        const file = await (
-            await (await directory(account)).getFileHandle(row.path)
-        ).getFile();
+        const folder = await offlineStorageDriver(row.storage_driver).open(
+            account,
+        );
+        const file = await folder.read(row.path);
         requireAccount(account);
         if (file.size !== row.size)
             throw new Error(
@@ -441,12 +471,16 @@ export async function reconcileBrowserCopies(account: number): Promise<void> {
     await navigator.locks.request(`roxifile-browser-${account}`, async () => {
         requireAccount(account);
         const rows = await listBrowserCopies(account);
-        const keep = new Set(rows.map((row) => row.path));
-        const folder = await directory(account);
-        for await (const name of (
-            folder as unknown as { keys(): AsyncIterable<string> }
-        ).keys()) {
-            if (!keep.has(name)) await folder.removeEntry(name).catch(() => {});
+        const driver = defaultOfflineStorageDriver;
+        const keep = new Set(
+            rows
+                .filter((row) => row.storage_driver === driver.id)
+                .map((row) => row.path),
+        );
+        const folder = await driver.open(account);
+        for await (const name of folder.list()) {
+            requireAccount(account);
+            if (!keep.has(name)) await folder.remove(name).catch(() => {});
         }
     });
 }
@@ -531,75 +565,50 @@ export async function saveBrowserCopy(
     active.add(controller);
     if (signal.aborted) abort();
     try {
-        const persistent =
-            (await navigator.storage.persist?.().catch(() => false)) ?? false;
+        const driver = defaultOfflineStorageDriver;
+        const persistent = await driver.persist();
         await navigator.locks.request(
             `roxifile-browser-${account}`,
             { signal: controller.signal },
             async () => {
                 requireAccount(account);
                 controller.signal.throwIfAborted();
-                const folder = await directory(account);
+                const folder = await driver.open(account);
                 const path = crypto.randomUUID();
-                let writer: FileSystemWritableFileStream | undefined;
                 let committed = false;
-                const reader = response.body!.getReader();
-                const cancelReader = () => {
-                    void reader.cancel().catch(() => {});
-                };
-                controller.signal.addEventListener('abort', cancelReader, {
-                    once: true,
-                });
                 try {
-                    writer = await (
-                        await folder.getFileHandle(path, { create: true })
-                    ).createWritable();
-                    let bytes = 0;
-                    while (true) {
-                        controller.signal.throwIfAborted();
-                        const part = await reader.read();
-                        if (part.done) break;
-                        bytes += part.value.byteLength;
-                        if (bytes > snapshot.size)
-                            throw new Error(
-                                'Download size changed. Refresh the file information and retry.',
-                            );
-                        await writer.write(part.value);
-                        progress(bytes);
-                    }
-                    controller.signal.throwIfAborted();
-                    if (bytes !== snapshot.size)
-                        throw new Error(
-                            'Download was interrupted. The previous complete copy is preserved.',
-                        );
-                    await writer.close();
-                    writer = undefined;
+                    await folder.write(path, {
+                        stream: response.body!,
+                        size: snapshot.size,
+                        signal: controller.signal,
+                        progress,
+                    });
                     requireAccount(account);
                     const old = (await catalog('readonly', (store) =>
                         store.get([account, snapshot.id]),
-                    )) as BrowserCopy | undefined;
+                    )) as StoredBrowserCopy | undefined;
                     controller.signal.throwIfAborted();
                     await catalog('readwrite', (store) =>
                         store.put({
                             ...snapshot,
                             account,
+                            storage_driver: driver.id,
                             path,
                             saved_at: new Date().toISOString(),
                             original_missing: false,
-                        } satisfies BrowserCopy),
+                        } satisfies StoredBrowserCopy),
                     );
                     committed = true;
-                    if (old) await folder.removeEntry(old.path).catch(() => {});
+                    if (old) {
+                        await offlineStorageDriver(old.storage_driver)
+                            .open(account)
+                            .then((directory) => directory.remove(old.path))
+                            .catch(() => {});
+                    }
                     announce();
                 } finally {
-                    controller.signal.removeEventListener(
-                        'abort',
-                        cancelReader,
-                    );
-                    await reader.cancel().catch(() => {});
-                    await writer?.abort().catch(() => {});
                     if (!committed)
-                        await folder.removeEntry(path).catch(() => {});
+                        await folder.remove(path).catch(() => {});
                 }
             },
         );
@@ -619,13 +628,12 @@ export async function removeBrowserCopy(
         requireAccount(account);
         const row = (await catalog('readonly', (store) =>
             store.get([account, id]),
-        )) as BrowserCopy | undefined;
+        )) as StoredBrowserCopy | undefined;
         await catalog('readwrite', (store) => store.delete([account, id]));
         if (row)
-            await (
-                await directory(account)
-            )
-                .removeEntry(row.path)
+            await offlineStorageDriver(row.storage_driver)
+                .open(account)
+                .then((directory) => directory.remove(row.path))
                 .catch(() => {});
     });
     announce();
@@ -640,7 +648,7 @@ export async function markBrowserOriginalMissing(
         requireAccount(account);
         const row = (await catalog('readonly', (store) =>
             store.get([account, id]),
-        )) as BrowserCopy | undefined;
+        )) as StoredBrowserCopy | undefined;
         if (row)
             await catalog('readwrite', (store) =>
                 store.put({ ...row, original_missing: missing }),
@@ -670,7 +678,7 @@ export async function logoutBrowserCopies(account: number): Promise<void> {
         if (globalThis.indexedDB && !retainsBrowserCopies(account)) {
             const rows = (await catalog('readonly', (store) =>
                 store.getAll(),
-            )) as BrowserCopy[];
+            )) as StoredBrowserCopy[];
             if (rows.some((row) => row.account === account))
                 throw new Error(
                     'Browser file storage is unavailable; saved copies could not be cleared.',
@@ -687,21 +695,12 @@ export async function logoutBrowserCopies(account: number): Promise<void> {
             async () => {
                 const rows = (await catalog('readonly', (store) =>
                     store.getAll(),
-                )) as BrowserCopy[];
+                )) as StoredBrowserCopy[];
                 for (const row of rows.filter((row) => row.account === account))
                     await catalog('readwrite', (store) =>
                         store.delete([account, row.id]),
                     );
-                const root = await navigator.storage.getDirectory();
-                const folder = await root.getDirectoryHandle(
-                    'roxifile-browser-copies',
-                    { create: true },
-                );
-                await folder
-                    .removeEntry(String(account), { recursive: true })
-                    .catch((error) => {
-                        if (error.name !== 'NotFoundError') throw error;
-                    });
+                await defaultOfflineStorageDriver.clear(account);
             },
         );
         if (browserAccount() === account) localStorage.removeItem(accountKey);

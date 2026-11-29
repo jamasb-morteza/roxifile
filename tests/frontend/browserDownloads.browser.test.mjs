@@ -232,6 +232,36 @@ window.ready=true;
                 await waitFor('window.ready === true');
             }
             await open();
+            // Seed the exact v1 catalog and OPFS layout before any v2 access.
+            await evaluate(`(async()=>{
+                const root=await navigator.storage.getDirectory();
+                const folder=await (await root.getDirectoryHandle('roxifile-browser-copies',{create:true})).getDirectoryHandle('7',{create:true});
+                const writer=await (await folder.getFileHandle('legacy-copy',{create:true})).createWritable();
+                await writer.write('hello');await writer.close();
+                const db=await new Promise((resolve,reject)=>{
+                    const request=indexedDB.open('roxifile-browser-downloads',1);
+                    request.onupgradeneeded=()=>request.result.createObjectStore('copies',{keyPath:['account','id']});
+                    request.onsuccess=()=>resolve(request.result);
+                    request.onerror=()=>reject(request.error);
+                });
+                await new Promise((resolve,reject)=>{
+                    const tx=db.transaction('copies','readwrite');
+                    tx.objectStore('copies').put({...workflow.sanitizeBrowserSnapshot({...snapshot,id:99}),account:7,path:'legacy-copy',saved_at:'2026-10-30T00:00:00.000Z',original_missing:true});
+                    tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);
+                });
+                db.close();
+            })()`);
+            const legacy=await evaluate(`(async()=>{
+                const row=(await workflow.listBrowserCopies(7)).find(row=>row.id===99);
+                return {row,text:await (await workflow.readBrowserCopy(7,99)).text()};
+            })()`);
+            assert.equal(legacy.row.storage_driver, 'opfs');
+            assert.equal(legacy.row.path, 'legacy-copy');
+            assert.equal(legacy.row.saved_at, '2026-10-30T00:00:00.000Z');
+            assert.equal(legacy.row.original_missing, true);
+            assert.equal(legacy.row.available, true);
+            assert.equal(legacy.text, 'hello');
+            await evaluate('workflow.removeBrowserCopy(7,99)');
             await evaluate('workflow.installOfflineShell()');
             const saved = await evaluate(
                 `(async()=>{Object.defineProperty(navigator.storage,'persist',{configurable:true,value:async()=>false});const result=await transfer.downloadToBrowser(7,1,new AbortController().signal,()=>{});return {text:await (await workflow.readBrowserCopy(7,1)).text(),rows:await workflow.listBrowserCopies(7),persistent:result.persistent};})()`,
@@ -239,6 +269,7 @@ window.ready=true;
             assert.equal(saved.text, 'hello');
             assert.equal(saved.rows.length, 1);
             assert.equal(saved.rows[0].available, true);
+            assert.equal(saved.rows[0].storage_driver, 'opfs');
             assert.ok(saved.rows[0].saved_at);
             assert.equal(saved.persistent, false);
             await evaluate(
