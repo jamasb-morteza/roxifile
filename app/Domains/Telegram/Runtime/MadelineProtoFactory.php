@@ -4,6 +4,7 @@ namespace App\Domains\Telegram\Runtime;
 
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use danog\MadelineProto\API;
+use danog\MadelineProto\Logger;
 use danog\MadelineProto\Settings;
 use danog\MadelineProto\Settings\AppInfo;
 use danog\MadelineProto\Settings\Database\Postgres;
@@ -30,6 +31,12 @@ class MadelineProtoFactory
     public function build(array $config, string $session): Settings
     {
         $settings = new Settings;
+
+        // Keep MTProto diagnostics outside the public document root for both
+        // web sign-in and CLI/IPC workers.
+        $settings->getLogger()
+            ->setType(Logger::FILE_LOGGER)
+            ->setExtra(storage_path('logs/MadelineProto.log'));
 
         $settings->setAppInfo(
             (new AppInfo)

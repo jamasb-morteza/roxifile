@@ -3,11 +3,12 @@
 namespace Tests\Unit\Telegram;
 
 use App\Domains\Telegram\Runtime\MadelineProtoFactory;
+use danog\MadelineProto\Logger;
 use danog\MadelineProto\Settings\Database\Postgres;
 use LogicException;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
-use PHPUnit\Framework\TestCase;
+use Tests\TestCase;
 
 class PersonalTelegramSessionStorageTest extends TestCase
 {
@@ -37,10 +38,23 @@ class PersonalTelegramSessionStorageTest extends TestCase
         $this->assertNotSame($firstDatabase->getEphemeralFilesystemPrefix(), $secondDatabase->getEphemeralFilesystemPrefix());
     }
 
+    public function test_roxi_and_personal_sessions_log_to_private_storage(): void
+    {
+        $factory = new MadelineProtoFactory;
+        foreach ([
+            $factory->build($this->config(true), 'roxi'),
+            $factory->buildPersonal($this->config(true), 'personal'),
+        ] as $settings) {
+            $this->assertSame(Logger::FILE_LOGGER, $settings->getLogger()->getType());
+            $this->assertSame(storage_path('logs/MadelineProto.log'), $settings->getLogger()->getExtra());
+        }
+    }
+
     /** @return array<string, mixed> */
     private function config(bool $encryptionAtRestConfirmed): array
     {
         return [
+            'proxy_config' => null,
             'app_id' => 12345,
             'api_hash' => str_repeat('a', 32),
             'database' => [

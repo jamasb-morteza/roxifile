@@ -35,3 +35,4 @@ frankenphp
 frankenphp-worker.php
 /.frankenphp
 /MadelineProto.log
+/public/MadelineProto.log
