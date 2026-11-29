@@ -31,7 +31,7 @@ import {
     SidebarMenuButton,
     SidebarMenuItem,
 } from '@/components/ui/sidebar';
-import { dashboard } from '@/routes';
+import { dashboard, documentation } from '@/routes';
 import { index as mediaIndex } from '@/routes/media';
 import { index as filesIndex } from '@/routes/files';
 import { index as sharesIndex } from '@/routes/shares';
@@ -120,12 +120,13 @@ const mainNavItems = computed<NavItem[]>(() => [
 const footerNavItems = computed<NavItem[]>(() => [
     {
         title: t('Repository'),
-        href: 'https://github.com/laravel/vue-starter-kit',
+        href: 'https://github.com/jamasb-morteza/roxifile',
+        external: true,
         icon: FolderGit2,
     },
     {
         title: t('Documentation'),
-        href: 'https://laravel.com/docs/starter-kits#vue',
+        href: documentation(),
         icon: BookOpen,
     },
 ]);

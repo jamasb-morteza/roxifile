@@ -1,0 +1,96 @@
+# RoxiFile user guide
+
+Your own cloud drive and music library, powered by Telegram. RoxiFile keeps virtual folders, metadata, playlists and permissions in its own database while storing file contents in authorized Telegram chats.
+
+> Telegram storage is subject to account and API limits. RoxiFile also applies application storage and transfer quotas. Keep independent backups of important files.
+
+## 1. Getting started
+
+1. Open **Storage Chats** and add a supported Roxi, invite, bot or personal Telegram connection.
+2. Complete the required authorization or provisioning steps and verify the connection.
+3. Choose an authorized storage chat. Check that the Telegram worker is running before starting transfers.
+4. Open **File Manager** to upload your first file, or **Media Player** to discover music.
+
+Personal and bot connections may use an assigned proxy profile. Administrators manage proxy profiles, connection limits and worker settings. Never share session files, bot tokens or API credentials.
+
+## 2. File Manager
+
+Create nested virtual folders, upload files to an authorized storage connection, and use the list or grid view. The entry menu supports preview, download, copy, rename, move, tags, sharing and deletion, depending on the item and its state.
+
+- Use the search box and advanced filters to find files by name, description, type, size, date, storage source or tags.
+- Select multiple files for bulk tagging, sharing and supported bulk operations.
+- Deleted files and folders can be restored from **Trash** until permanently purged. Permanent deletion cannot be undone.
+- Monitor asynchronous transfers and use retry or cancellation where available.
+
+Virtual folders organize references; moving a file between folders does not require re-uploading its contents.
+
+## 3. Tags and smart folders
+
+Open **Tags** to create tags with colors, icons, categories, descriptions, parent tags and aliases. Assign tags to files, folders, music tracks and playlists. Use **AND**, **OR** or **NOT** to match selected tags.
+
+In File Manager, create a **Smart folder** or **Saved search** from current filters, then edit its conditions. Advanced conditions support field-specific comparisons, relative dates and AND/OR groups. Matching files appear automatically, without copying bytes. Saved views are accessible from the sidebar.
+
+Saved views are server-side and exclude client-protected metadata. Smart folders are virtual search results, not upload destinations.
+
+## 4. Secure sharing
+
+1. Choose **Share** on a file or folder, or select multiple files and use the share action.
+2. Select a specific verified RoxiFile account or explicitly allow anyone with the link.
+3. Set viewer or downloader permission, an optional password, expiration and transfer limit.
+4. Save the share and copy the link or send it via Telegram.
+
+Open **Sharing** to manage **Shared by me** and **Shared with me**, change access settings, inspect activity or revoke a link. Folder shares include eligible files added later and access is checked for each requested file.
+
+| Permission | Access |
+| --- | --- |
+| Viewer | Preview supported safe formats |
+| Downloader | Preview and download |
+
+Each preview or download consumes one transfer. Preparation and status checks do not. Preview access does not guarantee prevention of copying. Revocation blocks future server-mediated access, not copies already received.
+
+**Encrypted files cannot currently be shared.** Folder sharing excludes encrypted files. Secure recipient key exchange and independent release security validation are planned.
+
+## 5. Music and playlists
+
+Open **Media Player**. Choose library files or discover music in authorized Telegram conversations, groups or channels. Sync a chat to create a browsable playlist and retrieve new tracks.
+
+- Create manual and smart playlists; organize them in playlist folders.
+- Add tracks to favorites using the heart icon. Rate tracks from 1 to 10 using five half-step stars.
+- Assign track and playlist tags; filter by tags or search by available metadata.
+- Use the queue, shuffle, repeat, crossfade, equalizer and visualizer. The default visualizer is Wave; preferences are stored in the browser.
+- View play counts on track rows and listening statistics on the Dashboard.
+
+Smart playlists may use tags, metadata, ratings and favorites; some history-based rules currently apply only to file-based tracks. Playlist sharing is planned.
+
+## 6. Offline files and playback
+
+Use the browser download/offline action to save supported files, tracks or playlists locally. Open the offline library or player to access stored copies without fetching their bytes from Telegram.
+
+Offline copies are scoped to the browser, account and device. Available space and browser support vary. Clearing browser data may remove copies or their catalog. Removing an offline copy does not delete the Telegram original.
+
+A user-selected local filesystem driver and a separate native synchronization agent are planned; current offline storage uses browser-managed storage.
+
+## 7. Privacy and security
+
+Enable available account security options, such as two-factor authentication and passkeys. Use only storage sources you are authorized to access.
+
+Optional client-side encryption protects file contents and, in supported mode, metadata. This is a preview feature. Save and protect the recovery file before enabling encryption; the server cannot recover missing decryption keys. Do not send keys or recovery files through public links.
+
+Share only files you have permission to distribute. Do not use RoxiFile to bypass Telegram limits or access restrictions.
+
+## 8. Troubleshooting
+
+| Problem | What to check |
+| --- | --- |
+| Worker offline | Connection settings, worker status and administrator service logs |
+| Upload or download failed | Storage connection, permissions, available quota and transfer status; retry if offered |
+| Music missing | Authorized chat, sync status, selected playlist and filters |
+| Offline copy unavailable | Correct browser/account, available storage and offline catalog |
+| Share unavailable | Correct recipient, password, expiration, transfer limit, revocation and source availability |
+| Encrypted file cannot open | Unlock the vault using your saved recovery material; do not reset or delete keys blindly |
+
+For deployment, service configuration and recovery, administrators can consult the project runbook and roadmap in the repository. Use the Repository link in the sidebar for source code and project documentation.
+
+## 9. What is coming next
+
+The roadmap includes user-selected filesystem offline storage with browser-storage fallback, shared workspaces, encrypted sharing, playlist sharing, native semantic search, a versioned REST API, backup/recovery and a separate sync agent. These are planned features, not guarantees of availability in this version.

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { Link } from '@inertiajs/vue3';
+import { useCurrentUrl } from '@/composables/useCurrentUrl';
 import {
     SidebarGroup,
     SidebarGroupContent,
@@ -15,6 +17,7 @@ type Props = {
 };
 
 defineProps<Props>();
+const { isCurrentUrl } = useCurrentUrl();
 </script>
 
 <template>
@@ -26,9 +29,12 @@ defineProps<Props>();
                 <SidebarMenuItem v-for="item in items" :key="item.title">
                     <SidebarMenuButton
                         class="text-sidebar-foreground/70 hover:text-sidebar-foreground data-active:text-sidebar-foreground"
+                        :is-active="!item.external && isCurrentUrl(item.href)"
+                        :tooltip="item.title"
                         as-child
                     >
                         <a
+                            v-if="item.external"
                             :href="toUrl(item.href)"
                             target="_blank"
                             rel="noopener noreferrer"
@@ -36,6 +42,10 @@ defineProps<Props>();
                             <component :is="item.icon" />
                             <span>{{ item.title }}</span>
                         </a>
+                        <Link v-else :href="item.href">
+                            <component :is="item.icon" />
+                            <span>{{ item.title }}</span>
+                        </Link>
                     </SidebarMenuButton>
                 </SidebarMenuItem>
             </SidebarMenu>
