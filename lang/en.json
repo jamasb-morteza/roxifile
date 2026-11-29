@@ -403,5 +403,18 @@
   "Add alias": "Add alias",
   "An alias cannot duplicate another tag name or alias.": "An alias cannot duplicate another tag name or alias.",
   "This name is already an alias of another tag.": "This name is already an alias of another tag.",
-  "A merged tag cannot have more than 20 aliases.": "A merged tag cannot have more than 20 aliases."
+  "A merged tag cannot have more than 20 aliases.": "A merged tag cannot have more than 20 aliases.",
+  "Manage file tags": "Manage file tags",
+  "Remove tags": "Remove tags",
+  "Replace tags": "Replace tags",
+  "Tags to remove": "Tags to remove",
+  "Replacement tags": "Replacement tags",
+  "Replace changes matching tags only and keeps unrelated tags.": "Replace changes matching tags only and keeps unrelated tags.",
+  "Choose at least one replacement tag.": "Choose at least one replacement tag.",
+  "Choose up to 20 tags per field, each at most 32 characters.": "Choose up to 20 tags per field, each at most 32 characters.",
+  "Source and replacement tags must be different.": "Source and replacement tags must be different.",
+  "One or more selected files are unavailable.": "One or more selected files are unavailable.",
+  "Some changes could not be saved. Review the selected files before retrying.": "Some changes could not be saved. Review the selected files before retrying.",
+  "File tags updated": "File tags updated",
+  "Selected files": "Selected files"
 }

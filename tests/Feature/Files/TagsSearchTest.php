@@ -8,6 +8,7 @@ use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\Tag;
 use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Inertia\Testing\AssertableInertia;
 use Tests\TestCase;
@@ -347,5 +348,51 @@ class TagsSearchTest extends TestCase
         $this->patchJson('/tags/'.$source, ['name' => 'target'])->assertOk()->assertJsonPath('tag.aliases', ['alias-source', 'alias-target']);
         $this->deleteJson('/tags/'.$target)->assertOk();
         $this->assertDatabaseMissing('tag_aliases', ['tag_id' => $target]);
+    }
+
+    public function test_bulk_replacement_preserves_other_tags_and_only_changes_matching_files(): void
+    {
+        $source = Tag::factory()->create(['user_id' => $this->user->id, 'name' => 'old']);
+        $target = Tag::factory()->create(['user_id' => $this->user->id, 'name' => 'new']);
+        $keep = Tag::factory()->create(['user_id' => $this->user->id, 'name' => 'keep']);
+        $files = File::factory()->count(3)->create(['user_id' => $this->user->id]);
+        $files[0]->tags()->attach([$source->id, $keep->id]);
+        $files[1]->tags()->attach([$source->id, $target->id]);
+        $files[2]->tags()->attach($keep);
+        $this->actingAs($this->user)->patchJson('/tags/'.$source->id, ['name' => 'old', 'aliases' => ['previous']])->assertOk();
+
+        $this->patchJson('/files/bulk/tags', ['file_ids' => $files->modelKeys(), 'tags' => ['previous'], 'replacement_tags' => ['new']])
+            ->assertOk()->assertJsonPath('updated', 2);
+
+        $this->assertEqualsCanonicalizing([$keep->id, $target->id], $files[0]->fresh()->tags->modelKeys());
+        $this->assertSame([$target->id], $files[1]->fresh()->tags->modelKeys());
+        $this->assertSame([$keep->id], $files[2]->fresh()->tags->modelKeys());
+
+        $this->patchJson('/files/bulk/tags', ['file_ids' => $files->modelKeys(), 'tags' => ['new'], 'replacement_tags' => []])
+            ->assertOk()->assertJsonPath('updated', 2);
+        $this->assertSame([$keep->id], $files[0]->fresh()->tags->modelKeys());
+        $this->assertCount(0, $files[1]->fresh()->tags);
+        $this->assertDatabaseHas('tags', ['id' => $target->id, 'deleted_at' => null]);
+    }
+
+    public function test_bulk_tag_changes_reject_foreign_files_unknown_tags_and_protected_metadata_atomically(): void
+    {
+        $tag = Tag::factory()->create(['user_id' => $this->user->id, 'name' => 'old']);
+        $file = File::factory()->create(['user_id' => $this->user->id]);
+        $file->tags()->attach($tag);
+        $foreign = File::factory()->create();
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $this->user->id, 'encryption_mode' => 'contents_and_metadata']);
+        $protected = File::factory()->create(['user_id' => $this->user->id, 'telegram_connection_id' => $connection->id]);
+        $payload = ['file_ids' => [$file->id], 'tags' => ['old'], 'replacement_tags' => []];
+
+        $this->actingAs($this->user)->patchJson('/files/bulk/tags', [...$payload, 'file_ids' => [$file->id, $foreign->id]])
+            ->assertUnprocessable()->assertJsonValidationErrors('file_ids');
+        $this->patchJson('/files/bulk/tags', [...$payload, 'file_ids' => [$file->id, $protected->id]])
+            ->assertUnprocessable()->assertJsonValidationErrors('file');
+        $this->patchJson('/files/bulk/tags', [...$payload, 'replacement_tags' => ['unknown']])
+            ->assertUnprocessable()->assertJsonValidationErrors('replacement_tags');
+        $this->patchJson('/files/bulk/tags', [...$payload, 'replacement_tags' => ['old']])
+            ->assertUnprocessable()->assertJsonValidationErrors('replacement_tags');
+        $this->assertSame([$tag->id], $file->fresh()->tags->modelKeys());
     }
 }

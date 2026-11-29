@@ -2,6 +2,7 @@
 
 use App\Domains\Files\Http\Controllers\AttachTagsController;
 use App\Domains\Files\Http\Controllers\BulkAttachTagsController;
+use App\Domains\Files\Http\Controllers\BulkChangeFileTagsController;
 use App\Domains\Files\Http\Controllers\BulkDeleteFilesController;
 use App\Domains\Files\Http\Controllers\BulkMoveFilesController;
 use App\Domains\Files\Http\Controllers\CancelFileOperationController;
@@ -108,6 +109,7 @@ Route::middleware(['auth'])->group(function (): void {
     Route::delete('files/{file}/purge', PurgeFileController::class)->name('files.purge')->withTrashed();
 
     Route::post('files/bulk/tags', BulkAttachTagsController::class)->name('files.bulk-tags');
+    Route::patch('files/bulk/tags', BulkChangeFileTagsController::class)->name('files.bulk-tags.change');
     Route::post('files/bulk/move', BulkMoveFilesController::class)->name('files.bulk-move');
     Route::post('files/bulk/delete', BulkDeleteFilesController::class)->name('files.bulk-delete');
 

@@ -403,5 +403,18 @@
   "Add alias": "افزودن نام مستعار",
   "An alias cannot duplicate another tag name or alias.": "نام مستعار نباید با نام یا نام مستعار برچسب دیگری یکسان باشد.",
   "This name is already an alias of another tag.": "این نام قبلاً نام مستعار برچسب دیگری است.",
-  "A merged tag cannot have more than 20 aliases.": "برچسب ادغام‌شده نمی‌تواند بیش از ۲۰ نام مستعار داشته باشد."
+  "A merged tag cannot have more than 20 aliases.": "برچسب ادغام‌شده نمی‌تواند بیش از ۲۰ نام مستعار داشته باشد.",
+  "Manage file tags": "مدیریت برچسب‌های فایل",
+  "Remove tags": "حذف برچسب‌ها",
+  "Replace tags": "جایگزینی برچسب‌ها",
+  "Tags to remove": "برچسب‌های قابل حذف",
+  "Replacement tags": "برچسب‌های جایگزین",
+  "Replace changes matching tags only and keeps unrelated tags.": "جایگزینی فقط برچسب‌های منطبق را تغییر می‌دهد و بقیه برچسب‌ها حفظ می‌شوند.",
+  "Choose at least one replacement tag.": "حداقل یک برچسب جایگزین انتخاب کنید.",
+  "Choose up to 20 tags per field, each at most 32 characters.": "حداکثر ۲۰ برچسب در هر فیلد، هرکدام تا ۳۲ کاراکتر انتخاب کنید.",
+  "Source and replacement tags must be different.": "برچسب‌های مبدأ و جایگزین باید متفاوت باشند.",
+  "One or more selected files are unavailable.": "یک یا چند فایل انتخاب‌شده در دسترس نیست.",
+  "Some changes could not be saved. Review the selected files before retrying.": "برخی تغییرات ذخیره نشدند. قبل از تلاش مجدد، فایل‌های انتخاب‌شده را بررسی کنید.",
+  "File tags updated": "برچسب‌های فایل به‌روزرسانی شدند",
+  "Selected files": "فایل‌های انتخاب‌شده"
 }

@@ -110,6 +110,7 @@ import {
 import { createUploadTracker, uploadRetryMode } from '@/lib/uploadTracker';
 import { useTelegramEvents } from '@/composables/useTelegramEvents';
 import * as directoriesRoutes from '@/routes/directories';
+import { change as changeBulkTags } from '@/routes/files/bulk-tags';
 import { update as updateDirectoryTags } from '@/routes/directories/tags';
 import * as filesRoutes from '@/routes/files';
 import * as operationRoutes from '@/routes/file-operations';
@@ -384,6 +385,9 @@ function resetFileSelectionForChatChange(): void {
     descriptionDraft.value = '';
     tagDraft.value = '';
     bulkTagDraft.value = '';
+    bulkReplacementDraft.value = '';
+    bulkTagError.value = '';
+    bulkTagOpen.value = false;
     selectedIds.value = [];
     renameOpen.value = false;
     renameTarget.value = null;
@@ -807,6 +811,9 @@ function lockVault(id: number): void {
         moveTarget.value = null;
         copyForm.name = '';
         bulkTagDraft.value = '';
+        bulkReplacementDraft.value = '';
+        bulkTagError.value = '';
+        bulkTagOpen.value = false;
         search.value = '';
         tagFilter.value = 'all';
         serverTagIds.value = [];
@@ -1358,22 +1365,66 @@ function togglePageSelection(checked: boolean): void {
 
 const bulkTagOpen = ref(false);
 const bulkTagDraft = ref('');
+type BulkTagMode = 'add' | 'remove' | 'replace';
+const bulkTagMode = ref<BulkTagMode>('add');
+const bulkReplacementDraft = ref('');
+const bulkTagError = ref('');
+const bulkChangeTagForm = useHttp({ file_ids: [] as number[], tags: [] as string[], replacement_tags: [] as string[] });
+const bulkTagChoices = computed(() => privateConnection.value ? displayedTagOptions.value : tagOptions.value);
+function parseTagNames(value: string): string[] {
+    return [...new Set(value.split(',').map(tag => tag.trim()).filter(Boolean))];
+}
+function transformFileTags(current: string[], source: string[], replacement: string[], mode: BulkTagMode): string[] {
+    if (mode === 'add') return [...new Set([...current, ...source])];
+    if (!current.some(tag => source.includes(tag))) return current;
+    return [...new Set([...current.filter(tag => !source.includes(tag)), ...(mode === 'replace' ? replacement : [])])];
+}
+function bulkTagSuggestions(value: string): Tag[] {
+    const token = value.split(',').at(-1)?.trim().toLocaleLowerCase() ?? '';
+    const exact = bulkTagChoices.value.some(tag => [tag.name, ...(tag.aliases ?? [])].some(name => name.toLocaleLowerCase() === token));
+    return bulkTagChoices.value.filter(tag => !token || exact || [tag.name, ...(tag.aliases ?? [])].some(name => name.toLocaleLowerCase().includes(token)));
+}
+function appendBulkTag(name: string, replacement = false): void {
+    const draft = replacement ? bulkReplacementDraft : bulkTagDraft;
+    const parts = draft.value.split(',').map(part => part.trim());
+    const last = parts.at(-1) ?? '';
+    if (last && !bulkTagChoices.value.some(tag => [tag.name, ...(tag.aliases ?? [])].includes(last))) {
+        parts.pop();
+    }
+    draft.value = [...new Set([...parts.filter(Boolean), name])].join(', ');
+}
 const privateBulkTagProcessing = ref(false);
 const bulkTagForm = useHttp({ file_ids: [] as number[], tags: [] as string[] });
 
 function openBulkTagDialog(): void {
     bulkTagDraft.value = '';
+    bulkReplacementDraft.value = '';
+    bulkTagMode.value = 'add';
+    bulkTagError.value = '';
+    bulkTagForm.clearErrors();
+    bulkChangeTagForm.clearErrors();
     bulkTagOpen.value = true;
 }
 const bulkDeleteForm = useHttp({ file_ids: [] as number[] });
 
 async function tagSelectedFiles(): Promise<void> {
-    const tags = [...new Set(
-        bulkTagDraft.value
-            .split(',')
-            .map((tag) => tag.trim())
-            .filter(Boolean),
-    )];
+    const mode = bulkTagMode.value;
+    const tags = parseTagNames(bulkTagDraft.value);
+    const replacements = mode === 'replace' ? parseTagNames(bulkReplacementDraft.value) : [];
+    bulkTagError.value = '';
+    if (bulkChangeTagForm.processing) return;
+    if (mode === 'replace' && !replacements.length) {
+        bulkTagError.value = t('Choose at least one replacement tag.');
+        return;
+    }
+    if (tags.length > 20 || replacements.length > 20 || [...tags, ...replacements].some(tag => tag.length > 32)) {
+        bulkTagError.value = t('Choose up to 20 tags per field, each at most 32 characters.');
+        return;
+    }
+    if (tags.some(tag => replacements.includes(tag))) {
+        bulkTagError.value = t('Source and replacement tags must be different.');
+        return;
+    }
     if (!selectedIds.value.length || !tags.length || bulkTagForm.processing || privateBulkTagProcessing.value) {
         return;
     }
@@ -1381,29 +1432,46 @@ async function tagSelectedFiles(): Promise<void> {
     if (privateConnection.value) {
         privateBulkTagProcessing.value = true;
         try {
-            for (const file of fileListing.value.data.filter((item) =>
-                selectedIds.value.includes(item.id),
-            )) {
-                if (
-                    !(await saveProtectedMetadata(file, {
-                        tags: [
-                            ...new Set([
-                                ...file.tags.map((tag) => tag.name),
-                                ...tags,
-                            ]),
-                        ],
-                    }))
-                ) {
+            const files = fileListing.value.data.filter(item => selectedIds.value.includes(item.id));
+            if (files.length !== selectedIds.value.length || files.some(file => !file.metadata_unlocked)) {
+                bulkTagError.value = t('One or more selected files are unavailable.');
+                return;
+            }
+            let updated = 0;
+            for (const file of files) {
+                const current = file.tags.map(tag => tag.name);
+                const next = transformFileTags(current, tags, replacements, mode);
+                if (next.length === current.length && next.every((tag, index) => tag === current[index])) continue;
+                if (!(await saveProtectedMetadata(file, { tags: next }))) {
+                    bulkTagError.value = t('Some changes could not be saved. Review the selected files before retrying.');
                     return;
                 }
+                updated++;
             }
             bulkTagOpen.value = false;
             bulkTagDraft.value = '';
             selectedIds.value = [];
-            toast.success('Tags added');
+            toast.success(t('File tags updated') + ': ' + updated);
         } finally {
             privateBulkTagProcessing.value = false;
         }
+        return;
+    }
+
+    if (mode !== 'add') {
+        bulkChangeTagForm.file_ids = [...selectedIds.value];
+        bulkChangeTagForm.tags = tags;
+        bulkChangeTagForm.replacement_tags = replacements;
+        bulkChangeTagForm.patch(changeBulkTags.url(), {
+            onSuccess: () => {
+                selectedIds.value = [];
+                bulkTagDraft.value = '';
+                bulkReplacementDraft.value = '';
+                bulkTagOpen.value = false;
+                toast.success(t('File tags updated'));
+                refetch();
+            },
+        });
         return;
     }
 
@@ -2875,22 +2943,44 @@ const { t } = useLocalization();
                 <DialogContent class="sm:max-w-sm" data-test="bulk-tag-dialog">
                     <form class="space-y-4" @submit.prevent="tagSelectedFiles">
                         <DialogHeader>
-                            <DialogTitle>{{ t('Add tags') }}</DialogTitle>
+                            <DialogTitle>{{ t('Manage file tags') }}</DialogTitle>
                             <DialogDescription>
-                                {{ t('Add tags to the selected files. Separate multiple tags with commas.') }}
+                                {{ selectedIds.length }} {{ t('Selected files') }} — {{ t('Replace changes matching tags only and keeps unrelated tags.') }}
                             </DialogDescription>
                         </DialogHeader>
+                        <Select v-model="bulkTagMode" :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing">
+                            <SelectTrigger class="w-full" data-test="bulk-tag-mode"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                                <SelectItem value="add">{{ t('Add tags') }}</SelectItem>
+                                <SelectItem value="remove">{{ t('Remove tags') }}</SelectItem>
+                                <SelectItem value="replace">{{ t('Replace tags') }}</SelectItem>
+                            </SelectContent>
+                        </Select>
                         <div class="space-y-2">
-                            <Label for="bulk-tags-input">{{ t('Tags') }}</Label>
+                            <Label for="bulk-tags-input">{{ bulkTagMode === 'add' ? t('Tags') : t('Tags to remove') }}</Label>
                             <Input
                                 id="bulk-tags-input"
                                 v-model="bulkTagDraft"
                                 autofocus
-                                :disabled="bulkTagForm.processing || privateBulkTagProcessing"
+                                :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing"
                                 :placeholder="t('Tags, separated by commas')"
                                 data-test="bulk-tag-input"
                             />
+                            <div v-if="bulkTagChoices.length" class="flex max-h-24 flex-wrap gap-1 overflow-y-auto">
+                                <Button v-for="tag in bulkTagSuggestions(bulkTagDraft)" :key="tag.id" type="button" size="sm" variant="outline" class="h-6 px-2 text-xs" :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing" @click="appendBulkTag(tag.name)">
+                                    <span v-if="tag.color" class="size-2 rounded-full" :style="{ backgroundColor: tag.color }" />
+                                    {{ tag.name }}
+                                </Button>
+                            </div>
                         </div>
+                        <div v-if="bulkTagMode === 'replace'" class="space-y-2">
+                            <Label for="bulk-replacement-tags">{{ t('Replacement tags') }}</Label>
+                            <Input id="bulk-replacement-tags" v-model="bulkReplacementDraft" :placeholder="t('Tags, separated by commas')" :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing" />
+                            <div class="flex max-h-24 flex-wrap gap-1 overflow-y-auto">
+                                <Button v-for="tag in bulkTagSuggestions(bulkReplacementDraft)" :key="tag.id" type="button" size="sm" variant="outline" class="h-6 px-2 text-xs" :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing" @click="appendBulkTag(tag.name, true)">{{ tag.name }}</Button>
+                            </div>
+                        </div>
+                        <p v-if="bulkTagError || bulkChangeTagForm.hasErrors" class="text-destructive text-sm" role="alert">{{ bulkTagError || Object.values(bulkChangeTagForm.errors).join(' ') }}</p>
                         <p
                             v-if="bulkTagForm.hasErrors"
                             class="text-destructive text-sm"
@@ -2904,7 +2994,7 @@ const { t } = useLocalization();
                             </Button>
                             <Button
                                 type="submit"
-                                :disabled="!bulkTagDraft.trim() || bulkTagForm.processing || privateBulkTagProcessing"
+                                :disabled="!bulkTagDraft.trim() || (bulkTagMode === 'replace' && !bulkReplacementDraft.trim()) || bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing"
                                 data-test="bulk-tag-apply"
                             >
                                 {{ t('Apply tags') }}

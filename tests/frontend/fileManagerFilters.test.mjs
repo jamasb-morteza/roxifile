@@ -213,3 +213,20 @@ test('multi-tag selection and matching mode are sent only for unprotected file l
     assert.equal(requests[1].tag_ids, undefined);
     assert.equal(requests[1].tag_mode, undefined);
 });
+
+test('protected bulk tag transformations preserve unrelated tags and skip unmatched files', () => {
+    const fn = source.match(/function transformFileTags\(current: string\[\], source: string\[\], replacement: string\[\], mode: BulkTagMode\): string\[\] \{[\s\S]*?\n\}/)?.[0];
+    assert.ok(fn);
+    const script = ts.transpileModule(fn + '\nthis.transformFileTags = transformFileTags;', {
+        compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const ctx = { Set };
+    runInNewContext(script, ctx);
+    const transform = ctx.transformFileTags;
+
+    assert.deepEqual([...transform(['old', 'keep'], ['old'], ['new'], 'replace')], ['keep', 'new']);
+    assert.deepEqual([...transform(['keep'], ['old'], ['new'], 'replace')], ['keep']);
+    assert.deepEqual([...transform(['old', 'keep'], ['old'], [], 'remove')], ['keep']);
+    assert.deepEqual([...transform(['old'], ['old', 'new'], [], 'add')], ['old', 'new']);
+    assert.deepEqual([...transform(['old', 'new'], ['old'], ['new'], 'replace')], ['new']);
+});
