@@ -103,11 +103,13 @@ type Props = {
     roxi_username: string;
     contents_encryption_enabled: boolean;
     connection_limit: number | null;
+    proxy_options: { id: number; name: string; type: string }[];
 };
 
 const props = defineProps<Props>();
 const quotaReached = computed(() => props.connection_limit !== null && props.connections.length >= props.connection_limit);
 const vaultUserId = Number(usePage().props.auth.user.id);
+const canSelectProxy = computed(() => usePage().props.auth.user.is_super_admin === true);
 
 // ── Worker health strip (spec §41) ──────────────────────────────────
 
@@ -142,6 +144,9 @@ async function refreshHealth(): Promise<void> {
 onMounted(() => {
     void refreshHealth();
     healthTimer = setInterval(() => void refreshHealth(), 30_000);
+    if (new URLSearchParams(window.location.search).get('add') === '1') {
+        openWizard();
+    }
 });
 
 onUnmounted(() => clearInterval(healthTimer));
@@ -195,7 +200,8 @@ const activeRoxiConnection = computed(
 );
 
 // JSON endpoint — standalone HTTP, not an Inertia visit.
-const botForm = useHttp({ name: '', token: '' });
+const wizardProxyId = ref<number | 'none' | null>(null);
+const botForm = useHttp({ name: '', token: '', telegram_proxy_id: null as number | null, proxy_bypass: false });
 
 const wizardTitle = computed((): string => {
     if (wizardStep.value === 1) {
@@ -268,6 +274,7 @@ function openWizard(): void {
     if (quotaReached.value) return;
     wizardStep.value = 1;
     wizardMethod.value = null;
+    wizardProxyId.value = null;
     wizardMode.value = 'create';
     wizardName.value = '';
     personalPhone.value = '';
@@ -311,6 +318,9 @@ function startProvisioning(): void {
     if (wizardMethod.value === 'bot') {
         botForm.name = wizardName.value.trim();
         botForm.token = botToken.value.trim();
+        botForm.telegram_proxy_id = typeof wizardProxyId.value === 'number' ? wizardProxyId.value : null;
+        botForm.proxy_bypass = wizardProxyId.value === 'none';
+        botForm.transform(data => canSelectProxy.value ? data : { name: data.name, token: data.token });
         botForm.post(startBot.url(), {
             onSuccess: () => {
                 provState.value = 'done';
@@ -322,6 +332,8 @@ function startProvisioning(): void {
             onError: (errors) => {
                 provState.value = 'failed';
                 provError.value =
+                    errors.proxy_bypass ??
+                    errors.telegram_proxy_id ??
                     errors.token ??
                     errors.name ??
                     'Could not create the bot connection.';
@@ -356,6 +368,7 @@ function startProvisioning(): void {
                     : {
                           name: wizardName.value.trim(),
                           phone: personalPhone.value.trim(),
+                          ...(wizardProxyId.value === 'none' ? { proxy_bypass: true } : typeof wizardProxyId.value === 'number' ? { telegram_proxy_id: wizardProxyId.value } : {}),
                       },
             ),
         })
@@ -1041,7 +1054,7 @@ useTelegramEvents({
 // ── Helpers ─────────────────────────────────────────────────────────
 
 function reloadConnections(): void {
-    router.reload({ only: ['connections', 'connection_limit'] });
+    router.reload({ only: ['connections', 'connection_limit', 'proxy_options'] });
 }
 
 function methodLabel(method: string): string {
@@ -1557,6 +1570,14 @@ const { t } = useLocalization();
                         </button>
                     </div>
 
+                    <div v-if="canSelectProxy && (wizardMethod === 'bot' || (wizardMethod === 'personal' && personalConnectionId === null))" class="grid gap-2">
+                        <Label for="wizard-proxy">Proxy</Label>
+                        <select id="wizard-proxy" v-model="wizardProxyId" class="border-input bg-background h-10 rounded-md border px-3 text-sm">
+                            <option :value="null">Worker default</option>
+                            <option value="none">No Proxy (direct)</option>
+                            <option v-for="proxy in proxy_options" :key="proxy.id" :value="proxy.id">{{ proxy.name }} ({{ proxy.type }})</option>
+                        </select>
+                    </div>
                     <div v-if="wizardMethod === 'bot'" class="space-y-2">
                         <Label for="wizard-token">Bot token</Label>
                         <Input

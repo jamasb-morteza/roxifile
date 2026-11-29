@@ -133,14 +133,39 @@ class DirectoryActionsTest extends TestCase
         $this->assertSame('فایل_X/Child', Directory::findOrFail($otherChild['id'])->path);
     }
 
-    public function test_root_lists_only_root_files(): void
+    public function test_all_files_lists_root_and_nested_files(): void
     {
         $folder = $this->createDirectory('Nested');
         File::factory()->create(['user_id' => $this->user->id, 'name' => 'root.txt']);
         File::factory()->create(['user_id' => $this->user->id, 'directory_id' => $folder['id'], 'name' => 'nested.txt']);
 
-        $this->actingAs($this->user)->get('/files')->assertInertia(
-            fn (Assert $page) => $page->has('files.data', 1)->where('files.data.0.name', 'root.txt'),
+        $this->actingAs($this->user)->get('/files?sort=name&direction=asc')->assertInertia(
+            fn (Assert $page) => $page->where('directory', null)
+                ->has('files.data', 2)
+                ->where('files.data.0.name', 'nested.txt')
+                ->where('files.data.1.name', 'root.txt'),
+        );
+    }
+
+    public function test_opening_a_directory_lists_only_its_direct_files_unless_scope_is_all(): void
+    {
+        $folder = $this->createDirectory('Nested');
+        $child = $this->createDirectory('Child', $folder['id']);
+        File::factory()->create(['user_id' => $this->user->id, 'name' => 'root.txt']);
+        File::factory()->create(['user_id' => $this->user->id, 'directory_id' => $folder['id'], 'name' => 'nested.txt']);
+        File::factory()->create(['user_id' => $this->user->id, 'directory_id' => $child['id'], 'name' => 'child.txt']);
+
+        $this->actingAs($this->user)->get('/files?directory_id='.$folder['id'])->assertInertia(
+            fn (Assert $page) => $page->where('directory.id', $folder['id'])
+                ->has('files.data', 1)
+                ->where('files.data.0.name', 'nested.txt'),
+        );
+
+        $this->get('/files?directory_id='.$folder['id'].'&scope=all&sort=name&direction=asc')->assertInertia(
+            fn (Assert $page) => $page->has('files.data', 3)
+                ->where('files.data.0.name', 'child.txt')
+                ->where('files.data.1.name', 'nested.txt')
+                ->where('files.data.2.name', 'root.txt'),
         );
     }
 

@@ -11,7 +11,6 @@ use App\Domains\Telegram\Runtime\RoxiLoginException;
 use Illuminate\Cache\Lock as CacheLock;
 use Illuminate\Contracts\Cache\Lock;
 use Illuminate\Contracts\Session\Session;
-use Illuminate\Session\Store;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 use Throwable;
@@ -28,7 +27,7 @@ class AuthenticateRoxiTelegramAccount
 
     public function __construct(private readonly RoxiLoginSessionClient $client) {}
 
-    public function start(StartRoxiLoginData $data, Store $session): RoxiLoginStep
+    public function start(StartRoxiLoginData $data, Session $session): RoxiLoginStep
     {
         $this->assertConfigured();
 
@@ -69,7 +68,7 @@ class AuthenticateRoxiTelegramAccount
         }
     }
 
-    public function completeCode(CompleteRoxiLoginCodeData $data, Store $session): RoxiLoginStep
+    public function completeCode(CompleteRoxiLoginCodeData $data, Session $session): RoxiLoginStep
     {
         $lock = $this->flowLock($session, RoxiLoginStep::AwaitingCode);
 
@@ -86,7 +85,7 @@ class AuthenticateRoxiTelegramAccount
         }
     }
 
-    public function completePassword(CompleteRoxiLoginPasswordData $data, Store $session): RoxiLoginStep
+    public function completePassword(CompleteRoxiLoginPasswordData $data, Session $session): RoxiLoginStep
     {
         $lock = $this->flowLock($session, RoxiLoginStep::AwaitingPassword);
 
@@ -99,7 +98,7 @@ class AuthenticateRoxiTelegramAccount
         }
     }
 
-    public function cancel(Store $session): void
+    public function cancel(Session $session): void
     {
         $owner = $session->get(self::SESSION_LOCK_OWNER_KEY);
 
@@ -137,7 +136,7 @@ class AuthenticateRoxiTelegramAccount
         return Cache::has(self::ACTIVE_CACHE_KEY);
     }
 
-    private function flowLock(Store $session, RoxiLoginStep $expectedStep): Lock
+    private function flowLock(Session $session, RoxiLoginStep $expectedStep): Lock
     {
         $owner = $session->get(self::SESSION_LOCK_OWNER_KEY);
         $step = $session->get(self::SESSION_STEP_KEY);
@@ -158,7 +157,7 @@ class AuthenticateRoxiTelegramAccount
         return $lock;
     }
 
-    private function complete(Store $session, Lock $lock): RoxiLoginStep
+    private function complete(Session $session, Lock $lock): RoxiLoginStep
     {
         $expected = ltrim(trim((string) config('telegram.roxi.username')), '@');
         $username = $this->client->username();
@@ -175,7 +174,7 @@ class AuthenticateRoxiTelegramAccount
         return $this->releaseFlow($session, $lock, RoxiLoginStep::Connected);
     }
 
-    private function releaseFlow(Store $session, Lock $lock, RoxiLoginStep $step): RoxiLoginStep
+    private function releaseFlow(Session $session, Lock $lock, RoxiLoginStep $step): RoxiLoginStep
     {
         $owner = $session->get(self::SESSION_LOCK_OWNER_KEY);
         $lock->release();
@@ -190,7 +189,7 @@ class AuthenticateRoxiTelegramAccount
         return $step;
     }
 
-    private function handleFailure(Throwable $exception, Store $session, Lock $lock): never
+    private function handleFailure(Throwable $exception, Session $session, Lock $lock): never
     {
         if ($exception instanceof RoxiLoginException && $exception->keepAttempt) {
             throw $exception;

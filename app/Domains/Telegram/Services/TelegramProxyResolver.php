@@ -17,15 +17,19 @@ class TelegramProxyResolver
     }
 
     /** @return array<string, mixed>|null */
-    public function byId(?int $id): ?array
+    public function byId(?int $id, bool $bypass = false): ?array
     {
+        if ($bypass) {
+            return null;
+        }
+
         return $id === null ? $this->workerDefault() : TelegramProxy::query()->findOrFail($id)->proxyConfig();
     }
 
     /** @return array<string, mixed>|null */
     public function forConnection(TelegramConnection $connection): ?array
     {
-        return $this->byId($connection->telegram_proxy_id);
+        return $this->byId($connection->telegram_proxy_id, $connection->proxy_bypass);
     }
 
     /**
@@ -40,8 +44,13 @@ class TelegramProxyResolver
             return $this->workerDefault();
         }
 
-        $ids = $account->connections()->distinct()->pluck('telegram_proxy_id');
+        $choices = $account->connections()->distinct()->get(['telegram_proxy_id', 'proxy_bypass']);
+        if ($choices->count() !== 1) {
+            return $this->workerDefault();
+        }
 
-        return $ids->count() === 1 ? $this->byId($ids->first() === null ? null : (int) $ids->first()) : $this->workerDefault();
+        $choice = $choices->firstOrFail();
+
+        return $this->forConnection($choice);
     }
 }

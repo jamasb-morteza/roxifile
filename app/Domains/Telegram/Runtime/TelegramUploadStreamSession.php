@@ -12,6 +12,7 @@ class TelegramUploadStreamSession
 
     private const BUFFERED_CHUNKS = 8;
 
+    /** @var Queue<string> */
     private readonly Queue $chunks;
 
     private int $receivedBytes = 0;

@@ -19,7 +19,7 @@ return new class extends Migration
 
         $similarityFunction = DB::selectOne("SELECT to_regprocedure('similarity(text,text)') IS NOT NULL AS available");
 
-        if (! filter_var($similarityFunction?->available ?? false, FILTER_VALIDATE_BOOLEAN)) {
+        if (! filter_var($similarityFunction->available ?? false, FILTER_VALIDATE_BOOLEAN)) {
             $extensionInstalled = DB::table('pg_extension')->where('extname', 'pg_trgm')->exists();
 
             if ($extensionInstalled) {
@@ -30,7 +30,7 @@ return new class extends Migration
 
             $canCreateExtension = DB::selectOne("SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS available");
 
-            if (! filter_var($canCreateExtension?->available ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            if (! filter_var($canCreateExtension->available ?? false, FILTER_VALIDATE_BOOLEAN)) {
                 Log::warning('PostgreSQL file search will use substring matching because the migration role cannot install pg_trgm.');
 
                 return;
@@ -40,7 +40,7 @@ return new class extends Migration
 
             $similarityFunction = DB::selectOne("SELECT to_regprocedure('similarity(text,text)') IS NOT NULL AS available");
 
-            if (! filter_var($similarityFunction?->available ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            if (! filter_var($similarityFunction->available ?? false, FILTER_VALIDATE_BOOLEAN)) {
                 Log::warning('PostgreSQL file search will use substring matching because pg_trgm is unavailable on this server.');
 
                 return;

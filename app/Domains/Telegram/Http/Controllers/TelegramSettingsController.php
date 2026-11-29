@@ -5,6 +5,7 @@ namespace App\Domains\Telegram\Http\Controllers;
 use App\Domains\Telegram\Actions\AuthenticateRoxiTelegramAccount;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -18,7 +19,10 @@ class TelegramSettingsController
             ? TelegramWorkerSettings::query()->find(1)
             : null;
 
+        $proxyConfig = $proxy?->proxyConfig();
+
         return Inertia::render('settings/Telegram', [
+            'proxy_options' => $request->user()->isSuperAdmin() ? TelegramProxy::query()->orderBy('name')->get(['id', 'name', 'type']) : [],
             'connection_limit' => $request->user()->effectiveConnectionLimit(),
             'connections' => TelegramConnection::query()
                 ->where('user_id', $request->user()->id)
@@ -51,11 +55,11 @@ class TelegramSettingsController
             'roxi_login_open' => $request->user()->isSuperAdmin()
                 && (bool) $request->session()->pull('roxi_login_open', false),
             'proxy_settings' => [
-                'type' => $proxy?->proxy_type,
-                'host' => $proxy?->proxy_host,
-                'port' => $proxy?->proxy_port,
-                'username_configured' => filled($proxy?->proxy_username),
-                'password_configured' => filled($proxy?->proxy_password),
+                'type' => $proxyConfig['type'] ?? null,
+                'host' => $proxyConfig['host'] ?? null,
+                'port' => $proxyConfig['port'] ?? null,
+                'username_configured' => filled($proxyConfig['username'] ?? null),
+                'password_configured' => filled($proxyConfig['password'] ?? null),
             ],
         ]);
     }

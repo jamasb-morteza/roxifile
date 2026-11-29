@@ -24,6 +24,7 @@ class AdminTelegramConnectionController
         return Inertia::render('settings/Connections', [
             'proxies' => TelegramProxy::query()->orderBy('name')->get(['id', 'name', 'type']),
             'default_proxy_id' => TelegramWorkerSettings::query()->find(1)?->telegram_proxy_id,
+            'default_proxy_is_direct' => TelegramWorkerSettings::query()->find(1)?->proxyConfig() === null,
             'connections' => TelegramConnection::query()->with(['user:id,name,email,deletion_requested_at', 'proxy:id,name'])
                 ->withCount(['files' => fn ($query) => $query->withTrashed()])
                 ->when(isset($filter['user']), fn ($query) => $query->where('user_id', $filter['user']))
@@ -32,6 +33,7 @@ class AdminTelegramConnectionController
                     'id' => $connection->id,
                     'name' => $connection->name,
                     'telegram_proxy_id' => $connection->telegram_proxy_id,
+                    'proxy_bypass' => $connection->proxy_bypass,
                     'proxy_name' => $connection->proxy?->name,
                     'can_select_proxy' => in_array($connection->method, [TelegramMethod::Bot, TelegramMethod::Personal], true),
                     'method' => $connection->method->value,

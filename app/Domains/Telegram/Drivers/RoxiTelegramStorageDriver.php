@@ -128,7 +128,9 @@ class RoxiTelegramStorageDriver implements TelegramDownloadStreamDriver, Telegra
             $file->name,
             $cancellation->getCancellation(),
         );
-        $response->onDispose(static fn (): mixed => $cancellation->cancel());
+        $response->onDispose(static function () use ($cancellation): void {
+            $cancellation->cancel();
+        });
 
         return $response;
     }

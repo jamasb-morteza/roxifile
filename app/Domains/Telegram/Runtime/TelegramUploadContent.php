@@ -36,6 +36,9 @@ class TelegramUploadContent
         return new self(
             $size,
             static function (int $length) use ($stream): ?string {
+                if ($length < 1) {
+                    throw new \InvalidArgumentException('Upload reads must request at least one byte.');
+                }
                 $chunk = fread($stream, $length);
 
                 if ($chunk === false) {

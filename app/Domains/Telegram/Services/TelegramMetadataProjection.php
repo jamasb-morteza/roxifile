@@ -26,7 +26,7 @@ class TelegramMetadataProjection
 
         $protectedMetadata = $mode === 'contents_and_metadata';
         $path = trim(($file->directory->path ?? '').($protectedMetadata ? '' : '/'.$file->name), '/');
-        $includeTags = ! $protectedMetadata && $connection?->syncsCaptionTags();
+        $includeTags = ! $protectedMetadata && $connection->syncsCaptionTags();
         $tags = ! $includeTags ? '' : $file->tags()->orderBy('tags.id')->pluck('name')->map(function (string $name): string {
             $tag = trim(preg_replace('/[^\p{L}\p{N}_]+/u', '_', $name) ?? '', '_');
 

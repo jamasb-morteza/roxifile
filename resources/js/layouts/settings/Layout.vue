@@ -11,6 +11,7 @@ import { settings as telegramSettings } from '@/routes/telegram';
 import type { NavItem } from '@/types';
 import { index as usersIndex } from '@/routes/settings/users';
 import { index as connectionsIndex } from '@/routes/settings/connections';
+import { index as proxiesIndex } from '@/routes/settings/proxies';
 
 const page = usePage();
 const sidebarNavItems = computed<(NavItem & { icon: NonNullable<NavItem['icon']> })[]>(() => [
@@ -37,6 +38,7 @@ const sidebarNavItems = computed<(NavItem & { icon: NonNullable<NavItem['icon']>
     ...(page.props.auth.user.is_super_admin === true ? [
         { title: 'Users', href: usersIndex(), icon: Users },
         { title: 'Connections', href: connectionsIndex(), icon: Network },
+        { title: 'Proxies', href: proxiesIndex(), icon: Network },
     ] : []),
 ]);
 

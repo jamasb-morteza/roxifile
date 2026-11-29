@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Http\Requests;
 
 use App\Domains\Telegram\Data\PersonalTelegramLoginPasswordData;
+use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Foundation\Http\FormRequest;
 
 class SubmitPersonalTelegramLoginPasswordRequest extends FormRequest
@@ -29,6 +30,9 @@ class SubmitPersonalTelegramLoginPasswordRequest extends FormRequest
 
     public function toDto(): PersonalTelegramLoginPasswordData
     {
-        return new PersonalTelegramLoginPasswordData((int) $this->route('connection')->id, $this->string('password')->toString());
+        $connection = $this->route('connection');
+        abort_unless($connection instanceof TelegramConnection, 404);
+
+        return new PersonalTelegramLoginPasswordData($connection->id, $this->string('password')->toString());
     }
 }

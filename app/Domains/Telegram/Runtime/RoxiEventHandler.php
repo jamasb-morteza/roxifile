@@ -138,7 +138,7 @@ class RoxiEventHandler extends SimpleEventHandler
 
         try {
             $client = $this->client();
-            $roxiId = (int) ($client->getInfo('me')['bot_api_id'] ?? 0);
+            $roxiId = $client->getInfo('me')['bot_api_id'];
             $addedUserIds = array_map('intval', $action['users'] ?? []);
             $joinedByRoxi = $actionType === 'messageActionChatJoinedByLink'
                 && $client->getId($message['from_id'] ?? 0) === $roxiId;

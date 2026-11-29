@@ -15,6 +15,7 @@
 {$CADDY_EXTRA_CONFIG}
 
 {$CADDY_SERVER_SERVER_NAME} {
+	bind 127.0.0.1 ::1
 	tls .frankenphp/localhost.crt .frankenphp/localhost.key
 
 	log {

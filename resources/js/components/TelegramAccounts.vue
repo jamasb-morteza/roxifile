@@ -13,13 +13,14 @@ import { connections } from '@/routes/telegram';
 type Account = { id: number; name: string; description: string | null; status: string; step: string | null };
 type LoginState = { step: string | null; status: string; error: string | null; qr: string | null };
 
-const props = defineProps<{ accounts: Account[]; allowMultiple: boolean; connectionLimit: number | null; connectionCount: number }>();
+const props = defineProps<{ accounts: Account[]; allowMultiple: boolean; connectionLimit: number | null; connectionCount: number; proxyOptions: { id: number; name: string; type: string }[] }>();
 const quotaReached = computed(() => props.connectionLimit !== null && props.connectionCount >= props.connectionLimit);
 
 const open = ref(false);
 const name = ref('');
 const description = ref('');
 const method = ref<'qr' | 'code'>('qr');
+const proxyId = ref<number | 'none' | null>(null);
 const phone = ref('');
 const code = ref('');
 const password = ref('');
@@ -42,6 +43,7 @@ function reset(): void {
     name.value = '';
     description.value = '';
     method.value = 'qr';
+    proxyId.value = null;
     phone.value = '';
     code.value = '';
     password.value = '';
@@ -116,6 +118,7 @@ async function submit(): Promise<void> {
                 name: name.value.trim(),
                 description: description.value.trim(),
                 login_method: method.value,
+                ...(proxyId.value === 'none' ? { proxy_bypass: '1' } : typeof proxyId.value === 'number' ? { telegram_proxy_id: String(proxyId.value) } : {}),
                 ...(method.value === 'code' ? { phone: phone.value.trim() } : {}),
             });
             if (currentFlow !== flow) return;
@@ -192,6 +195,14 @@ onUnmounted(() => { flow++; stopPolling(); });
                         <div class="grid gap-2">
                             <Label for="telegram-account-description">Description (optional)</Label>
                             <textarea id="telegram-account-description" v-model="description" maxlength="2000" rows="3" :disabled="busy" class="border-input bg-background rounded-md border p-3 text-sm" />
+                        </div>
+                        <div v-if="allowMultiple" class="grid gap-2">
+                            <Label for="personal-proxy">Proxy</Label>
+                            <select id="personal-proxy" v-model="proxyId" :disabled="busy" class="border-input bg-background h-10 rounded-md border px-3 text-sm">
+                                <option :value="null">Worker default</option>
+                                <option value="none">No Proxy (direct)</option>
+                                <option v-for="proxy in proxyOptions" :key="proxy.id" :value="proxy.id">{{ proxy.name }} ({{ proxy.type }})</option>
+                            </select>
                         </div>
                         <fieldset class="space-y-2" :disabled="busy">
                             <legend class="text-sm font-medium">Login method</legend>

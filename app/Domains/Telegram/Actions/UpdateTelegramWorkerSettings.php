@@ -15,7 +15,11 @@ class UpdateTelegramWorkerSettings
         $settings->telegram_proxy_id = null;
         $settings->proxy_type = $proxy['type'];
         $settings->proxy_host = $proxy['host'];
-        $settings->proxy_port = $proxy['port'];
+        $port = $proxy['port'];
+        if ($port !== null && ($port < 1 || $port > 65535)) {
+            throw new \InvalidArgumentException('Proxy port must be between 1 and 65535.');
+        }
+        $settings->proxy_port = $port;
         if ($proxy['type'] === null) {
             $settings->proxy_username = null;
         } elseif (($proxy['username'] ?? '') !== '') {

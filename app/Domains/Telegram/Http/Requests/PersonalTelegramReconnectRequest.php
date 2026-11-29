@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Http\Requests;
 
 use App\Domains\Telegram\Data\PersonalTelegramReconnectData;
+use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Foundation\Http\FormRequest;
 
 class PersonalTelegramReconnectRequest extends FormRequest
@@ -29,7 +30,10 @@ class PersonalTelegramReconnectRequest extends FormRequest
 
     public function toDto(): PersonalTelegramReconnectData
     {
-        return new PersonalTelegramReconnectData((int) $this->route('connection')->id, $this->string('phone')->trim()->toString());
+        $connection = $this->route('connection');
+        abort_unless($connection instanceof TelegramConnection, 404);
+
+        return new PersonalTelegramReconnectData($connection->id, $this->string('phone')->trim()->toString());
     }
 
     public function messages(): array

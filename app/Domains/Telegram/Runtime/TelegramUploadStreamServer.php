@@ -16,7 +16,7 @@ class TelegramUploadStreamServer
             return;
         }
 
-        $logger = Log::channel(config('logging.default'))->getLogger();
+        $logger = Log::channel(config('logging.default'));
         $server = SocketHttpServer::createForDirectAccess(
             $logger,
             enableCompression: false,

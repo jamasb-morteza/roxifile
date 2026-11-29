@@ -63,7 +63,7 @@ class ManageMediaLibrary
                 'encrypted' => $file->encryption_header !== null,
                 'streamable' => $file->encryption_header === null
                     && $file->connection?->encryption_mode === 'none'
-                    && in_array($file->connection?->method, [TelegramMethod::Roxi, TelegramMethod::Invite], true)
+                    && in_array($file->connection->method, [TelegramMethod::Roxi, TelegramMethod::Invite], true)
                     && $file->size > 0
                     && $file->size <= TelegramDownloadStreamToken::MAX_FILE_BYTES,
                 'discovered' => in_array($file->directory_id, $directoryIds, true),

@@ -5,6 +5,7 @@ namespace App\Domains\Telegram\Http\Controllers;
 use App\Domains\Telegram\Actions\EnsureRoxiAccount;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Runtime\TelegramErrors;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -23,6 +24,7 @@ class TelegramConnectionsPageController
             ->get();
 
         return Inertia::render('telegram/Connections', [
+            'proxy_options' => $request->user()->isSuperAdmin() ? TelegramProxy::query()->orderBy('name')->get(['id', 'name', 'type']) : [],
             'connection_limit' => $request->user()->effectiveConnectionLimit(),
             'contents_encryption_enabled' => (bool) config('telegram.contents_encryption_enabled'),
             'connections' => $connections->map(fn (TelegramConnection $c): array => [

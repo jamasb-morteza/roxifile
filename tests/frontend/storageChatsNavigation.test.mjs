@@ -81,3 +81,15 @@ test('combined File Manager does not silently choose an upload chat', () => {
     assert.match(page, /function confirmUploadDestination/);
     assert.match(page, /@click="openUploadPicker"/);
 });
+
+
+test('admin connection management opens the existing owner-scoped provisioning wizard', () => {
+    const admin = source('pages/settings/Connections.vue');
+    const wizard = source('pages/telegram/Connections.vue');
+
+    assert.match(admin, /:href="telegramConnections\(\{ query: \{ add: 1 \} \}\)"/);
+    assert.match(admin, /data-test="admin-add-connection-button"/);
+    assert.match(admin, /New connections are created for your own account/);
+    assert.match(wizard, /onMounted\(\(\) => \{[\s\S]*?URLSearchParams\(window.location.search\).get\('add'\) === '1'[\s\S]*?openWizard\(\)/);
+    assert.match(wizard, /function openWizard\(\): void \{\s*if \(quotaReached.value\) return;/);
+});

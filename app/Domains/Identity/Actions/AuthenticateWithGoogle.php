@@ -4,6 +4,7 @@ namespace App\Domains\Identity\Actions;
 
 use App\Domains\Identity\Data\GoogleIdentityData;
 use App\Domains\Identity\Models\User;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -39,7 +40,7 @@ class AuthenticateWithGoogle
             }
 
             $user->google_id = $identity->id;
-            $user->email_verified_at ??= now();
+            $user->email_verified_at ??= Carbon::instance(now());
             $user->save();
 
             return $user;

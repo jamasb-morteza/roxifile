@@ -18,7 +18,9 @@ class TelegramBotApi
 
     public function forConnection(?TelegramConnection $connection): self
     {
-        return $connection === null ? $this->forProxyId(null) : $this->forProxyId($connection->telegram_proxy_id);
+        return $connection === null
+            ? $this->forProxyId(null)
+            : $this->forProxyId($connection->telegram_proxy_id, $connection->proxy_bypass);
     }
 
     public function forAccount(TelegramAccount $account): self
@@ -26,9 +28,9 @@ class TelegramBotApi
         return new self(new AmpTelegramHttpHandler(app(TelegramProxyResolver::class)->forAccount($account), false));
     }
 
-    public function forProxyId(?int $proxyId): self
+    public function forProxyId(?int $proxyId, bool $proxyBypass = false): self
     {
-        return new self(new AmpTelegramHttpHandler(app(TelegramProxyResolver::class)->byId($proxyId), false));
+        return new self(new AmpTelegramHttpHandler(app(TelegramProxyResolver::class)->byId($proxyId, $proxyBypass), false));
     }
 
     /** @param array<string, mixed> $data */
@@ -43,7 +45,7 @@ class TelegramBotApi
         try {
             $request = Http::connectTimeout(5)->timeout($method === 'getUpdates' ? 5 : 60)->withoutRedirecting()->setHandler($this->handler);
             if ($uploadContent !== null) {
-                $stream = new PumpStream(static function (int $length) use ($uploadContent, $onUploadProgress): string|false|null {
+                $stream = new PumpStream(static function (int $length) use ($uploadContent, $onUploadProgress): ?string {
                     $chunk = $uploadContent->read($length);
                     if ($onUploadProgress !== null) {
                         $onUploadProgress($uploadContent->bytesRead(), $uploadContent->size());

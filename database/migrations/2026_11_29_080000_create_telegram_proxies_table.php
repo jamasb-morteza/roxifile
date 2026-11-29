@@ -19,12 +19,19 @@ return new class extends Migration
             $table->text('password')->nullable();
             $table->timestamps();
         });
-        Schema::table('telegram_worker_settings', function (Blueprint $table): void {
-            $table->foreignId('telegram_proxy_id')->nullable()->constrained('telegram_proxies')->restrictOnDelete();
-        });
-        Schema::table('telegram_connections', function (Blueprint $table): void {
-            $table->foreignId('telegram_proxy_id')->nullable()->constrained('telegram_proxies')->restrictOnDelete();
-        });
+        foreach (['telegram_worker_settings', 'telegram_connections'] as $name) {
+            if (DB::getDriverName() === 'sqlite') {
+                // SQLite's Laravel table rebuild loses predicates on existing partial indexes.
+                DB::statement("ALTER TABLE {$name} ADD COLUMN telegram_proxy_id INTEGER REFERENCES telegram_proxies(id) ON DELETE RESTRICT");
+            } else {
+                Schema::table($name, function (Blueprint $table): void {
+                    $table->foreignId('telegram_proxy_id')->nullable()->constrained('telegram_proxies')->restrictOnDelete();
+                });
+            }
+            Schema::table($name, function (Blueprint $table): void {
+                $table->index('telegram_proxy_id');
+            });
+        }
 
         $legacy = DB::table('telegram_worker_settings')->where('id', 1)->first();
         if ($legacy && $legacy->proxy_type && $legacy->proxy_host && $legacy->proxy_port) {
@@ -41,12 +48,18 @@ return new class extends Migration
 
     public function down(): void
     {
-        Schema::table('telegram_connections', function (Blueprint $table): void {
-            $table->dropConstrainedForeignId('telegram_proxy_id');
-        });
-        Schema::table('telegram_worker_settings', function (Blueprint $table): void {
-            $table->dropConstrainedForeignId('telegram_proxy_id');
-        });
+        foreach (['telegram_connections', 'telegram_worker_settings'] as $name) {
+            Schema::table($name, function (Blueprint $table): void {
+                $table->dropIndex(['telegram_proxy_id']);
+            });
+            if (DB::getDriverName() === 'sqlite') {
+                DB::statement("ALTER TABLE {$name} DROP COLUMN telegram_proxy_id");
+            } else {
+                Schema::table($name, function (Blueprint $table): void {
+                    $table->dropConstrainedForeignId('telegram_proxy_id');
+                });
+            }
+        }
         Schema::dropIfExists('telegram_proxies');
     }
 };

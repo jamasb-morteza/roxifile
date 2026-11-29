@@ -8,13 +8,6 @@ use App\Domains\Telegram\Models\TelegramConnection;
 
 class ListStorageConnectionOptions
 {
-    /**
-     * @return array{
-     *   connections: list<array{id: int, name: string, method: string, encryption_mode: string, vault_envelope: ?array<string, mixed>}>,
-     *   vaults: list<array{id: int, name: string, method: string, encryption_mode: string, vault_envelope: ?array<string, mixed>}>,
-     *   filters: list<array{id: int, name: string, chat_title: ?string, avatar_url: ?string}>
-     * }
-     */
     private function chatAvatarUrl(TelegramConnection $connection): ?string
     {
         // Telegram exposes public group photos via its username. Private groups have no public photo URL.
@@ -25,6 +18,13 @@ class ListStorageConnectionOptions
         return ! empty($connection->metadata['created_chat_photo_set']) ? '/icon.png' : null;
     }
 
+    /**
+     * @return array{
+     *   connections: list<array{id: int, name: string, method: string, encryption_mode: string, vault_envelope: ?array<string, mixed>}>,
+     *   vaults: list<array{id: int, name: string, method: string, encryption_mode: string, vault_envelope: ?array<string, mixed>}>,
+     *   filters: list<array{id: int, name: string, chat_title: ?string, avatar_url: ?string}>
+     * }
+     */
     public function handle(User $user): array
     {
         $connections = TelegramConnection::query()->where('user_id', $user->id)->orderBy('name')->get(['id', 'name', 'method', 'status', 'chat_title', 'chat_username', 'metadata', 'encryption_mode', 'vault_envelope']);

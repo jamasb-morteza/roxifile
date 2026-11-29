@@ -35,9 +35,14 @@ class TelegramProxy extends Model
     /** @return array{type: string, host: string, port: int, username?: string, password?: string} */
     public function proxyConfig(): array
     {
-        return array_filter([
-            'type' => $this->type, 'host' => $this->host, 'port' => $this->port,
-            'username' => $this->username, 'password' => $this->password,
-        ], static fn (mixed $value): bool => $value !== null && $value !== '');
+        $config = ['type' => $this->type, 'host' => $this->host, 'port' => $this->port];
+        if ($this->username !== null && $this->username !== '') {
+            $config['username'] = $this->username;
+        }
+        if ($this->password !== null && $this->password !== '') {
+            $config['password'] = $this->password;
+        }
+
+        return $config;
     }
 }

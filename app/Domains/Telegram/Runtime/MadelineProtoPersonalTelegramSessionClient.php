@@ -133,7 +133,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
             $lease->beginSend($data->operationId);
 
             try {
-                $message = $api->methodCallAsyncRead('messages.sendMedia', [
+                $message = $this->sendMedia($api, [
                     'peer' => ['_' => 'inputPeerSelf'],
                     'media' => [
                         '_' => 'inputMediaUploadedDocument',
@@ -203,7 +203,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
                 return;
             }
 
-            $api->methodCallAsyncRead('messages.deleteMessages', ['id' => [$messageId], 'revoke' => true]);
+            $api->messages->deleteMessages(id: [$messageId], revoke: true);
         });
     }
 
@@ -222,10 +222,22 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
         });
     }
 
+    /**
+     * MadelineProto's namespace dispatcher accepts raw TL arguments, including
+     * random_id, which is omitted from the generated IDE-only method signature.
+     *
+     * @param  array<string, mixed>  $arguments
+     * @return array<string, mixed>
+     */
+    private function sendMedia(API $api, array $arguments): array
+    {
+        return $api->messages->sendMedia(...$arguments);
+    }
+
     /** @return array<string, mixed>|null */
     private function findMessage(API $api, int $messageId): ?array
     {
-        $result = $api->methodCallAsyncRead('messages.getMessages', ['id' => [$messageId]]);
+        $result = $api->messages->getMessages(id: [$messageId]);
 
         foreach ($result['messages'] ?? [] as $message) {
             if ((int) ($message['id'] ?? 0) === $messageId && ($message['_'] ?? '') !== 'messageEmpty') {

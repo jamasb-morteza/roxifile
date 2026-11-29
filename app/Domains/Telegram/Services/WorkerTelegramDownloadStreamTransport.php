@@ -57,7 +57,7 @@ class WorkerTelegramDownloadStreamTransport implements TelegramDownloadStreamTra
 
         foreach (['Accept-Ranges', 'Content-Disposition', 'Content-Length', 'Content-Range', 'Content-Type'] as $header) {
             $value = $workerResponse->header($header);
-            if (is_string($value) && $value !== '') {
+            if ($value !== '') {
                 $headers[$header] = $value;
             }
         }
@@ -80,7 +80,7 @@ class WorkerTelegramDownloadStreamTransport implements TelegramDownloadStreamTra
                 }
             } finally {
                 $body->close();
-                ignore_user_abort($previousIgnoreUserAbort);
+                ignore_user_abort((bool) $previousIgnoreUserAbort);
             }
         }, $status, $headers);
     }

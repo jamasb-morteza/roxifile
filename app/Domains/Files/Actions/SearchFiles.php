@@ -121,9 +121,10 @@ class SearchFiles
 
         $function = DB::selectOne("SELECT to_regprocedure('similarity(text,text)') IS NOT NULL AS available");
 
-        return filter_var($function?->available ?? false, FILTER_VALIDATE_BOOLEAN);
+        return filter_var($function->available ?? false, FILTER_VALIDATE_BOOLEAN);
     }
 
+    /** @param 'ilike'|'like' $operator */
     private function matchingFileIds(User $user, string $operator, string $needle, string $search, bool $trigramSearchEnabled): QueryBuilder
     {
         $fileMatches = DB::table('files')
@@ -167,6 +168,10 @@ class SearchFiles
         return $fileMatches->unionAll($tagMatches)->unionAll($pathFileMatches);
     }
 
+    /**
+     * @param  EloquentBuilder<File>  $query
+     * @param  'ilike'|'like'  $operator
+     */
     private function orderByRelevance(EloquentBuilder $query, string $operator, string $needle, string $search, bool $trigramSearchEnabled): void
     {
         $query->orderByRaw(

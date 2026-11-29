@@ -24,7 +24,7 @@ class WorkerTelegramUploadStreamTransport implements TelegramUploadStreamTranspo
         $size = $data->size;
         $bytesSent = 0;
         $nextOperationCheckAt = 0;
-        $body = new PumpStream(static function (int $length) use ($stream, $data, &$bytesSent, &$nextOperationCheckAt): string|false|null {
+        $body = new PumpStream(static function (int $length) use ($stream, $data, &$bytesSent, &$nextOperationCheckAt): ?string {
             if (connection_aborted()) {
                 throw new TelegramUploadStreamException('The upload client disconnected. Upload the file again.');
             }
@@ -39,6 +39,9 @@ class WorkerTelegramUploadStreamTransport implements TelegramUploadStreamTranspo
                 $nextOperationCheckAt = $bytesSent + 65536;
             }
 
+            if ($length < 1) {
+                throw new TelegramUploadStreamException('Upload reads must request at least one byte.');
+            }
             $chunk = fread($stream, $length);
 
             if ($chunk === false) {

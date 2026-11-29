@@ -13,6 +13,7 @@ use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Jobs\ProcessPersonalTelegramLoginJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
 use Illuminate\Support\Facades\DB;
 
 class ManagePersonalTelegramConnection
@@ -23,6 +24,12 @@ class ManagePersonalTelegramConnection
     {
         $connection = DB::transaction(function () use ($user, $data): TelegramConnection {
             $owner = $this->quota->lockOwnerWithCapacity($user);
+            if ($data->proxyBypass || $data->proxyId !== null) {
+                abort_unless($owner->isSuperAdmin(), 403);
+            }
+            if ($data->proxyId !== null) {
+                TelegramProxy::query()->lockForUpdate()->findOrFail($data->proxyId);
+            }
 
             if (! $owner->isSuperAdmin() && TelegramAccount::query()->where('user_id', $user->id)->where('method', TelegramMethod::Personal)->exists()) {
                 abort(409, 'A personal Telegram connection already exists. Reconnect or remove it first.');
@@ -41,6 +48,8 @@ class ManagePersonalTelegramConnection
             return TelegramConnection::query()->create([
                 'user_id' => $user->id,
                 'telegram_account_id' => $account->id,
+                'telegram_proxy_id' => $data->proxyId,
+                'proxy_bypass' => $data->proxyBypass,
                 'method' => TelegramMethod::Personal,
                 'name' => trim($data->name),
                 'status' => TelegramConnectionStatus::Connecting,

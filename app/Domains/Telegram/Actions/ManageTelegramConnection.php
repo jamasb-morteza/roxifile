@@ -14,8 +14,8 @@ use App\Domains\Telegram\Jobs\RevokePersonalTelegramConnectionJob;
 use App\Domains\Telegram\Jobs\VerifyTelegramConnectionJob;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
-use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class ManageTelegramConnection
 {
@@ -24,7 +24,7 @@ class ManageTelegramConnection
         DB::transaction(function () use ($connection, $data): void {
             User::query()->whereKey($connection->user_id)->lockForUpdate()->firstOrFail();
             $connection = TelegramConnection::query()->lockForUpdate()->findOrFail($connection->id);
-            if ($data->updateProxy && $connection->telegram_proxy_id !== $data->proxyId) {
+            if ($data->updateProxy && ($connection->telegram_proxy_id !== $data->proxyId || $connection->proxy_bypass !== $data->proxyBypass)) {
                 if (! in_array($connection->method, [TelegramMethod::Bot, TelegramMethod::Personal], true)) {
                     throw ValidationException::withMessages(['telegram_proxy_id' => 'Shared Roxi connections use the worker default proxy.']);
                 }
@@ -35,6 +35,7 @@ class ManageTelegramConnection
                     TelegramProxy::query()->lockForUpdate()->findOrFail($data->proxyId);
                 }
                 $connection->telegram_proxy_id = $data->proxyId;
+                $connection->proxy_bypass = $data->proxyBypass;
             }
             if ($data->name !== null) {
                 $name = trim($data->name);

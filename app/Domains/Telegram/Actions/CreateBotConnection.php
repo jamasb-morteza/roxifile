@@ -13,6 +13,7 @@ use App\Domains\Telegram\Events\TelegramConnectionCreated;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramConnectionAttempt;
+use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Runtime\BotApiException;
 use App\Domains\Telegram\Services\BotProvisioningService;
 use App\Domains\Telegram\Services\TelegramBotApi;
@@ -36,10 +37,17 @@ class CreateBotConnection
     public function handle(User $user, CreateBotConnectionData $data): array
     {
         $this->quota->assertCapacity($user);
-        $bot = $this->validateToken($data->token);
+        abort_if(($data->proxyBypass || $data->proxyId !== null) && ! $user->isSuperAdmin(), 403);
+        $bot = $this->validateToken($data->token, $data->proxyId, $data->proxyBypass);
 
         [$connection, $code] = DB::transaction(function () use ($user, $data, $bot): array {
-            $this->quota->lockOwnerWithCapacity($user);
+            $owner = $this->quota->lockOwnerWithCapacity($user);
+            if ($data->proxyBypass || $data->proxyId !== null) {
+                abort_unless($owner->isSuperAdmin(), 403);
+            }
+            if ($data->proxyId !== null) {
+                TelegramProxy::query()->lockForUpdate()->findOrFail($data->proxyId);
+            }
 
             $account = TelegramAccount::query()
                 ->where('user_id', $user->id)
@@ -68,6 +76,8 @@ class CreateBotConnection
             $connection = TelegramConnection::create([
                 'user_id' => $user->id,
                 'telegram_account_id' => $account->id,
+                'telegram_proxy_id' => $data->proxyId,
+                'proxy_bypass' => $data->proxyBypass,
                 'method' => TelegramMethod::Bot,
                 'name' => $data->name,
                 'status' => TelegramConnectionStatus::Pending,
@@ -103,10 +113,10 @@ class CreateBotConnection
      *
      * @return array{id: int, username?: string}
      */
-    private function validateToken(string $token): array
+    private function validateToken(string $token, ?int $proxyId, bool $proxyBypass): array
     {
         try {
-            $response = app(TelegramBotApi::class)->call($token, 'getMe');
+            $response = app(TelegramBotApi::class)->forProxyId($proxyId, $proxyBypass)->call($token, 'getMe');
         } catch (BotApiException $e) {
             abort($e->retryable ? 503 : 422, $e->getMessage());
         }
