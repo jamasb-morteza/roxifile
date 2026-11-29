@@ -5,6 +5,7 @@ namespace App\Domains\Files\Http\Requests;
 use App\Domains\Files\Actions\SearchFiles;
 use App\Domains\Files\Data\SavedFileSearchData;
 use App\Domains\Files\Enums\FileType;
+use App\Domains\Files\Rules\SavedFileConditions;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -20,7 +21,10 @@ class SaveFileSearchRequest extends FormRequest
         return [
             'name' => ['required', 'string', 'max:100'],
             'kind' => ['required', Rule::in(['smart_folder', 'saved_search'])],
-            'filters' => ['present', 'array:q,file_type,mime_type,tag_ids,tag_mode,telegram_connection_id,created_after,created_before,min_size,max_size,directory_id,scope,sort,direction,description'],
+            'filters' => ['present', 'array:q,file_type,mime_type,tag_ids,tag_mode,telegram_connection_id,created_after,created_before,min_size,max_size,directory_id,scope,sort,direction,description,condition_mode,conditions'],
+            'filters.condition_mode' => ['nullable', Rule::in(['all', 'any'])],
+            'filters.conditions' => ['nullable', 'array', 'list', 'max:20'],
+            'filters.conditions.*' => ['required', 'array', new SavedFileConditions],
             'filters.q' => ['nullable', 'string', 'max:255'],
             'filters.description' => ['nullable', 'string', 'max:255'],
             'filters.file_type' => ['nullable', Rule::enum(FileType::class)],

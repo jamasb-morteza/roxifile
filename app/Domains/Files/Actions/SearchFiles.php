@@ -42,6 +42,8 @@ class SearchFiles
      *     per_page?: ?int,
      *     trash?: bool,
      *     global?: bool,
+     *     conditions?: list<array{field: string, operator: string, value: mixed}>,
+     *     condition_mode?: string,
      * }  $filters
      * @return LengthAwarePaginator<int, File>
      */
@@ -122,6 +124,8 @@ class SearchFiles
         if (! empty($filters['created_before'])) {
             $query->whereDate('files.created_at', '<=', $filters['created_before']);
         }
+
+        app(ApplyFileConditions::class)->handle($query, $user->id, $filters['conditions'] ?? [], $filters['condition_mode'] ?? 'all');
 
         $sort = in_array($filters['sort'] ?? '', self::SORTS, true)
             ? $filters['sort']

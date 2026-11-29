@@ -121,4 +121,81 @@ class SavedFileSearchTest extends TestCase
         $directory->delete();
         $this->getJson('/files?saved_search_id='.$id)->assertJsonPath('files.total', 0)->assertJsonPath('saved_view_unavailable', true);
     }
+
+    public function test_advanced_conditions_support_or_and_relative_dates_without_leaking_other_users_or_private_files(): void
+    {
+        $this->travelTo(now()->startOfDay());
+        $user = User::factory()->create();
+        $tag = Tag::factory()->forUser($user)->create();
+        $protected = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => 'contents_and_metadata']);
+        $factory = File::factory()->uploaded()->state(['user_id' => $user->id, 'size' => 1000, 'created_at' => now()->subDays(2), 'updated_at' => now()->subDays(2)]);
+        $pdf = $factory->create(['name' => 'report.PDF']);
+        $tagged = $factory->create(['name' => 'music.mp3']);
+        $tagged->tags()->attach($tag);
+        $small = $factory->create(['name' => 'small.pdf', 'size' => 2]);
+        $old = $factory->create(['name' => 'old.pdf', 'updated_at' => now()->subDays(20)]);
+        $unmatched = $factory->create(['name' => 'other.zip']);
+        $factory->create(['user_id' => User::factory()->create()->id, 'name' => 'foreign.pdf']);
+        $factory->create(['telegram_connection_id' => $protected->id, 'name' => 'private.pdf']);
+        $factory->create(['name' => 'trashed.pdf'])->delete();
+
+        $this->withoutVite()->actingAs($user);
+        $payload = ['name' => 'Advanced', 'kind' => 'smart_folder', 'filters' => [
+            'min_size' => 100, 'condition_mode' => 'any',
+            'conditions' => [
+                ['field' => 'extension', 'operator' => 'equals', 'value' => 'pdf'],
+                ['field' => 'tag', 'operator' => 'equals', 'value' => $tag->id],
+            ],
+        ]];
+        $id = $this->postJson('/saved-file-searches', $payload)->assertCreated()->json('view.id');
+        $url = '/files?saved_search_id='.$id;
+        $this->assertEqualsCanonicalizing([$pdf->id, $tagged->id, $old->id], array_column($this->getJson($url)->assertOk()->json('files.data'), 'id'));
+        $payload['filters']['condition_mode'] = 'all';
+        $payload['filters']['conditions'] = [
+            ['field' => 'extension', 'operator' => 'equals', 'value' => 'pdf'],
+            ['field' => 'tagged', 'operator' => 'equals', 'value' => false],
+            ['field' => 'updated_at', 'operator' => 'last_days', 'value' => 7],
+        ];
+        $this->putJson('/saved-file-searches/'.$id, $payload)->assertOk();
+        $this->getJson($url)->assertJsonPath('files.total', 1)->assertJsonPath('files.data.0.id', $pdf->id);
+        $this->travel(8)->days();
+        $this->getJson($url)->assertJsonPath('files.total', 0);
+    }
+
+    public function test_advanced_conditions_reject_invalid_values_and_preserve_tag_references_on_merge(): void
+    {
+        $user = User::factory()->create();
+        $tag = Tag::factory()->forUser($user)->create(['name' => 'Old']);
+        $target = Tag::factory()->forUser($user)->create(['name' => 'New']);
+        $foreignTag = Tag::factory()->create();
+        $protected = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => 'contents_and_metadata']);
+        $this->actingAs($user);
+        $payload = ['name' => 'Advanced', 'kind' => 'saved_search', 'filters' => ['condition_mode' => 'any']];
+        foreach ([
+            null,
+            ['field' => 'name', 'operator' => 'gte', 'value' => 'x'],
+            ['field' => 'size', 'operator' => 'gte', 'value' => -1],
+            ['field' => 'created_at', 'operator' => 'after', 'value' => '2026-02-30'],
+            ['field' => 'updated_at', 'operator' => 'last_days', 'value' => 0],
+            ['field' => 'tagged', 'operator' => 'equals', 'value' => 'false'],
+            ['field' => 'tag', 'operator' => 'not_equals', 'value' => $foreignTag->id],
+            ['field' => 'telegram_connection_id', 'operator' => 'not_equals', 'value' => $protected->id],
+            ['field' => 'user_id', 'operator' => 'equals', 'value' => 1],
+        ] as $condition) {
+            $this->postJson('/saved-file-searches', [...$payload, 'filters' => [...$payload['filters'], 'conditions' => [$condition]]])->assertUnprocessable();
+        }
+        $file = File::factory()->uploaded()->state(['user_id' => $user->id])->create(['name' => 'ordinary.txt']);
+        $file->tags()->attach($tag);
+        $payload['filters']['conditions'] = [
+            ['field' => 'tag', 'operator' => 'equals', 'value' => $tag->id],
+            ['field' => 'name', 'operator' => 'contains', 'value' => 'literal_%'],
+        ];
+        $id = $this->postJson('/saved-file-searches', $payload)->assertCreated()->json('view.id');
+        $url = '/files?saved_search_id='.$id;
+        $this->getJson($url)->assertJsonPath('files.total', 1);
+        $this->patchJson('/tags/'.$tag->id, ['name' => $target->name])->assertOk();
+        $this->getJson($url)->assertJsonPath('active_saved_view.filters.conditions.0.value', $target->id)->assertJsonPath('files.total', 1);
+        $this->deleteJson('/tags/'.$target->id)->assertOk();
+        $this->getJson($url)->assertJsonPath('saved_view_unavailable', true)->assertJsonPath('files.total', 0);
+    }
 }

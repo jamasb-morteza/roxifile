@@ -15,6 +15,7 @@ class ManageSavedFileSearches
         'tag_ids' => [], 'tag_mode' => 'any', 'telegram_connection_id' => null,
         'created_after' => null, 'created_before' => null, 'min_size' => null, 'max_size' => null,
         'directory_id' => null, 'scope' => 'all', 'sort' => 'updated_at', 'direction' => 'desc',
+        'condition_mode' => 'all', 'conditions' => [],
     ];
 
     public function list(User $user): array
@@ -49,6 +50,13 @@ class ManageSavedFileSearches
                 $filters[$key] = $filters[$key] === null ? null : (int) $filters[$key];
             }
             $filters['tag_ids'] = array_values(array_unique(array_map(intval(...), $filters['tag_ids'])));
+            $filters['conditions'] = array_values(array_map(function (array $condition): array {
+                if (in_array($condition['field'], ['size', 'tag', 'telegram_connection_id'], true) || $condition['operator'] === 'last_days') {
+                    $condition['value'] = (int) $condition['value'];
+                }
+
+                return $condition;
+            }, $filters['conditions']));
             if ($filters['scope'] === 'all') {
                 $filters['directory_id'] = null;
             }
@@ -77,7 +85,12 @@ class ManageSavedFileSearches
     /** A missing reference must not silently broaden a saved query (especially NOT tags). */
     public function hasUnavailableRules(User $user, array $filters): bool
     {
-        $ids = $filters['tag_ids'] ?? [];
+        $conditions = collect($filters['conditions'] ?? []);
+        $ids = array_values(array_unique([...($filters['tag_ids'] ?? []), ...$conditions->where('field', 'tag')->pluck('value')->all()]));
+        $connections = array_values(array_unique(array_filter([$filters['telegram_connection_id'] ?? null, ...$conditions->where('field', 'telegram_connection_id')->pluck('value')->all()], fn ($id) => $id !== null)));
+        if ($connections !== [] && $user->telegramConnections()->whereIn('id', $connections)->where('encryption_mode', '!=', 'contents_and_metadata')->count() !== count($connections)) {
+            return true;
+        }
         if ($ids !== [] && $user->tags()->whereIn('id', $ids)->count() !== count($ids)) {
             return true;
         }
@@ -85,8 +98,7 @@ class ManageSavedFileSearches
             return true;
         }
 
-        return isset($filters['telegram_connection_id']) && ! $user->telegramConnections()->whereKey($filters['telegram_connection_id'])
-            ->where('encryption_mode', '!=', 'contents_and_metadata')->exists();
+        return false;
     }
 
     /** Rewrites canonical tag references under the tag owner's transaction lock. */
@@ -94,9 +106,19 @@ class ManageSavedFileSearches
     {
         foreach ($this->query($userId)->get(['id', 'filters']) as $row) {
             $filters = json_decode($row->filters, true, flags: JSON_THROW_ON_ERROR);
-            if (! in_array($sourceId, $filters['tag_ids'] ?? [], true)) {
+            $conditions = $filters['conditions'] ?? [];
+            $updated = false;
+            foreach ($conditions as &$condition) {
+                if ($condition['field'] === 'tag' && $condition['value'] === $sourceId) {
+                    $condition['value'] = $targetId;
+                    $updated = true;
+                }
+            }
+            unset($condition);
+            if (! $updated && ! in_array($sourceId, $filters['tag_ids'] ?? [], true)) {
                 continue;
             }
+            $filters['conditions'] = $conditions;
             $filters['tag_ids'] = array_values(array_unique(array_map(fn (int $id): int => $id === $sourceId ? $targetId : $id, $filters['tag_ids'])));
             $this->query($userId)->where('id', $row->id)->update(['filters' => json_encode($filters, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
         }

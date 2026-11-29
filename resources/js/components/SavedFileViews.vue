@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog';
 import * as routes from '@/routes/saved-file-searches';
 import { index as filesIndex } from '@/routes/files';
+import FileConditionBuilder from '@/components/FileConditionBuilder.vue';
 import { savedFileFilters, type SavedFileFilters, type SavedFileView } from '@/lib/savedFileViews';
 
 const props = defineProps<{
@@ -38,7 +39,8 @@ function begin(kind: SavedFileView['kind'], view: SavedFileView | null = null): 
     target.value = view;
     form.name = view?.name ?? '';
     form.kind = view?.kind ?? kind;
-    form.filters = view ? { ...view.filters, tag_ids: [...view.filters.tag_ids] } : { ...props.current, tag_ids: [...props.current.tag_ids] };
+    const filters = view?.filters ?? props.current;
+    form.filters = { ...filters, tag_ids: [...filters.tag_ids], condition_mode: filters.condition_mode ?? 'all', conditions: (filters.conditions ?? []).map(condition => ({ ...condition })) };
     form.clearErrors();
     filter.value = '';
     open.value = true;
@@ -109,7 +111,15 @@ function remove(): void {
                 <DialogTitle>{{ target ? t('Edit saved view') : form.kind === 'smart_folder' ? t('New smart folder') : t('Save search') }}</DialogTitle>
                 <DialogDescription>{{ t('Matching files update automatically. Rules are combined with AND, except for the selected tag mode.') }}</DialogDescription>
                 <form class="grid gap-3" @submit.prevent="save">
-                    <label class="grid gap-1 text-sm">{{ t('Name') }}<Input v-model="form.name" maxlength="100" required /></label>
+                    <div class="grid gap-3 sm:grid-cols-2">
+                        <label class="grid gap-1 text-sm">{{ t('Name') }}<Input v-model="form.name" maxlength="100" required /></label>
+                        <label class="grid gap-1 text-sm">{{ t('View type') }}
+                            <select v-model="form.kind" class="bg-background h-9 rounded-md border px-2">
+                                <option value="smart_folder">{{ t('Smart folder') }}</option>
+                                <option value="saved_search">{{ t('Saved search') }}</option>
+                            </select>
+                        </label>
+                    </div>
                     <div class="grid gap-3 sm:grid-cols-2">
                         <label class="grid gap-1 text-sm">{{ t('Search query') }}<Input :model-value="form.filters.q ?? ''" @update:model-value="value => form.filters.q = String(value) || null" maxlength="255" /></label>
                         <label class="grid gap-1 text-sm">{{ t('Description contains') }}<Input :model-value="form.filters.description ?? ''" @update:model-value="value => form.filters.description = String(value) || null" maxlength="255" /></label>
@@ -155,6 +165,7 @@ function remove(): void {
                             <button v-for="id in missingTags" :key="id" type="button" class="text-destructive flex items-center gap-1 text-sm" @click="form.filters.tag_ids = form.filters.tag_ids.filter(item => item !== id)"><X class="size-3.5" />{{ t('Unavailable reference') }} #{{ id }}</button>
                         </div>
                     </div>
+                    <FileConditionBuilder v-model:conditions="form.filters.conditions" v-model:mode="form.filters.condition_mode" :tags="tags" :connections="connections" />
                     <div class="grid gap-3 sm:grid-cols-2">
                         <label class="grid gap-1 text-sm">{{ t('Sort field') }}<select v-model="form.filters.sort" class="bg-background h-9 rounded-md border px-2"><option v-for="field in ['name','size','created_at','updated_at','file_type']" :key="field" :value="field">{{ field.replace('_', ' ') }}</option></select></label>
                         <label class="grid gap-1 text-sm">{{ t('Sort direction') }}<select v-model="form.filters.direction" class="bg-background h-9 rounded-md border px-2"><option value="asc">{{ t('Ascending') }}</option><option value="desc">{{ t('Descending') }}</option></select></label>

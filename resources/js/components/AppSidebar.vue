@@ -7,6 +7,8 @@ import {
     Folder,
     Trash2,
     FolderGit2,
+    FolderSearch,
+    Bookmark,
     LayoutGrid,
     Music2,
     Tags,
@@ -35,6 +37,7 @@ import { index as tagsIndex } from '@/routes/tags';
 import { connections as telegramConnections } from '@/routes/telegram';
 import { useLocalization } from '@/composables/useLocalization';
 import type { NavItem } from '@/types';
+import type { SavedFileView } from '@/lib/savedFileViews';
 
 const page = usePage();
 const { t, direction } = useLocalization();
@@ -56,6 +59,12 @@ const folderItems = computed<NavItem[]>(() => {
         icon: Folder,
     }));
 });
+const savedViews = computed(() => (page.props.saved_views ?? []) as SavedFileView[]);
+const savedLocations = computed<NavItem[]>(() => savedViews.value.map(view => ({
+    title: view.name,
+    href: filesIndex({ query: { saved_search_id: view.id } }),
+    icon: view.kind === 'smart_folder' ? FolderSearch : Bookmark,
+})));
 const fileLocations = computed<NavItem[]>(() => [
     { title: t('All files'), href: filesIndex(), icon: Files },
     {
@@ -142,6 +151,10 @@ const footerNavItems = computed<NavItem[]>(() => [
                     <SidebarGroupContent>
                         <NavMain :items="fileLocations" />
                     </SidebarGroupContent>
+                </SidebarGroup>
+                <SidebarGroup v-if="savedLocations.length">
+                    <SidebarGroupLabel>{{ t('Smart folders & saved searches') }}</SidebarGroupLabel>
+                    <SidebarGroupContent><NavMain :items="savedLocations" /></SidebarGroupContent>
                 </SidebarGroup>
                 <SidebarGroup>
                     <SidebarGroupLabel>{{

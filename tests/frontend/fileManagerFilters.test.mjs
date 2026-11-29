@@ -246,3 +246,11 @@ test('saved views use a whitelist of current server filters, not transient or pr
     assert.equal(savedFileFilters({ scope: 'all' }, 9).directory_id, null);
     assert.equal(savedFileFilters({ scope: 'folder' }, null).scope, 'all');
 });
+
+test('advanced saved conditions use field-specific defaults and never capture private search state', async () => {
+    const { conditionOperators, newFileCondition, savedFileFilters } = await import('../../resources/js/lib/savedFileViews.ts');
+    assert.deepEqual(newFileCondition('tagged'), { field: 'tagged', operator: 'equals', value: false });
+    assert.ok(conditionOperators.updated_at.includes('last_days'));
+    assert.ok(!conditionOperators.size.includes('contains'));
+    assert.deepEqual(savedFileFilters({ conditions: [{ field: 'name', operator: 'contains', value: 'secret' }] }, null).conditions, []);
+});

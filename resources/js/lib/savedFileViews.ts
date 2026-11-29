@@ -1,4 +1,24 @@
+export type FileCondition = { field: string; operator: string; value: string | number | boolean };
+export const conditionOperators = {
+    name: ['contains', 'not_contains', 'equals', 'not_equals'],
+    description: ['contains', 'not_contains'],
+    extension: ['equals', 'not_equals'],
+    file_type: ['equals', 'not_equals'],
+    mime_type: ['equals', 'not_equals'],
+    size: ['gte', 'lte'],
+    created_at: ['after', 'before', 'last_days'],
+    updated_at: ['after', 'before', 'last_days'],
+    tag: ['equals', 'not_equals'],
+    tagged: ['equals'],
+    telegram_connection_id: ['equals', 'not_equals'],
+    status: ['equals', 'not_equals'],
+} as const;
+export function newFileCondition(field: keyof typeof conditionOperators = 'name'): FileCondition {
+    return { field, operator: conditionOperators[field][0], value: field === 'tagged' ? false : field === 'size' ? 0 : field === 'file_type' ? 'pdf' : field === 'status' ? 'uploaded' : '' };
+}
 export type SavedFileFilters = {
+    condition_mode: 'all' | 'any';
+    conditions: FileCondition[];
     q: string | null;
     description: string | null;
     file_type: string | null;
@@ -19,6 +39,7 @@ export type SavedFileView = { id: number; name: string; kind: 'smart_folder' | '
 
 export function savedFileFilters(filters: Partial<SavedFileFilters>, directoryId: number | null): SavedFileFilters {
     return {
+        condition_mode: 'all', conditions: [],
         q: filters.q || null, description: filters.description || null,
         file_type: filters.file_type || null, mime_type: filters.mime_type || null,
         tag_ids: [...new Set((filters.tag_ids ?? []).map(Number))], tag_mode: filters.tag_mode ?? 'any',

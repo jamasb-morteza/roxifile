@@ -87,7 +87,7 @@ class ListFilesController
 
         $files = $searchFiles->handle(
             $user,
-            [...$request->toDto()->toFilters(), 'global' => ($activeView === null && $directory === null) || $request->input('scope') === 'all', 'match_none' => $unavailable, 'exclude_protected' => $activeView !== null],
+            [...$request->toDto()->toFilters(), 'global' => ($activeView === null && $directory === null) || $request->input('scope') === 'all', 'match_none' => $unavailable, 'exclude_protected' => $activeView !== null, 'conditions' => $activeView['filters']['conditions'] ?? [], 'condition_mode' => $activeView['filters']['condition_mode'] ?? 'all'],
         );
 
         $files->through($this->serializeFile(...));
