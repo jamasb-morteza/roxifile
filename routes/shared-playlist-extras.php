@@ -1,6 +1,8 @@
 <?php
 
+use App\Domains\Files\Http\Controllers\SaveSharedFileController;
 use App\Domains\Media\Http\Controllers\GuestSharedPlaylistController;
+use App\Domains\Media\Http\Controllers\SharedPlaylistController;
 use App\Domains\Media\Http\Controllers\SharedPlaylistCoverController;
 use App\Domains\Media\Http\Controllers\SharedPlaylistPlaybackController;
 use Illuminate\Support\Facades\Route;
@@ -19,3 +21,6 @@ Route::prefix('shared-playlists/{token}/cover')->where(['token' => '[a-f0-9]{64}
     Route::post('/', [SharedPlaylistCoverController::class, 'store'])->middleware(['auth', 'throttle:10,1,shared-cover-edit'])->name('store');
     Route::delete('/', [SharedPlaylistCoverController::class, 'destroy'])->middleware(['auth', 'throttle:10,1,shared-cover-edit'])->name('destroy');
 });
+
+Route::post('shared-playlists/{token}/entries/{entry}/save', [SaveSharedFileController::class, 'playlist'])->where(['token' => '[a-f0-9]{64}', 'entry' => '[0-9]+'])->middleware(['auth', 'throttle:20,1,shared-copy'])->name('shared-playlist-extras.save');
+Route::put('shared-playlists/{token}/entries/{entry}/copy-permission', [SharedPlaylistController::class, 'copyPermission'])->where(['token' => '[a-f0-9]{64}', 'entry' => '[0-9]+'])->middleware(['auth', 'throttle:30,1,shared-copy-consent'])->name('shared-playlist-extras.copy-permission');

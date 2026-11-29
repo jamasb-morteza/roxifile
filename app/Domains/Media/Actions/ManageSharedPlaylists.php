@@ -22,10 +22,21 @@ class ManageSharedPlaylists
 
     public function resolve(?User $actor, string $token, bool $lock = false, bool $ownerManagement = false): object
     {
+        $share = DB::table('shared_playlists')->where('token_hash', hash('sha256', $token))->when($lock, fn ($q) => $q->lockForUpdate())->first();
+
+        return $this->authorizeShare($actor, $share, $ownerManagement);
+    }
+
+    public function resolveById(User $actor, int $id, bool $lock = false): object
+    {
+        return $this->authorizeShare($actor, DB::table('shared_playlists')->where('id', $id)->when($lock, fn ($q) => $q->lockForUpdate())->first(), false);
+    }
+
+    private function authorizeShare(?User $actor, ?object $share, bool $ownerManagement): object
+    {
         if ($actor !== null) {
             $this->verified($actor);
         }
-        $share = DB::table('shared_playlists')->where('token_hash', hash('sha256', $token))->when($lock, fn ($q) => $q->lockForUpdate())->first();
         abort_if($share === null || $share->revoked_at !== null, 404);
         $owner = $actor !== null && (int) $share->user_id === $actor->id;
         abort_unless(User::query()->whereKey($share->user_id)->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->exists(), 404);
@@ -156,6 +167,21 @@ class ManageSharedPlaylists
             abort_if($entry === null, 404);
             abort_unless((int) $entry->user_id === $actor->id || in_array($share->role, ['owner', 'collaborator'], true), 403);
             DB::table('shared_playlist_entries')->where('id', $id)->delete();
+            $this->bump($share);
+        });
+    }
+
+    public function copyPermission(User $actor, string $token, int $entry, bool $allowed): void
+    {
+        DB::transaction(function () use ($actor, $token, $entry, $allowed): void {
+            $share = $this->resolve($actor, $token, true);
+            $row = DB::table('shared_playlist_entries')->where('shared_playlist_id', $share->id)->where('id', $entry)->first();
+            abort_if($row === null, 404);
+            abort_unless((int) $row->user_id === $actor->id, 403);
+            if ($allowed) {
+                $this->tracks->resolve($row);
+            }
+            DB::table('shared_playlist_entries')->where('id', $entry)->update(['allow_copy' => $allowed]);
             $this->bump($share);
         });
     }

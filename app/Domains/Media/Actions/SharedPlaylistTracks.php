@@ -35,7 +35,7 @@ class SharedPlaylistTracks
         return DB::table('media_playlist_tracks as p')->join('media_tracks as t', 't.id', '=', 'p.media_track_id')
             ->join('media_sources as s', 's.id', '=', 't.media_source_id')->where('p.media_playlist_id', $source)->where('s.user_id', $owner)
             ->where(fn ($q) => $q->where('t.mime_type', 'like', 'audio/%')->orWhere('t.mime_type', 'like', 'video/%'))->where('t.size', '>', 0)
-            ->select('t.id', 't.name', 't.mime_type', 's.telegram_account_id', 's.chat_id', 't.telegram_message_id', 't.media_source_id')
+            ->select('t.id', 't.name', 't.mime_type', 't.size', 's.telegram_account_id', 's.chat_id', 't.telegram_message_id', 't.media_source_id')
             ->orderBy('p.position')->orderBy('t.id');
     }
 
@@ -132,7 +132,7 @@ class SharedPlaylistTracks
                 ? (isset($membership[$entry->source_playlist_id][$entry->file_id]) ? $files->get($entry->file_id) : null)
                 : $chats->get($entry->source_playlist_id.':'.$entry->media_track_id);
 
-            return $track === null ? null : ['id' => (int) $entry->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'contributor_id' => (int) $entry->user_id, 'contributor' => $owners->get($entry->user_id)->name, 'kind' => $entry->file_id !== null ? 'file' : 'chat'];
+            return $track === null ? null : ['id' => (int) $entry->id, 'name' => $track->name, 'mime_type' => $track->mime_type, 'contributor_id' => (int) $entry->user_id, 'contributor' => $owners->get($entry->user_id)->name, 'allow_copy' => (bool) $entry->allow_copy, 'kind' => $entry->file_id !== null ? 'file' : 'chat'];
         })->filter()->values();
     }
 

@@ -18,13 +18,34 @@ class PlaySharedTrack
 
     public function authorized(?User $actor, string $token, int $entry, bool $lock = false): array
     {
-        $share = $this->shares->resolve($actor, $token, $lock);
+        return $this->entry($this->shares->resolve($actor, $token, $lock), $entry);
+    }
+
+    private function entry(object $share, int $entry, bool $copy = false, ?User $actor = null): array
+    {
         $row = DB::table('shared_playlist_entries')->where('shared_playlist_id', $share->id)->where('id', $entry)->first();
         abort_if($row === null, 404);
         // Contributors must remain members (owner contributions are permanent until removed).
         abort_unless((int) $row->user_id === (int) $share->user_id || DB::table('shared_playlist_members')->where('shared_playlist_id', $share->id)->where('user_id', $row->user_id)->exists(), 404);
 
+        if ($copy) {
+            abort_unless($actor !== null && ((int) $row->user_id === $actor->id || $row->allow_copy), 403);
+        }
+
         return $this->tracks->resolve($row);
+    }
+
+    public function copySource(User $actor, string $token, int $entry, bool $lock = false): array
+    {
+        return $this->entry($this->shares->resolve($actor, $token, $lock), $entry, true, $actor);
+    }
+
+    public function copySourceByEntry(User $actor, int $entry): array
+    {
+        $row = DB::table('shared_playlist_entries')->where('id', $entry)->first();
+        abort_if($row === null, 404);
+
+        return $this->entry($this->shares->resolveById($actor, (int) $row->shared_playlist_id), $entry, true, $actor);
     }
 
     public function prepare(?User $actor, string $token, int $entry): array

@@ -74,6 +74,13 @@ class SharedPlaylistController
         return response()->noContent();
     }
 
+    public function copyPermission(SharedPlaylistRequest $request, string $token, int $entry): Response
+    {
+        $this->shares->copyPermission($request->user(), $token, $entry, $request->boolean('allow_copy'));
+
+        return response()->noContent();
+    }
+
     public function prune(SharedPlaylistRequest $request, string $token): Response
     {
         $this->shares->prune($request->user(), $token);

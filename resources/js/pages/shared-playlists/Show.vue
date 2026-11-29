@@ -7,12 +7,13 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog';
+import SaveSharedFileDialog from '@/components/SaveSharedFileDialog.vue';
 import SharedPlaylistSettings from '@/components/SharedPlaylistSettings.vue';
 import { useLocalization } from '@/composables/useLocalization';
 import { workspaceRequest } from '@/lib/workspaces';
 import { moveSharedEntry, type SharedPlaylistDetail, type SharedCandidate, type SharedEntry, type SourcePlaylist } from '@/lib/sharedPlaylists';
 import * as routes from '@/routes/shared-playlists';
-import { playback as sharedPlayback } from '@/routes/shared-playlist-extras';
+import { playback as sharedPlayback, copyPermission } from '@/routes/shared-playlist-extras';
 import * as coverRoutes from '@/routes/shared-playlist-extras/cover';
 import { listenedMilliseconds, type PlaybackSample } from '@/lib/mediaPlaybackHistory';
 import * as entriesRoutes from '@/routes/shared-playlists/entries';
@@ -21,10 +22,12 @@ import { index as mediaIndex } from '@/routes/media';
 const props=defineProps<{playlist:SharedPlaylistDetail;entries:SharedEntry[];members:{id:number;name:string;email:string;role:'listener'|'collaborator'}[];sources:SourcePlaylist[];actor_id:number;token:string;unavailable_count:number}>();
 const {t}=useLocalization();
 const settings=ref(false),pending=ref(false),error=ref(''),notice=ref('');
-const dialog=ref<'add'|'members'|'revoke'|'leave'|'remove'|'clone'|'prune'|null>(null);
+const dialog=ref<'add'|'members'|'revoke'|'leave'|'remove'|'clone'|'prune'|'copy-permission'|null>(null);
 const coverFile=ref<HTMLInputElement|null>(null),coverVersion=ref(0),guestConsent=ref(false);
 const coverUrl=computed(()=>props.playlist.cover_url?props.playlist.cover_url+'?v='+coverVersion.value:null);
 async function uploadCover(event:Event):Promise<void>{const input=event.target as HTMLInputElement;const file=input.files?.[0];if(!file)return;const data=new FormData();data.append('cover',file);await mutate(coverRoutes.store.url(props.token),'POST',data,()=>{coverVersion.value++;refresh();});input.value='';}
+const saveOpen=ref(false),saveTarget=ref<SharedEntry|null>(null);
+const permissionTarget=ref<SharedEntry|null>(null);
 const removeTarget=ref<SharedEntry|null>(null), email=ref(''), role=ref<'listener'|'collaborator'>('listener');
 const source=ref<number|null>(null), candidates=ref<SharedCandidate[]>([]), chosen=ref<string[]>([]), consent=ref(false), loading=ref(false), search=ref('');
 let loadGeneration=0;
@@ -87,6 +90,7 @@ function confirm():void{
     if(dialog.value==='revoke')void mutate(routes.revoke.url(props.token),'DELETE',undefined,()=>{stop();router.get(routes.index.url());});
     if(dialog.value==='leave')void mutate(membersRoutes.destroy.url([props.token,props.actor_id]),'DELETE',undefined,()=>{stop();router.get(routes.index.url());});
     if(dialog.value==='remove'&&removeTarget.value)void mutate(entriesRoutes.destroy.url([props.token,removeTarget.value.id]),'DELETE',undefined,()=>{dialog.value=null;refresh();});
+    if(dialog.value==='copy-permission'&&permissionTarget.value)void mutate(copyPermission.url([props.token,permissionTarget.value.id]),'PUT',{allow_copy:!permissionTarget.value.allow_copy},()=>{dialog.value=null;refresh();});
     if(dialog.value==='prune')void mutate(entriesRoutes.prune.url(props.token),'DELETE',undefined,()=>{dialog.value=null;refresh();});
     if(dialog.value==='clone')void mutate(routes.clone.url(props.token),'POST',{},()=>router.get(mediaIndex.url()));
 }
@@ -110,7 +114,7 @@ async function play(entry:SharedEntry):Promise<void>{
 }
 function step(delta:-1|1):void{const item=props.entries[currentIndex.value+delta];if(item)void play(item);}
 function mediaError():void{playbackError.value=t('Access denied or file unavailable.');}
-const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlist'):dialog.value==='leave'?t('Leave shared playlist'):dialog.value==='clone'?t('Clone my tracks'):dialog.value==='prune'?t('Remove unavailable tracks'):t('Remove track'));
+const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlist'):dialog.value==='leave'?t('Leave shared playlist'):dialog.value==='clone'?t('Clone my tracks'):dialog.value==='prune'?t('Remove unavailable tracks'):dialog.value==='copy-permission'?t(permissionTarget.value?.allow_copy?'Disable permanent copies':'Allow permanent copies'):t('Remove track'));
 </script>
 <template>
     <Head :title="playlist.name"/>
@@ -146,6 +150,8 @@ const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlis
                 <span class="w-6 text-center text-xs tabular-nums text-muted-foreground">{{ index+1 }}</span>
                 <Button size="icon" variant="ghost" :aria-label="t('Play')" @click="play(entry)"><Play class="size-4"/></Button>
                 <div class="min-w-0 flex-1"><p class="break-all text-sm font-medium">{{ entry.name }}</p><p class="text-xs text-muted-foreground">{{ entry.contributor }} · {{ entry.kind==='chat'?'Telegram':'File' }}</p></div>
+                <Button v-if="entry.allow_copy||entry.contributor_id===actor_id" size="sm" variant="ghost" :title="t('Save to my library')" @click="saveTarget=entry;saveOpen=true"><Copy class="size-4"/><span class="hidden sm:inline">{{ t('Save to my library') }}</span></Button>
+                <Button v-if="entry.contributor_id===actor_id" size="sm" :variant="entry.allow_copy?'secondary':'outline'" @click="permissionTarget=entry;dialog='copy-permission';error=''">{{ t(entry.allow_copy?'Disable permanent copies':'Allow permanent copies') }}</Button>
                 <div v-if="canEdit||entry.contributor_id===actor_id" class="flex gap-0.5">
                     <Button v-if="canEdit" size="icon" variant="ghost" :disabled="pending||index===0" :aria-label="t('Move track up')" @click="reorder(entry.id,-1)"><ArrowUp class="size-4"/></Button>
                     <Button v-if="canEdit" size="icon" variant="ghost" :disabled="pending||index===entries.length-1" :aria-label="t('Move track down')" @click="reorder(entry.id,1)"><ArrowDown class="size-4"/></Button>
@@ -161,6 +167,7 @@ const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlis
             <video v-if="streamUrl&&current.mime_type.startsWith('video/')" :key="streamUrl" ref="player" :src="streamUrl" controls controlslist="nodownload" class="max-h-48 w-full" @playing="startListening" @timeupdate="sampleListening" @pause="pauseListening" @waiting="pauseListening" @seeking="pauseListening" @seeked="sampleListening" @ended="endListening" @error="mediaError"/>
             <audio v-else-if="streamUrl" :key="streamUrl" ref="player" :src="streamUrl" controls controlslist="nodownload" class="w-full" @playing="startListening" @timeupdate="sampleListening" @pause="pauseListening" @waiting="pauseListening" @seeking="pauseListening" @seeked="sampleListening" @ended="endListening" @error="mediaError"/>
         </div>
+        <SaveSharedFileDialog v-model:open="saveOpen" :playlist-token="token" :file="saveTarget" @saved="refresh"/>
         <SharedPlaylistSettings v-model:open="settings" :editing="playlist" :token="token" :sources="sources" @saved="refresh"/>
         <Dialog :open="dialog!==null" @update:open="value=>{if(!value&&!pending){dialog=null;loadGeneration++;}}">
             <DialogContent class="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
@@ -183,7 +190,7 @@ const confirmTitle=computed(()=>dialog.value==='revoke'?t('Revoke shared playlis
                     <p class="text-xs text-muted-foreground">{{ t('Removing a member also removes their contributed tracks. Public or unlisted listeners may still access the playlist.') }}</p>
                 </template>
                 <template v-else>
-                    <p class="text-sm">{{ dialog==='clone'?t('Only your own eligible tracks will be copied to your library. Follow to retain access to other tracks.'):dialog==='leave'?t('Leaving removes your contributed tracks.'):dialog==='remove'?removeTarget?.name:dialog==='prune'?t('Remove hidden unavailable references without deleting original tracks.'):t('Revoking stops future shared playback and preserves the source playlists.') }}</p>
+                    <p class="text-sm">{{ dialog==='clone'?t('Only your own eligible tracks will be copied to your library. Follow to retain access to other tracks.'):dialog==='leave'?t('Leaving removes your contributed tracks.'):dialog==='remove'?removeTarget?.name:dialog==='prune'?t('Remove hidden unavailable references without deleting original tracks.'):dialog==='copy-permission'?t('Allowing copies lets verified listeners save independent files. Disabling copies stops future transfers, not completed copies.'):t('Revoking stops future shared playback and preserves the source playlists.') }}</p>
                     <DialogFooter><Button variant="outline" :disabled="pending" @click="dialog=null">{{ t('Cancel') }}</Button><Button :variant="dialog==='clone'?'default':'destructive'" :disabled="pending" @click="confirm">{{ confirmTitle }}</Button></DialogFooter>
                 </template>
                 <p v-if="error" role="alert" class="text-sm text-destructive">{{ error }}</p>

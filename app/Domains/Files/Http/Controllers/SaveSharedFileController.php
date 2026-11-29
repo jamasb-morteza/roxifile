@@ -26,6 +26,11 @@ class SaveSharedFileController
         return $this->reserve(fn () => $action->fromWorkspace($request->user(), $workspace, $file, $request->toDto()));
     }
 
+    public function playlist(SaveSharedFileRequest $request, string $token, int $entry, SaveSharedFile $action): JsonResponse
+    {
+        return $this->reserve(fn () => $action->fromPlaylist($request->user(), $token, $entry, $request->toDto()));
+    }
+
     private function reserve(callable $callback): JsonResponse
     {
         try {

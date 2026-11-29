@@ -9,6 +9,8 @@ use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Identity\Models\User;
+use App\Domains\Media\Actions\PlaySharedTrack;
+use App\Domains\Media\Data\SharedChatCopySource;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramConnection;
@@ -91,6 +93,33 @@ class SaveSharedFile
         });
     }
 
+    public function fromPlaylist(User $actor, string $token, int $entry, SaveSharedFileData $data): FileOperation
+    {
+        $this->verify($actor);
+        $hash = $this->payloadHash('playlist:'.hash('sha256', $token), $entry, $data);
+        if ($existing = $this->existing($actor, $data, $hash)) {
+            return $existing;
+        }
+        $play = app(PlaySharedTrack::class);
+        $initial = $play->copySource($actor, $token, $entry);
+
+        return $this->reserve($actor, $initial['owner']->id, $data, $hash, function () use ($actor, $token, $entry, $play): array {
+            $track = $play->copySource($actor, $token, $entry, true);
+
+            return [$this->playlistSource($track), ['shared_playlist_entry_id' => $entry]];
+        });
+    }
+
+    private function playlistSource(array $track): File|SharedChatCopySource
+    {
+        if ($track['file'] !== null) {
+            return $track['file'];
+        }
+        $chat = $track['chat'];
+
+        return new SharedChatCopySource($track['owner'], (int) $chat->id, (int) $chat->telegram_account_id, (int) $chat->chat_id, (int) $chat->telegram_message_id, $chat->name, $chat->mime_type, (int) $chat->size);
+    }
+
     private function payloadHash(string $context, int $fileId, SaveSharedFileData $data): string
     {
         return hash('sha256', json_encode([$context, $fileId, $data->connectionId, $data->directoryId, $data->name], JSON_THROW_ON_ERROR));
@@ -150,7 +179,7 @@ class SaveSharedFile
                 'metadata' => ['shared_copy' => true, 'file_name' => $name, 'temp_path' => 'telegram-upload/'.Str::ulid(), 'random_id' => random_int(1, PHP_INT_MAX)],
             ]);
             DB::table('shared_file_copies')->insert([
-                ...$grant, 'file_operation_id' => $operation->id, 'recipient_id' => $actor->id, 'source_file_id' => $source->id,
+                ...$grant, 'file_operation_id' => $operation->id, 'recipient_id' => $actor->id, 'source_file_id' => $source instanceof File ? $source->id : null,
                 'request_id' => $data->requestId, 'payload_hash' => $hash, 'created_at' => now(),
             ]);
 
@@ -164,19 +193,22 @@ class SaveSharedFile
     }
 
     /** The worker can only read a cross-owner source through this server-created operation grant. */
-    public function sourceForWorker(FileOperation $operation): File
+    public function sourceForWorker(FileOperation $operation): File|SharedChatCopySource
     {
         $grant = DB::table('shared_file_copies')->where('file_operation_id', $operation->id)->where('recipient_id', $operation->user_id)->first();
-        abort_if($grant === null || $grant->source_file_id === null, 404);
+        abort_if($grant === null, 404);
         $actor = User::query()->findOrFail($operation->user_id);
         $this->verify($actor);
-        if ($grant->file_share_id !== null) {
+        if ($grant->shared_playlist_entry_id !== null) {
+            $source = $this->playlistSource(app(PlaySharedTrack::class)->copySourceByEntry($actor, (int) $grant->shared_playlist_entry_id));
+            abort_unless($source instanceof File ? (int) $grant->source_file_id === $source->id : $grant->source_file_id === null, 404);
+        } elseif ($grant->file_share_id !== null && $grant->source_file_id !== null) {
             $share = $this->access->resolveById((int) $grant->file_share_id);
             abort_if($share->recipient_id !== null && (int) $share->recipient_id !== $actor->id, 403);
             abort_unless($grant->password_fingerprint === $this->fingerprint($share), 403);
             // The transfer limit was consumed atomically at reservation; do not consume it again.
             $source = $this->access->copySource($share, (int) $grant->source_file_id);
-        } elseif ($grant->workspace_id !== null) {
+        } elseif ($grant->workspace_id !== null && $grant->source_file_id !== null) {
             $workspace = $this->workspaces->resolve($actor, (int) $grant->workspace_id, 'downloader');
             $source = $this->workspaceAccess->copySource($workspace, (int) $grant->source_file_id);
         } else {
@@ -184,8 +216,8 @@ class SaveSharedFile
         }
         $destination = File::query()->where('user_id', $actor->id)->findOrFail($operation->file_id);
         $connection = TelegramConnection::query()->where('user_id', $actor->id)->where('status', 'connected')->where('encryption_mode', 'none')->findOrFail($operation->telegram_connection_id);
-        abort_unless($destination->telegram_connection_id === $connection->id && $destination->encryption_header === null && $source->size === $destination->size && $source->checksum === $destination->checksum,409);
-        abort_if($destination->directory_id !== null && ! Directory::query()->where('user_id',$actor->id)->where('purging',false)->whereKey($destination->directory_id)->exists(),404);
+        abort_unless($destination->telegram_connection_id === $connection->id && $destination->encryption_header === null && $source->size === $destination->size && $source->checksum === $destination->checksum, 409);
+        abort_if($destination->directory_id !== null && ! Directory::query()->where('user_id', $actor->id)->where('purging',false)->whereKey($destination->directory_id)->exists(), 404);
 
         return $source;
     }

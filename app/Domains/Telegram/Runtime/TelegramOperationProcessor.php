@@ -16,6 +16,8 @@ use App\Domains\Files\Events\FileUploadProgress;
 use App\Domains\Files\Events\FileUploadStarted;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Media\Data\SharedChatCopySource;
+use App\Domains\Telegram\Actions\DownloadSharedChatTrack;
 use App\Domains\Telegram\Data\TelegramUploadResult;
 use App\Domains\Telegram\Services\SyncTelegramMetadata;
 use App\Domains\Telegram\StorageManager;
@@ -92,14 +94,18 @@ class TelegramOperationProcessor
         $source = $shared ? $this->sharedCopySource($operation) : null;
         if (! is_string($path) || ! Storage::disk('local')->exists($path)) {
             $source ??= File::withTrashed()->where('user_id', $operation->user_id)->whereKey($operation->metadata['source_file_id'] ?? null)->firstOrFail();
-            if ($source->status !== FileStatus::Uploaded) {
+            if ($source instanceof File && $source->status !== FileStatus::Uploaded) {
                 throw new \InvalidArgumentException('The source is no longer available for copying.');
             }
             $staging = 'telegram-upload/'.Str::ulid();
             Storage::disk('local')->makeDirectory('telegram-upload');
             try {
                 try {
-                    $this->storageManager->for($source->connection)->download($source, Storage::disk('local')->path($staging));
+                    if ($source instanceof SharedChatCopySource) {
+                        app(DownloadSharedChatTrack::class)->handle($source, Storage::disk('local')->path($staging));
+                    } else {
+                        $this->storageManager->for($source->connection)->download($source, Storage::disk('local')->path($staging));
+                    }
                 } catch (Throwable $error) {
                     if (! $shared) {
                         throw $error;
@@ -124,12 +130,22 @@ class TelegramOperationProcessor
 
         if ($shared) {
             $this->sharedCopySource($operation);
+            $path = $operation->metadata['temp_path'] ?? null;
+            if (! is_string($path) || ! Storage::disk('local')->exists($path)
+                || Storage::disk('local')->size($path) !== $source->size
+                || ($source->checksum !== null && ! hash_equals($source->checksum, hash_file('sha256', Storage::disk('local')->path($path))))) {
+                if (is_string($path)) {
+                    Storage::disk('local')->delete($path);
+                    $this->lease->updateMetadata($operation->id, ['temp_path' => null]);
+                }
+                throw new \RuntimeException('Shared source content verification failed.');
+            }
         }
 
         return $this->upload($operation);
     }
 
-    private function sharedCopySource(FileOperation $operation): File
+    private function sharedCopySource(FileOperation $operation): File|SharedChatCopySource
     {
         try {
             return app(SaveSharedFile::class)->sourceForWorker($operation);

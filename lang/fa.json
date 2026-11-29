@@ -808,5 +808,8 @@
   "Remove shared artwork": "حذف کاور اشتراکی",
   "Artwork processing is not available on this server.": "پردازش کاور در این سرور در دسترس نیست.",
   "Choose a JPEG, PNG or WebP image up to 3000 pixels per side.": "تصویر JPEG، PNG یا WebP با حداکثر ۳۰۰۰ پیکسل در هر ضلع انتخاب کنید.",
-  "The artwork image is invalid.": "تصویر کاور نامعتبر است."
+  "The artwork image is invalid.": "تصویر کاور نامعتبر است.",
+  "Allow permanent copies": "اجازه کپی دائمی",
+  "Disable permanent copies": "غیرفعال کردن کپی دائمی",
+  "Allowing copies lets verified listeners save independent files. Disabling copies stops future transfers, not completed copies.": "اجازه کپی به شنوندگان تأییدشده امکان ذخیره فایل مستقل می‌دهد. غیرفعال کردن جلوی انتقال‌های بعدی را می‌گیرد، نه نسخه‌های تکمیل‌شده."
 }

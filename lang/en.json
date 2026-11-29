@@ -808,5 +808,8 @@
   "Remove shared artwork": "Remove shared artwork",
   "Artwork processing is not available on this server.": "Artwork processing is not available on this server.",
   "Choose a JPEG, PNG or WebP image up to 3000 pixels per side.": "Choose a JPEG, PNG or WebP image up to 3000 pixels per side.",
-  "The artwork image is invalid.": "The artwork image is invalid."
+  "The artwork image is invalid.": "The artwork image is invalid.",
+  "Allow permanent copies": "Allow permanent copies",
+  "Disable permanent copies": "Disable permanent copies",
+  "Allowing copies lets verified listeners save independent files. Disabling copies stops future transfers, not completed copies.": "Allowing copies lets verified listeners save independent files. Disabling copies stops future transfers, not completed copies."
 }

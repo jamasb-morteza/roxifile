@@ -33,6 +33,7 @@ class SharedPlaylistRequest extends FormRequest
                 'may_share' => ['accepted'],
                 'may_share_with_guests' => ['sometimes', 'accepted'],
             ],
+            'shared-playlist-extras.copy-permission' => ['allow_copy' => ['required', 'boolean']],
             'shared-playlists.entries.order' => ['entry_ids' => ['present', 'array', 'list', 'max:1000'], 'entry_ids.*' => ['required', 'integer', 'min:1', 'distinct'], 'revision' => ['required', 'integer', 'min:0']],
             'shared-playlists.reaction' => ['following' => ['sometimes', 'boolean'], 'liked' => ['sometimes', 'boolean']],
             'shared-playlists.candidates' => ['source_playlist_id' => ['required', 'integer', 'min:1']],

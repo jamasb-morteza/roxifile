@@ -7,8 +7,9 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } f
 import { useLocalization } from '@/composables/useLocalization';
 import { workspaceRequest } from '@/lib/workspaces';
 import * as routes from '@/routes/shared-copies';
+import { save as saveTrack } from '@/routes/shared-playlist-extras';
 import { index as filesIndex } from '@/routes/files';
-const props=defineProps<{open:boolean;workspace:number;file:{id:number;name:string}|null}>();
+const props=defineProps<{open:boolean;workspace?:number;playlistToken?:string;file:{id:number;name:string}|null}>();
 const emit=defineEmits<{'update:open':[boolean];saved:[]}>();
 const {t}=useLocalization();
 const name=ref(''),directory=ref<number|null>(null),connection=ref<number|null>(null),requestId=ref('');
@@ -30,7 +31,9 @@ async function save():Promise<void>{
     if(!props.file||connection.value===null||!requestId.value||pending.value)return;
     pending.value=true;error.value='';
     try{
-        await workspaceRequest(routes.workspace.url([props.workspace,props.file.id]),'POST',{connection_id:connection.value,directory_id:directory.value,name:name.value,request_id:requestId.value});
+        const url=props.playlistToken?saveTrack.url([props.playlistToken,props.file.id]):props.workspace?routes.workspace.url([props.workspace,props.file.id]):null;
+        if(!url)return;
+        await workspaceRequest(url,'POST',{connection_id:connection.value,directory_id:directory.value,name:name.value,request_id:requestId.value});
         accepted.value=true;emit('saved');
     }catch(reason){error.value=reason instanceof Error?reason.message:t('Could not save your change.');}
     finally{pending.value=false;}
