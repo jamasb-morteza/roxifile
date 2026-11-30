@@ -1,3 +1,5 @@
+import { sha256OfflineFile } from './offlineSha256.ts';
+
 // The recovery code is a separate high-entropy capability. Never store it in
 // the external directory, send it to a server, or use it as a vault password.
 export const managedCopyPath =
@@ -181,7 +183,30 @@ export async function offlineFingerprint(
     return 'v1:' + hex(state);
 }
 export const validOfflineFingerprint = (value: unknown): value is string =>
-    typeof value === 'string' && /^v1:[0-9a-f]{64}$/.test(value);
+    typeof value === 'string' && /^(v1|sha256):[0-9a-f]{64}$/.test(value);
+
+// Preserve old manifest/catalog fingerprints without reinterpreting their bytes.
+export async function fingerprintFor(
+    file: Blob,
+    expected: string | undefined,
+    check: () => void,
+): Promise<string> {
+    return expected?.startsWith('sha256:')
+        ? 'sha256:' + (await sha256OfflineFile(file, check))
+        : offlineFingerprint(file, check);
+}
+
+export async function fingerprintWithChecksum(
+    file: Blob,
+    checksum: string | null | undefined,
+    check: () => void,
+): Promise<string> {
+    if (!checksum) return offlineFingerprint(file, check);
+    const actual = await sha256OfflineFile(file, check);
+    if (actual !== checksum)
+        throw new Error('Downloaded bytes do not match the server checksum.');
+    return 'sha256:' + actual;
+}
 
 // The manifest is bounded to 16 MiB, so standard SHA-256 is safe here.
 export async function recoveryManifestDigest(file: Blob): Promise<string> {

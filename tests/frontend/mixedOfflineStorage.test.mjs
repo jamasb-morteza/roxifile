@@ -18,9 +18,10 @@ import { preferredOfflineDriver, setPreferredOfflineDriver } from '../../resourc
 // Native schema upgrades/structured cloning remain covered by the browser suite.
 function memoryDatabase() {
     const databases = new Map();
+    const counts={getAll:0,connectionGet:0};
     const keys = (value, path) => JSON.stringify(Array.isArray(path) ? path.map(k => value[k]) : value[path]);
     return {
-        databases,
+        databases,counts,
         open(name, version) {
             const request = {};
             queueMicrotask(() => {
@@ -46,8 +47,8 @@ function memoryDatabase() {
                             return req;
                         };
                         tx.objectStore = () => ({
-                            get(key) { return run(() => store.rows.get(JSON.stringify(key))); },
-                            getAll(range) { return run(() => [...store.rows.values()].filter(row => !range || row.account === range.lower[0])); },
+                            get(key) { if(name==='connections')counts.connectionGet++; return run(() => store.rows.get(JSON.stringify(key))); },
+                            getAll(range) { counts.getAll++; return run(() => [...store.rows.values()].filter(row => !range || row.account === range.lower[0])); },
                             put(value) { return run(() => store.rows.set(keys(value, store.keyPath), {...value})); },
                             delete(key) { return run(() => store.rows.delete(JSON.stringify(key))); },
                         });
@@ -1466,4 +1467,73 @@ test('confirmed offline removal leaves a durable tombstone until the server-anch
     );
     assert.deepEqual(await localFilesystemStorage.retiredPaths(7), []);
     assert.notEqual(server.anchors.get(binding.id).digest, digest);
+});
+
+test('large checksummed snapshots retain the full digest and reject same-size corruption before replacement',async context=>{
+    const {root}=setup(context);
+    const bytes=Buffer.alloc(33*1024*1024+1,0x61);
+    const checksum=createHash('sha256').update(bytes).digest('hex');
+    const details={...snapshot,size:bytes.length,checksum};
+    await saveBrowserCopy(7,details,new Response(bytes),new AbortController().signal,()=>{});
+    const old=(await listBrowserCopies(7))[0];
+    assert.equal(old.checksum,checksum);
+    assert.equal(old.fingerprint,'sha256:'+checksum);
+    bytes[bytes.length-1]^=1;
+    await assert.rejects(saveBrowserCopy(7,details,new Response(bytes),new AbortController().signal,()=>{}),/server checksum/);
+    assert.equal((await listBrowserCopies(7))[0].path,old.path);
+    const folder=root.entries.get('roxifile-browser-copies').entries.get('7');
+    folder.entries.set(old.path,new File([bytes],old.path));
+    assert.equal((await listBrowserCopies(7))[0].health,'modified');
+    await assert.rejects(readBrowserCopy(7,1),/contents changed/);
+});
+
+test('standard server-checksum fingerprints survive migration, encrypted manifest recovery and exact reads',async context=>{
+    const {db}=setup(context);
+    const checksum=createHash('sha256').update('hello').digest('hex');
+    await save('hello',{checksum});
+    await localFilesystemStorage.select(7);
+    const moved=await migrateOfflineCopies(7,'opfs',new AbortController().signal,()=>{});
+    assert.equal(moved.copied,1);
+    const code=await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7,code);
+    assert.ok((await localFilesystemStorage.manifestRecords(7)).every(row=>row.fingerprint==='sha256:'+checksum));
+    db.databases.delete('roxifile-browser-downloads');
+    db.databases.delete('roxifile-local-filesystem');
+    assert.deepEqual(await recoverOfflineCatalog(7,code),{restored:1,skipped:0});
+    assert.equal(await(await readBrowserCopy(7,1)).text(),'hello');
+    assert.equal((await listBrowserCopies(7))[0].checksum,checksum);
+});
+
+test('unlimited manual and pin-only downloads avoid cloning unrelated catalog rows while a configured budget still counts them',async context=>{
+    const {db}=setup(context);
+    await save('hello');
+    db.counts.getAll=0;
+    await save('world',{id:2});
+    assert.equal(db.counts.getAll,0);
+    await setOfflinePin(7,'file',1,true);
+    db.counts.getAll=0;
+    const result=await saveBrowserCopy(7,snapshot,new Response('hello'),new AbortController().signal,()=>{},'opfs',true);
+    assert.equal(result.reused,true);
+    assert.equal(db.counts.getAll,0);
+    await setPinBudget(7,10);
+    await assert.rejects(save('third',{id:3}),/budget reached/);
+    assert.equal(db.counts.getAll,1);
+});
+
+test('local integrity scans load ownership once per bounded batch and still detect missing and modified bytes',async context=>{
+    const {local,db}=setup(context);
+    await localFilesystemStorage.select(7);
+    setPreferredOfflineDriver(7,'local','ready');
+    for(let id=1;id<=130;id++)await save('hello',{id});
+    const copies=await listBrowserCopies(7);
+    const managed=[...local.entries.values()].find(entry=>entry.entries);
+    managed.entries.delete(copies.find(copy=>copy.id===1).path);
+    const changed=copies.find(copy=>copy.id===2).path;
+    managed.entries.set(changed,new File(['wrong'],changed));
+    db.counts.connectionGet=0;
+    const rows=await listBrowserCopies(7);
+    assert.equal(rows.find(row=>row.id===1).health,'missing');
+    assert.equal(rows.find(row=>row.id===2).health,'modified');
+    assert.equal(rows.filter(row=>row.health==='ready').length,128);
+    assert.ok(db.counts.connectionGet>0&&db.counts.connectionGet<15,JSON.stringify(db.counts));
 });

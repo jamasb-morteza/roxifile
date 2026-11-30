@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -10,7 +11,7 @@ test(
     'Firefox supports OPFS snapshots and rejects unavailable local storage without silently falling back',
     {
         skip: !process.env.FIREFOX_BIN,
-        timeout: 120000,
+        timeout: 240000,
     },
     async () => {
         const { createServer } = await import('vite');
@@ -112,7 +113,7 @@ test(
                     const timer = setTimeout(() => {
                         pending.delete(id);
                         reject(new Error('BiDi timeout: ' + method));
-                    }, 20000);
+                    }, 120000);
                     pending.set(id, (response) => {
                         clearTimeout(timer);
                         if (response.type === 'error')
@@ -184,6 +185,28 @@ test(
         try {
             await server.listen();
             const browser = await start();
+            const hash = createHash('sha256');
+            for (let i = 0; i < 33; i++)
+                hash.update(Buffer.alloc(1024 * 1024, 97));
+            const expected = hash.update(Buffer.from([255])).digest('hex');
+            const large = await browser.evaluate(
+                `(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return JSON.stringify(await b.verifyLargeOfflineChecksum('${expected}'));})()`,
+            );
+            console.log('OFFLINE_SHA256 Firefox ' + JSON.stringify(large));
+            assert.equal(large.maxSlice, 1024 * 1024);
+            if (process.env.OFFLINE_BENCHMARK === '1') {
+                const benchmark = await browser.evaluate(
+                    "(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return JSON.stringify(await b.benchmarkOfflineCatalog());})()",
+                );
+                console.log(
+                    'OFFLINE_BENCHMARK Firefox ' + JSON.stringify(benchmark),
+                );
+                assert.deepEqual(
+                    benchmark.map((row) => row.count),
+                    [1000, 10000, 50000],
+                );
+            }
+
             const result = await browser.evaluate(`(async()=>{
             const w=await import('/resources/js/lib/browserDownloads.ts');
             const local=await import('/resources/js/lib/localFilesystemStorage.ts');

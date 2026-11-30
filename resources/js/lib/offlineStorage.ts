@@ -15,6 +15,11 @@ export type OfflineStorageWrite = {
 
 export interface OfflineStorageDirectory {
     read(path: string): Promise<File>;
+    // Optional bounded batch for drivers with an expensive ownership registry.
+    readBatch?(
+        paths: readonly string[],
+    ): Promise<Map<string, { file: File } | { error: unknown }>>;
+
     // The caller owns the new path until its catalog transaction commits,
     // and removes it on failure; a write must never target an existing copy.
     write(path: string, options: OfflineStorageWrite): Promise<void>;

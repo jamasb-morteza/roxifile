@@ -27,7 +27,8 @@ import { preferredOfflineDriver } from './offlineStorageSettings.ts';
 import { localFilesystemStorage } from './localFilesystemStorage.ts';
 import { equalOfflineBytes } from './offlineCopyVerification.ts';
 import {
-    offlineFingerprint,
+    fingerprintFor,
+    fingerprintWithChecksum,
     validOfflineFingerprint,
     managedCopyPath,
 } from './offlineRecoveryManifest.ts';
@@ -559,6 +560,32 @@ async function accountRows(account: number): Promise<StoredBrowserCopy[]> {
     )) as StoredBrowserCopy[];
 }
 
+async function rowsForId(
+    account: number,
+    id: number,
+): Promise<StoredBrowserCopy[]> {
+    const rows = await Promise.all(
+        (['local', 'opfs'] as const).map((driver) =>
+            catalog('readonly', (store) => store.get([account, id, driver])),
+        ),
+    );
+    return rows.filter((row): row is StoredBrowserCopy => !!row);
+}
+
+async function checkCatalogBudget(
+    account: number,
+    additional: number,
+): Promise<void> {
+    // Call only inside the catalog's account lock. A null budget requires
+    // neither a full metadata clone nor summation of unrelated copies.
+    if (readPins(account).budget === null) return;
+    assertPinBudget(
+        account,
+        (await accountRows(account)).reduce((sum, row) => sum + row.size, 0),
+        additional,
+    );
+}
+
 function copyKey(
     copy: StoredBrowserCopy,
 ): [number, number, OfflineStorageDriverId] {
@@ -626,61 +653,110 @@ async function scanBrowserCopies(
     >();
     const copies: BrowserCopy[] = [];
     // Sequential fingerprints keep peak memory bounded even for large libraries.
-    for (const row of rows) {
-        check();
-        if (verifyIds && !verifyIds.has(row.id)) {
-            copies.push({ ...row, health: 'unverified', available: false });
-            continue;
-        }
-        let health: OfflineCopyHealth = 'disconnected';
-        try {
-            let directory = directories.get(row.storage_driver);
-            if (!directory) {
-                directory = offlineStorageDriver(row.storage_driver).open(
-                    account,
-                );
-                directories.set(row.storage_driver, directory);
-            }
-            const folder = await directory;
+    for (let offset = 0; offset < rows.length; offset += 64) {
+        const batch = rows.slice(offset, offset + 64);
+        const localPaths = batch
+            .filter(
+                (row) =>
+                    row.storage_driver === 'local' &&
+                    (!verifyIds || verifyIds.has(row.id)),
+            )
+            .map((row) => row.path);
+        let localFiles:
+            | Map<string, { file: File } | { error: unknown }>
+            | undefined;
+        if (localPaths.length) {
             try {
-                const file = await folder.read(row.path);
+                let directory = directories.get('local');
+                if (!directory) {
+                    directory = offlineStorageDriver('local').open(account);
+                    directories.set('local', directory);
+                }
+                const folder = await directory;
+                localFiles = await folder.readBatch?.(localPaths);
+            } catch (error) {
                 check();
-                health =
-                    file.size !== row.size
-                        ? 'modified'
-                        : !validOfflineFingerprint(row.fingerprint)
-                          ? 'unverified'
-                          : (await offlineFingerprint(file, check)) ===
-                              row.fingerprint
-                            ? 'ready'
-                            : 'modified';
+                localFiles = new Map(
+                    localPaths.map((path) => [path, { error }]),
+                );
+            }
+        }
+        for (const row of batch) {
+            check();
+            if (verifyIds && !verifyIds.has(row.id)) {
+                copies.push({ ...row, health: 'unverified', available: false });
+                continue;
+            }
+            let health: OfflineCopyHealth = 'disconnected';
+            try {
+                let directory = directories.get(row.storage_driver);
+                if (!directory) {
+                    directory = offlineStorageDriver(row.storage_driver).open(
+                        account,
+                    );
+                    directories.set(row.storage_driver, directory);
+                }
+                const folder = await directory;
+                try {
+                    const prefetched =
+                        row.storage_driver === 'local'
+                            ? localFiles?.get(row.path)
+                            : undefined;
+                    if (prefetched && 'error' in prefetched)
+                        throw prefetched.error;
+                    const file = prefetched
+                        ? prefetched.file
+                        : await folder.read(row.path);
+                    check();
+                    health =
+                        file.size !== row.size
+                            ? 'modified'
+                            : !validOfflineFingerprint(row.fingerprint)
+                              ? row.checksum
+                                  ? await fingerprintWithChecksum(
+                                        file,
+                                        row.checksum,
+                                        check,
+                                    ).then(
+                                        () => 'ready' as const,
+                                        () => 'modified' as const,
+                                    )
+                                  : 'unverified'
+                              : (await fingerprintFor(
+                                      file,
+                                      row.fingerprint,
+                                      check,
+                                  )) === row.fingerprint
+                                ? 'ready'
+                                : 'modified';
+                } catch (cause) {
+                    check();
+                    health =
+                        cause instanceof DOMException &&
+                        cause.name === 'NotFoundError'
+                            ? 'missing'
+                            : cause instanceof DOMException &&
+                                cause.name === 'NotAllowedError'
+                              ? 'permission-denied'
+                              : cause instanceof DOMException &&
+                                  cause.name === 'TypeMismatchError'
+                                ? 'modified'
+                                : 'disconnected';
+                }
             } catch (cause) {
                 check();
-                health =
+                if (
                     cause instanceof DOMException &&
-                    cause.name === 'NotFoundError'
-                        ? 'missing'
-                        : cause instanceof DOMException &&
-                            cause.name === 'NotAllowedError'
-                          ? 'permission-denied'
-                          : cause instanceof DOMException &&
-                              cause.name === 'TypeMismatchError'
-                            ? 'modified'
-                            : 'disconnected';
+                    cause.name === 'NotAllowedError'
+                )
+                    health = 'permission-denied';
             }
-        } catch (cause) {
-            check();
-            if (
-                cause instanceof DOMException &&
-                cause.name === 'NotAllowedError'
-            )
-                health = 'permission-denied';
+            copies.push({
+                ...row,
+                health,
+                available: health === 'ready' || health === 'unverified',
+            });
         }
-        copies.push({
-            ...row,
-            health,
-            available: health === 'ready' || health === 'unverified',
-        });
     }
     // A rename is only a suggestion based on matching opaque bytes. Never
     // adopt or remove unknown names; limit the scan of unrelated entries.
@@ -693,19 +769,36 @@ async function scanBrowserCopies(
     if (missing.length && !verifyIds) {
         try {
             let budget = 256 * 1024 * 1024;
+            const missingBySize = new Map<number, BrowserCopy[]>();
+            for (const row of missing) {
+                const group = missingBySize.get(row.size) ?? [];
+                group.push(row);
+                missingBySize.set(row.size, group);
+            }
             for (const candidate of await localFilesystemStorage.renameCandidates(
                 account,
             )) {
                 check();
-                const matches = missing.filter(
-                    (row) =>
-                        row.size === candidate.size && row.health === 'missing',
-                );
+                const matches = (
+                    missingBySize.get(candidate.size) ?? []
+                ).filter((row) => row.health === 'missing');
                 if (!matches.length || candidate.size > budget) continue;
                 budget -= candidate.size;
-                const fingerprint = await offlineFingerprint(candidate, check);
-                for (const row of matches)
-                    if (row.fingerprint === fingerprint) row.health = 'renamed';
+                const fingerprints = new Map<string, string>();
+                for (const row of matches) {
+                    const version = row.fingerprint!.split(':')[0];
+                    if (!fingerprints.has(version))
+                        fingerprints.set(
+                            version,
+                            await fingerprintFor(
+                                candidate,
+                                row.fingerprint,
+                                check,
+                            ),
+                        );
+                    if (row.fingerprint === fingerprints.get(version))
+                        row.health = 'renamed';
+                }
             }
         } catch {
             check();
@@ -777,18 +870,8 @@ export async function resolveBrowserCopy(
                 'The active account changed. Reopen Browser downloads.',
             );
     };
-    const rows = (
-        (await Promise.all(
-            (['local', 'opfs'] as const).map((driver) =>
-                catalog('readonly', (store) =>
-                    store.get([account, id, driver]),
-                ),
-            ),
-        )) as (StoredBrowserCopy | undefined)[]
-    ).filter(
-        (row): row is StoredBrowserCopy =>
-            !!row &&
-            row.id === id &&
+    const rows = (await rowsForId(account, id)).filter(
+        (row) =>
             (!exact ||
                 (row.storage_driver === (exact.storage_driver ?? 'opfs') &&
                     row.path === exact.path &&
@@ -817,11 +900,14 @@ export async function resolveBrowserCopy(
                 );
             if (
                 validOfflineFingerprint(row.fingerprint) &&
-                (await offlineFingerprint(file, check)) !== row.fingerprint
+                (await fingerprintFor(file, row.fingerprint, check)) !==
+                    row.fingerprint
             )
                 throw new Error(
                     'Offline copy contents changed. Restore or refresh the copy.',
                 );
+            if (!validOfflineFingerprint(row.fingerprint) && row.checksum)
+                await fingerprintWithChecksum(file, row.checksum, check);
             check();
             return { copy: { ...row, available: true }, file };
         } catch (error) {
@@ -877,6 +963,12 @@ function recoveryRecords(
         )
             throw new Error('Invalid offline recovery records.');
         const snapshot = sanitizeBrowserSnapshot(row);
+        if (
+            snapshot.checksum &&
+            row.fingerprint.startsWith('sha256:') &&
+            row.fingerprint !== 'sha256:' + snapshot.checksum
+        )
+            throw new Error('Invalid offline recovery records.');
         ids.add(row.id);
         paths.add(row.path);
         return {
@@ -981,7 +1073,11 @@ async function baselineLegacyCopies(
             );
             const file = await folder.read(row.path);
             if (file.size !== row.size) continue;
-            const fingerprint = await offlineFingerprint(file, check);
+            const fingerprint = await fingerprintWithChecksum(
+                file,
+                row.checksum,
+                check,
+            );
             check();
             await catalog('readwrite', (store) => {
                 check();
@@ -1205,7 +1301,8 @@ export async function recoverOfflineCatalog(
                 const file = await prepared.read(row.path);
                 if (
                     file.size !== row.size ||
-                    (await offlineFingerprint(file, check)) !== row.fingerprint
+                    (await fingerprintFor(file, row.fingerprint, check)) !==
+                        row.fingerprint
                 ) {
                     skipped++;
                     continue;
@@ -1407,7 +1504,6 @@ export async function saveBrowserCopy(
                     throw new Error(
                         'Offline storage preference changed. Retry the download.',
                     );
-                const rows = await accountRows(account);
                 if (pinOnly) {
                     const state = readPins(account);
                     if (state.paused || !pinMembers(state).has(snapshot.id))
@@ -1415,9 +1511,7 @@ export async function saveBrowserCopy(
                             'Offline pin membership changed. Sync again.',
                         );
                     // Recheck under the same account lock as manual saves.
-                    for (const row of rows.filter(
-                        (row) => row.id === snapshot.id,
-                    )) {
+                    for (const row of await rowsForId(account, snapshot.id)) {
                         try {
                             const file = await (
                                 await offlineStorageDriver(
@@ -1426,10 +1520,20 @@ export async function saveBrowserCopy(
                             ).read(row.path);
                             if (
                                 file.size === row.size &&
-                                (!validOfflineFingerprint(row.fingerprint) ||
-                                    (await offlineFingerprint(file, () =>
-                                        controller.signal.throwIfAborted(),
-                                    )) === row.fingerprint)
+                                (!validOfflineFingerprint(row.fingerprint)
+                                    ? !row.checksum ||
+                                      !!(await fingerprintWithChecksum(
+                                          file,
+                                          row.checksum,
+                                          () =>
+                                              controller.signal.throwIfAborted(),
+                                      ))
+                                    : (await fingerprintFor(
+                                          file,
+                                          row.fingerprint,
+                                          () =>
+                                              controller.signal.throwIfAborted(),
+                                      )) === row.fingerprint)
                             ) {
                                 requireAccount(account);
                                 if (browserLogoutEpoch(account) !== epoch)
@@ -1443,11 +1547,9 @@ export async function saveBrowserCopy(
                         }
                     }
                 }
-                assertPinBudget(
-                    account,
-                    rows.reduce((sum, row) => sum + row.size, 0),
-                    snapshot.size,
-                );
+                await checkCatalogBudget(account, snapshot.size);
+                requireAccount(account);
+                controller.signal.throwIfAborted();
                 const folder = await driver.open(account);
                 const path = crypto.randomUUID();
                 let committed = false;
@@ -1461,35 +1563,14 @@ export async function saveBrowserCopy(
                     });
                     written = true;
                     requireAccount(account);
-                    if (!(await folder.validate(path, snapshot.size)))
+                    const storedFile = await folder.read(path);
+                    if (storedFile.size !== snapshot.size)
                         throw new Error(
                             'Incomplete browser copy. Refresh it while online.',
                         );
-                    const storedFile = await folder.read(path);
-                    if (snapshot.checksum) {
-                        if (storedFile.size <= 32 * 1024 * 1024) {
-                            const actual = Array.from(
-                                new Uint8Array(
-                                    await crypto.subtle.digest(
-                                        'SHA-256',
-                                        await storedFile.arrayBuffer(),
-                                    ),
-                                ),
-                                (byte) => byte.toString(16).padStart(2, '0'),
-                            ).join('');
-                            if (actual !== snapshot.checksum)
-                                throw new Error(
-                                    'Downloaded bytes do not match the server checksum.',
-                                );
-                        } else {
-                            // WebCrypto digest is not incremental. Do not claim
-                            // server verification or allocate an unbounded buffer.
-                            const { checksum: _checksum, ...rest } = snapshot;
-                            snapshot = rest;
-                        }
-                    }
-                    const fingerprint = await offlineFingerprint(
+                    const fingerprint = await fingerprintWithChecksum(
                         storedFile,
+                        snapshot.checksum,
                         () => {
                             requireAccount(account);
                             if (browserLogoutEpoch(account) !== epoch)
@@ -1512,11 +1593,7 @@ export async function saveBrowserCopy(
                         throw new Error(
                             'Offline pin membership changed. Sync again.',
                         );
-                    assertPinBudget(
-                        account,
-                        rows.reduce((sum, row) => sum + row.size, 0),
-                        snapshot.size,
-                    );
+
                     await catalog('readwrite', (store) => {
                         requireAccount(account);
                         if (browserLogoutEpoch(account) !== epoch)
@@ -1732,10 +1809,19 @@ async function runOfflineMigration(
                                 'Source copy is incomplete. It was preserved.',
                             );
 
-                        const fingerprint = await offlineFingerprint(
-                            original,
-                            check,
-                        );
+                        const fingerprint = validOfflineFingerprint(
+                            current.fingerprint,
+                        )
+                            ? await fingerprintFor(
+                                  original,
+                                  current.fingerprint,
+                                  check,
+                              )
+                            : await fingerprintWithChecksum(
+                                  original,
+                                  snapshot.checksum,
+                                  check,
+                              );
                         if (
                             validOfflineFingerprint(current.fingerprint) &&
                             current.fingerprint !== fingerprint
@@ -1776,7 +1862,15 @@ async function runOfflineMigration(
                         if (existing) {
                             if (
                                 validOfflineFingerprint(existing.fingerprint) &&
-                                existing.fingerprint !== fingerprint
+                                existing.fingerprint !==
+                                    (existing.fingerprint.split(':')[0] ===
+                                    fingerprint.split(':')[0]
+                                        ? fingerprint
+                                        : await fingerprintFor(
+                                              original,
+                                              existing.fingerprint,
+                                              check,
+                                          ))
                             )
                                 throw new Error(
                                     'Destination bytes do not match the source. Both copies are preserved.',
@@ -1805,14 +1899,7 @@ async function runOfflineMigration(
                             return;
                         }
 
-                        assertPinBudget(
-                            account,
-                            (await accountRows(account)).reduce(
-                                (sum, row) => sum + row.size,
-                                0,
-                            ),
-                            snapshot.size,
-                        );
+                        await checkCatalogBudget(account, snapshot.size);
                         await ensureMigrationSpace(destination, snapshot.size);
                         check();
                         const path = crypto.randomUUID();

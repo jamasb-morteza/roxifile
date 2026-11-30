@@ -16,7 +16,7 @@ import {
     recoveryManifestName,
     sealRecoveryManifest,
     openRecoveryManifest,
-    offlineFingerprint,
+    fingerprintFor,
     recoveryManifestDigest,
     type RecoveryBinding,
 } from './offlineRecoveryManifest.ts';
@@ -424,6 +424,37 @@ export function createLocalFilesystemStorage(
                 });
             return {
                 read,
+                async readBatch(paths) {
+                    if (paths.length > 64)
+                        throw new Error('Offline read batch is too large.');
+                    return useBoundDirectory(async (connection, folder) => {
+                        const owned = new Set(connection.paths);
+                        const results = new Map<
+                            string,
+                            { file: File } | { error: unknown }
+                        >();
+                        for (const path of paths) {
+                            check();
+                            try {
+                                validPath(path);
+                                if (!owned.has(path))
+                                    throw new DOMException(
+                                        'Unknown offline copy.',
+                                        'NotFoundError',
+                                    );
+                                const file = await (
+                                    await folder.getFileHandle(path)
+                                ).getFile();
+                                check();
+                                results.set(path, { file });
+                            } catch (error) {
+                                check();
+                                results.set(path, { error });
+                            }
+                        }
+                        return results;
+                    });
+                },
                 async validate(path, size) {
                     try {
                         return (await read(path)).size === size;
@@ -928,8 +959,11 @@ export function createLocalFilesystemStorage(
                         ).getFile();
                         if (
                             file.size !== entry.size ||
-                            (await offlineFingerprint(file, check)) !==
-                                entry.fingerprint
+                            (await fingerprintFor(
+                                file,
+                                entry.fingerprint,
+                                check,
+                            )) !== entry.fingerprint
                         )
                             throw new Error(
                                 'Offline file changed during verification.',

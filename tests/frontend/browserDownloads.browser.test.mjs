@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
@@ -7,7 +8,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 void test(
     'browser snapshots survive restart offline and preserve complete copies through failures',
-    { skip: !process.env.CHROME_BIN, timeout: 240000 },
+    { skip: !process.env.CHROME_BIN, timeout: process.env.OFFLINE_FULL_SCAN_BENCHMARK==='1'?900000:240000 },
     async () => {
         const { createServer } = await import('vite');
         const root = path.resolve(import.meta.dirname, '../..');
@@ -204,7 +205,7 @@ window.ready=true;
                     const timeout = setTimeout(() => {
                         pending.delete(id);
                         reject(new Error(`CDP timeout: ${method}`));
-                    }, 120000);
+                    }, process.env.OFFLINE_FULL_SCAN_BENCHMARK==='1'?300000:120000);
                     pending.set(id, {
                         resolve: (value) => {
                             clearTimeout(timeout);
@@ -257,6 +258,8 @@ window.ready=true;
                     sessionId,
                 );
                 await waitFor('window.ready === true');
+
+
             }
             await open();
             // Seed the exact v1 catalog and OPFS layout before any v3 access.
@@ -319,6 +322,30 @@ window.ready=true;
             assert.equal(upgradedV2.row.storage_driver, 'opfs');
             assert.equal(upgradedV2.text, 'hello');
             await evaluate('workflow.removeBrowserCopy(7,98)');
+                const hash=createHash('sha256');
+                for(let i=0;i<33;i++)hash.update(Buffer.alloc(1024*1024,97));
+                const expected=hash.update(Buffer.from([255])).digest('hex');
+                const large=await evaluate(`(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.verifyLargeOfflineChecksum('${expected}');})()`);
+                console.log('OFFLINE_SHA256 Chromium '+JSON.stringify(large));
+                assert.equal(large.maxSlice,1024*1024);
+                if(process.env.OFFLINE_BENCHMARK==='1'){
+                    const benchmark=await evaluate("(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.benchmarkOfflineCatalog();})()");
+                    console.log('OFFLINE_BENCHMARK Chromium '+JSON.stringify(benchmark));
+                    assert.deepEqual(benchmark.map(row=>row.count),[1000,10000,50000]);
+                }
+                if(process.env.OFFLINE_FULL_SCAN_BENCHMARK==='1'){
+                    try{
+                        for(const count of [1000,10000,50000]){
+                            const result=await evaluate(`(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.benchmarkFullOfflineScan(${count});})()`);
+                            console.log('OFFLINE_FULL_SCAN Chromium '+JSON.stringify(result));
+                            assert.equal(result.verified,count);
+                        }
+                    }finally{
+                        await evaluate("(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');await b.clearFullOfflineScan();})()");
+                    }
+                }
+                await evaluate('workflow.setBrowserAccount(7)');
+
 
             // Exercise native handle structured cloning and the local driver with
             // an OPFS-backed picker double. A real OS picker still needs manual QA.
