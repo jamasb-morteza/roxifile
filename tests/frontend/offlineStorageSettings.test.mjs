@@ -133,7 +133,7 @@ test('offline settings navigation and UI expose localized explicit actions witho
     assert.match(source, /setPreferredOfflineDriver\(id, driver, status\)/);
     assert.match(source, /preferred === 'local'\s*&&\s*localStatus !== 'ready'/);
     assert.match(source, /@click="chooseDriver\(driver.id\)"/);
-    assert.match(source, /summarizeOfflineUsage\(catalog.value\)/);
+    assert.match(source, /summarizeOfflineUsage\(catalog.value.copies\)/);
     for (const key of [
         'Offline Storage & Sync',
         'Browser Storage',
@@ -150,5 +150,77 @@ test('offline settings navigation and UI expose localized explicit actions witho
         assert.ok(english[key], key);
         assert.ok(persian[key], key);
         assert.notEqual(persian[key], english[key], key);
+    }
+});
+
+test('migration settings expose both directions, cancellation and a distinct localized removal confirmation', () => {
+    const source = readFileSync(new URL('../../resources/js/pages/settings/OfflineStorage.vue', import.meta.url), 'utf8');
+    assert.match(source, /@click="selectMigrationSource\('opfs'\)"/);
+    assert.match(source, /@click="selectMigrationSource\('local'\)"/);
+    assert.match(source, /@click="startMigration\(\)"/);
+    assert.match(source, /@click="migrationRequest\?\.abort\(\)"/);
+    assert.match(source, /<Dialog v-model:open="confirmRemoval">[\s\S]*?@click="startMigration\(true\)"/);
+    assert.match(source, /if \(removeSources && !confirmRemoval.value\) return/);
+    for (const key of [
+        'Migrate existing offline copies',
+        'Browser Storage to Local File System',
+        'Local File System to Browser Storage',
+        'Copy or resume migration',
+        'Verifying offline bytes…',
+        'Migration paused. Run the same direction again to resume.',
+        'Remove verified source copies?',
+        'Confirm source removal',
+    ]) {
+        assert.ok(english[key], key);
+        assert.ok(persian[key], key);
+        assert.notEqual(persian[key], english[key], key);
+    }
+});
+
+test('recovery settings expose explicit code saving, directory restore and separate destructive confirmations', () => {
+    const source = readFileSync(
+        new URL(
+            '../../resources/js/pages/settings/OfflineStorage.vue',
+            import.meta.url,
+        ),
+        'utf8',
+    );
+    assert.match(source, /@click="generateRecoveryCode"/);
+    assert.match(source, /!recoveryCodeSaved.value/);
+    assert.match(source, /@click="restoreRecovery"/);
+    assert.match(
+        source,
+        /<Dialog v-model:open="confirmOrphans">[\s\S]*?@click="cleanOrphans"/,
+    );
+    assert.match(
+        source,
+        /<Dialog v-model:open="confirmPrivateOrphans">[\s\S]*?@click="cleanPrivateOrphans"/,
+    );
+    for (const key of [
+        'Recovery code',
+        'Enable encrypted recovery',
+        'Choose folder and recover catalog',
+        'Offline file contents changed',
+        'Possible renamed offline file; restore its original name',
+        'Confirm orphan cleanup',
+    ]) {
+        assert.ok(english[key], key);
+        assert.ok(persian[key], key);
+        assert.notEqual(persian[key], english[key], key);
+    }
+});
+
+test('selective pin controls are wired to files, media and the settings manager with localized budget and confirmation', () => {
+    const read = path => readFileSync(new URL('../../resources/js/'+path,import.meta.url),'utf8');
+    assert.match(read('pages/files/Index.vue'), /OfflinePinButton[^>]+kind="folder"/);
+    assert.match(read('pages/files/Index.vue'), /OfflinePinButton[^>]+kind="file"/);
+    assert.match(read('pages/media/Index.vue'), /OfflinePinButton[^>]+kind="playlist"/);
+    assert.match(read('pages/media/Index.vue'), /OfflinePinButton[^>]+kind="favorites"/);
+    assert.match(read('pages/settings/OfflineStorage.vue'), /<OfflinePinManager :account="account"/);
+    assert.match(read('components/OfflinePinManager.vue'), /freeUnpinnedOfflineSpace\([\s\S]*?true/);
+    for(const key of ['Pin for offline sync','Selective offline sync','Sync pins now','Pause offline sync','Offline storage budget','Free up space','Confirm offline removal']) {
+        assert.ok(english[key],key);
+        assert.ok(persian[key],key);
+        assert.notEqual(english[key],persian[key],key);
     }
 });

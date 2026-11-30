@@ -1,5 +1,8 @@
 import { localFilesystemStorageDriver } from './localFilesystemStorage.ts';
-import { writeOfflineFile } from './offlineStorageStream.ts';
+import {
+    writeOfflineFile,
+    requestOfflinePersistence,
+} from './offlineStorageStream.ts';
 
 export type OfflineStorageDriverId = 'opfs' | 'local';
 
@@ -12,6 +15,11 @@ export type OfflineStorageWrite = {
 
 export interface OfflineStorageDirectory {
     read(path: string): Promise<File>;
+    // Optional bounded batch for drivers with an expensive ownership registry.
+    readBatch?(
+        paths: readonly string[],
+    ): Promise<Map<string, { file: File } | { error: unknown }>>;
+
     // The caller owns the new path until its catalog transaction commits,
     // and removes it on failure; a write must never target an existing copy.
     write(path: string, options: OfflineStorageWrite): Promise<void>;
@@ -36,15 +44,18 @@ async function opfsRoot(): Promise<FileSystemDirectoryHandle> {
 export const opfsStorageDriver: OfflineStorageDriver = {
     id: 'opfs',
     available: () =>
-        typeof globalThis.navigator?.storage?.getDirectory === 'function',
+        typeof globalThis.navigator?.storage?.getDirectory === 'function' &&
+        globalThis.isSecureContext !== false &&
+        (typeof globalThis.FileSystemFileHandle === 'undefined' ||
+            typeof globalThis.FileSystemFileHandle.prototype.createWritable ===
+                'function'),
     async persist() {
-        return (await navigator.storage.persist?.().catch(() => false)) ?? false;
+        return requestOfflinePersistence();
     },
     async open(account) {
-        const folder = await (await opfsRoot()).getDirectoryHandle(
-            String(account),
-            { create: true },
-        );
+        const folder = await (
+            await opfsRoot()
+        ).getDirectoryHandle(String(account), { create: true });
         const read = async (path: string) =>
             (await folder.getFileHandle(path)).getFile();
         return {
@@ -59,11 +70,25 @@ export const opfsStorageDriver: OfflineStorageDriver = {
             },
             list: () =>
                 (folder as unknown as { keys(): AsyncIterable<string> }).keys(),
-            remove: (path) => folder.removeEntry(path),
+            async remove(path) {
+                try {
+                    await folder.removeEntry(path);
+                } catch (cause) {
+                    if (
+                        !(
+                            cause instanceof DOMException &&
+                            cause.name === 'NotFoundError'
+                        )
+                    )
+                        throw cause;
+                }
+            },
         };
     },
     async clear(account) {
-        await (await opfsRoot())
+        await (
+            await opfsRoot()
+        )
             .removeEntry(String(account), { recursive: true })
             .catch((error) => {
                 if (error.name !== 'NotFoundError') throw error;
@@ -77,6 +102,7 @@ export function offlineStorageDriver(
     id: OfflineStorageDriverId,
 ): OfflineStorageDriver {
     if (id === opfsStorageDriver.id) return opfsStorageDriver;
-    if (id === localFilesystemStorageDriver.id) return localFilesystemStorageDriver;
+    if (id === localFilesystemStorageDriver.id)
+        return localFilesystemStorageDriver;
     throw new Error('This offline storage driver is unavailable.');
 }

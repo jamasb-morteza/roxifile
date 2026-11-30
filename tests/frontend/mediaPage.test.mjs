@@ -146,7 +146,7 @@ void test('library history records playing events without changing how tracks ar
     );
     assert.match(page, /<MediaPlayback[\s\S]*@played="recordPlayback"/);
     assert.match(page, /preparedDownloadUrl\(id, signal, true\)/);
-    assert.match(player, /await readBrowserCopy\(props.account, copy.id\)/);
+    assert.match(player, /await resolveBrowserCopy\(props.account, track.id,/);
     assert.match(page, /Recently played/);
     assert.match(page, /Most played/);
 });

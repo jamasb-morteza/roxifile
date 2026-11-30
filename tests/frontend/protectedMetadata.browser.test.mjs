@@ -706,7 +706,7 @@ void test(
                 "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === 'renamed-private.txt')",
             );
             userId = 8;
-            await evaluate("window.testRouter.reload({ only: ['auth'] })");
+            await evaluate("new Promise((resolve,reject)=>window.testRouter.reload({only:['auth'],onSuccess:page=>resolve(page.props.auth.user.id),onError:reject,onCancel:()=>reject(new Error('Account reload cancelled'))}))");
             await waitFor(
                 "!document.body.innerText.includes('renamed-private.txt')",
             );
@@ -720,7 +720,7 @@ void test(
                 false,
             );
             userId = 7;
-            await evaluate("window.testRouter.reload({ only: ['auth'] })");
+            await evaluate("new Promise((resolve,reject)=>window.testRouter.reload({only:['auth'],onSuccess:page=>resolve(page.props.auth.user.id),onError:reject,onCancel:()=>reject(new Error('Account reload cancelled'))}))");
             await waitFor(
                 "document.getElementById('vault-unlock-19') !== null",
             );

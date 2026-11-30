@@ -22,6 +22,20 @@ class ListFilesController
     {
         $user = $request->user();
 
+        // Offline transfers request a single owner-scoped uploaded snapshot.
+        // Do not enumerate the entire library or redirect numeric identifiers.
+        if ($request->expectsJson() && $request->boolean('offline_snapshot') && $request->filled('file')) {
+            $identifier = (string) $request->input('file');
+            $query = File::query()->with(['account', 'connection.account', 'tags', 'directory'])
+                ->where('user_id', $user->id)->where('status', 'uploaded');
+            $file = ctype_digit($identifier) ? $query->findOrFail($identifier) : $query->where('uuid', $identifier)->firstOrFail();
+
+            return response()->json(['selected_file' => [
+                ...$this->serializeFile($file),
+                'checksum' => $file->checksum,
+            ]])->header('Cache-Control', 'private, no-store');
+        }
+
         $activeView = null;
         $unavailable = false;
         if ($request->filled('saved_search_id')) {

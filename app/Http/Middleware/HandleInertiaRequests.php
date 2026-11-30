@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Domains\Identity\Services\OfflineScope;
 use App\Domains\Telegram\Actions\ListStorageConnectionOptions;
 use Illuminate\Http\Request;
 use Inertia\Middleware;
@@ -47,6 +48,7 @@ class HandleInertiaRequests extends Middleware
                 ['code' => 'en', 'name' => 'English'],
                 ['code' => 'fa', 'name' => 'فارسی'],
             ],
+            'offlineScope' => $user === null ? null : app(OfflineScope::class)->forUser($user),
             'auth' => [
                 'user' => $user,
             ],

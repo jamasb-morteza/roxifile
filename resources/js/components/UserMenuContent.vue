@@ -23,12 +23,12 @@ const props = defineProps<Props>();
 const { t } = useLocalization();
 const handleLogout = async () => {
     try {
-        await logoutBrowserCopies(Number(props.user.id));
+        const release = await logoutBrowserCopies(Number(props.user.id), true);
         router.flushAll();
-        router.post(logout.url());
+        router.post(logout.url(), {}, { onFinish: () => release?.() });
     } catch {
         toast.error(
-            t('Browser copies could not be cleared. Retry logout, or explicitly retain copies on this personal device.'),
+            t('Offline copies could not be cleared. Reconnect local storage if needed, retry logout, or explicitly retain copies on this personal device.'),
         );
     }
 };

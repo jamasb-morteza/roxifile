@@ -13,7 +13,7 @@ type LocalizationPageProps = {
 
 export function useLocalization() {
     const page = usePage<LocalizationPageProps>();
-    const locale = computed<Locale>(() => (page.props.locale === 'fa' ? 'fa' : 'en'));
+    const locale = computed<Locale>(() => ((page.props?.locale ?? (typeof document !== 'undefined' ? document.documentElement.lang : 'en')) === 'fa' ? 'fa' : 'en'));
     const direction = computed(() => getLocaleAttributes(locale.value).direction);
     const t = (key: TranslationKey, replacements: Record<string, string | number> = {}) =>
         translate(key, locale.value, replacements);

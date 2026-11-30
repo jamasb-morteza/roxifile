@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import OfflinePinButton from '@/components/OfflinePinButton.vue';
 import { index as sharedPlaylistsIndex } from '@/routes/shared-playlists';
 import { useLocalization } from '@/composables/useLocalization';
+import type { TranslationKey } from '@/lib/localization.js';
 import { Head, router, useHttp, usePage } from '@inertiajs/vue3';
 import {
     AudioLines,
@@ -79,6 +81,7 @@ import {
     browserLogoutEpoch,
     cacheMediaPlaylists,
     removeBrowserCopy,
+    selectedDownloadDriver,
     installOfflineShell,
     listBrowserCopies,
     localBrowserCopyIds,
@@ -164,7 +167,7 @@ defineOptions({
     layout: { breadcrumbs: [{ title: 'Media Player', href: mediaIndex() }] },
 });
 const account = Number(usePage().props.auth.user.id);
-const logoutEpoch = browserLogoutEpoch(account);
+let logoutEpoch = browserLogoutEpoch(account);
 const mediaTheme = ref<MediaTheme>('default');
 const player = ref<InstanceType<typeof MediaPlayback> | null>(null);
 const copies = ref<BrowserCopy[]>([]);
@@ -884,7 +887,9 @@ function addTrackToPlaylist(track: Track, playlistId: number): void {
     submit('patch', updatePlaylist.url(playlistId), { add_file_id: track.id }, () => toast.success('Added to playlist'));
 }
 
+let copyRefreshGeneration=0;
 async function refreshCopies(): Promise<void> {
+    const generation=++copyRefreshGeneration;
     if (
         browserAccount() !== account ||
         browserLogoutEpoch(account) !== logoutEpoch
@@ -895,9 +900,13 @@ async function refreshCopies(): Promise<void> {
         player.value?.stop();
         for (const request of requests) request.abort();
         copies.value = [];
-        return;
+        logoutEpoch=browserLogoutEpoch(account);
+        if (browserAccount()!==account) return;
+        cachePlaylists();
     }
-    copies.value = await listBrowserCopies(account).catch(() => []);
+    const epoch=browserLogoutEpoch(account);
+    const rows=await listBrowserCopies(account).catch(()=>[]);
+    if(generation===copyRefreshGeneration && browserAccount()===account && browserLogoutEpoch(account)===epoch) copies.value=rows;
 }
 
 async function remotePlaybackUrl(id: number, signal: AbortSignal): Promise<string> {
@@ -948,23 +957,27 @@ async function saveOffline(ids: readonly number[]): Promise<void> {
     );
 
     try {
+        if (ids.every(id => copyIds.value.has(id))) return;
+        const driver = await selectedDownloadDriver(account);
         const result = await downloadMediaBatch(
             ids,
             copyIds.value,
             request.signal,
             (id, signal, progress) => {
-                if (id > 0) return downloadToBrowser(account, id, signal, progress);
+                if (id > 0) return downloadToBrowser(account, id, signal, progress, driver);
                 const track = chatMetadata(id);
                 if (!track) return Promise.reject(new Error('Telegram track details are unavailable.'));
-                return saveChatMusicOffline(account, track, signal, progress);
+                return saveChatMusicOffline(account, track, signal, progress, driver);
             },
             (update) => (downloadProgress.value = update),
         );
         downloadResult.value = result;
         if (result.saved.length) { offlineReady.value = true; cachePlaylists(); }
         if (result.saved.length) toast.success(result.saved.length + ' saved offline');
-        if (result.failures.length) toast.error(result.failures[0].message);
+        if (result.failures.length) toast.error(t(result.failures[0].message as TranslationKey));
         await refreshCopies();
+    } catch (cause) {
+        if (!request.signal.aborted) toast.error(t((cause instanceof Error ? cause.message : 'Offline storage usage is unavailable.') as TranslationKey));
     } finally {
         requests.delete(request);
         downloadRequest.value = undefined;
@@ -1036,6 +1049,7 @@ onMounted(() => {
     window.addEventListener('offline', updateConnection);
     unsubscribe = onBrowserCopiesChanged(() => void refreshCopies());
     void refreshCopies();
+    window.addEventListener('focus', refreshCopies);
     cachePlaylists();
     void installOfflineShell()
         .then(() => {
@@ -1044,6 +1058,7 @@ onMounted(() => {
         .catch(() => {});
 });
 onBeforeUnmount(() => {
+    window.removeEventListener('focus', refreshCopies);
     stopTabFrames();
     tabIcon?.restore();
     unsubscribe?.();
@@ -1349,7 +1364,11 @@ const { t, direction } = useLocalization();
                     >
                 </div>
             </header>
-            <ChatMusicPlaylist :preference-pending="mutationPending" @preference="(id, changes) => saveTrackPreference(-id, changes)" :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @share="activeChatPlaylist && sharePlaylist(activeChatPlaylist.id)" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
+            <div v-if="!offlineMode && (activePlaylist || activeChatPlaylist || selected === 'favorites')" class="flex flex-wrap gap-2">
+                <OfflinePinButton v-if="activePlaylist || activeChatPlaylist" :account="account" kind="playlist" :id="(activePlaylist || activeChatPlaylist)!.id" />
+                <OfflinePinButton v-else :account="account" kind="favorites" :id="0" />
+            </div>
+            <ChatMusicPlaylist :account="account" :preference-pending="mutationPending" @preference="(id, changes) => saveTrackPreference(-id, changes)" :tag-options="tagOptions" :playlist-tags="activeChatPlaylist?.tags ?? []" @edit-tags="track => editMediaTags('chat', track.id, track.name, track.tags ?? [])" @share="activeChatPlaylist && sharePlaylist(activeChatPlaylist.id)" @edit-playlist-tags="activeChatPlaylist && editMediaTags('playlist', activeChatPlaylist.id, activeChatPlaylist.name, activeChatPlaylist.tags ?? [])" ref="chatPlaylist" v-if="activeChatPlaylist" :current-id="currentTrackId !== null && currentTrackId < 0 ? -currentTrackId : null" :playing="isPlaying" :key="activeChatPlaylist.id" :id="activeChatPlaylist.id" :name="activeChatPlaylist.name" :offline="offlineMode" :saved-ids="copyIds" :downloading="!!downloadRequest" :download-id="downloadProgress?.id" :cancelling-download="cancellingDownload" :download-percent="downloadProgress?.total ? Math.floor(downloadProgress.bytes / downloadProgress.total * 100) : undefined" @cancel-download="cancelDownloads" :destinations="manualPlaylists" :mutating="chatMutating" @catalog="updateChatCatalog" @download="track => saveOffline([chatPlaybackId(track.id)])" @remove-offline="track => removeOfflineCopy(chatPlaybackId(track.id))" @add="addChatToPlaylist" :connected="connected" :offline-ready="offlineReady" :offline-url="offlineShell" @toggle-offline="offline = !offline" :initial-sync="initialChatSync === activeChatPlaylist.id" @play="playChat" @remove="deleteChatPlaylist" @ready="initialChatSync = null" />
             <template v-else>
             <div
                 v-if="selected === null && !offlineMode"
@@ -1896,6 +1915,7 @@ const { t, direction } = useLocalization();
                         :disabled="!!downloadRequest || copyIds.has(track.id)"
                         @click="saveOffline([track.id])"
                         ><CheckCircle2 v-if="copyIds.has(track.id)" class="size-4" /><CloudDownload v-else class="size-4" /></Button>
+                    <OfflinePinButton v-if="!offlineMode" :account="account" :kind="track.id < 0 ? 'chat' : 'file'" :id="Math.abs(track.id)" compact />
                     <MediaTrackPreferences
                         :favorite="track.favorite" :rating="track.rating"
                         :disabled="offlineMode || mutationPending || (track.id > 0 ? !tracksById.has(track.id) : !chatMetadata(track.id))"

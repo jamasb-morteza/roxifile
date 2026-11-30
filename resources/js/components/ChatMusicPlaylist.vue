@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OfflinePinButton from '@/components/OfflinePinButton.vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { AudioLines, CheckCircle2, CloudDownload, Crosshair, Ellipsis, Radio, ListPlus, ListMusic, LoaderCircle, Music2, Pause, Play, RefreshCw, Search, Share2, Trash2, Tag, WifiOff, X } from '@lucide/vue';
 import { useLocalization } from '@/composables/useLocalization';
@@ -12,7 +13,7 @@ import MediaDownloadProgress from '@/components/MediaDownloadProgress.vue';
 import { mediaPageSize } from '@/lib/mediaPagination';
 import { chatPlaybackId, musicRequest, type ChatTrack, type ChatTrackPage, type ChatQueueTrack } from '@/lib/chatMusic';
 
-const props = defineProps<{ id: number; name: string; offline: boolean; connected: boolean; offlineReady: boolean; offlineUrl: string; initialSync: boolean; currentId: number | null; playing: boolean; savedIds: ReadonlySet<number>; downloading: boolean; downloadId?: number; downloadPercent?: number; cancellingDownload?: boolean; destinations: MediaPlaylist[]; mutating: boolean; tagOptions: MediaTag[]; playlistTags: MediaTag[]; preferencePending: boolean }>();
+const props = defineProps<{ account?: number; id: number; name: string; offline: boolean; connected: boolean; offlineReady: boolean; offlineUrl: string; initialSync: boolean; currentId: number | null; playing: boolean; savedIds: ReadonlySet<number>; downloading: boolean; downloadId?: number; downloadPercent?: number; cancellingDownload?: boolean; destinations: MediaPlaylist[]; mutating: boolean; tagOptions: MediaTag[]; playlistTags: MediaTag[]; preferencePending: boolean }>();
 const emit = defineEmits<{ play: [id: number, tracks: ChatQueueTrack[]]; remove: []; ready: []; toggleOffline: []; catalog: [id: number, tracks: ChatTrack[], count: number]; download: [track: ChatTrack]; add: [track: ChatTrack, playlist: number]; removeOffline: [track: ChatTrack]; cancelDownload: []; editTags: [track: ChatTrack]; editPlaylistTags: []; share: []; preference: [id: number, changes: { favorite?: boolean; rating?: number | null }] }>();
 const { t } = useLocalization();
 const tracks = shallowRef<ChatTrack[]>([]);
@@ -244,6 +245,7 @@ onBeforeUnmount(() => { controller.abort(); pendingLoad?.abort(); pendingQueue?.
                 <MediaTrackPreferences :favorite="track.favorite ?? false" :rating="track.rating ?? null" :disabled="offline || preferencePending"
                     @favorite="value => emit('preference', track.id, { favorite: value })"
                     @rating="value => emit('preference', track.id, { rating: value })" />
+                <OfflinePinButton v-if="!offline && account" :account="account" kind="chat" :id="track.id" compact />
                 <Button variant="ghost" size="icon" class="size-8 shrink-0" :class="savedIds.has(chatPlaybackId(track.id)) && 'text-emerald-500'" :disabled="offline || downloading || savedIds.has(chatPlaybackId(track.id))" :aria-label="savedIds.has(chatPlaybackId(track.id)) ? 'Saved offline' : 'Save offline'" :title="savedIds.has(chatPlaybackId(track.id)) ? 'Saved offline' : 'Save offline'" @click="emit('download', track)">
                     <CheckCircle2 v-if="savedIds.has(chatPlaybackId(track.id))" class="size-4" /><LoaderCircle v-else-if="downloadId === chatPlaybackId(track.id)" class="size-4 animate-spin" /><CloudDownload v-else class="size-4" />
                 </Button>

@@ -1,8 +1,12 @@
+import { offlineScopeHeaders, requireOfflineWrite } from './browserStorageAccount';
 import * as files from '@/routes/files';
 import * as operations from '@/routes/file-operations';
+import type { OfflineStorageDriverId } from './offlineStorage';
 import type { MetadataEnvelope, VaultEnvelope } from './contentsEncryption';
 import {
-    browserStorageAvailable,
+    selectedDownloadDriver,
+    browserAccount,
+    browserLogoutEpoch,
     installOfflineShell,
     saveBrowserCopy,
     type BrowserSnapshot,
@@ -10,9 +14,11 @@ import {
 export async function browserOriginal(
     id: number,
     signal?: AbortSignal,
+    account = browserAccount(),
 ): Promise<BrowserSnapshot | null> {
-    const response = await fetch(files.index.url({ query: { file: id } }), {
-        headers: { Accept: 'application/json' },
+    const response = await fetch(files.index.url({ query: { file: id, offline_snapshot: 1 } }), {
+        headers: { Accept: 'application/json', ...(account ? offlineScopeHeaders(account) : {}) },
+        cache: 'no-store',
         signal,
     });
     if (response.status === 404) return null;
@@ -31,7 +37,7 @@ export async function browserOriginal(
         };
     };
     const file = body.selected_file;
-    if (!file)
+    if (!file || file.id !== id)
         throw new Error(
             'File details are unavailable. Sign in online and try again.',
         );
@@ -41,7 +47,8 @@ export async function browserOriginal(
     const vaultEnvelope = file.vault_envelope ?? null;
     if (
         encryptionHeader !== null &&
-        (!file.connection_id || encryptionMode === 'none' || !vaultEnvelope)
+        (!file.connection_id || encryptionMode === 'none' || !vaultEnvelope ||
+            (metadataProtected && !file.storage_name))
     ) {
         throw new Error(
             'Encrypted file details are incomplete. Unlock the connection online and retry.',
@@ -49,6 +56,7 @@ export async function browserOriginal(
     }
     return {
         id: file.id,
+        checksum: file.checksum ?? null,
         name: file.name,
         storage_name: file.storage_name ?? file.name,
         mime_type: file.mime_type,
@@ -69,26 +77,30 @@ export async function downloadToBrowser(
     id: number,
     signal: AbortSignal,
     progress: (bytes: number, total: number) => void,
-): Promise<{ persistent: boolean }> {
-    if (!browserStorageAvailable())
-        throw new Error(
-            'This browser does not support offline file storage. Use a regular download.',
-        );
+    expectedDriver?: OfflineStorageDriverId,
+    pinOnly = false,
+): Promise<{ persistent: boolean; reused?: boolean }> {
+    requireOfflineWrite(account);
+    const headers = offlineScopeHeaders(account);
+    const epoch = browserLogoutEpoch(account);
+    const driver = await selectedDownloadDriver(account);
+    if (expectedDriver && driver !== expectedDriver)
+        throw new Error('Offline storage preference changed. Retry the download.');
     await installOfflineShell();
-    const file = await browserOriginal(id, signal);
+    const file = await browserOriginal(id, signal, account);
     if (!file)
         throw new Error(
             'The original file is missing. Any saved browser copy is preserved.',
         );
     const streamed = await fetch(files.streamDownload({ file: id }).url, {
-        signal,
+        signal, headers, cache: 'no-store',
     });
     let response = streamed;
 
     if (streamed.status === 501 || streamed.body === null) {
         await streamed.body?.cancel();
-        response = await fetch(await preparedDownloadUrl(id, signal), {
-            signal,
+        response = await fetch(await preparedDownloadUrl(id, signal, false, account), {
+            signal, headers, cache: 'no-store',
         });
     } else if (streamed.status === 413) {
         const failure = (await streamed.json().catch(() => null)) as {
@@ -100,23 +112,34 @@ export async function downloadToBrowser(
         );
     }
 
-    if (!response.ok)
+    if (response.status !== 200) {
+        await response.body?.cancel().catch(() => {});
         throw new Error(
             response.status === 502
                 ? 'The Telegram worker could not stream this file. Retry the download.'
                 : 'The download could not be streamed. Retry the download.',
         );
+    }
 
-    return saveBrowserCopy(account, file, response, signal, (bytes) =>
-        progress(bytes, file.size),
-    );
+    try {
+        signal.throwIfAborted();
+        if (browserAccount() !== account || browserLogoutEpoch(account) !== epoch)
+            throw new Error('The active account changed. Reopen Browser downloads.');
+        return await saveBrowserCopy(account, file, response, signal, (bytes) =>
+            progress(bytes, file.size), driver, pinOnly,
+        );
+    } finally {
+        await response.body?.cancel().catch(() => {});
+    }
 }
 
 export async function preparedDownloadUrl(
     id: number,
     signal: AbortSignal,
     inline = false,
+    account = browserAccount(),
 ): Promise<string> {
+    const headers = account ? offlineScopeHeaders(account) : {};
     const token = decodeURIComponent(
         document.cookie
             .split('; ')
@@ -125,7 +148,7 @@ export async function preparedDownloadUrl(
     );
     const prepared = await fetch(files.prepareDownload({ file: id }).url, {
         method: 'POST',
-        headers: { Accept: 'application/json', 'X-XSRF-TOKEN': token },
+        headers: { Accept: 'application/json', 'X-XSRF-TOKEN': token, ...headers },
         signal,
     });
     if (!prepared.ok)
@@ -155,7 +178,7 @@ export async function preparedDownloadUrl(
         });
         const response = await fetch(
             operations.index({ query: { ids: [operation.operation_id] } }).url,
-            { headers: { Accept: 'application/json' }, signal },
+            { headers: { Accept: 'application/json', ...headers }, cache: 'no-store', signal },
         );
         if (!response.ok)
             throw new Error('Could not check preparation. Try again.');

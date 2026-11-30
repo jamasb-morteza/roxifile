@@ -23,9 +23,9 @@ const logoutError = ref('');
 const page = usePage();
 async function signOut(): Promise<void> {
     try {
-        await logoutBrowserCopies(Number(page.props.auth.user.id));
+        const release = await logoutBrowserCopies(Number(page.props.auth.user.id), true);
         router.flushAll();
-        router.post(logout.url());
+        router.post(logout.url(), {}, { onFinish: () => release?.() });
     } catch {
         logoutError.value =
             t('Browser copies could not be cleared. Retry logout.');

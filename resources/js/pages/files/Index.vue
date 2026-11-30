@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OfflinePinButton from '@/components/OfflinePinButton.vue';
 import { Head, Link, router, useHttp, usePage, usePoll } from '@inertiajs/vue3';
 import { useLocalization } from '@/composables/useLocalization';
 import {
@@ -45,10 +46,13 @@ import {
     browserAccount,
     browserLogoutEpoch,
     onBrowserCopiesChanged,
-    readBrowserCopy,
+    resolveBrowserCopy,
+    selectedDownloadDriver,
 } from '@/lib/browserDownloads';
 import MediaViewer from '@/components/MediaViewer.vue';
 import { downloadToBrowser } from '@/lib/browserDownloadTransfer';
+import { downloadMediaBatch, type MediaDownloadProgress } from '@/lib/mediaDownloads';
+import type { TranslationKey } from '@/lib/localization.js';
 import {
     decryptFile,
     decryptFileStream,
@@ -252,6 +256,8 @@ function shareSelected(): void {
     shareOpen.value = true;
 }
 const browserSaves = new Map<number, AbortController>();
+const bulkOfflineRequest = shallowRef<AbortController>();
+const bulkOfflineProgress = ref<MediaDownloadProgress>();
 
 // ── Listing navigation & filters ────────────────────────────────────
 
@@ -1628,12 +1634,39 @@ async function saveBrowserDownload(file: FileEntry): Promise<void> {
         else
             toast.error(
                 cause instanceof Error
-                    ? cause.message
+                    ? t(cause.message as TranslationKey)
                     : 'Could not save the file.',
                 { id: notification },
             );
     } finally {
         browserSaves.delete(file.id);
+    }
+}
+
+async function saveSelectedOffline(): Promise<void> {
+    if (bulkOfflineRequest.value || !selectedIds.value.length) return;
+    const request = new AbortController();
+    bulkOfflineRequest.value = request;
+    const ids = [...selectedIds.value];
+    try {
+        const completed = await availableBrowserCopyIds(vaultUserId);
+        if (ids.every(id => completed.has(id))) return;
+        const driver = await selectedDownloadDriver(vaultUserId);
+        const result = await downloadMediaBatch(
+            ids,
+            completed,
+            request.signal,
+            (id, signal, progress) => downloadToBrowser(vaultUserId, id, signal, progress, driver),
+            update => { bulkOfflineProgress.value = update; },
+        );
+        if (result.saved.length) toast.success(t(':count files saved offline', { count: result.saved.length }));
+        if (result.failures.length) toast.error(t(result.failures[0].message as TranslationKey));
+        if (result.cancelled) toast.info(t('Browser download canceled. Any previous complete copy is preserved.'));
+    } catch (cause) {
+        if (!request.signal.aborted) toast.error(t((cause instanceof Error ? cause.message : 'Offline storage usage is unavailable.') as TranslationKey));
+    } finally {
+        bulkOfflineRequest.value = undefined;
+        bulkOfflineProgress.value = undefined;
     }
 }
 
@@ -1846,6 +1879,7 @@ onMounted(() => {
         ) {
             logoutEpoch = currentLogoutEpoch;
             previewOpen.value = false;
+            bulkOfflineRequest.value?.abort();
             for (const request of browserSaves.values()) request.abort();
             for (const id of vaultKeys.keys()) lockVault(id);
         }
@@ -1855,6 +1889,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
     unsubscribeBrowserAccount?.();
+    bulkOfflineRequest.value?.abort();
     for (const request of browserSaves.values()) request.abort();
 });
 watch(
@@ -1954,7 +1989,11 @@ async function preview(file: FileEntry): Promise<void> {
         return;
     }
     const generation = previewGeneration;
-    const local = await readBrowserCopy(vaultUserId, file.id).catch(() => null);
+    const saved = await resolveBrowserCopy(vaultUserId, file.id, undefined, (copy) =>
+        copy.size === file.size && copy.encryption_header === (file.encryption_header ?? null) &&
+        copy.connection_id === (file.connection_id ?? null),
+    ).catch(() => null);
+    const local = saved?.file;
     if (generation !== previewGeneration || !previewOpen.value) return;
 
     if (local && local.size === file.size) {
@@ -3010,6 +3049,7 @@ const { t } = useLocalization();
                     <Badge variant="secondary" class="me-1" data-test="selected-files-count">
                         {{ selectedIds.length }} {{ t('selected') }}
                     </Badge>
+                    <Button type="button" variant="ghost" size="icon" class="size-8" :title="t('Save selected files offline')" :aria-label="t('Save selected files offline')" :disabled="!!bulkOfflineRequest" data-test="bulk-save-offline" @click="saveSelectedOffline"><Download class="size-4" /></Button>
                     <Button type="button" variant="ghost" size="icon" class="size-8" :title="t('Share selected files')" :aria-label="t('Share selected files')" :disabled="selectedIds.length > 100 || !!privateConnection" @click="shareSelected"><Share2 class="size-4" /></Button>
                     <Button
                         type="button"
@@ -3050,6 +3090,11 @@ const { t } = useLocalization();
                     </Button>
                 </div>
             </nav>
+            <div v-if="bulkOfflineRequest" class="flex flex-wrap items-center gap-3 text-sm" role="status">
+                <span>{{ t('Saving selected files offline…') }} {{ bulkOfflineProgress?.position ?? 0 }} / {{ bulkOfflineProgress?.count ?? selectedIds.length }}</span>
+                <progress v-if="bulkOfflineProgress?.total" :value="bulkOfflineProgress.bytes" :max="bulkOfflineProgress.total" />
+                <Button size="sm" variant="outline" @click="bulkOfflineRequest?.abort()">{{ t('Cancel') }}</Button>
+            </div>
             <Dialog v-model:open="bulkTagOpen">
                 <DialogContent class="sm:max-w-sm" data-test="bulk-tag-dialog">
                     <form class="space-y-4" @submit.prevent="tagSelectedFiles">
@@ -3293,6 +3338,7 @@ const { t } = useLocalization();
                                 formatDate(dir.updated_at)
                             }}</TableCell>
                             <TableCell @click.stop>
+                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="folder" :id="dir.id" compact />
                                 <EntryMenu
                                     kind="directory"
                                     :in-trash="filters.trash"
@@ -3419,6 +3465,7 @@ const { t } = useLocalization();
                                             <Trash2 class="size-4" />
                                         </Button>
                                     </div>
+                                    <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="file" :id="file.id" compact />
                                     <EntryMenu
                                         kind="file"
                                         :in-trash="filters.trash"
@@ -3459,6 +3506,7 @@ const { t } = useLocalization();
                                 class="size-8 fill-amber-400 text-amber-500"
                             />
                             <span @click.stop>
+                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="folder" :id="dir.id" compact />
                                 <EntryMenu
                                     kind="directory"
                                     :in-trash="filters.trash"
@@ -3514,6 +3562,7 @@ const { t } = useLocalization();
                                 class="text-muted-foreground size-8"
                             />
                             <span @click.stop>
+                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="file" :id="file.id" compact />
                                 <EntryMenu
                                     kind="file"
                                     :in-trash="filters.trash"

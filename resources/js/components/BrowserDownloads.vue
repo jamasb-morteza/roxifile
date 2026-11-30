@@ -11,7 +11,8 @@ import {
 } from '@/lib/browserDownloadTransfer';
 import {
     browserAccount,
-    browserStorageAvailable,
+    browserCatalogAvailable,
+    browserLogoutEpoch,
     fileBrowserCopies,
     listBrowserCopies,
     markBrowserOriginalMissing,
@@ -22,14 +23,28 @@ import {
     removeBrowserCopy,
     retainBrowserCopies,
     retainsBrowserCopies,
-    setBrowserAccount,
     type BrowserCopy,
+    type OfflineCopyHealth,
 } from '@/lib/browserDownloads';
 const props = withDefaults(
     defineProps<{ account: number; offline?: boolean; fileId?: number }>(),
     { offline: false },
 );
 const { locale, t } = useLocalization();
+const healthLabels: Record<OfflineCopyHealth, import('@/lib/localization.js').TranslationKey> = {
+    ready: 'Offline ready',
+    unverified: 'Offline copy not yet verified',
+    missing: 'Offline file is missing',
+    modified: 'Offline file contents changed',
+    renamed: 'Possible renamed offline file; restore its original name',
+    'permission-denied': 'Permission denied',
+    disconnected: 'Offline storage disconnected',
+};
+async function reconcileAndReload(): Promise<void> {
+    if (browserAccount() !== props.account) return;
+    await reconcileBrowserCopies(props.account).catch(() => {});
+    await reload();
+}
 const copies = ref<BrowserCopy[]>([]);
 const visibleCopies = computed(() =>
     fileBrowserCopies(copies.value, props.fileId),
@@ -49,24 +64,35 @@ const previewFile = ref<BrowserCopy | null>(null);
 const previewUrl = ref('');
 const previewError = ref('');
 let previewGeneration = 0;
+let epoch = browserLogoutEpoch(props.account);
 let unsubscribe: (() => void) | undefined;
+let reloadGeneration=0;
 async function reload(): Promise<void> {
+    const generation=++reloadGeneration;
+    const account=props.account;
+    const accessEpoch=browserLogoutEpoch(account);
     if (browserAccount() !== props.account) {
         copies.value = [];
         for (const job of jobs.value.values()) job.controller.abort();
         return;
     }
     try {
-        copies.value = await listBrowserCopies(props.account);
+        const rows=await listBrowserCopies(account);
+        if (generation!==reloadGeneration || props.account!==account || browserAccount()!==account || browserLogoutEpoch(account)!==accessEpoch) return;
+        copies.value=rows;
     } catch (cause) {
+        if (generation!==reloadGeneration) return;
+        copies.value = [];
         error.value = message(cause);
     }
 }
 function message(cause: unknown): string {
+    if (cause instanceof DOMException && cause.name === 'NotAllowedError')
+        return t('Local offline storage is unavailable. Reconnect or choose Browser Storage in settings.');
     if (cause instanceof DOMException && cause.name === 'QuotaExceededError')
         return t('Browser storage is full. Remove browser copies or use a regular download. The previous snapshot is preserved.');
     return cause instanceof Error
-        ? cause.message
+        ? t(cause.message as import('@/lib/localization.js').TranslationKey)
         : t('Browser storage is unavailable. Use a regular download.');
 }
 async function save(id: number): Promise<void> {
@@ -98,7 +124,7 @@ async function save(id: number): Promise<void> {
 async function exportCopy(copy: BrowserCopy): Promise<void> {
     error.value = '';
     try {
-        const file = await readBrowserCopy(props.account, copy.id);
+        const file = await readBrowserCopy(props.account, copy.id, copy);
         const url = URL.createObjectURL(file);
         const link = document.createElement('a');
         link.href = url;
@@ -163,7 +189,7 @@ async function preview(copy: BrowserCopy): Promise<void> {
         return;
     }
     try {
-        const file = await readBrowserCopy(props.account, copy.id);
+        const file = await readBrowserCopy(props.account, copy.id, copy);
         if (
             generation !== previewGeneration ||
             browserAccount() !== props.account
@@ -177,7 +203,7 @@ async function preview(copy: BrowserCopy): Promise<void> {
 }
 async function remove(copy: BrowserCopy): Promise<void> {
     try {
-        await removeBrowserCopy(props.account, copy.id);
+        await removeBrowserCopy(props.account, copy.id, copy);
         await reload();
     } catch (cause) {
         error.value = message(cause);
@@ -185,12 +211,12 @@ async function remove(copy: BrowserCopy): Promise<void> {
 }
 async function checkOriginals(): Promise<void> {
     if (props.offline || !navigator.onLine) return;
-    for (const copy of visibleCopies.value) {
+    for (const id of new Set(visibleCopies.value.map(copy => copy.id))) {
         try {
-            const original = await browserOriginal(copy.id);
+            const original = await browserOriginal(id);
             await markBrowserOriginalMissing(
                 props.account,
-                copy.id,
+                id,
                 original === null,
             );
         } catch {
@@ -215,27 +241,30 @@ watch(
         copies.value = [];
         error.value = '';
         notice.value = '';
-        if (!props.offline) setBrowserAccount(account);
         retain.value = retainsBrowserCopies(account);
         await reload();
     },
 );
 onMounted(async () => {
     try {
-        if (!props.offline) setBrowserAccount(props.account);
-        if (!browserStorageAvailable())
+        if (!browserCatalogAvailable())
             throw new Error(
                 t('This browser does not support offline file storage. Use a regular download.'),
             );
         retain.value = retainsBrowserCopies(props.account);
         unsubscribe = onBrowserCopiesChanged(() => {
-            if (browserAccount() !== props.account) closePreview();
+            if (browserAccount() !== props.account || browserLogoutEpoch(props.account) !== epoch) {
+                epoch = browserLogoutEpoch(props.account);
+                closePreview();
+                for (const job of jobs.value.values()) job.controller.abort();
+            }
             void reload();
         });
         await reconcileBrowserCopies(props.account);
         await reload();
         await checkOriginals();
         window.addEventListener('online', checkOriginals);
+        window.addEventListener('focus', reconcileAndReload);
     } catch (cause) {
         error.value = message(cause);
     } finally {
@@ -246,6 +275,7 @@ onBeforeUnmount(() => {
     closePreview();
     unsubscribe?.();
     window.removeEventListener('online', checkOriginals);
+    window.removeEventListener('focus', reconcileAndReload);
     for (const job of jobs.value.values()) job.controller.abort();
 });
 defineExpose({ save });
@@ -274,7 +304,7 @@ defineExpose({ save });
                 v-model="retain"
                 type="checkbox"
                 @change="updateRetention"
-            />{{ t('Keep my browser copies after logout on this personal device. Anyone using this browser may read unencrypted copies.') }}</label
+            />{{ t('Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.') }}</label
         >
         <p v-if="loading" role="status">{{ t('Opening browser downloads…') }}</p>
         <p v-if="error" role="alert">{{ error }}</p>
@@ -324,7 +354,7 @@ defineExpose({ save });
         <ul class="space-y-3">
             <li
                 v-for="copy in visibleCopies"
-                :key="copy.id"
+                :key="`${copy.id}:${copy.storage_driver}`"
                 class="space-y-2 rounded border p-3"
                 data-test="browser-copy"
             >
@@ -333,11 +363,9 @@ defineExpose({ save });
                 </div>
                 <p class="text-muted-foreground text-sm">
                     {{
-                        copy.available
-                            ? t('Offline ready')
-                            : t('Unavailable: missing or incomplete')
+                        t(copy.health ? healthLabels[copy.health] : copy.available ? 'Offline ready' : 'Unavailable: missing or incomplete')
                     }}
-                    · {{ t('Saved :date', { date: formatDate(copy.saved_at, locale) }) }} ·
+                    · {{ t(copy.storage_driver === 'local' ? 'Local File System' : 'Browser Storage') }} · {{ t('Saved :date', { date: formatDate(copy.saved_at, locale) }) }} ·
                     {{ formatFileSize(copy.size, locale) }}
                 </p>
                 <p v-if="copy.original_missing" class="text-sm">

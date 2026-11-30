@@ -4,11 +4,14 @@ import {
     Download,
     Film,
     ListMusic,
+    Heart,
     Music2,
     Radio,
     Play,
 } from '@lucide/vue';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { translate } from '@/lib/localization.js';
+import { pinChanged, readPins } from '@/lib/offlinePinState';
 import {
     DropdownMenu,
     DropdownMenuContent,
@@ -39,18 +42,29 @@ import { playback } from '@/routes/media/tracks';
 import { playback as chatPlayback } from '@/routes/media/chat-tracks';
 
 const props = defineProps<{ account: number }>();
+// The standalone offline shell is a Vue app without an Inertia page.
+const favoritesLabel = translate('Favorites', document.documentElement.lang === 'fa' ? 'fa' : 'en');
 const mediaTheme = ref<MediaTheme>('default');
 const player = ref<InstanceType<typeof MediaPlayback> | null>(null);
 let logoutEpoch = browserLogoutEpoch(props.account);
 const copies = ref<BrowserCopy[]>([]);
 const playlists = ref(cachedMediaPlaylists(props.account));
-const selected = ref<number | null>(null);
+const selected = ref<number | 'favorites' | null>(null);
+const favoriteMembers = ref<number[] | null>(null);
+function refreshFavorites(): void {
+    try {
+        const pin = readPins(props.account).pins.find(pin => pin.kind === 'favorites');
+        favoriteMembers.value = pin?.members ?? null;
+    } catch { favoriteMembers.value = null; }
+    playlists.value = cachedMediaPlaylists(props.account);
+    if (selected.value === 'favorites' && favoriteMembers.value === null) selected.value = null;
+}
 const savedIds = computed(() => new Set(playableMediaCopies(copies.value).map(copy => copy.id)));
 const tracks = computed(() => {
     const media = playableMediaCopies(copies.value);
     if (selected.value === null) return media;
     const playlist = playlists.value.find((playlist) => playlist.id === selected.value);
-    const ids = playlist ? playlistPlaybackIds(playlist) : [];
+    const ids = selected.value === 'favorites' ? favoriteMembers.value ?? [] : playlist ? playlistPlaybackIds(playlist) : [];
     const byId = new Map(media.map((copy) => [copy.id, copy]));
     return ids.flatMap((id) => byId.get(id) ?? []);
 });
@@ -86,11 +100,15 @@ function recordPlayback(fileId: number, eventId: string = crypto.randomUUID(), l
     }
     void syncHistory();
 }
+let refreshGeneration=0;
 async function refresh(): Promise<void> {
+    const generation=++refreshGeneration;
+    const account=props.account;
     if (browserAccount() !== props.account) {
         player.value?.stop();
         copies.value = [];
         playlists.value = [];
+        favoriteMembers.value = null;
         return;
     }
     const epoch = browserLogoutEpoch(props.account);
@@ -98,19 +116,26 @@ async function refresh(): Promise<void> {
         logoutEpoch = epoch;
         player.value?.stop();
     }
-    copies.value = await listBrowserCopies(props.account).catch(() => []);
+    const rows=await listBrowserCopies(account).catch(()=>[]);
+    if(generation!==refreshGeneration||props.account!==account||browserAccount()!==account||browserLogoutEpoch(account)!==epoch)return;
+    copies.value=rows;
     playlists.value = cachedMediaPlaylists(props.account);
+    refreshFavorites();
 }
 onMounted(() => {
     try { perPage.value = mediaPageSize(localStorage.getItem('roxifile.media-page-size')); } catch {}
     unsubscribe = onBrowserCopiesChanged(() => void refresh());
+    window.addEventListener(pinChanged,refreshFavorites);
     void refresh();
     window.addEventListener('online', syncHistory);
+    window.addEventListener('focus', refresh);
     void syncHistory();
 });
 onBeforeUnmount(() => {
     unsubscribe?.();
+    window.removeEventListener(pinChanged,refreshFavorites);
     window.removeEventListener('online', syncHistory);
+    window.removeEventListener('focus', refresh);
 });
 </script>
 
@@ -146,6 +171,10 @@ onBeforeUnmount(() => {
                 >
                     <Download class="size-4" /> All saved media
                 </button>
+                <button v-if="favoriteMembers !== null" type="button" class="flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-white/10" :class="selected === 'favorites' && 'bg-white/10 text-[var(--media-theme-highlight,var(--color-emerald-300))]'" :aria-pressed="selected === 'favorites'" @click="selected = 'favorites'">
+                    <Heart class="size-4" /> {{ favoritesLabel }}
+                    <span class="rounded-full border border-white/10 bg-white/10 px-2 py-0.5 text-xs tabular-nums">{{ favoriteMembers.filter(id=>savedIds.has(id)).length }}</span>
+                </button>
                 <button
                     v-for="playlist in playlists"
                     :key="playlist.id"
@@ -178,7 +207,7 @@ onBeforeUnmount(() => {
                     <p class="text-sm text-emerald-100">Offline Media Player</p>
                     <h1 class="truncate text-2xl font-bold sm:text-4xl">
                         {{
-                            playlists.find(
+                            selected === 'favorites' ? favoritesLabel : playlists.find(
                                 (playlist) => playlist.id === selected,
                             )?.name ?? 'All saved media'
                         }}
@@ -189,7 +218,7 @@ onBeforeUnmount(() => {
                 ref="player"
                 :account="account"
                 :tracks="tracks"
-                :playlist-id="selected"
+                :playlist-id="typeof selected === 'number' ? selected : null"
                 @resumed="id => { if (playlists.some(playlist => playlist.id === id)) selected = id; }"
                 :copies="copies"
                 offline

@@ -381,7 +381,7 @@ import '/resources/css/app.css';
 import ChatMusicPlaylist from '/resources/js/components/ChatMusicPlaylist.vue';
 localStorage.removeItem('roxifile.media-page-size');
 window.downloadState = reactive({downloading:false,downloadId:undefined,downloadPercent:undefined});
-createApp({render:()=>h(ChatMusicPlaylist,{id:777,name:'Choices',offline:false,connected:true,offlineReady:false,offlineUrl:'',initialSync:false,currentId:2,playing:true,savedIds:new Set(),...window.downloadState,destinations:[],mutating:false,ref:instance=>window.chat=instance,onPlay:(id,queue)=>window.playedChat={id,queue},onCancelDownload:()=>{window.downloadState.downloading=false;}})}).mount('#app');
+createApp({render:()=>h(ChatMusicPlaylist,{id:777,name:'Choices',offline:false,connected:true,offlineReady:false,offlineUrl:'',initialSync:false,currentId:2,playing:true,savedIds:new Set(),...window.downloadState,destinations:[],tagOptions:[],playlistTags:[],preferencePending:false,mutating:false,ref:instance=>window.chat=instance,onPlay:(id,queue)=>window.playedChat={id,queue},onCancelDownload:()=>{window.downloadState.downloading=false;}})}).mount('#app');
 </script></body></html>`));
                     return;
                 }

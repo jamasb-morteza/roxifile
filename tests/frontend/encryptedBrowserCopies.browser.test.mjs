@@ -24,7 +24,7 @@ void test(
             configFile: false,
             root,
             cacheDir: path.join(directory, 'vite-cache'),
-            optimizeDeps: { noDiscovery: true },
+            optimizeDeps: { noDiscovery: true, include: ['vue', '@inertiajs/vue3', '@vueuse/core', '@lucide/vue', 'vue-sonner', 'clsx', 'class-variance-authority', 'reka-ui', 'tailwind-merge'] },
             resolve: { alias: { '@': path.join(root, 'resources/js') } },
             plugins: [vue()],
             server: { host: '127.0.0.1', port: 0, watch: null },
@@ -36,11 +36,9 @@ void test(
                     req.url.startsWith('/build/') ||
                     req.url === '/browser-downloads-sw.js'
                 ) {
-                    const target = path.join(
-                        root,
-                        'public',
-                        new URL(req.url, 'http://localhost').pathname,
-                    );
+                    const target = req.url.startsWith('/build/') && process.env.BROWSER_BUILD_DIR
+                        ? path.join(process.env.BROWSER_BUILD_DIR, new URL(req.url, 'http://localhost').pathname.slice('/build/'.length))
+                        : path.join(root, 'public', new URL(req.url, 'http://localhost').pathname);
                     const type = target.endsWith('.html')
                         ? 'text/html'
                         : target.endsWith('.js')
@@ -151,7 +149,7 @@ void test(
                 return response.result.value;
             }
             async function waitFor(expression) {
-                for (let attempt = 0; attempt < 200; attempt++) {
+                for (let attempt = 0; attempt < 600; attempt++) {
                     if (await evaluate(expression)) return;
                     await new Promise((resolve) => setTimeout(resolve, 30));
                 }

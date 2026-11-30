@@ -1,3 +1,4 @@
+import { preferredBrowserCopies } from './browserDownloads.ts';
 import type { BrowserCopy } from './browserDownloads';
 
 export type MediaDownloadProgress = {
@@ -57,12 +58,12 @@ export async function downloadMediaBatch(
 }
 
 export function playableMediaCopies(copies: BrowserCopy[]): BrowserCopy[] {
-    return copies.filter(
+    return preferredBrowserCopies(copies.filter(
         (copy) =>
             copy.available &&
             (copy.metadata_protected ||
                 /^(audio|video)\//.test(copy.mime_type)),
-    );
+    ));
 }
 
 export function mediaTrackMayUseRemote(

@@ -1,4 +1,4 @@
-import { browserAccount, browserLogoutEpoch } from './browserStorageAccount.ts';
+import { browserAccount, browserLogoutEpoch, requireOfflineWrite } from './browserStorageAccount.ts';
 import type { OfflineStorageDriverId } from './offlineStorage.ts';
 import type { LocalFilesystemStatus } from './localFilesystemStorage.ts';
 
@@ -19,12 +19,13 @@ export function preferredOfflineDriver(
 }
 
 // An unavailable local preference must remain local until the user explicitly
-// changes it. This does not activate downloads until OFFLINE-04.
+// changes it. Existing copies are independent of this preference.
 export function setPreferredOfflineDriver(
     account: number,
     driver: OfflineStorageDriverId,
     localStatus: LocalFilesystemStatus,
 ): void {
+    requireOfflineWrite(account);
     requireAccount(account);
     if (driver !== 'opfs' && driver !== 'local')
         throw new Error('Unknown offline storage driver.');

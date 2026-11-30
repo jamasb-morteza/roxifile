@@ -171,3 +171,38 @@ test('a quota failure aborts the staged write without changing existing opaque b
     await folder.remove('staged');
     assert.deepEqual(await Array.fromAsync(folder.list()), ['existing']);
 });
+
+test('existing staging identifier is never overwritten by a new write', async (context) => {
+    setup(context);
+    const folder = await defaultOfflineStorageDriver.open(7);
+    await folder.write('existing', options('hello'));
+    await assert.rejects(
+        folder.write('existing', options('world')),
+        /already exists/,
+    );
+    assert.equal(await (await folder.read('existing')).text(), 'hello');
+});
+
+test('missing native writable API is capability-detected without user agent sniffing', (context) => {
+    setup(context);
+    const old = Object.getOwnPropertyDescriptor(
+        globalThis,
+        'FileSystemFileHandle',
+    );
+    Object.defineProperty(globalThis, 'FileSystemFileHandle', {
+        configurable: true,
+        value: class {},
+    });
+    context.after(() => {
+        if (old) Object.defineProperty(globalThis, 'FileSystemFileHandle', old);
+        else delete globalThis.FileSystemFileHandle;
+    });
+    assert.equal(defaultOfflineStorageDriver.available(), false);
+});
+
+test('an unanswered persistence permission prompt cannot block saving indefinitely', async context => {
+    setup(context);
+    const {requestOfflinePersistence} = await import('../../resources/js/lib/offlineStorageStream.ts');
+    navigator.storage.persist = () => new Promise(() => {});
+    assert.equal(await requestOfflinePersistence(5), false);
+});
