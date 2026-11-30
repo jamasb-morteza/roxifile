@@ -113,3 +113,10 @@ browser E2E and failure/cancellation QA. No recipient discovery/dashboard,
 protected metadata disclosure, sharing UI, offline sharing or guest/workspace/
 playlist integrations in this phase. Do not claim production readiness from
 SQLite/fake-worker and synthetic ciphertext tests.
+
+## Phase D integration update
+
+The isolated candidate now requires a signed presentation manifest and supports
+optional encrypted metadata sidecar, account-only received inventory and a gated
+protected copy upload. See [ENCRYPTED-GRANT-INTEGRATION.md](ENCRYPTED-GRANT-INTEGRATION.md)
+for the updated contract; the original Phase C security gate remains unchanged.

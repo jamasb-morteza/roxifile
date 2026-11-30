@@ -42,6 +42,8 @@ void test(
                         import { createLocalSharingDevice, localSharingDevices, sharingDevicePublicKey, proveSharingDevice, forgetLocalSharingDevice } from '/resources/js/lib/sharingDeviceIdentity.ts';
                         import { newOwnContactCard, ownContactCards, trustedContacts, pinContact, revokeContactTrust, forgetOwnContactCard } from '/resources/js/lib/sharingContactStore.ts';
                         import { wrapAuthenticatedFileKey, openAuthenticatedFileStream } from '/resources/js/lib/sharingContactCrypto.ts';
+                        import { runGrantIntegrationBrowser } from '/tests/frontend/encryptedGrantBrowserFixture.mjs';
+                        window.runGrantIntegrationBrowser = runGrantIntegrationBrowser;
                         window.createDeviceTest = async () => {
                             const scope = 'a'.repeat(64);
                             const device = await createLocalSharingDevice(scope, 'Chromium test');
@@ -484,6 +486,29 @@ void test(
             });
             await send('Target.closeTarget', { targetId: secondTarget });
             await send('Target.activateTarget', { targetId });
+            const integration = await send(
+                'Runtime.evaluate',
+                {
+                    expression: 'runGrantIntegrationBrowser()',
+                    awaitPromise: true,
+                    returnByValue: true,
+                },
+                sessionId,
+            );
+            assert.equal(
+                integration.exceptionDetails,
+                undefined,
+                JSON.stringify(integration.exceptionDetails),
+            );
+            assert.deepEqual(integration.result.value, {
+                created: true,
+                opened: true,
+                metadataHidden: true,
+                uploadVerified: true,
+                proofs: 4,
+                staleDenied: true,
+                saved: true,
+            });
             const presentation = await send(
                 'Runtime.evaluate',
                 {

@@ -1115,5 +1115,20 @@
   "Safe preview unavailable. Download is still possible.": "پیش‌نمایش امن در دسترس نیست؛ دانلود همچنان ممکن است.",
   "Test independent encrypted copy": "تست کپی مستقل رمزگذاری‌شده",
   "Independent copy encrypted and verified with a new demo vault. Nothing was uploaded.": "کپی مستقل با Vault آزمایشی جدید رمزگذاری و بررسی شد. هیچ فایلی آپلود نشد.",
-  "Demo grant expired": "مجوز آزمایشی منقضی شد"
+  "Demo grant expired": "مجوز آزمایشی منقضی شد",
+  "Encrypted grant integration": "یکپارچه‌سازی مجوز رمزگذاری‌شده",
+  "Isolated test environment only. Do not use real files or keys.": "فقط محیط تست ایزوله؛ از فایل‌ها و کلیدهای واقعی استفاده نکنید.",
+  "Encrypted grant operation failed. Check the vault, device, trust and expiry.": "عملیات مجوز ناموفق بود. خزانه، دستگاه، اعتماد و انقضا را بررسی کنید.",
+  "Enter the owned encrypted file ID and select an independently verified recipient device.": "شناسه فایل رمزگذاری‌شده متعلق به خودتان و دستگاه دریافت‌کننده تأییدشده را انتخاب کنید.",
+  "Source file ID": "شناسه فایل مبدأ",
+  "Own signing device": "دستگاه امضای خودتان",
+  "Select device": "انتخاب دستگاه",
+  "Source vault password": "رمز خزانه مبدأ",
+  "Opening a grant consumes one authorized transfer. Verify both contact cards first.": "باز کردن مجوز یک انتقال مجاز مصرف می‌کند. ابتدا هر دو کارت تماس را تأیید کنید.",
+  "Open encrypted file": "باز کردن فایل رمزگذاری‌شده",
+  "Previously downloaded copies cannot be recalled.": "کپی‌های قبلاً دریافت‌شده قابل بازپس‌گیری نیستند.",
+  "Protected destination": "مقصد محافظت‌شده",
+  "Destination vault password": "رمز خزانه مقصد",
+  "Save to Personal Library": "ذخیره در کتابخانه شخصی",
+  "Copy upload operation": "عملیات آپلود کپی"
 }

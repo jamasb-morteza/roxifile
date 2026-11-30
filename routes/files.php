@@ -42,6 +42,7 @@ use App\Domains\Files\Http\Controllers\UpdateFileDescriptionController;
 use App\Domains\Files\Http\Controllers\UpdateProtectedMetadataController;
 use App\Domains\Files\Http\Controllers\UpdateTagController;
 use App\Domains\Files\Http\Controllers\UploadFileController;
+use App\Domains\Files\Http\Controllers\UploadProtectedGrantCopyController;
 use App\Domains\Files\Http\Controllers\WorkspaceController;
 use App\Domains\Identity\Services\OfflineScope;
 use App\Domains\Media\Http\Controllers\ChatMusicDiscoveryController;
@@ -170,6 +171,11 @@ Route::middleware(['auth'])->group(function (): void {
     Route::prefix('encrypted-grants')->name('encrypted-grants.')
         ->middleware([RequireEncryptedGrantCandidate::class, RequireVerifiedSharingAccount::class, RequirePassword::using('password.confirm', 300)])
         ->group(function (): void {
+            Route::get('manage', [EncryptedGrantController::class, 'page'])->name('manage');
+            Route::get('source/{file}', [EncryptedGrantController::class, 'source'])->whereNumber('file')->middleware('throttle:30,1,encrypted-grant-source')->name('source');
+            Route::post('library-copy', UploadProtectedGrantCopyController::class)->middleware('throttle:10,1,encrypted-grant-copy')->name('library-copy');
+            Route::get('destinations', [EncryptedGrantController::class, 'destinations'])->middleware('throttle:30,1,encrypted-grant-destinations')->name('destinations');
+            Route::get('received', [EncryptedGrantController::class, 'received'])->middleware('throttle:60,1,encrypted-grant-received')->name('received');
             Route::get('/', [EncryptedGrantController::class, 'index'])->middleware('throttle:60,1,encrypted-grant-list')->name('index');
             Route::post('/', [EncryptedGrantController::class, 'store'])->middleware('throttle:10,1,encrypted-grant-create')->name('store');
             Route::delete('{grant}', [EncryptedGrantController::class, 'revoke'])->whereUuid('grant')->middleware('throttle:30,1,encrypted-grant-revoke')->name('revoke');

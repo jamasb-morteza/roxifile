@@ -108,4 +108,40 @@ class EncryptedGrantEnvelope
         }
         $this->verify($parsed, $key);
     }
+
+    /** Canonical manifest binds content bytes, policy, and the exact optional metadata sidecar. */
+    public function assertPresentation(string $manifest, array $distribution, string $envelope, int $size, string $checksum, string $expires, int $limit, ?array $sidecar, OpenSSLAsymmetricKey $key): void
+    {
+        $sidecarCommitment = null;
+        if ($sidecar !== null) {
+            $bytes = base64_decode($sidecar['ciphertext'], true);
+            $header = base64_decode($sidecar['header'], true);
+            if ($bytes === false || $header === false || base64_encode($bytes) !== $sidecar['ciphertext']
+                || base64_encode($header) !== $sidecar['header'] || strlen($header) !== 64
+                || substr($header, 0, 8) !== 'ROXIF001' || substr($bytes, 0, 64) !== $header
+                || $sidecar['header'] === $distribution[8]) {
+                $this->fail();
+            }
+            $fields = unpack('Jsize/Jconnection/Nchunk/Nreserved', substr($header, 40));
+            if (! $fields || $fields['size'] < 1 || $fields['size'] > 16384
+                || $fields['connection'] !== $distribution[4] || $fields['chunk'] !== 1048576
+                || $fields['reserved'] !== 0 || strlen($bytes) !== 80 + $fields['size']) {
+                $this->fail();
+            }
+            $sidecarScope = $distribution;
+            $sidecarScope[8] = $sidecar['header'];
+            $this->assertDistribution($sidecar['signed_envelope'], $sidecarScope, $key);
+            $sidecarCommitment = [$sidecar['header'], hash('sha256', $bytes), hash('sha256', $sidecar['signed_envelope'])];
+        }
+        $expected = [
+            'roxifile:grant-presentation:experimental:1',
+            ...array_slice($distribution, 1, 10),
+            $size, $checksum, $expires, $limit, hash('sha256', $envelope), $sidecarCommitment,
+        ];
+        $parsed = $this->parse($manifest, 'roxifile-grant-presentation+jws');
+        if ($parsed[0] !== $expected) {
+            $this->fail();
+        }
+        $this->verify($parsed, $key);
+    }
 }

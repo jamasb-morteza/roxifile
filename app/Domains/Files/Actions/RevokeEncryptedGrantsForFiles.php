@@ -15,7 +15,7 @@ class RevokeEncryptedGrantsForFiles
         if ($ids->isEmpty()) {
             return;
         }
-        DB::table('encrypted_file_grants')->whereIn('id', $ids)->update(['revoked_at' => now(), 'signed_envelope' => '']);
+        DB::table('encrypted_file_grants')->whereIn('id', $ids)->update(['revoked_at' => now(), 'signed_envelope' => '', 'presentation_manifest' => null, 'metadata_sidecar' => null]);
         DB::table('encrypted_grant_challenges')->whereIn('grant_id', $ids)->delete();
         DB::table('encrypted_grant_events')->insert($ids->map(fn ($id) => [
             'grant_id' => $id, 'actor_id' => $owner, 'event' => 'source_deleted', 'created_at' => now(),

@@ -18,6 +18,11 @@ class CreateEncryptedGrantRequest extends FormRequest
             'sender_digest' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/D'],
             'recipient_digest' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/D'],
             'signed_envelope' => ['required', 'string', 'max:8192'],
+            'presentation_manifest' => ['required', 'string', 'max:8192'],
+            'metadata_sidecar' => ['present', 'nullable', 'array:header,ciphertext,signed_envelope', 'required_array_keys:header,ciphertext,signed_envelope'],
+            'metadata_sidecar.header' => ['required_with:metadata_sidecar', 'string', 'size:88'],
+            'metadata_sidecar.ciphertext' => ['required_with:metadata_sidecar', 'string', 'max:22032'],
+            'metadata_sidecar.signed_envelope' => ['required_with:metadata_sidecar', 'string', 'max:8192'],
             'expires_at' => ['required', 'date_format:Y-m-d\TH:i:s\Z', 'after:now', 'before_or_equal:'.now()->addDays(30)->toISOString()],
             'download_limit' => ['required', 'integer', 'min:1', 'max:100'],
         ];

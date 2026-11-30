@@ -63,6 +63,14 @@ ciphertext and requires a final guard check before returning. The demo creates
 a fresh destination vault and verifies a decrypt round trip, then disposes the
 copy. No real copy is committed to a library or uploaded.
 
+## Integration follow-up
+
+The later isolated Phase D integration adds a signed manifest and gated sidecar
+transport, actual grant API client/page and protected library upload reservation.
+See [integration contract](ENCRYPTED-GRANT-INTEGRATION.md). The original local demo
+and its threat boundaries below remain unchanged. The following release gates
+are not all satisfied by the integrated candidate.
+
 ## Remaining work
 
 - Independently review the protocol, including explicit manifest binding of

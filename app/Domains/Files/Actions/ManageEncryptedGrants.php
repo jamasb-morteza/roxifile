@@ -104,14 +104,16 @@ class ManageEncryptedGrants
             foreach ([[$owner, $senderCard], [$recipient, $recipientCard]] as [$user, $card]) {
                 abort_unless(hash_equals($this->contacts->activeDeviceKey($user, $card['fingerprint'], $card['digest']), $card['public_key']), 404);
             }
-            $this->envelopes->assertDistribution($p['signed_envelope'], [
+            $distribution = [
                 'roxifile:file-key-distribution:experimental:1', $instance, $p['id'],
                 $owner->id, $file->telegram_connection_id, $file->id, $recipient->id,
                 $recipientCard['fingerprint'], $file->encryption_header, $senderCard['digest'], $recipientCard['digest'],
                 1, 'RSA-OAEP-256',
-            ], $senderCard['signing_key']);
+            ];
+            $this->envelopes->assertDistribution($p['signed_envelope'], $distribution, $senderCard['signing_key']);
             $expires = Carbon::parse($p['expires_at'])->utc();
             abort_unless($expires->isFuture() && $expires->lte(now()->addDays(30)), 422);
+            $this->envelopes->assertPresentation($p['presentation_manifest'], $distribution, $p['signed_envelope'], $file->size, $file->checksum, $expires->format('Y-m-d\TH:i:s\Z'), (int) $p['download_limit'], $p['metadata_sidecar'], $senderCard['signing_key']);
             $existing = DB::table('encrypted_file_grants')->where('owner_id', $owner->id);
             abort_if((clone $existing)->count() >= 1000 || (clone $existing)->whereNull('revoked_at')->where('expires_at', '>', now())->count() >= 200, 409);
             // The browser chooses the immutable UUID before signing. Never overwrite/reuse a grant.
@@ -121,12 +123,50 @@ class ManageEncryptedGrants
                 'sender_fingerprint' => $senderCard['fingerprint'], 'sender_digest' => $senderCard['digest'],
                 'recipient_fingerprint' => $recipientCard['fingerprint'], 'recipient_digest' => $recipientCard['digest'],
                 'snapshot' => $this->snapshot($file), 'signed_envelope' => $p['signed_envelope'],
+                'presentation_manifest' => $p['presentation_manifest'],
+                'metadata_sidecar' => $p['metadata_sidecar'] === null ? null : json_encode($p['metadata_sidecar'], JSON_THROW_ON_ERROR),
                 'expires_at' => $expires, 'download_limit' => (int) $p['download_limit'], 'created_at' => now(),
             ]) === 1, 409);
             $this->audit($p['id'], $owner->id, 'created');
 
             return ['id' => $p['id']];
         });
+    }
+
+    /** Owner-only source descriptor; never included in recipient grant delivery. */
+    public function sourceDetails(User $actor, string $scope, int $fileId): array
+    {
+        RequireEncryptedGrantCandidate::enforce();
+
+        return DB::transaction(function () use ($actor, $scope, $fileId): array {
+            $owner = User::query()->whereKey($actor->id)->lockForUpdate()->firstOrFail();
+            $this->devices->assertScope($owner, $scope);
+            $file = $this->source($owner->id, $fileId);
+            abort_unless(is_array($file->connection->vault_envelope), 404);
+
+            return [
+                'file_id' => $file->id, 'connection_id' => $file->telegram_connection_id,
+                'header' => $file->encryption_header, 'size' => $file->size, 'checksum' => $file->checksum,
+                'vault_envelope' => $file->connection->vault_envelope,
+                'metadata_protected' => $file->connection->encryption_mode === 'contents_and_metadata',
+                'storage_name' => $file->original_name,
+                'protected_metadata' => $file->metadata['protected_metadata'] ?? null,
+                'name' => $file->connection->encryption_mode === 'contents_and_metadata' ? null : $file->original_name,
+                'mime' => $file->connection->encryption_mode === 'contents_and_metadata' ? null : ($file->metadata['plaintext_mime'] ?? 'application/octet-stream'),
+                'description' => $file->connection->encryption_mode === 'contents_and_metadata' ? null : $file->description,
+            ];
+        });
+    }
+
+    public function destinations(User $actor, string $scope): array
+    {
+        RequireEncryptedGrantCandidate::enforce();
+        $this->devices->assertScope($actor, $scope);
+
+        return TelegramConnection::query()->where('user_id', $actor->id)
+            ->where('status', TelegramConnectionStatus::Connected)->where('encryption_mode', 'contents_and_metadata')
+            ->whereNotNull('vault_envelope')->orderBy('id')->limit(100)->get(['id', 'name', 'vault_envelope'])
+            ->map(fn ($connection) => ['id' => $connection->id, 'name' => $connection->name, 'vault_envelope' => $connection->vault_envelope])->all();
     }
 
     public function listing(User $actor, string $scope): array
@@ -141,6 +181,25 @@ class ManageEncryptedGrants
             ])->toArray();
     }
 
+    /** Account-only discovery. No ciphertext, envelope, metadata or contact card is exposed. */
+    public function received(User $actor, string $scope): array
+    {
+        RequireEncryptedGrantCandidate::enforce();
+        $this->devices->assertScope($actor, $scope);
+
+        return DB::table('encrypted_file_grants as grants')
+            ->join('files', 'files.id', '=', 'grants.file_id')
+            ->where('grants.recipient_id', $actor->id)->where('grants.recipient_scope', $scope)
+            ->whereNull('grants.revoked_at')->whereNotNull('grants.presentation_manifest')->whereNull('files.deleted_at')
+            ->where('grants.expires_at', '>', now())->whereColumn('grants.download_count', '<', 'grants.download_limit')
+            ->orderByDesc('grants.created_at')->orderBy('grants.id')->paginate(30, [
+                'grants.id', 'grants.owner_id', 'grants.recipient_id', 'grants.file_id',
+                'files.telegram_connection_id as connection_id', 'files.encryption_header as header',
+                'grants.sender_fingerprint', 'grants.sender_digest', 'grants.recipient_fingerprint', 'grants.recipient_digest',
+                'grants.expires_at', 'grants.download_limit', 'grants.download_count',
+            ])->through(fn ($row) => [...(array) $row, 'expires_at' => Carbon::parse($row->expires_at)->utc()->format('Y-m-d\TH:i:s\Z')])->toArray();
+    }
+
     public function revoke(User $actor, string $scope, string $id): void
     {
         RequireEncryptedGrantCandidate::enforce();
@@ -150,7 +209,7 @@ class ManageEncryptedGrants
             $grant = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('id', $id)->lockForUpdate()->first();
             abort_unless($grant, 404);
             if ($grant->revoked_at === null) {
-                DB::table('encrypted_file_grants')->where('id', $id)->update(['revoked_at' => now(), 'signed_envelope' => '']);
+                DB::table('encrypted_file_grants')->where('id', $id)->update(['revoked_at' => now(), 'signed_envelope' => '', 'presentation_manifest' => null, 'metadata_sidecar' => null]);
                 DB::table('encrypted_grant_challenges')->where('grant_id', $id)->delete();
                 $this->audit($id, $owner->id, 'revoked');
             }
@@ -168,7 +227,7 @@ class ManageEncryptedGrants
             [$owner, $recipient] = $this->accounts((int) $initial->owner_id, (int) $initial->recipient_id);
             $this->devices->assertScope($recipient, $scope);
             $grant = DB::table('encrypted_file_grants')->where('id', $id)->where('recipient_id', $recipient->id)->lockForUpdate()->first();
-            abort_unless($grant && (int) $grant->owner_id === $owner->id && $grant->revoked_at === null
+            abort_unless($grant && (int) $grant->owner_id === $owner->id && $grant->revoked_at === null && is_string($grant->presentation_manifest)
                 && now()->lt(Carbon::parse($grant->expires_at))
                 && hash_equals($grant->owner_scope, $this->devices->scope($owner))
                 && hash_equals($grant->recipient_scope, $scope)
@@ -239,7 +298,11 @@ class ManageEncryptedGrants
             if ($operation === 'key') {
                 $this->audit($id, $recipient->id, 'key_delivered');
 
-                return ['signed_envelope' => $grant->signed_envelope, 'size' => $file->size, 'checksum' => $file->checksum];
+                return [
+                    'signed_envelope' => $grant->signed_envelope, 'size' => $file->size, 'checksum' => $file->checksum,
+                    'presentation_manifest' => $grant->presentation_manifest,
+                    'metadata_sidecar' => $grant->metadata_sidecar === null ? null : json_decode($grant->metadata_sidecar, true, flags: JSON_THROW_ON_ERROR),
+                ];
             }
             if ($operation === 'prepare') {
                 $this->downloads->handle($file, deferDispatch: true);

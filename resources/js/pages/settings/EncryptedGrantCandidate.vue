@@ -1,0 +1,603 @@
+<script setup lang="ts">
+import { Head, usePage } from '@inertiajs/vue3';
+import {
+    computed,
+    onMounted,
+    onBeforeUnmount,
+    ref,
+    shallowRef,
+    watch,
+} from 'vue';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import {
+    Card,
+    CardHeader,
+    CardTitle,
+    CardDescription,
+    CardContent,
+} from '@/components/ui/card';
+import { useLocalization } from '@/composables/useLocalization';
+import {
+    encryptedGrantClient,
+    type ReceivedGrant,
+    type OwnedGrant,
+    type Destination,
+} from '@/lib/encryptedGrantClient';
+import {
+    inertTextPreview,
+    type DisclosedDetails,
+} from '@/lib/encryptedSharePresentation';
+
+const { t } = useLocalization();
+const page = usePage<{
+    auth: { user: { id: number } };
+    offlineScope?: { account: string; instance: string } | null;
+}>();
+function identityNow() {
+    const scope = page.props.offlineScope;
+    const userId = page.props.auth?.user?.id;
+    return scope && userId ? { ...scope, userId } : null;
+}
+type Client = ReturnType<typeof encryptedGrantClient>;
+const owned = ref<OwnedGrant[]>([]),
+    received = ref<ReceivedGrant[]>([]);
+const choices = shallowRef<Awaited<ReturnType<Client['devices']>>>({
+    own: [],
+    peer: [],
+});
+const destinations = shallowRef<Destination[]>([]);
+const fileId = ref<number | undefined>(undefined),
+    sender = ref(''),
+    recipient = ref(''),
+    password = ref(''),
+    destinationPassword = ref('');
+const selection = ref({ name: false, mime: false, description: false });
+const minutes = ref(30),
+    limit = ref(2),
+    destinationId = ref<number | null>(null);
+const busy = ref(false),
+    error = ref(false),
+    stage = ref<'prepare' | 'status' | 'download' | 'verify' | null>(null);
+const opened = shallowRef<{
+    file: Blob;
+    details: DisclosedDetails;
+    preview: string | null;
+} | null>(null);
+const url = ref<string | null>(null),
+    result = ref<{
+        operation_id: number;
+        file_id: number;
+        status: string;
+    } | null>(null);
+const ownedPage = ref(1),
+    ownedLast = ref(1),
+    receivedPage = ref(1),
+    receivedLast = ref(1);
+let controller: AbortController | null = null,
+    generation = 0,
+    alive = true;
+const canCreate = computed(
+    () =>
+        !!fileId.value &&
+        !!sender.value &&
+        !!recipient.value &&
+        !!password.value &&
+        Number.isInteger(minutes.value) &&
+        minutes.value >= 1 &&
+        minutes.value <= 43200 &&
+        Number.isInteger(limit.value) &&
+        limit.value >= 1 &&
+        limit.value <= 100,
+);
+function clearOpened() {
+    if (url.value) URL.revokeObjectURL(url.value);
+    url.value = null;
+    opened.value = null;
+    destinationPassword.value = '';
+    result.value = null;
+}
+function reset() {
+    generation++;
+    controller?.abort();
+    controller = null;
+    owned.value = [];
+    received.value = [];
+    choices.value = { own: [], peer: [] };
+    destinations.value = [];
+    fileId.value = undefined;
+    sender.value = '';
+    recipient.value = '';
+    password.value = '';
+    selection.value = { name: false, mime: false, description: false };
+    destinationId.value = null;
+    ownedPage.value = receivedPage.value = 1;
+    ownedLast.value = receivedLast.value = 1;
+    clearOpened();
+    busy.value = false;
+    error.value = false;
+    stage.value = null;
+}
+function run(operation: (client: Client, check: () => void) => Promise<void>) {
+    const identity = identityNow();
+    if (!identity || busy.value || !alive) return;
+    const current = ++generation,
+        abort = new AbortController();
+    controller = abort;
+    busy.value = true;
+    error.value = false;
+    stage.value = null;
+    const check = () => {
+        abort.signal.throwIfAborted();
+        if (
+            !alive ||
+            generation !== current ||
+            identityNow()?.account !== identity.account ||
+            identityNow()?.instance !== identity.instance ||
+            identityNow()?.userId !== identity.userId
+        )
+            throw new Error('Account changed');
+    };
+    const client = encryptedGrantClient(identity, identityNow, abort.signal);
+    void operation(client, check)
+        .catch(() => {
+            if (alive && generation === current && !abort.signal.aborted)
+                error.value = true;
+        })
+        .finally(() => {
+            if (generation === current) {
+                busy.value = false;
+                stage.value = null;
+                controller = null;
+            }
+        });
+}
+async function refresh(client: Client, check: () => void) {
+    const [sent, inbox, devices, targets] = await Promise.all([
+        client.owned(ownedPage.value),
+        client.received(receivedPage.value),
+        client.devices(),
+        client.destinations(),
+    ]);
+    check();
+    owned.value = sent.data;
+    received.value = inbox.data;
+    ownedLast.value = sent.last_page;
+    receivedLast.value = inbox.last_page;
+    choices.value = devices;
+    destinations.value = targets;
+}
+function create() {
+    if (!canCreate.value || !fileId.value) return;
+    const credential = password.value;
+    password.value = '';
+    const input = {
+        fileId: fileId.value,
+        credential,
+        senderDigest: sender.value,
+        recipientDigest: recipient.value,
+        selection: { ...selection.value },
+        expiresAt: new Date(Date.now() + minutes.value * 60000)
+            .toISOString()
+            .replace(/\.\d{3}Z$/, 'Z'),
+        downloadLimit: limit.value,
+    };
+    run(async (client, check) => {
+        await client.create(input);
+        await refresh(client, check);
+    });
+}
+function open(row: ReceivedGrant) {
+    clearOpened();
+    run(async (client, check) => {
+        const file = await client.open(row, (value) => {
+            check();
+            stage.value = value;
+        });
+        const preview = await inertTextPreview(file.file, file.details).catch(
+            () => null,
+        );
+        check();
+        opened.value = { ...file, preview };
+        url.value = URL.createObjectURL(file.file);
+        await refresh(client, check);
+    });
+}
+function revoke(row: OwnedGrant) {
+    if (
+        !window.confirm(
+            t(
+                'Future access will stop. Previously downloaded copies cannot be recalled.',
+            ),
+        )
+    )
+        return;
+    run(async (client, check) => {
+        await client.revoke(row.id);
+        await refresh(client, check);
+    });
+}
+function save() {
+    const file = opened.value,
+        target = destinationId.value,
+        credential = destinationPassword.value;
+    destinationPassword.value = '';
+    if (!file || !target || !credential) return;
+    run(async (client, check) => {
+        const saved = await client.saveCopy(file, target, credential);
+        check();
+        result.value = saved;
+    });
+}
+function cancel() {
+    controller?.abort();
+    password.value = '';
+    clearOpened();
+}
+function movePage(kind: 'owned' | 'received', delta: number) {
+    if (kind === 'owned') ownedPage.value += delta;
+    else receivedPage.value += delta;
+    run(refresh);
+}
+watch(
+    () => [
+        page.props.offlineScope?.account,
+        page.props.offlineScope?.instance,
+        page.props.auth?.user?.id,
+    ],
+    () => {
+        reset();
+        if (alive) run(refresh);
+    },
+    { flush: 'sync' },
+);
+onMounted(() => run(refresh));
+onBeforeUnmount(() => {
+    alive = false;
+    reset();
+});
+</script>
+
+<template>
+    <Head :title="t('Encrypted grant integration')" />
+    <div class="space-y-4">
+        <Card
+            ><CardHeader
+                ><CardTitle>{{ t('Encrypted grant integration') }}</CardTitle
+                ><CardDescription>{{
+                    t(
+                        'Isolated test environment only. Do not use real files or keys.',
+                    )
+                }}</CardDescription></CardHeader
+            >
+            <CardContent class="space-y-2"
+                ><Button
+                    variant="outline"
+                    :disabled="busy"
+                    @click="run(refresh)"
+                    >{{ t('Refresh') }}</Button
+                ><Button v-if="busy" variant="ghost" @click="cancel">{{
+                    t('Cancel')
+                }}</Button>
+                <p v-if="busy" role="status" class="text-sm">
+                    {{ t('Loading…') }}
+                    <span v-if="stage" dir="ltr">{{ stage }}</span>
+                </p>
+                <p v-if="error" role="alert" class="text-destructive text-sm">
+                    {{
+                        t(
+                            'Encrypted grant operation failed. Check the vault, device, trust and expiry.',
+                        )
+                    }}
+                </p>
+            </CardContent></Card
+        >
+        <Card
+            ><CardHeader
+                ><CardTitle class="text-base">{{
+                    t('Create encrypted grant')
+                }}</CardTitle
+                ><CardDescription>{{
+                    t(
+                        'Enter the owned encrypted file ID and select an independently verified recipient device.',
+                    )
+                }}</CardDescription></CardHeader
+            >
+            <CardContent
+                ><form class="space-y-3" @submit.prevent="create">
+                    <Label for="grant-source">{{ t('Source file ID') }}</Label
+                    ><Input
+                        id="grant-source"
+                        v-model.number="fileId"
+                        type="number"
+                        min="1"
+                        required
+                        :disabled="busy"
+                    />
+                    <Label for="grant-sender">{{
+                        t('Own signing device')
+                    }}</Label
+                    ><select
+                        id="grant-sender"
+                        v-model="sender"
+                        :disabled="busy"
+                        class="bg-background w-full rounded border p-2 text-sm"
+                    >
+                        <option value="" disabled>
+                            {{ t('Select device') }}
+                        </option>
+                        <option
+                            v-for="row in choices.own"
+                            :key="row.digest"
+                            :value="row.digest"
+                        >
+                            {{ row.digest }}
+                        </option>
+                    </select>
+                    <Label for="grant-recipient">{{
+                        t('Trusted recipients')
+                    }}</Label
+                    ><select
+                        id="grant-recipient"
+                        v-model="recipient"
+                        :disabled="busy"
+                        class="bg-background w-full rounded border p-2 text-sm"
+                    >
+                        <option value="" disabled>
+                            {{ t('Select device') }}
+                        </option>
+                        <option
+                            v-for="row in choices.peer"
+                            :key="row.digest"
+                            :value="row.digest"
+                        >
+                            {{ row.label }} · {{ row.digest }}
+                        </option>
+                    </select>
+                    <Label for="grant-vault">{{
+                        t('Source vault password')
+                    }}</Label
+                    ><Input
+                        id="grant-vault"
+                        v-model="password"
+                        type="password"
+                        autocomplete="off"
+                        required
+                        :disabled="busy"
+                    />
+                    <div class="grid gap-2 sm:grid-cols-2">
+                        <div>
+                            <Label for="grant-expiry">{{
+                                t('Expiry in minutes')
+                            }}</Label
+                            ><Input
+                                id="grant-expiry"
+                                v-model.number="minutes"
+                                type="number"
+                                min="1"
+                                max="43200"
+                                :disabled="busy"
+                            />
+                        </div>
+                        <div>
+                            <Label for="grant-limit">{{
+                                t('Download limit')
+                            }}</Label
+                            ><Input
+                                id="grant-limit"
+                                v-model.number="limit"
+                                type="number"
+                                min="1"
+                                max="100"
+                                :disabled="busy"
+                            />
+                        </div>
+                    </div>
+                    <fieldset
+                        class="space-y-1 rounded border p-2"
+                        :disabled="busy"
+                    >
+                        <legend class="text-sm">
+                            {{ t('Protected metadata disclosure') }}
+                        </legend>
+                        <label class="flex gap-2 text-sm"
+                            ><input
+                                v-model="selection.name"
+                                type="checkbox"
+                            />{{ t('Share filename') }}</label
+                        ><label class="flex gap-2 text-sm"
+                            ><input
+                                v-model="selection.mime"
+                                type="checkbox"
+                            />{{ t('Share file type') }}</label
+                        ><label class="flex gap-2 text-sm"
+                            ><input
+                                v-model="selection.description"
+                                type="checkbox"
+                            />{{ t('Share description') }}</label
+                        >
+                    </fieldset>
+                    <Button :disabled="busy || !canCreate" type="submit">{{
+                        t('Create encrypted grant')
+                    }}</Button>
+                </form></CardContent
+            ></Card
+        >
+        <Card
+            ><CardHeader
+                ><CardTitle class="text-base">{{
+                    t('Shared by me')
+                }}</CardTitle></CardHeader
+            ><CardContent class="space-y-2">
+                <div
+                    v-for="row in owned"
+                    :key="row.id"
+                    class="flex flex-wrap items-center justify-between gap-2 rounded border p-3"
+                >
+                    <div class="min-w-0 text-sm">
+                        <code dir="ltr" class="break-all">{{ row.id }}</code>
+                        <p>
+                            #{{ row.file_id }} · {{ row.download_count }} /
+                            {{ row.download_limit }} ·
+                            {{ new Date(row.expires_at).toLocaleString() }}
+                        </p>
+                    </div>
+                    <Button
+                        size="sm"
+                        variant="outline"
+                        :disabled="busy || !!row.revoked_at"
+                        @click="revoke(row)"
+                        >{{ t('Revoke share') }}</Button
+                    >
+                </div>
+                <p v-if="!owned.length" class="text-muted-foreground text-sm">
+                    {{ t('No shares yet.') }}
+                </p>
+                <div v-if="ownedLast > 1" class="flex justify-between">
+                    <Button
+                        variant="outline"
+                        :disabled="busy || ownedPage <= 1"
+                        @click="movePage('owned', -1)"
+                        >{{ t('Previous') }}</Button
+                    ><Button
+                        variant="outline"
+                        :disabled="busy || ownedPage >= ownedLast"
+                        @click="movePage('owned', 1)"
+                        >{{ t('Next') }}</Button
+                    >
+                </div>
+            </CardContent></Card
+        >
+        <Card
+            ><CardHeader
+                ><CardTitle class="text-base">{{
+                    t('Shared with me')
+                }}</CardTitle
+                ><CardDescription>{{
+                    t(
+                        'Opening a grant consumes one authorized transfer. Verify both contact cards first.',
+                    )
+                }}</CardDescription></CardHeader
+            ><CardContent class="space-y-2">
+                <div
+                    v-for="row in received"
+                    :key="row.id"
+                    class="flex flex-wrap items-center justify-between gap-2 rounded border p-3"
+                >
+                    <div class="min-w-0 text-sm">
+                        <code dir="ltr" class="break-all">{{ row.id }}</code>
+                        <p>
+                            #{{ row.owner_id }} · {{ row.download_count }} /
+                            {{ row.download_limit }} ·
+                            {{ new Date(row.expires_at).toLocaleString() }}
+                        </p>
+                    </div>
+                    <Button size="sm" :disabled="busy" @click="open(row)">{{
+                        t('Open encrypted file')
+                    }}</Button>
+                </div>
+                <p
+                    v-if="!received.length"
+                    class="text-muted-foreground text-sm"
+                >
+                    {{ t('No shares yet.') }}
+                </p>
+                <div v-if="receivedLast > 1" class="flex justify-between">
+                    <Button
+                        variant="outline"
+                        :disabled="busy || receivedPage <= 1"
+                        @click="movePage('received', -1)"
+                        >{{ t('Previous') }}</Button
+                    ><Button
+                        variant="outline"
+                        :disabled="busy || receivedPage >= receivedLast"
+                        @click="movePage('received', 1)"
+                        >{{ t('Next') }}</Button
+                    >
+                </div>
+            </CardContent></Card
+        >
+        <Card v-if="opened"
+            ><CardHeader
+                ><CardTitle class="text-base">{{
+                    t('Authenticated file')
+                }}</CardTitle
+                ><CardDescription>{{
+                    t('Previously downloaded copies cannot be recalled.')
+                }}</CardDescription></CardHeader
+            ><CardContent class="space-y-3">
+                <p class="font-medium break-all">
+                    {{ opened.details.name ?? t('Undisclosed filename') }}
+                </p>
+                <p
+                    v-if="opened.details.description"
+                    class="text-sm break-all whitespace-pre-wrap"
+                >
+                    {{ opened.details.description }}
+                </p>
+                <pre
+                    v-if="opened.preview !== null"
+                    class="bg-muted rounded p-3 text-sm break-all whitespace-pre-wrap"
+                    >{{ opened.preview }}</pre>
+                <div class="flex gap-2">
+                    <Button v-if="url" as-child variant="outline"
+                        ><a :href="url" download="shared-file.bin">{{
+                            t('Download')
+                        }}</a></Button
+                    ><Button
+                        variant="ghost"
+                        :disabled="busy"
+                        @click="clearOpened"
+                        >{{ t('Close') }}</Button
+                    >
+                </div>
+                <form class="space-y-2 border-t pt-3" @submit.prevent="save">
+                    <Label for="copy-destination">{{
+                        t('Protected destination')
+                    }}</Label
+                    ><select
+                        id="copy-destination"
+                        v-model.number="destinationId"
+                        :disabled="busy"
+                        class="bg-background w-full rounded border p-2 text-sm"
+                    >
+                        <option :value="null" disabled>
+                            {{ t('Select device') }}
+                        </option>
+                        <option
+                            v-for="row in destinations"
+                            :key="row.id"
+                            :value="row.id"
+                        >
+                            {{ row.name }}
+                        </option>
+                    </select>
+                    <Label for="copy-password">{{
+                        t('Destination vault password')
+                    }}</Label
+                    ><Input
+                        id="copy-password"
+                        v-model="destinationPassword"
+                        type="password"
+                        autocomplete="off"
+                        :disabled="busy"
+                        required
+                    /><Button
+                        :disabled="
+                            busy || !destinationId || !destinationPassword
+                        "
+                        type="submit"
+                        >{{ t('Save to Personal Library') }}</Button
+                    >
+                </form>
+                <p v-if="result" role="status" class="text-sm">
+                    {{ t('Copy upload operation') }} #{{
+                        result.operation_id
+                    }}
+                    · {{ result.status }}
+                </p>
+            </CardContent></Card
+        >
+    </div>
+</template>

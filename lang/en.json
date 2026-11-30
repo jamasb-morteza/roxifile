@@ -1115,5 +1115,20 @@
   "Safe preview unavailable. Download is still possible.": "Safe preview unavailable. Download is still possible.",
   "Test independent encrypted copy": "Test independent encrypted copy",
   "Independent copy encrypted and verified with a new demo vault. Nothing was uploaded.": "Independent copy encrypted and verified with a new demo vault. Nothing was uploaded.",
-  "Demo grant expired": "Demo grant expired"
+  "Demo grant expired": "Demo grant expired",
+  "Encrypted grant integration": "Encrypted grant integration",
+  "Isolated test environment only. Do not use real files or keys.": "Isolated test environment only. Do not use real files or keys.",
+  "Encrypted grant operation failed. Check the vault, device, trust and expiry.": "Encrypted grant operation failed. Check the vault, device, trust and expiry.",
+  "Enter the owned encrypted file ID and select an independently verified recipient device.": "Enter the owned encrypted file ID and select an independently verified recipient device.",
+  "Source file ID": "Source file ID",
+  "Own signing device": "Own signing device",
+  "Select device": "Select device",
+  "Source vault password": "Source vault password",
+  "Opening a grant consumes one authorized transfer. Verify both contact cards first.": "Opening a grant consumes one authorized transfer. Verify both contact cards first.",
+  "Open encrypted file": "Open encrypted file",
+  "Previously downloaded copies cannot be recalled.": "Previously downloaded copies cannot be recalled.",
+  "Protected destination": "Protected destination",
+  "Destination vault password": "Destination vault password",
+  "Save to Personal Library": "Save to Personal Library",
+  "Copy upload operation": "Copy upload operation"
 }

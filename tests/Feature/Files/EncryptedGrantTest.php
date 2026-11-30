@@ -10,6 +10,7 @@ use App\Domains\Identity\Services\OfflineScope;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
@@ -115,7 +116,24 @@ class EncryptedGrantTest extends TestCase
             'download_limit' => 1,
         ];
 
+        $payload['metadata_sidecar'] = null;
+        $payload['presentation_manifest'] = $this->manifest($payload, $file, $sender['ec']);
+
         return compact('owner', 'recipient', 'other', 'file', 'directory', 'connection', 'sender', 'receiver', 'id', 'bytes', 'payload', 'envelope');
+    }
+
+    private function manifest(array $payload, File $file, OpenSSLAsymmetricKey $key): string
+    {
+        $sidecar = $payload['metadata_sidecar'];
+
+        return $this->sign('roxifile-grant-presentation+jws', [
+            'roxifile:grant-presentation:experimental:1', app(OfflineScope::class)->forUser(User::findOrFail($file->user_id))['instance'],
+            $payload['id'], $file->user_id, $file->telegram_connection_id, $file->id, $payload['recipient_id'],
+            json_decode(base64_decode(strtr(explode('.', $payload['recipient_card'])[1], '-_', '+/')), true)[3],
+            $file->encryption_header, $payload['sender_digest'], $payload['recipient_digest'],
+            $file->size, $file->checksum, $payload['expires_at'], $payload['download_limit'], hash('sha256', $payload['signed_envelope']),
+            $sidecar === null ? null : [$sidecar['header'], hash('sha256', base64_decode($sidecar['ciphertext'])), hash('sha256', $sidecar['signed_envelope'])],
+        ], $key);
     }
 
     private function createGrant(array $fixture): void
@@ -210,7 +228,7 @@ class EncryptedGrantTest extends TestCase
         $this->postJson($this->path($f, 'access', 'key'), $proof)->assertNotFound();
         $proof = $this->proof($f, 'key');
         $this->postJson($this->path($f, 'access', 'key'), $proof)->assertOk()->assertExactJson([
-            'signed_envelope' => $f['envelope'], 'size' => $f['file']->size, 'checksum' => $f['file']->checksum,
+            'signed_envelope' => $f['envelope'], 'size' => $f['file']->size, 'checksum' => $f['file']->checksum, 'presentation_manifest' => $f['payload']['presentation_manifest'], 'metadata_sidecar' => null,
         ]);
         $this->postJson($this->path($f, 'access', 'key'), $proof)->assertNotFound();
         $this->postJson($this->path($f, 'access', 'prepare'), $this->proof($f, 'prepare'))->assertAccepted()->assertExactJson(['accepted' => true]);
@@ -325,5 +343,82 @@ class EncryptedGrantTest extends TestCase
         $this->postJson($this->path($f, 'challenge', 'download'))->assertNotFound();
         $this->authenticate($f['owner']);
         $this->postJson('/encrypted-grants', $f['payload'])->assertNotFound();
+    }
+
+    public function test_signed_manifest_binds_policy_and_metadata_and_received_inventory_is_scoped(): void
+    {
+        $f = $this->fixture();
+        $p = $f['payload'];
+        $this->authenticate($f['owner']);
+        $this->postJson('/encrypted-grants', [...$p, 'download_limit' => 2])->assertUnprocessable();
+        $this->postJson('/encrypted-grants', [...$p, 'expires_at' => now()->addHours(2)->utc()->format('Y-m-d\TH:i:s\Z')])->assertUnprocessable();
+        $this->postJson('/encrypted-grants', [...$p, 'metadata_sidecar' => []])->assertUnprocessable();
+        $header = 'ROXIF001'.random_bytes(32).pack('JJNN', 5, $f['connection']->id, 1048576, 0);
+        $ciphertext = $header.random_bytes(21);
+        $sidecarHeader = base64_encode($header);
+        $sidecarEnvelope = $this->sign('roxifile-file-key+jws', [
+            'roxifile:file-key-distribution:experimental:1', app(OfflineScope::class)->forUser($f['owner'])['instance'], $f['id'],
+            $f['owner']->id, $f['connection']->id, $f['file']->id, $f['recipient']->id,
+            $f['receiver']['fingerprint'], $sidecarHeader, $f['sender']['digest'], $f['receiver']['digest'], 1, 'RSA-OAEP-256', base64_encode(random_bytes(384)),
+        ], $f['sender']['ec']);
+        $p['metadata_sidecar'] = ['header' => $sidecarHeader, 'ciphertext' => base64_encode($ciphertext), 'signed_envelope' => $sidecarEnvelope];
+        $this->postJson('/encrypted-grants', $p)->assertUnprocessable();
+        $p['presentation_manifest'] = $this->manifest($p, $f['file'], $f['sender']['ec']);
+        $this->postJson('/encrypted-grants', [...$p, 'metadata_sidecar' => null])->assertUnprocessable();
+        $changed = $p;
+        $changed['metadata_sidecar']['ciphertext'] = base64_encode($header.random_bytes(21));
+        $this->postJson('/encrypted-grants', $changed)->assertUnprocessable();
+        $this->postJson('/encrypted-grants', $p)->assertCreated();
+        $this->getJson('/encrypted-grants/received')->assertJsonPath('data', []);
+        $this->authenticate($f['other']);
+        $this->getJson('/encrypted-grants/received')->assertJsonPath('data', []);
+        $this->authenticate($f['recipient']);
+        $this->getJson('/encrypted-grants/received')->assertOk()->assertJsonPath('data.0.id', $f['id'])
+            ->assertJsonMissingPath('data.0.signed_envelope')->assertJsonMissingPath('data.0.metadata_sidecar')->assertJsonMissingPath('data.0.presentation_manifest');
+        $this->postJson($this->path($f, 'access', 'key'), $this->proof($f, 'key'))->assertOk()
+            ->assertJsonPath('presentation_manifest', $p['presentation_manifest'])->assertJsonPath('metadata_sidecar.ciphertext', $p['metadata_sidecar']['ciphertext']);
+        $this->authenticate($f['owner']);
+        $this->deleteJson('/encrypted-grants/'.$f['id'])->assertNoContent();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'presentation_manifest' => null, 'metadata_sidecar' => null]);
+        $this->authenticate($f['recipient']);
+        $this->getJson('/encrypted-grants/received')->assertJsonPath('data', []);
+    }
+
+    public function test_candidate_page_source_and_protected_copy_are_isolated_and_owner_scoped(): void
+    {
+        $f = $this->fixture();
+        $this->withoutVite();
+        $f['connection']->update(['vault_envelope' => ['fixture' => 'owner-only']]);
+        $destination = TelegramConnection::factory()->connected()->create([
+            'user_id' => $f['recipient']->id, 'encryption_mode' => 'contents_and_metadata',
+            'vault_envelope' => ['fixture' => 'recipient-only'],
+        ]);
+        $this->authenticate($f['owner']);
+        $this->get('/encrypted-grants/manage')->assertOk()->assertInertia(fn ($page) => $page->component('settings/EncryptedGrantCandidate'));
+        $this->getJson('/encrypted-grants/source/'.$f['file']->id)->assertOk()->assertJsonPath('vault_envelope.fixture', 'owner-only')->assertJsonPath('name', null);
+        $this->authenticate($f['recipient']);
+        $this->getJson('/encrypted-grants/source/'.$f['file']->id)->assertNotFound();
+        $this->getJson('/encrypted-grants/destinations')->assertOk()->assertJsonCount(1, 'connections')->assertJsonPath('connections.0.id', $destination->id);
+        $this->getJson('/encrypted-grants/destinations')->assertJsonMissing(['fixture' => 'owner-only']);
+        $name = (string) Str::uuid();
+        $bytes = 'ROXIF001'.random_bytes(32).pack('JJNN', 5, $destination->id, 1048576, 0).random_bytes(21);
+        $meta = ['version' => 1, 'salt' => base64_encode(random_bytes(32)), 'iv' => base64_encode(random_bytes(12)), 'ciphertext' => base64_encode(random_bytes(32))];
+        $upload = fn (int $connectionId, string $content) => $this->post('/encrypted-grants/library-copy', [
+            'file' => UploadedFile::fake()->createWithContent($name, $content),
+            'connection_id' => $connectionId, 'encrypted' => '1', 'protected_metadata' => $meta,
+        ], ['Accept' => 'application/json']);
+        $upload($f['connection']->id, $bytes)->assertForbidden();
+        $upload($destination->id, 'plaintext')->assertUnprocessable();
+        $response = $upload($destination->id, $bytes)->assertAccepted();
+        $copy = File::query()->findOrFail($response->json('file_id'));
+        $this->assertSame($f['recipient']->id, $copy->user_id);
+        $this->assertSame($name, $copy->original_name);
+        $this->assertSame($meta, $copy->metadata['protected_metadata']);
+        $this->assertSame(hash('sha256', $bytes), $copy->checksum);
+        config(['encrypted-sharing.test_candidate' => false]);
+        $this->get('/encrypted-grants/manage')->assertNotFound();
+        $this->getJson('/encrypted-grants/received')->assertNotFound();
+        $this->getJson('/encrypted-grants/destinations')->assertNotFound();
+        $upload($destination->id, $bytes)->assertNotFound();
     }
 }

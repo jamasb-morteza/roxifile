@@ -6,13 +6,34 @@ use App\Domains\Files\Actions\ManageEncryptedGrants;
 use App\Domains\Files\Http\Requests\CreateEncryptedGrantRequest;
 use App\Domains\Files\Http\Requests\EncryptedGrantProofRequest;
 use Illuminate\Http\Request;
+use Inertia\Inertia;
 use Symfony\Component\HttpFoundation\Response;
 
 class EncryptedGrantController
 {
+    public function page(Request $request): Response
+    {
+        return Inertia::render('settings/EncryptedGrantCandidate')->toResponse($request);
+    }
+
     public function index(Request $request, ManageEncryptedGrants $grants): Response
     {
         return response()->json($grants->listing($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope')));
+    }
+
+    public function source(Request $request, int $file, ManageEncryptedGrants $grants): Response
+    {
+        return response()->json($grants->sourceDetails($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope'), $file));
+    }
+
+    public function destinations(Request $request, ManageEncryptedGrants $grants): Response
+    {
+        return response()->json(['connections' => $grants->destinations($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope'))]);
+    }
+
+    public function received(Request $request, ManageEncryptedGrants $grants): Response
+    {
+        return response()->json($grants->received($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope')));
     }
 
     public function store(CreateEncryptedGrantRequest $request, ManageEncryptedGrants $grants): Response

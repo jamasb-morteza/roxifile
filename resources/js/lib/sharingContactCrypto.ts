@@ -381,3 +381,115 @@ export async function openAuthenticatedFileStream(
         signal,
     );
 }
+
+export type PresentationCommitment = Readonly<{
+    size: number;
+    checksum: string;
+    expiresAt: string;
+    downloadLimit: number;
+    envelope: string;
+    sidecar: Readonly<{
+        header: string;
+        checksum: string;
+        envelope: string;
+    }> | null;
+}>;
+const manifestType = 'roxifile-grant-presentation+jws';
+async function manifestPayload(
+    scope: SharedFileKeyScope,
+    senderDigest: string,
+    recipientDigest: string,
+    data: PresentationCommitment,
+): Promise<unknown[]> {
+    const s = scopeSnapshot(scope);
+    const { size, checksum, expiresAt, downloadLimit, envelope, sidecar } =
+        data;
+    if (
+        !Number.isSafeInteger(size) ||
+        size < 80 ||
+        size > 64 * 1024 * 1024 ||
+        !validContactDigest(checksum) ||
+        !validContactDigest(senderDigest) ||
+        !validContactDigest(recipientDigest) ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(expiresAt) ||
+        !Number.isFinite(Date.parse(expiresAt)) ||
+        !Number.isInteger(downloadLimit) ||
+        downloadLimit < 1 ||
+        downloadLimit > 100 ||
+        typeof envelope !== 'string' ||
+        envelope.length > 8192 ||
+        (sidecar !== null &&
+            (!validContactDigest(sidecar.checksum) ||
+                sidecar.header === s.header ||
+                typeof sidecar.envelope !== 'string' ||
+                sidecar.envelope.length > 8192))
+    )
+        return fail();
+    return [
+        'roxifile:grant-presentation:experimental:1',
+        s.instance,
+        s.grantId,
+        s.owner.userId,
+        s.owner.connectionId,
+        s.fileId,
+        s.recipientId,
+        s.recipientFingerprint,
+        s.header,
+        senderDigest,
+        recipientDigest,
+        size,
+        checksum,
+        expiresAt,
+        downloadLimit,
+        await digest(encoder.encode(envelope)),
+        sidecar === null
+            ? null
+            : [
+                  sidecar.header,
+                  sidecar.checksum,
+                  await digest(encoder.encode(sidecar.envelope)),
+              ],
+    ];
+}
+export async function signGrantPresentation(
+    scope: SharedFileKeyScope,
+    sender: ContactCard,
+    recipientDigest: string,
+    data: PresentationCommitment,
+    signingKey: CryptoKey,
+): Promise<string> {
+    if (
+        sender.userId !== scope.owner.userId ||
+        sender.instance !== scope.instance
+    )
+        return fail();
+    const jws = await sign(
+        manifestType,
+        await manifestPayload(scope, sender.digest, recipientDigest, data),
+        signingKey,
+    );
+    await verify(parse(jws, manifestType), sender.signingKey);
+    return jws;
+}
+export async function verifyGrantPresentation(
+    jws: string,
+    scope: SharedFileKeyScope,
+    sender: ContactCard,
+    recipientDigest: string,
+    data: PresentationCommitment,
+): Promise<void> {
+    if (
+        sender.userId !== scope.owner.userId ||
+        sender.instance !== scope.instance
+    )
+        return fail();
+    const parsed = parse(jws, manifestType);
+    if (
+        canonical(parsed.payload) !==
+        canonical(
+            await manifestPayload(scope, sender.digest, recipientDigest, data),
+        )
+    )
+        fail();
+    await verify(parsed, sender.signingKey);
+}
