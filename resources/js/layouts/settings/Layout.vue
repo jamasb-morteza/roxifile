@@ -3,6 +3,7 @@ import { Link, usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import { Bot, Palette, ShieldCheck, UserRound, Users, Network, Mail, HardDrive, KeyRound } from '@lucide/vue';
 import { useLocalization } from '@/composables/useLocalization';
+import { index as encryptedSharingDemo } from '@/routes/settings/encrypted-sharing-demo';
 import { index as trustedRecipients } from '@/routes/settings/trusted-recipients';
 import { index as sharingDevices } from '@/routes/settings/sharing-devices';
 import { edit as editOfflineStorage } from '@/routes/settings/offline-storage';
@@ -40,6 +41,11 @@ const sidebarNavItems = computed<(NavItem & { icon: NonNullable<NavItem['icon']>
         title: 'Trusted recipients',
         href: trustedRecipients(),
         icon: ShieldCheck,
+    },
+    {
+        title: 'Encrypted sharing demo',
+        href: encryptedSharingDemo(),
+        icon: KeyRound,
     },
     {
         title: 'Appearance',

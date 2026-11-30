@@ -95,6 +95,8 @@ Route::middleware(['auth'])->group(function () {
         Route::post('status', [SharingContactController::class, 'status'])->middleware('throttle:120,1,sharing-contact-status')->name('status');
     });
 
+    Route::inertia('settings/encrypted-sharing-demo', 'settings/EncryptedSharingDemo')->name('settings.encrypted-sharing-demo.index');
+
     Route::get('settings/security', [SecurityController::class, 'edit'])
         ->middleware(RequirePassword::class)
         ->name('security.edit');

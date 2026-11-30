@@ -103,6 +103,27 @@ void test(
                             await forgetLocalSharingDevice('b'.repeat(64), wrong.fingerprint);
                             return { proof, isolated, wrongDeviceDenied, wrongScopeDenied, removed: (await localSharingDevices(scope)).length === 0, signingPersisted, signingRemoved, wrongPinDenied, replacementDenied, revokedDenied, contactIsolation, multipleDevices, authenticatedRoundTrip };
                         };
+                        import { createSharingDemo } from '/resources/js/lib/encryptedSharingDemo.ts';
+                        import { inertTextPreview } from '/resources/js/lib/encryptedSharePresentation.ts';
+                        window.runPresentationDemo = async () => {
+                            const signal = new AbortController().signal;
+                            const demo = await createSharingDemo(signal);
+                            try {
+                                const grant = await demo.create(0, {name:true,mime:true,description:false}, 10, 1, signal);
+                                let wrongDenied = false;
+                                try { await demo.open(grant, 1, signal); } catch { wrongDenied = true; }
+                                const opened = await demo.open(grant, 0, signal);
+                                const preview = await inertTextPreview(opened.file, opened.details);
+                                const copyVerified = await demo.copy(opened.file, signal);
+                                let exhaustedDenied = false;
+                                try { await demo.open(grant, 0, signal); } catch { exhaustedDenied = true; }
+                                const revoked = await demo.create(1, {name:false,mime:false,description:false}, 10, 2, signal);
+                                demo.revoke(revoked);
+                                let revokedDenied = false;
+                                try { await demo.open(revoked, 1, signal); } catch { revokedDenied = true; }
+                                return { wrongDenied, exhaustedDenied, revokedDenied, copyVerified, name: opened.details.name, descriptionHidden: !('description' in opened.details), previewMatches: preview === await opened.file.text() };
+                            } finally { await demo.dispose(); }
+                        };
                         window.runEncryptedSharingTest = async () => {
                             const owner = { userId: 7, connectionId: 19 };
                             const material = crypto.getRandomValues(new Uint8Array(32));
@@ -463,6 +484,29 @@ void test(
             });
             await send('Target.closeTarget', { targetId: secondTarget });
             await send('Target.activateTarget', { targetId });
+            const presentation = await send(
+                'Runtime.evaluate',
+                {
+                    expression: 'runPresentationDemo()',
+                    awaitPromise: true,
+                    returnByValue: true,
+                },
+                sessionId,
+            );
+            assert.equal(
+                presentation.exceptionDetails,
+                undefined,
+                JSON.stringify(presentation.exceptionDetails),
+            );
+            assert.deepEqual(presentation.result.value, {
+                wrongDenied: true,
+                exhaustedDenied: true,
+                revokedDenied: true,
+                copyVerified: true,
+                name: 'demo.txt',
+                descriptionHidden: true,
+                previewMatches: true,
+            });
             const sharing = await send(
                 'Runtime.evaluate',
                 {
