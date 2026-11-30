@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import { router, useHttp } from '@inertiajs/vue3';
 import { Bookmark, FolderSearch, Plus, Pencil, Trash2, X } from '@lucide/vue';
 import { toast } from 'vue-sonner';
+import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui';
 import { useLocalization } from '@/composables/useLocalization';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -23,6 +24,18 @@ const props = defineProps<{
 }>();
 const { t } = useLocalization();
 const open = ref(false);
+const viewKinds = ['smart_folder', 'saved_search'] as const;
+const menuOpen = ref<SavedFileView['kind'] | null>(null);
+const viewsByKind = computed(() => ({
+    smart_folder: props.views.filter(view => view.kind === 'smart_folder'),
+    saved_search: props.views.filter(view => view.kind === 'saved_search'),
+}));
+function menuLabel(kind: SavedFileView['kind']): string {
+    return kind === 'smart_folder' ? t('Smart folders') : t('Saved searches');
+}
+function createLabel(kind: SavedFileView['kind']): string {
+    return kind === 'smart_folder' ? t('New smart folder') : t('Save search');
+}
 const target = ref<SavedFileView | null>(null);
 const deleting = ref<SavedFileView | null>(null);
 const filter = ref('');
@@ -39,6 +52,7 @@ const missingTags = computed(() => form.filters.tag_ids.filter(id => !props.tags
 const types = ['image', 'video', 'audio', 'pdf', 'document', 'spreadsheet', 'presentation', 'archive', 'text', 'other'];
 function begin(kind: SavedFileView['kind'], view: SavedFileView | null = null): void {
     if (form.processing || (!view && !props.canSaveCurrent)) return;
+    menuOpen.value = null;
     target.value = view;
     form.name = view?.name ?? '';
     form.kind = view?.kind ?? kind;
@@ -50,6 +64,7 @@ function begin(kind: SavedFileView['kind'], view: SavedFileView | null = null): 
     open.value = true;
 }
 function navigate(id: number): void {
+    menuOpen.value = null;
     router.get(filesIndex.url(), { saved_search_id: id }, { preserveState: false });
 }
 function save(): void {
@@ -82,34 +97,57 @@ function remove(): void {
 </script>
 
 <template>
-    <section class="space-y-2 rounded-lg border bg-card/50 p-3" data-test="saved-file-views">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-2">
-                <FolderSearch class="size-4 text-primary" />
-                <h2 class="text-sm font-semibold">{{ t('Smart folders & saved searches') }}</h2>
-                <span class="text-muted-foreground text-xs">{{ views.length }}</span>
-            </div>
-            <div class="flex flex-wrap gap-1">
-                <Button size="sm" variant="outline" :disabled="!canSaveCurrent" @click="begin('smart_folder')"><Plus class="size-3.5" />{{ t('Smart folder') }}</Button>
-                <Button size="sm" variant="outline" :disabled="!canSaveCurrent" @click="begin('saved_search')"><Bookmark class="size-3.5" />{{ t('Save search') }}</Button>
-            </div>
-        </div>
-        <p v-if="!canSaveCurrent" class="text-muted-foreground text-xs">{{ t('Protected metadata and trash searches cannot be saved.') }}</p>
-        <p v-else-if="!views.length" class="text-muted-foreground text-xs">{{ t('Save your current filters or create a virtual folder. No files are copied.') }}</p>
-        <div v-for="kind in (['smart_folder', 'saved_search'] as const)" :key="kind" class="space-y-1">
-            <template v-if="views.some(view => view.kind === kind)">
-                <p class="text-muted-foreground text-xs font-medium">{{ kind === 'smart_folder' ? t('Smart folders') : t('Saved searches') }}</p>
-                <div class="flex max-h-36 flex-wrap gap-2 overflow-y-auto">
-                    <div v-for="view in views.filter(item => item.kind === kind)" :key="view.id" class="flex max-w-full items-center rounded-md border" :class="active?.id === view.id ? 'border-primary bg-primary/10' : 'bg-background'">
-                        <Button size="sm" variant="ghost" class="min-w-0 max-w-56 justify-start" :aria-current="active?.id === view.id ? 'page' : undefined" @click="navigate(view.id)">
-                            <FolderSearch v-if="kind === 'smart_folder'" class="size-4 shrink-0 text-primary" /><Bookmark v-else class="size-4 shrink-0 text-primary" /><span class="truncate">{{ view.name }}</span>
-                        </Button>
-                        <Button type="button" size="icon" variant="ghost" class="size-7 shrink-0" :title="t('Edit saved view')" :aria-label="t('Edit saved view') + ': ' + view.name" @click="begin(kind, view)"><Pencil class="size-3.5" /></Button>
-                        <Button type="button" size="icon" variant="ghost" class="size-7 shrink-0 text-muted-foreground hover:text-destructive" :title="t('Remove saved view')" :aria-label="t('Remove saved view') + ': ' + view.name" @click="deleting = view; deleteForm.clearErrors()"><Trash2 class="size-3.5" /></Button>
+    <div class="flex shrink-0 items-center gap-1" data-test="saved-file-views">
+        <PopoverRoot
+            v-for="kind in viewKinds"
+            :key="kind"
+            :open="menuOpen === kind"
+            @update:open="value => { if (value) menuOpen = kind; else if (menuOpen === kind) menuOpen = null; }"
+        >
+            <PopoverTrigger as-child>
+                <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="outline"
+                    class="data-[state=open]:bg-accent"
+                    :class="active?.kind === kind ? 'border-primary text-primary' : ''"
+                    :aria-label="menuLabel(kind)"
+                    :title="menuLabel(kind)"
+                    :data-test="`saved-view-${kind}-trigger`"
+                >
+                    <FolderSearch v-if="kind === 'smart_folder'" class="size-4" />
+                    <Bookmark v-else class="size-4" />
+                </Button>
+            </PopoverTrigger>
+            <PopoverPortal>
+                <PopoverContent
+                    align="start"
+                    :side-offset="6"
+                    :collision-padding="8"
+                    :aria-label="menuLabel(kind)"
+                    class="bg-popover text-popover-foreground z-50 w-72 max-w-[calc(100vw-1rem)] max-h-(--reka-popover-content-available-height) overflow-y-auto rounded-lg border p-2 shadow-lg"
+                >
+                    <div class="flex items-center justify-between gap-2 px-2 py-1">
+                        <h2 class="text-sm font-semibold">{{ menuLabel(kind) }}</h2>
+                        <span class="text-muted-foreground text-xs">{{ viewsByKind[kind].length }}</span>
                     </div>
-                </div>
-            </template>
-        </div>
+                    <Button type="button" size="sm" variant="ghost" class="w-full justify-start" :disabled="!canSaveCurrent" :data-test="`saved-view-${kind}-create`" @click="begin(kind)">
+                        <Plus class="size-4" />{{ createLabel(kind) }}
+                    </Button>
+                    <p v-if="!canSaveCurrent" class="text-muted-foreground px-2 py-1 text-xs">{{ t('Protected metadata and trash searches cannot be saved.') }}</p>
+                    <p v-else-if="!viewsByKind[kind].length" class="text-muted-foreground px-2 py-1 text-xs">{{ t('Save your current filters or create a virtual folder. No files are copied.') }}</p>
+                    <div v-if="viewsByKind[kind].length" class="mt-1 space-y-0.5 border-t pt-1">
+                        <div v-for="view in viewsByKind[kind]" :key="view.id" class="flex min-w-0 items-center rounded-md" :class="active?.id === view.id ? 'bg-primary/10' : ''">
+                            <Button size="sm" variant="ghost" class="min-w-0 flex-1 justify-start px-2" :aria-current="active?.id === view.id ? 'page' : undefined" :title="view.name" @click="navigate(view.id)">
+                                <FolderSearch v-if="kind === 'smart_folder'" class="size-4 shrink-0 text-primary" /><Bookmark v-else class="size-4 shrink-0 text-primary" /><span class="truncate">{{ view.name }}</span>
+                            </Button>
+                            <Button type="button" size="icon-sm" variant="ghost" class="size-7 shrink-0" :title="t('Edit saved view')" :aria-label="t('Edit saved view') + ': ' + view.name" @click="begin(kind, view)"><Pencil class="size-3.5" /></Button>
+                            <Button type="button" size="icon-sm" variant="ghost" class="size-7 shrink-0 text-muted-foreground hover:text-destructive" :title="t('Remove saved view')" :aria-label="t('Remove saved view') + ': ' + view.name" @click="menuOpen = null; deleting = view; deleteForm.clearErrors()"><Trash2 class="size-3.5" /></Button>
+                        </div>
+                    </div>
+                </PopoverContent>
+            </PopoverPortal>
+        </PopoverRoot>
         <Dialog :open="open" @update:open="value => !form.processing && (open = value)">
             <DialogContent class="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
                 <DialogTitle>{{ target ? t('Edit saved view') : form.kind === 'smart_folder' ? t('New smart folder') : t('Save search') }}</DialogTitle>
@@ -185,5 +223,5 @@ function remove(): void {
                 <DialogFooter><Button variant="outline" :disabled="deleteForm.processing" @click="deleting = null">{{ t('Cancel') }}</Button><Button variant="destructive" :disabled="deleteForm.processing" @click="remove">{{ t('Remove') }}</Button></DialogFooter>
             </DialogContent>
         </Dialog>
-    </section>
+    </div>
 </template>

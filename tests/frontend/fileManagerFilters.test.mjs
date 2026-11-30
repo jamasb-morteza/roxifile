@@ -266,3 +266,28 @@ test('nested file condition trees count every node and clone without sharing chi
     assert.equal(tree[0].conditions[1].conditions[0].value, 'pdf');
     assert.equal(countFileConditionNodes([]), 0);
 });
+
+test('saved views are compact toolbar controls with management inside popovers', async () => {
+    const toolbarStart = source.indexOf('data-test="file-manager-toolbar"');
+    const toolbarEnd = source.indexOf('<!-- Upload cards -->', toolbarStart);
+    const toolbar = source.slice(toolbarStart, toolbarEnd);
+    assert.ok(toolbarStart > 0 && toolbarEnd > toolbarStart);
+    assert.equal(source.match(/<SavedFileViews\s/g)?.length, 1);
+    assert.match(toolbar, /data-test="files-search"/);
+    assert.match(toolbar, /<SavedFileViews\s/);
+    assert.match(toolbar, /data-test="trash-toggle"/);
+    const savedViews = await readFile(
+        new URL("../../resources/js/components/SavedFileViews.vue", import.meta.url),
+        "utf8",
+    );
+    assert.match(savedViews, /v-for="kind in viewKinds"/);
+    assert.match(savedViews, /const viewKinds = \['smart_folder', 'saved_search'\]/);
+    assert.match(savedViews, /<PopoverTrigger as-child>/);
+    assert.match(savedViews, /size="icon-sm"/);
+    const popover = savedViews.slice(savedViews.indexOf('<PopoverContent'), savedViews.indexOf('</PopoverContent>'));
+    assert.match(popover, /:disabled="!canSaveCurrent"/);
+    assert.match(popover, /@click="begin\(kind\)"/);
+    assert.match(popover, /@click="navigate\(view.id\)"/);
+    assert.match(popover, /@click="begin\(kind, view\)"/);
+    assert.match(popover, /deleting = view/);
+});

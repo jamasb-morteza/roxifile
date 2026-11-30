@@ -2623,24 +2623,6 @@ const { t } = useLocalization();
             Storage Chats.
         </p>
 
-        <ConnectionVault
-            v-if="
-                selectedConnection &&
-                selectedConnection.encryption_mode !== 'none'
-            "
-            :key="selectedConnection.id"
-            :context="{
-                userId: sessionUserId,
-                connectionId: selectedConnection.id,
-            }"
-            :mode="selectedConnection.encryption_mode"
-            :envelope="selectedConnection.vault_envelope"
-            @unlocked="unlockConnection"
-            @locked="lockVault"
-            @configured="
-                router.reload({ only: ['connections', 'vault_connections'] })
-            "
-        />
 
         <p
             v-if="privateConnection"
@@ -2665,21 +2647,18 @@ const { t } = useLocalization();
             </Badge>
         </div>
 
-        <SavedFileViews :views="saved_views ?? []" :active="activeSavedView" :current="currentSavedFilters" :can-save-current="!privateConnection && !filters.trash && !saved_view_unavailable" :tags="tagOptions" :connections="savableConnections" :directory="directory" />
-        <div v-if="activeSavedView" class="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-sm">
-            <Badge variant="secondary">{{ activeSavedView.kind === 'smart_folder' ? t('Smart folder') : t('Saved search') }}</Badge>
-            <span class="min-w-0 flex-1">{{ saved_view_unavailable ? t('A saved view contains an unavailable tag, folder or storage source.') : t('Matching files update automatically. Changing filters opens a regular search.') }}</span>
-            <Button size="sm" variant="ghost" @click="openDirectory(null)"><X class="size-4" />{{ t('Close view') }}</Button>
-        </div>
+        <p v-if="activeSavedView && saved_view_unavailable" class="text-destructive text-sm" role="alert">
+            {{ t('A saved view contains an unavailable tag, folder or storage source.') }}
+        </p>
         <!-- Toolbar -->
-        <div class="flex flex-wrap items-center gap-2">
-            <div class="relative w-full max-w-xs">
+        <div class="flex flex-wrap items-center gap-2" data-test="file-manager-toolbar">
+            <div class="relative min-w-0 flex-1 basis-48 sm:max-w-xs">
                 <Search
-                    class="text-muted-foreground absolute top-2.5 left-2.5 size-4"
+                    class="text-muted-foreground pointer-events-none absolute start-2.5 top-2 size-4"
                 />
                 <Input
                     v-model="search"
-                    class="pl-8"
+                    class="h-8 ps-8"
                     type="search"
                     placeholder="Search files…"
                     data-test="files-search"
@@ -2915,6 +2894,30 @@ const { t } = useLocalization();
                     </form>
                 </SheetContent>
             </Sheet>
+            <SavedFileViews :views="saved_views ?? []" :active="activeSavedView" :current="currentSavedFilters" :can-save-current="!privateConnection && !filters.trash && !saved_view_unavailable" :tags="tagOptions" :connections="savableConnections" :directory="directory" />
+            <ConnectionVault
+                v-if="
+                    selectedConnection &&
+                    selectedConnection.encryption_mode !== 'none'
+                "
+                compact
+                :key="selectedConnection.id"
+                :context="{
+                    userId: sessionUserId,
+                    connectionId: selectedConnection.id,
+                }"
+                :mode="selectedConnection.encryption_mode"
+                :envelope="selectedConnection.vault_envelope"
+                @unlocked="unlockConnection"
+                @locked="lockVault"
+                @configured="
+                    router.reload({ only: ['connections', 'vault_connections'] })
+                "
+            />
+            <div v-if="activeSavedView" class="flex min-w-0 items-center gap-1 rounded-md border px-1.5" :title="t('Matching files update automatically. Changing filters opens a regular search.')">
+                <Badge variant="secondary">{{ activeSavedView.kind === 'smart_folder' ? t('Smart folder') : t('Saved search') }}</Badge>
+                <Button type="button" size="icon-sm" variant="ghost" class="size-7" :title="t('Close view')" :aria-label="t('Close view')" @click="openDirectory(null)"><X class="size-4" /></Button>
+            </div>
             <div class="grow" />
 
             <Button

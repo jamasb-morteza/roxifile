@@ -910,10 +910,12 @@ window.player = createApp(MediaPlayback, {
                 'document.querySelector("[data-test=media-viewer] [role=alert]")?.textContent.includes("Unlock this file")',
             );
             await click('Close');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') !== null");
             await fill('vault-unlock-19', 'separate media vault password');
-            await click('Unlock on this device');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-unlock]').click()");
             await waitFor(
-                'document.body.innerText.includes("Unlocked on this page")',
+                'document.querySelector("[data-test=vault-toolbar-trigger]")?.dataset.vaultState === "unlocked"',
             );
             await previewRow(4);
             await waitFor(
@@ -939,14 +941,18 @@ window.player = createApp(MediaPlayback, {
                 'window.protectedVideo=document.querySelector("[data-test=media-viewer] video"); void protectedVideo.play(); true',
             );
             await waitFor('protectedVideo && !protectedVideo.paused');
-            await click('Lock vault and cancel local transfers');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.querySelector('[data-test=vault-toolbar-lock]') !== null");
+            await evaluate("document.querySelector('[data-test=vault-toolbar-lock]').click()");
             await waitFor(
                 'protectedVideo.paused && !protectedVideo.hasAttribute("src")',
             );
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') !== null");
             await fill('vault-unlock-19', 'separate media vault password');
-            await click('Unlock on this device');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-unlock]').click()");
             await waitFor(
-                'document.body.innerText.includes("Unlocked on this page")',
+                'document.querySelector("[data-test=vault-toolbar-trigger]")?.dataset.vaultState === "unlocked"',
             );
             await evaluate("fetch('/__use_tampered_video',{method:'POST'})");
             await previewRow(5);

@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { useHttp } from '@inertiajs/vue3';
+import { LockKeyhole, LockKeyholeOpen } from '@lucide/vue';
+import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui';
+import { useLocalization } from '@/composables/useLocalization';
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -23,12 +26,15 @@ const props = defineProps<{
     mode: string;
     envelope?: VaultEnvelope | null;
     canConfigure?: boolean;
+    compact?: boolean;
 }>();
 const emit = defineEmits<{
     configured: [];
     unlocked: [key: CryptoKey];
     locked: [connectionId: number];
 }>();
+const { t } = useLocalization();
+const popoverOpen = ref(false);
 const password = ref('');
 const scope = ref<'contents' | 'contents_and_metadata'>('contents');
 const newPassword = ref('');
@@ -51,8 +57,29 @@ let generation = 0;
 let logoutEpoch = browserLogoutEpoch(props.context.userId);
 let unsubscribeBrowserCopies: (() => void) | undefined;
 
+function setPopoverOpen(value: boolean): void {
+    if (!value && busy.value) return;
+    popoverOpen.value = value;
+    if (!value) {
+        generation++;
+        password.value = '';
+        useRecovery.value = false;
+        error.value = '';
+    }
+}
+
+function toggleCompactRecovery(): void {
+    if (busy.value) return;
+    generation++;
+    useRecovery.value = !useRecovery.value;
+    password.value = '';
+    error.value = '';
+}
+
 function reset(): void {
     generation++;
+    popoverOpen.value = false;
+    if (props.compact) useRecovery.value = false;
     busy.value = false;
     password.value = '';
     newPassword.value = '';
@@ -190,6 +217,10 @@ async function unlock(): Promise<void> {
         );
         if (current !== generation) return;
         unlocked.value = true;
+        if (props.compact) {
+            popoverOpen.value = false;
+            useRecovery.value = false;
+        }
         emit('unlocked', key);
     } catch (reason) {
         if (current !== generation) return;
@@ -308,9 +339,77 @@ async function changePassword(): Promise<void> {
 </script>
 
 <template>
+    <PopoverRoot
+        v-if="compact && mode !== 'none'"
+        :open="popoverOpen"
+        @update:open="setPopoverOpen"
+    >
+        <PopoverTrigger as-child>
+            <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                class="data-[state=open]:bg-accent"
+                :class="unlocked ? 'text-emerald-500' : 'text-amber-500'"
+                :title="unlocked ? t('Vault unlocked') : t('Vault locked')"
+                :aria-label="unlocked ? t('Vault unlocked') : t('Vault locked')"
+                :data-vault-state="unlocked ? 'unlocked' : 'locked'"
+                data-test="vault-toolbar-trigger"
+            >
+                <LockKeyholeOpen v-if="unlocked" class="size-4" />
+                <LockKeyhole v-else class="size-4" />
+            </Button>
+        </PopoverTrigger>
+        <PopoverPortal>
+            <PopoverContent
+                align="start"
+                :side-offset="6"
+                :collision-padding="8"
+                :aria-label="unlocked ? t('Vault unlocked') : t('Vault locked')"
+                class="bg-popover text-popover-foreground z-50 w-72 max-w-[calc(100vw-1rem)] rounded-lg border p-3 shadow-lg"
+                data-test="vault-toolbar-popover"
+                @escape-key-down="event => { if (busy) event.preventDefault(); }"
+                @interact-outside="event => { if (busy) event.preventDefault(); }"
+            >
+                <div class="space-y-2">
+                    <div class="flex items-center gap-2 text-sm font-medium">
+                        <LockKeyholeOpen v-if="unlocked" class="size-4 text-emerald-500" />
+                        <LockKeyhole v-else class="size-4 text-amber-500" />
+                        {{ unlocked ? t('Vault unlocked') : t('Vault locked') }}
+                    </div>
+                    <Button v-if="unlocked" type="button" size="sm" variant="outline" class="w-full" :title="t('Lock vault and cancel local transfers')" data-test="vault-toolbar-lock" @click="reset">
+                        <LockKeyhole class="size-4" />{{ t('Lock') }}
+                    </Button>
+                    <form v-else-if="activeEnvelope" class="space-y-2" @submit.prevent="unlock">
+                        <Label :for="`vault-unlock-${context.connectionId}`">{{ useRecovery ? t('Recovery key') : t('Vault password') }}</Label>
+                        <Input
+                            :id="`vault-unlock-${context.connectionId}`"
+                            v-model="password"
+                            type="password"
+                            autocomplete="off"
+                            :disabled="busy"
+                            class="h-8"
+                        />
+                        <Button type="submit" size="sm" class="w-full" :disabled="busy || !password" data-test="vault-toolbar-unlock">
+                            {{ busy ? t('Unlocking…') : t('Unlock') }}
+                        </Button>
+                        <button type="button" class="text-muted-foreground hover:text-foreground text-xs underline-offset-2 hover:underline" :disabled="busy" @click="toggleCompactRecovery">
+                            {{ useRecovery ? t('Vault password') : t('Recovery key') }}
+                        </button>
+                        <template v-if="useRecovery">
+                            <Label :for="`vault-import-${context.connectionId}`" class="text-xs">{{ t('Import recovery file') }}</Label>
+                            <input :id="`vault-import-${context.connectionId}`" type="file" accept=".json,application/json" :disabled="busy" class="w-full min-w-0 text-xs" @change="importRecovery" />
+                        </template>
+                    </form>
+                    <p v-else role="alert" class="text-destructive text-sm">{{ t('Vault material is unavailable. Reload this page.') }}</p>
+                    <p v-if="error" role="alert" class="text-destructive text-xs">{{ error }}</p>
+                </div>
+            </PopoverContent>
+        </PopoverPortal>
+    </PopoverRoot>
     <section
-        v-if="mode !== 'none' || canConfigure"
         class="flex flex-col gap-3 rounded-lg border p-4"
+        v-else-if="mode !== 'none' || canConfigure"
         aria-label="Connection encryption"
     >
         <template v-if="mode === 'none'">

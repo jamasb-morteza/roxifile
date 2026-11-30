@@ -450,11 +450,29 @@ void test(
             });
             await open();
             envelope = await evaluate('window.envelope');
+            assert.equal(await evaluate("document.getElementById('vault-unlock-19') === null"), true);
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') !== null");
+            await fill('vault-unlock-19', 'discard this password');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') === null");
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') !== null");
+            assert.equal(await evaluate("document.getElementById('vault-unlock-19').value"), '');
+            await fill('vault-unlock-19', 'wrong password');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-unlock]').click()");
+            await waitFor("document.querySelector('[data-test=vault-toolbar-popover] [role=alert]') !== null");
+            assert.equal(await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').dataset.vaultState"), 'locked');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') === null");
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') !== null");
             await fill('vault-unlock-19', 'separate vault password');
-            await click('Unlock on this device');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-unlock]').click()");
             await waitFor(
-                "document.body.innerText.includes('Unlocked on this page')",
+                "document.querySelector('[data-test=vault-toolbar-trigger]')?.dataset.vaultState === 'unlocked'",
             );
+            await waitFor("document.getElementById('vault-unlock-19') === null");
             await waitFor(
                 "Array.from(document.querySelectorAll('[data-test=file-row]')).some(row => row.innerText.includes('private-picture.png'))",
             );
@@ -686,7 +704,7 @@ void test(
             await waitForIn('window.ready === true', logoutSessionId);
             await evaluateIn('window.logout()', logoutSessionId);
             await waitFor(
-                "!document.body.innerText.includes('renamed-private.txt') && !document.body.innerText.includes('Unlocked on this page')",
+                "!document.body.innerText.includes('renamed-private.txt') && document.querySelector('[data-test=vault-toolbar-trigger]')?.dataset.vaultState === 'locked'",
             );
             assert.equal(
                 await evaluate(
@@ -700,8 +718,10 @@ void test(
                 ),
                 true,
             );
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') !== null");
             await fill('vault-unlock-19', 'separate vault password');
-            await click('Unlock on this device');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-unlock]').click()");
             await waitFor(
                 "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === 'renamed-private.txt')",
             );
@@ -711,7 +731,7 @@ void test(
                 "!document.body.innerText.includes('renamed-private.txt')",
             );
             await waitFor(
-                "document.body.innerText.includes('encrypted · Locked')",
+                "document.querySelector('[data-test=vault-toolbar-trigger]')?.dataset.vaultState === 'locked'",
             );
             assert.equal(
                 await evaluate(
@@ -722,14 +742,18 @@ void test(
             userId = 7;
             await evaluate("new Promise((resolve,reject)=>window.testRouter.reload({only:['auth'],onSuccess:page=>resolve(page.props.auth.user.id),onError:reject,onCancel:()=>reject(new Error('Account reload cancelled'))}))");
             await waitFor(
-                "document.getElementById('vault-unlock-19') !== null",
+                "document.querySelector('[data-test=vault-toolbar-trigger]')?.dataset.vaultState === 'locked'",
             );
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.getElementById('vault-unlock-19') !== null");
             await fill('vault-unlock-19', 'separate vault password');
-            await click('Unlock on this device');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-unlock]').click()");
             await waitFor(
                 "Array.from(document.querySelectorAll('button')).some(b => b.textContent.trim() === 'renamed-private.txt')",
             );
-            await click('Lock vault and cancel local transfers');
+            await evaluate("document.querySelector('[data-test=vault-toolbar-trigger]').click()");
+            await waitFor("document.querySelector('[data-test=vault-toolbar-lock]') !== null");
+            await evaluate("document.querySelector('[data-test=vault-toolbar-lock]').click()");
             await waitFor(
                 "!document.body.innerText.includes('renamed-private.txt')",
             );
@@ -747,7 +771,7 @@ void test(
             );
             await evaluate('window.testRouter.reload()');
             await waitFor(
-                "document.body.innerText.includes('encrypted · Locked')",
+                "document.querySelector('[data-test=vault-toolbar-trigger]')?.dataset.vaultState === 'locked'",
             );
             assert.equal(
                 await evaluate(
