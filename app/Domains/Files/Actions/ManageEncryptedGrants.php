@@ -7,6 +7,7 @@ use App\Domains\Files\Enums\FileStatus;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Services\EncryptedGrantEnvelope;
+use App\Domains\Files\Services\EncryptedGrantTransactions;
 use App\Domains\Identity\Actions\ManageSharingContacts;
 use App\Domains\Identity\Actions\ManageSharingDevices;
 use App\Domains\Identity\Models\User;
@@ -27,6 +28,7 @@ class ManageEncryptedGrants
     private const MAX_BYTES = 64 * 1024 * 1024;
 
     public function __construct(
+        private readonly EncryptedGrantTransactions $transactions,
         private readonly ManageEncryptedCollections $collections,
         private readonly ManageSharingDevices $devices,
         private readonly ManageSharingContacts $contacts,
@@ -46,7 +48,7 @@ class ManageEncryptedGrants
     private function accounts(int $ownerId, int $recipientId): array
     {
         abort_if($ownerId === $recipientId, 404);
-        $users = User::query()->whereIn('id', [$ownerId, $recipientId])->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        $users = $this->transactions->lockAccounts($ownerId, $recipientId);
         foreach ([$ownerId, $recipientId] as $id) {
             $user = $users->get($id);
             abort_unless($user && $user->hasVerifiedEmail() && $user->deletion_requested_at === null, 404);
@@ -107,6 +109,10 @@ class ManageEncryptedGrants
             $this->devices->assertScope($owner, $scope);
             $recipientScope = $this->devices->scope($recipient);
             $instance = $this->scopes->forUser($owner)['instance'];
+            $context = $p['collection_context'] ?? null;
+            if ($context !== null) {
+                $this->collections->lockActiveCollection($context[0]);
+            }
             $file = $this->source($owner->id, (int) $p['file_id']);
             $senderCard = $this->envelopes->card($p['sender_card'], $p['sender_digest'], $instance, $owner->id);
             $recipientCard = $this->envelopes->card($p['recipient_card'], $p['recipient_digest'], $instance, $recipient->id);
@@ -122,7 +128,6 @@ class ManageEncryptedGrants
             $this->envelopes->assertDistribution($p['signed_envelope'], $distribution, $senderCard['signing_key']);
             $expires = Carbon::parse($p['expires_at'])->utc();
             abort_unless($expires->isFuture() && $expires->lte(now()->addDays(30)), 422);
-            $context = $p['collection_context'] ?? null;
             if ($context !== null) {
                 $this->collections->authorizeGrant($context, $owner, $recipient, $file);
             }
@@ -243,9 +248,7 @@ class ManageEncryptedGrants
             $grant = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('id', $id)->lockForUpdate()->first();
             abort_unless($grant, 404);
             if ($grant->revoked_at === null) {
-                DB::table('encrypted_file_grants')->where('id', $id)->update(['revoked_at' => now(), 'signed_envelope' => '', 'presentation_manifest' => null, 'metadata_sidecar' => null]);
-                DB::table('encrypted_grant_challenges')->where('grant_id', $id)->delete();
-                $this->audit($id, $owner->id, 'revoked');
+                $this->transactions->retire([$id], $owner->id, 'revoked');
             }
         });
     }
@@ -321,14 +324,7 @@ class ManageEncryptedGrants
         abort_unless(in_array($operation, ['prepare', 'status', 'key', 'download'], true), 404);
         // Consume in a separate transaction: failed proofs and failed operations cannot replay.
         $accepted = $this->withGrant($actor, $scope, $id, function ($grant, File $file, User $recipient) use ($id, $operation, $sessionId, $data): ?string {
-            $challenge = DB::table('encrypted_grant_challenges')->where('grant_id', $id)->where('id', $data->attributes['challenge_id'])
-                ->where('operation', $operation)->lockForUpdate()->first();
-            abort_unless($challenge && hash_equals($challenge->session_binding, $this->binding($recipient, $sessionId)), 404);
-            DB::table('encrypted_grant_challenges')->where('id', $challenge->id)->delete();
-
-            return now()->lt(Carbon::parse($challenge->expires_at))
-                && hash_equals($challenge->proof_hash, hash('sha256', $data->attributes['proof']))
-                ? $challenge->session_binding : null;
+            return $this->transactions->consumeProof($id, $data->attributes['challenge_id'], $operation, $this->binding($recipient, $sessionId), $data->attributes['proof']);
         });
         abort_unless($accepted !== null, 422, 'Invalid or expired device proof.');
 
@@ -374,8 +370,7 @@ class ManageEncryptedGrants
                 $read = hash_update_stream($hash, $stream, $file->size + 1);
                 abort_unless($read === $file->size && hash_equals($file->checksum, hash_final($hash)), 409, 'Prepared ciphertext changed.');
                 abort_unless(rewind($stream), 409);
-                DB::table('encrypted_file_grants')->where('id', $id)->increment('download_count');
-                $this->audit($id, $recipient->id, 'download_started');
+                $this->transactions->chargeDownload($id, $recipient->id);
 
                 return response()->stream(function () use ($stream): void {
                     try {

@@ -1,0 +1,339 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
+use App\Domains\Files\Models\File;
+use App\Domains\Files\Services\EncryptedGrantTransactions;
+use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Models\TelegramConnection;
+use App\Http\Middleware\RequireEncryptedGrantCandidate;
+use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+
+require __DIR__.'/../../vendor/autoload.php';
+
+function check(bool $condition, string $message): void
+{
+    if (! $condition) {
+        throw new RuntimeException($message);
+    }
+}
+
+$root = getenv('ROXI_PG_TEST_ROOT');
+check(PHP_SAPI === 'cli' && is_string($root) && preg_match('~^/tmp/roxifile-pg-test\.[A-Za-z0-9]{8}$~D', $root) === 1
+    && realpath($root) === $root && (fileperms($root) & 0777) === 0700, 'Private test cluster required.');
+check(getenv('APP_ENV') === 'testing' && getenv('DB_HOST') === $root.'/socket' && getenv('DB_DATABASE') === 'roxi_concurrency'
+    && getenv('DB_USERNAME') === 'roxi_test' && getenv('DB_PORT') === '55432' && getenv('DB_URL') === '', 'Unsafe database configuration.');
+
+// Validate the actual server before booting Laravel. No application .env is read.
+$probe = new PDO('pgsql:host='.$root.'/socket;port=55432;dbname=roxi_concurrency', 'roxi_test', '', [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$actual = $probe->query("SELECT current_database() AS db, current_user AS role, current_setting('data_directory') AS data_dir, current_setting('listen_addresses') AS listen, current_setting('unix_socket_directories') AS socket")->fetch(PDO::FETCH_ASSOC);
+check($actual === ['db' => 'roxi_concurrency', 'role' => 'roxi_test', 'data_dir' => $root.'/data', 'listen' => '', 'socket' => $root.'/socket'], 'Wrong PostgreSQL instance.');
+$probe = null;
+$app = require __DIR__.'/../../bootstrap/app.php';
+$app->useEnvironmentPath($root);
+$app->useStoragePath($root.'/storage');
+$app->make(Kernel::class)->bootstrap();
+check($app->environment('testing') && DB::connection()->getDatabaseName() === 'roxi_concurrency'
+    && DB::connection()->getConfig('host') === $root.'/socket', 'Laravel database mismatch.');
+Http::preventStrayRequests();
+Queue::fake();
+$tx = app(EncryptedGrantTransactions::class);
+
+function uuid(): string
+{
+    return (string) Str::uuid();
+}
+function grant(int $owner, int $recipient, int $file): string
+{
+    $id = uuid();
+    $row = array_fill_keys(['owner_scope', 'recipient_scope', 'sender_fingerprint', 'sender_digest', 'recipient_fingerprint', 'recipient_digest', 'snapshot'], str_repeat('a', 64));
+    DB::table('encrypted_file_grants')->insert([...$row, 'id' => $id, 'owner_id' => $owner, 'recipient_id' => $recipient, 'file_id' => $file,
+        'signed_envelope' => 'synthetic', 'presentation_manifest' => 'synthetic', 'expires_at' => now()->addHour(), 'download_limit' => 1, 'download_count' => 0, 'created_at' => now()]);
+
+    return $id;
+}
+function challenge(string $grant): string
+{
+    $id = uuid();
+    DB::table('encrypted_grant_challenges')->insert(['id' => $id, 'grant_id' => $grant, 'operation' => 'download', 'session_binding' => str_repeat('b', 64), 'proof_hash' => hash('sha256', 'fixture-proof'), 'expires_at' => now()->addMinutes(5)]);
+
+    return $id;
+}
+function lockedGrant(string $id): object
+{
+    $row = DB::table('encrypted_file_grants')->where('id', $id)->lockForUpdate()->first();
+    abort_unless($row && $row->revoked_at === null && $row->download_count < $row->download_limit, 404);
+
+    return $row;
+}
+function runOperation(array $job): array
+{
+    $tx = app(EncryptedGrantTransactions::class);
+    try {
+        $result = DB::transaction(function () use ($tx, $job) {
+            $tx->lockAccounts(...$job['accounts']);
+            if (isset($job['collection'])) {
+                $collection = DB::table('encrypted_collections')->where('id', $job['collection'])->whereNull('revoked_at')->lockForUpdate()->first();
+                abort_unless($collection, 404);
+            }
+
+            return match ($job['kind']) {
+                'accounts' => true,
+                'invite' => DB::table('encrypted_collection_members')->insert(['id' => $job['member'], 'collection_id' => $job['collection'], 'user_id' => $job['recipient'], 'role' => 'reader', 'account_scope' => str_repeat('b', 64), 'created_at' => now()]),
+                'retire' => (function () use ($tx, $job) {
+                    $tx->retire([$job['grant']], $job['actor'], 'collection_retired');
+
+                    return true;
+                })(),
+                'consume' => (function () use ($tx, $job) {
+                    lockedGrant($job['grant']);
+
+                    return $tx->consumeProof($job['grant'], $job['challenge'], 'download', str_repeat('b', 64), $job['proof'] ?? 'fixture-proof') !== null;
+                })(),
+                'atomic-charge' => (function () use ($tx, $job) {
+                    $tx->chargeDownload($job['grant'], $job['recipient']);
+
+                    return true;
+                })(),
+                'charge' => (function () use ($tx, $job) {
+                    lockedGrant($job['grant']);
+                    $tx->chargeDownload($job['grant'], $job['recipient']);
+
+                    return true;
+                })(),
+                default => throw new LogicException('Unknown operation'),
+            };
+        });
+
+        return ['status' => $result === false ? 422 : 200];
+    } catch (HttpExceptionInterface $e) {
+        return ['status' => $e->getStatusCode()];
+    }
+}
+if (($argv[1] ?? '') === 'worker') {
+    $job = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+    echo json_encode(['pid' => DB::selectOne('SELECT pg_backend_pid() AS pid')->pid]).PHP_EOL;
+    flush();
+    echo json_encode(runOperation($job)).PHP_EOL;
+    exit;
+}
+
+function worker(array $job): array
+{
+    $process = proc_open([PHP_BINARY, __FILE__, 'worker'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    check(is_resource($process), 'Unable to start worker.');
+    fwrite($pipes[0], json_encode($job, JSON_THROW_ON_ERROR));
+    fclose($pipes[0]);
+    stream_set_timeout($pipes[1], 15);
+    $line = fgets($pipes[1]);
+    if (! is_string($line)) {
+        proc_terminate($process);
+        throw new RuntimeException('Worker failed to start: '.stream_get_contents($pipes[2]));
+    }
+
+    return [$process, $pipes, json_decode($line, true, flags: JSON_THROW_ON_ERROR)['pid']];
+}
+function waitBlocked(array $worker): void
+{
+    $deadline = microtime(true) + 5;
+    do {
+        $row = DB::selectOne('SELECT cardinality(pg_blocking_pids(?)) AS blockers', [$worker[2]]);
+        if ((int) $row->blockers > 0) {
+            return;
+        }
+        usleep(20000);
+    } while (microtime(true) < $deadline);
+    throw new RuntimeException('Worker did not contend on a real PostgreSQL lock.');
+}
+function finish(array $worker): int
+{
+    [$proc,$pipes] = $worker;
+    $line = fgets($pipes[1]);
+    $err = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $rc = proc_close($proc);
+    check($rc === 0 && is_string($line), 'Worker failed: '.$err);
+
+    return json_decode($line, true, flags: JSON_THROW_ON_ERROR)['status'];
+}
+function race(array $jobs, Closure $lock): array
+{
+    $workers = [];
+    DB::beginTransaction();
+    try {
+        $lock();
+        foreach ($jobs as $job) {
+            $workers[] = worker($job);
+        }
+        foreach ($workers as $worker) {
+            waitBlocked($worker);
+        }
+        DB::commit();
+    } catch (Throwable $e) {
+        DB::rollBack();
+        foreach ($workers as $worker) {
+            proc_terminate($worker[0]);
+            foreach ([1, 2] as $i) {
+                fclose($worker[1][$i]);
+            }
+            proc_close($worker[0]);
+        }
+        throw $e;
+    }
+    $statuses = array_map(finish(...), $workers);
+    sort($statuses);
+
+    return $statuses;
+}
+function pass(string $name): void
+{
+    echo 'PASS '.$name.PHP_EOL;
+}
+
+echo 'PostgreSQL '.DB::selectOne('SHOW server_version')->server_version.PHP_EOL;
+config(['encrypted-sharing.test_candidate' => true]);
+try {
+    RequireEncryptedGrantCandidate::enforce();
+    throw new RuntimeException('Gate accepted PostgreSQL');
+} catch (HttpExceptionInterface $e) {
+    check($e->getStatusCode() === 404, 'Unexpected gate status');
+}
+pass('unmodified candidate gate rejects PostgreSQL even in testing');
+config(['encrypted-sharing.test_candidate' => false]);
+check(Artisan::call('migrate', ['--force' => true]) === 0, 'Migration failed: '.Artisan::output());
+pass('complete application migrations on fresh private cluster');
+
+$owner = User::factory()->create();
+$recipient = User::factory()->create();
+$admin = User::factory()->create();
+$conn = TelegramConnection::factory()->connected()->create(['user_id' => $owner->id, 'encryption_mode' => 'contents_and_metadata']);
+$file = File::factory()->uploaded()->create(['user_id' => $owner->id, 'telegram_connection_id' => $conn->id, 'telegram_account_id' => $conn->telegram_account_id]);
+$a = $owner->id;
+$b = $recipient->id;
+$c = $admin->id;
+$lock = fn () => $tx->lockAccounts($a, $b);
+$id = grant($a, $b, $file->id);
+$proof = challenge($id);
+$job = ['kind' => 'consume', 'accounts' => [$a, $b], 'grant' => $id, 'challenge' => $proof];
+check(race([$job, $job], $lock) === [200, 404], 'Proof replay race accepted twice.');
+check(! DB::table('encrypted_grant_challenges')->where('id', $proof)->exists(), 'Consumed proof remains.');
+pass('concurrent replay: exactly one proof consumed');
+
+$id = grant($a, $b, $file->id);
+$job = ['kind' => 'charge', 'accounts' => [$a, $b], 'grant' => $id, 'recipient' => $b];
+check(race([$job, $job, $job, $job], $lock) === [200, 404, 404, 404], 'Quota race exceeded limit.');
+check((int) DB::table('encrypted_file_grants')->where('id', $id)->value('download_count') === 1, 'Quota not one.');
+check(DB::table('encrypted_grant_events')->where('grant_id', $id)->where('event', 'download_started')->count() === 1, 'Audit count mismatch.');
+pass('four concurrent quota contenders: exactly one accepted');
+
+$id = grant($a, $b, $file->id);
+$proof = challenge($id);
+$job = ['kind' => 'charge', 'accounts' => [$a, $b], 'grant' => $id, 'recipient' => $b];
+check(race([$job], function () use ($tx, $a, $b, $id) {
+    $tx->lockAccounts($a, $b);
+    $tx->retire([$id], $a, 'revoked');
+}) === [404], 'Revoked grant charged.');
+check(DB::table('encrypted_grant_challenges')->where('grant_id', $id)->count() === 0, 'Revocation left proof.');
+check(DB::table('encrypted_file_grants')->where('id', $id)->value('signed_envelope') === '', 'Envelope not erased.');
+pass('revocation commits before waiting delivery: denied and erased');
+
+$id = grant($a, $b, $file->id);
+$proof = challenge($id);
+$job = ['kind' => 'consume', 'accounts' => [$a, $b], 'grant' => $id, 'challenge' => $proof, 'proof' => 'invalid'];
+check(race([$job, $job], $lock) === [404, 422], 'Bad proof was not consumed.');
+pass('concurrent invalid proof: consumed once, replay denied');
+
+$id = grant($a, $b, $file->id);
+$job = ['kind' => 'charge', 'accounts' => [$a, $b], 'grant' => $id, 'recipient' => $b];
+DB::beginTransaction();
+$lock();
+$tx->chargeDownload($id, $b);
+DB::rollBack();
+check((int) DB::table('encrypted_file_grants')->where('id', $id)->value('download_count') === 0 && DB::table('encrypted_grant_events')->where('grant_id', $id)->count() === 0, 'Rollback leaked charge/audit.');
+check(race([$job], $lock) === [200], 'Failed to charge after rollback.');
+pass('transaction rollback keeps quota and audit atomic');
+
+check(race([['kind' => 'accounts', 'accounts' => [$a, $b]], ['kind' => 'accounts', 'accounts' => [$b, $a]]], $lock) === [200, 200], 'Opposite direction lock order failed.');
+pass('opposite-direction account acquisition uses stable order');
+
+$collection = uuid();
+DB::table('encrypted_collections')->insert(['id' => $collection, 'owner_id' => $c, 'kind' => 'playlist', 'label' => 'Fixture', 'created_at' => now()]);
+$id = grant($a, $b, $file->id);
+$proof = challenge($id);
+DB::table('encrypted_file_grants')->where('id', $id)->update(['collection_id' => $collection]);
+$job = ['kind' => 'charge', 'accounts' => [$a, $b], 'collection' => $collection, 'grant' => $id, 'recipient' => $b];
+check(race([$job], function () use ($tx, $c, $collection, $id) {
+    $tx->lockAccounts($c);
+    DB::table('encrypted_collections')->where('id', $collection)->lockForUpdate()->first();
+    $tx->retire([$id], $c, 'collection_retired');
+}) === [404], 'Cross-owner retirement lost race.');
+check(DB::table('encrypted_grant_challenges')->where('grant_id', $id)->count() === 0, 'Retirement left proof.');
+pass('cross-contributor administrator retirement blocks waiting recipient');
+
+$collection = uuid();
+DB::table('encrypted_collections')->insert(['id' => $collection, 'owner_id' => $c, 'kind' => 'playlist', 'label' => 'Fixture', 'created_at' => now()]);
+$job = ['kind' => 'invite', 'accounts' => [$c, $b], 'collection' => $collection, 'recipient' => $b, 'member' => uuid()];
+check(race([$job], function () use ($tx, $b, $collection) {
+    $tx->lockAccounts($b);
+    DB::table('encrypted_collections')->where('id', $collection)->lockForUpdate()->first();
+}) === [200], 'Invitation deadlocked against recipient/collection locks.');
+pass('invitation account/FK ordering under recipient contention');
+
+// A quota update must remain conditional even if a caller already checked the row.
+$id = grant($a, $b, $file->id);
+$job = ['kind' => 'atomic-charge', 'accounts' => [], 'grant' => $id, 'recipient' => $b];
+check(race([$job, $job], fn () => DB::table('encrypted_file_grants')->where('id', $id)->lockForUpdate()->first()) === [200, 404], 'Conditional final charge exceeded quota.');
+check((int) DB::table('encrypted_file_grants')->where('id', $id)->value('download_count') === 1, 'Conditional charge count mismatch.');
+pass('conditional final quota update independently rejects exhausted grant');
+
+$id = grant($a, $b, $file->id);
+$proof = challenge($id);
+$job = ['kind' => 'consume', 'accounts' => [$a, $b], 'grant' => $id, 'challenge' => $proof];
+check(race([$job], $lock) === [200], 'First proof transaction failed.');
+$job = ['kind' => 'charge', 'accounts' => [$a, $b], 'grant' => $id, 'recipient' => $b];
+check(race([$job], function () use ($tx, $a, $file) {
+    $tx->lockAccounts($a);
+    app(RevokeEncryptedGrantsForFiles::class)->handle($a, File::query()->whereKey($file->id));
+}) === [404], 'Delivery after committed proof and source retirement was accepted.');
+check((int) DB::table('encrypted_file_grants')->where('id', $id)->value('download_count') === 0, 'Source retirement leaked a charge.');
+check(DB::table('encrypted_grant_events')->where('grant_id', $id)->where('event', 'source_deleted')->count() === 1, 'Source retirement audit missing.');
+pass('source retirement between committed proof and delivery denies transfer');
+
+$id = grant($a, $b, $file->id);
+$job = ['kind' => 'atomic-charge', 'accounts' => [$a, $b], 'grant' => $id, 'recipient' => $b];
+check(race([$job], function () use ($tx, $a, $b, $id) {
+    $tx->lockAccounts($a, $b);
+    DB::table('encrypted_file_grants')->where('id', $id)->update(['expires_at' => now()->subSecond()]);
+}) === [404], 'Expired grant charged.');
+pass('final conditional charge rejects expiry while waiting');
+
+$collection = uuid();
+DB::table('encrypted_collections')->insert(['id' => $collection, 'owner_id' => $c, 'kind' => 'playlist', 'label' => 'Batch fixture', 'created_at' => now()]);
+$ids = [];
+for ($i = 0; $i < 105; $i++) {
+    $id = grant($a, $b, $file->id);
+    $ids[] = $id;
+    challenge($id);
+}
+DB::table('encrypted_file_grants')->whereIn('id', $ids)->update(['collection_id' => $collection]);
+$selection = DB::table('encrypted_file_grants')->where('collection_id', $collection);
+DB::transaction(function () use ($tx, $c, $collection, $selection) {
+    $tx->lockAccounts($c);
+    DB::table('encrypted_collections')->where('id', $collection)->lockForUpdate()->first();
+    $tx->retire($selection, $c, 'collection_retired');
+    $tx->retire($selection, $c, 'collection_retired');
+});
+check((clone $selection)->whereNotNull('revoked_at')->whereNull('presentation_manifest')->whereNull('metadata_sidecar')->where('signed_envelope', '')->count() === 105, 'Batch retirement incomplete.');
+check(DB::table('encrypted_grant_challenges')->whereIn('grant_id', $ids)->count() === 0, 'Batch retirement left proofs.');
+check(DB::table('encrypted_grant_events')->whereIn('grant_id', $ids)->count() === 105, 'Batch retirement audit is not idempotent.');
+pass('105-row retirement crosses batch boundary and is idempotent');
+
+echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;

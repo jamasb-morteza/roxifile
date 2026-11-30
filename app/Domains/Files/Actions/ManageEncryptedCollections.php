@@ -4,6 +4,7 @@ namespace App\Domains\Files\Actions;
 
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
+use App\Domains\Files\Services\EncryptedGrantTransactions;
 use App\Domains\Identity\Actions\ManageSharingDevices;
 use App\Domains\Identity\Models\User;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
@@ -12,7 +13,7 @@ use Illuminate\Support\Str;
 
 class ManageEncryptedCollections
 {
-    public function __construct(private readonly ManageSharingDevices $devices) {}
+    public function __construct(private readonly ManageSharingDevices $devices, private readonly EncryptedGrantTransactions $transactions) {}
 
     private function verify(User $user, string $scope): void
     {
@@ -120,12 +121,17 @@ class ManageEncryptedCollections
         $this->verify($actor, $scope);
 
         return DB::transaction(function () use ($actor, $scope, $id, $userId, $role): array {
-            $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+            abort_if($actor->id === $userId, 403);
+            // Membership insertion takes an FK lock on the invited account.
+            // Lock both accounts in ascending order before the collection.
+            $accounts = $this->transactions->lockAccounts($actor->id, $userId);
+            $actor = $accounts->get($actor->id);
+            $user = $accounts->get($userId);
+            abort_unless($actor && $user && $user->hasVerifiedEmail() && $user->deletion_requested_at === null, 404);
             $this->verify($actor, $scope);
             $collection = $this->lockActiveCollection($id);
-            abort_unless($this->member($collection, $actor)->role === 'owner' && $actor->id !== $userId, 403);
+            abort_unless($this->member($collection, $actor)->role === 'owner', 403);
             abort_unless(in_array($role, ['reader', 'contributor'], true) && ($role !== 'contributor' || $collection->kind === 'playlist'), 422);
-            $user = User::query()->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->findOrFail($userId);
             $members = DB::table('encrypted_collection_members')->where('collection_id', $id);
             abort_if((clone $members)->where('user_id', $userId)->whereNull('revoked_at')->exists()
                 || (clone $members)->whereNull('revoked_at')->count() >= 100 || $members->count() >= 1000, 409);
@@ -242,12 +248,6 @@ class ManageEncryptedCollections
         } elseif ($kind === 'entry') {
             $grants->where('collection_entry_id', $target);
         }
-        // Stable order and bounded chunks limit memory and parameter count.
-        $grants->select('id')->orderBy('id')->lockForUpdate()->chunkById(100, function ($rows) use ($actor): void {
-            $ids = $rows->pluck('id');
-            DB::table('encrypted_file_grants')->whereIn('id', $ids)->update(['revoked_at' => now(), 'signed_envelope' => '', 'presentation_manifest' => null, 'metadata_sidecar' => null]);
-            DB::table('encrypted_grant_challenges')->whereIn('grant_id', $ids)->delete();
-            DB::table('encrypted_grant_events')->insert($ids->map(fn ($id) => ['grant_id' => $id, 'actor_id' => $actor, 'event' => 'collection_retired', 'created_at' => now()])->all());
-        });
+        $this->transactions->retire($grants, $actor, 'collection_retired');
     }
 }
