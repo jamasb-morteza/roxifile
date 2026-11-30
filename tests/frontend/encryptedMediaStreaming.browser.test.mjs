@@ -31,7 +31,37 @@ void test(
                     await server.transformIndexHtml(
                         req.url,
                         `<html><body><video controls></video><script type="module">
-                        import { encryptFile, decryptFileStream } from '/resources/js/lib/contentsEncryption.ts';
+                        import { encryptFile, decryptFileStream, createSharingDeviceKey, sharingDeviceFingerprint, wrapSharedFileKey, openSharedFileStream } from '/resources/js/lib/contentsEncryption.ts';
+                        window.runEncryptedSharingTest = async () => {
+                            const owner = { userId: 7, connectionId: 19 };
+                            const material = crypto.getRandomValues(new Uint8Array(32));
+                            const vault = await crypto.subtle.importKey('raw', material, 'HKDF', false, ['deriveKey']);
+                            material.fill(0);
+                            const bytes = new Uint8Array(1048576 + 17).fill(42);
+                            const encrypted = await encryptFile(new Blob([bytes]), vault, owner);
+                            try {
+                                const device = await createSharingDeviceKey();
+                                const other = await createSharingDeviceKey();
+                                const header = btoa(String.fromCharCode(...new Uint8Array(await encrypted.file.slice(0, 64).arrayBuffer())));
+                                const scope = { instance: 'browser-test', grantId: 'grant-a', owner, fileId: 8, recipientId: 9, recipientFingerprint: await sharingDeviceFingerprint(device.publicKey), header };
+                                const envelope = await wrapSharedFileKey(vault, device.publicKey, scope);
+                                const stream = await openSharedFileStream(encrypted.file, device.privateKey, scope, envelope);
+                                const result = new Uint8Array(await new Response(stream).arrayBuffer());
+                                let denied = false;
+                                try {
+                                    await openSharedFileStream(encrypted.file, other.privateKey, scope, envelope);
+                                } catch {
+                                    denied = true;
+                                }
+                                return {
+                                    matchingBytes: result.length === bytes.length && result.every(byte => byte === 42),
+                                    privateKeyExtractable: device.privateKey.extractable,
+                                    wrongDeviceDenied: denied,
+                                };
+                            } finally {
+                                await encrypted.dispose();
+                            }
+                        };
                         window.runEncryptedMediaTest = async () => {
                             const mime = 'video/webm;codecs=vp8';
                             if (!MediaSource.isTypeSupported(mime)) {
@@ -249,6 +279,25 @@ void test(
                 }
                 await new Promise((resolve) => setTimeout(resolve, 25));
             }
+            const sharing = await send(
+                'Runtime.evaluate',
+                {
+                    expression: 'runEncryptedSharingTest()',
+                    awaitPromise: true,
+                    returnByValue: true,
+                },
+                sessionId,
+            );
+            assert.equal(
+                sharing.exceptionDetails,
+                undefined,
+                JSON.stringify(sharing.exceptionDetails),
+            );
+            assert.deepEqual(sharing.result.value, {
+                matchingBytes: true,
+                privateKeyExtractable: false,
+                wrongDeviceDenied: true,
+            });
             const result = await send(
                 'Runtime.evaluate',
                 {

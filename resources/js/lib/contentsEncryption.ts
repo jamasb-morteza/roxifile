@@ -513,6 +513,7 @@ async function fileKey(
     key: CryptoKey,
     header: Uint8Array<ArrayBuffer>,
     context: VaultContext,
+    extractable = false,
 ): Promise<CryptoKey> {
     return crypto.subtle.deriveKey(
         {
@@ -523,7 +524,7 @@ async function fileKey(
         },
         key,
         { name: 'AES-GCM', length: 256 },
-        false,
+        extractable,
         ['encrypt', 'decrypt'],
     );
 }
@@ -731,7 +732,22 @@ export async function decryptFileStream(
             'The encrypted file is incomplete or does not match this file.',
         );
     }
-    const derived = await fileKey(key, header, context);
+    return streamWithFileKey(
+        input,
+        header,
+        size,
+        await fileKey(key, header, context),
+        signal,
+    );
+}
+
+function streamWithFileKey(
+    input: Blob,
+    header: Uint8Array<ArrayBuffer>,
+    size: number,
+    derived: CryptoKey,
+    signal?: AbortSignal,
+): ReadableStream<Uint8Array<ArrayBuffer>> {
     const chunkCount = Math.max(1, Math.ceil(size / CHUNK_SIZE));
     let index = 0;
     let cancelled = false;
@@ -777,6 +793,195 @@ export async function decryptFileStream(
         },
         { highWaterMark: 1 },
     );
+}
+
+/**
+ * Experimental recipient-scoped content-key primitive for SHARE-SEC-01.
+ * No production route, key directory, account enrollment or grant is enabled by this API.
+ * The caller MUST obtain the expected scope and verified key fingerprint independently
+ * of the untrusted envelope. RSA-OAEP does not authenticate a sender.
+ */
+export type SharedFileKeyScope = Readonly<{
+    instance: string;
+    grantId: string;
+    owner: Readonly<VaultContext>;
+    fileId: number;
+    recipientId: number;
+    recipientFingerprint: string;
+    header: string;
+}>;
+
+export type SharedFileKeyEnvelope = Readonly<{
+    version: 1;
+    algorithm: 'RSA-OAEP-256';
+    wrappedKey: string;
+}>;
+
+function assertShareDeviceKey(
+    key: CryptoKey,
+    type: 'public' | 'private',
+): void {
+    const algorithm = key.algorithm as RsaHashedKeyAlgorithm;
+    if (
+        key.type !== type ||
+        algorithm.name !== 'RSA-OAEP' ||
+        algorithm.modulusLength !== 3072 ||
+        algorithm.hash?.name !== 'SHA-256' ||
+        !algorithm.publicExponent ||
+        base64(algorithm.publicExponent) !== 'AQAB' ||
+        !key.usages.includes(type === 'public' ? 'wrapKey' : 'unwrapKey') ||
+        (type === 'private' && key.extractable)
+    ) {
+        throw new Error('Invalid sharing device key.');
+    }
+}
+
+/** Generate a device-local key; persistence and authenticated enrollment are separate concerns. */
+export async function createSharingDeviceKey(): Promise<CryptoKeyPair> {
+    return crypto.subtle.generateKey(
+        {
+            name: 'RSA-OAEP',
+            modulusLength: 3072,
+            publicExponent: new Uint8Array([1, 0, 1]),
+            hash: 'SHA-256',
+        },
+        false,
+        ['wrapKey', 'unwrapKey'],
+    );
+}
+
+/** SHA-256 over canonical SPKI, to compare against an independently verified fingerprint. */
+export async function sharingDeviceFingerprint(
+    publicKey: CryptoKey,
+): Promise<string> {
+    assertShareDeviceKey(publicKey, 'public');
+    const spki = await crypto.subtle.exportKey('spki', publicKey);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', spki));
+    return Array.from(digest, (byte) =>
+        byte.toString(16).padStart(2, '0'),
+    ).join('');
+}
+
+function sharedFileScope(scope: SharedFileKeyScope): {
+    header: Uint8Array<ArrayBuffer>;
+    size: number;
+    label: Uint8Array<ArrayBuffer>;
+    context: VaultContext;
+    fingerprint: string;
+    encodedHeader: string;
+} {
+    const context = {
+        userId: scope.owner.userId,
+        connectionId: scope.owner.connectionId,
+    };
+    const owner = contextLabel(context);
+    const fingerprint = scope.recipientFingerprint;
+    const encodedHeader = scope.header;
+    if (
+        typeof scope.instance !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(scope.instance) ||
+        typeof scope.grantId !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(scope.grantId) ||
+        !Number.isSafeInteger(scope.fileId) ||
+        scope.fileId < 1 ||
+        !Number.isSafeInteger(scope.recipientId) ||
+        scope.recipientId < 1 ||
+        scope.recipientId === context.userId ||
+        typeof fingerprint !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(fingerprint) ||
+        typeof encodedHeader !== 'string' ||
+        encodedHeader.length !== 88
+    ) {
+        throw new Error('Invalid encrypted share scope.');
+    }
+    const header = unbase64(encodedHeader, HEADER_SIZE);
+    const size = parseHeader(header, context);
+    const label = encoder.encode(
+        JSON.stringify([
+            'roxifile:sharing:file-key:experimental:1',
+            scope.instance,
+            scope.grantId,
+            owner,
+            scope.fileId,
+            scope.recipientId,
+            fingerprint,
+            encodedHeader,
+        ]),
+    );
+    return { header, size, label, context, fingerprint, encodedHeader };
+}
+
+/** Wrap only the existing per-file AES key, never the HKDF vault master key. */
+export async function wrapSharedFileKey(
+    vaultKey: CryptoKey,
+    recipientPublicKey: CryptoKey,
+    scope: SharedFileKeyScope,
+): Promise<SharedFileKeyEnvelope> {
+    const { header, label, context, fingerprint } = sharedFileScope(scope);
+    if ((await sharingDeviceFingerprint(recipientPublicKey)) !== fingerprint) {
+        throw new Error('Recipient device fingerprint does not match.');
+    }
+    const derived = await fileKey(vaultKey, header, context, true);
+    const wrapped = await crypto.subtle.wrapKey(
+        'raw',
+        derived,
+        recipientPublicKey,
+        { name: 'RSA-OAEP', label },
+    );
+    return {
+        version: 1,
+        algorithm: 'RSA-OAEP-256',
+        wrappedKey: base64(new Uint8Array(wrapped)),
+    };
+}
+
+/**
+ * Open a ciphertext stream with a non-extractable, decrypt-only per-file key.
+ * Each chunk is authenticated before being returned. Consumers must not commit a
+ * complete copy until EOF, and must discard partial output on error or cancellation.
+ * Authorization, expiry and revocation are server-side obligations, not cryptographic claims.
+ */
+export async function openSharedFileStream(
+    input: Blob,
+    recipientPrivateKey: CryptoKey,
+    scope: SharedFileKeyScope,
+    envelope: SharedFileKeyEnvelope,
+    signal?: AbortSignal,
+): Promise<ReadableStream<Uint8Array<ArrayBuffer>>> {
+    signal?.throwIfAborted();
+    const { header, size, label, encodedHeader } = sharedFileScope(scope);
+    assertShareDeviceKey(recipientPrivateKey, 'private');
+    if (
+        envelope.version !== 1 ||
+        envelope.algorithm !== 'RSA-OAEP-256' ||
+        typeof envelope.wrappedKey !== 'string' ||
+        envelope.wrappedKey.length !== 512
+    ) {
+        throw new Error('Invalid encrypted share envelope.');
+    }
+    const wrapped = unbase64(envelope.wrappedKey, 384);
+    const actualHeader = new Uint8Array(
+        await input.slice(0, HEADER_SIZE).arrayBuffer(),
+    );
+    if (
+        input.size !== encryptedSize(size) ||
+        base64(actualHeader) !== encodedHeader
+    ) {
+        throw new Error(
+            'The encrypted file is incomplete or does not match this file.',
+        );
+    }
+    const derived = await crypto.subtle.unwrapKey(
+        'raw',
+        wrapped,
+        recipientPrivateKey,
+        { name: 'RSA-OAEP', label },
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt'],
+    );
+    signal?.throwIfAborted();
+    return streamWithFileKey(input, header, size, derived, signal);
 }
 
 /** Stage the network response without assembling an entire large download in JS memory. */
