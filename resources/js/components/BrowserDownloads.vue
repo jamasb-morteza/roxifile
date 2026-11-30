@@ -23,7 +23,6 @@ import {
     removeBrowserCopy,
     retainBrowserCopies,
     retainsBrowserCopies,
-    setBrowserAccount,
     type BrowserCopy,
     type OfflineCopyHealth,
 } from '@/lib/browserDownloads';
@@ -67,15 +66,22 @@ const previewError = ref('');
 let previewGeneration = 0;
 let epoch = browserLogoutEpoch(props.account);
 let unsubscribe: (() => void) | undefined;
+let reloadGeneration=0;
 async function reload(): Promise<void> {
+    const generation=++reloadGeneration;
+    const account=props.account;
+    const accessEpoch=browserLogoutEpoch(account);
     if (browserAccount() !== props.account) {
         copies.value = [];
         for (const job of jobs.value.values()) job.controller.abort();
         return;
     }
     try {
-        copies.value = await listBrowserCopies(props.account);
+        const rows=await listBrowserCopies(account);
+        if (generation!==reloadGeneration || props.account!==account || browserAccount()!==account || browserLogoutEpoch(account)!==accessEpoch) return;
+        copies.value=rows;
     } catch (cause) {
+        if (generation!==reloadGeneration) return;
         copies.value = [];
         error.value = message(cause);
     }
@@ -235,14 +241,12 @@ watch(
         copies.value = [];
         error.value = '';
         notice.value = '';
-        if (!props.offline) setBrowserAccount(account);
         retain.value = retainsBrowserCopies(account);
         await reload();
     },
 );
 onMounted(async () => {
     try {
-        if (!props.offline) setBrowserAccount(props.account);
         if (!browserCatalogAvailable())
             throw new Error(
                 t('This browser does not support offline file storage. Use a regular download.'),

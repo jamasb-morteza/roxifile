@@ -62,10 +62,12 @@ onMounted(() => {
     refresh();
     window.addEventListener(pinChanged, refresh);
     window.addEventListener('storage', refresh);
+    window.addEventListener('roxifile-browser-copies',refresh);
 });
 onUnmounted(() => {
     window.removeEventListener(pinChanged, refresh);
     window.removeEventListener('storage', refresh);
+    window.removeEventListener('roxifile-browser-copies',refresh);
 });
 </script>
 <template>

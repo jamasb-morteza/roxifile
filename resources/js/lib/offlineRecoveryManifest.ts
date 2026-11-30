@@ -4,10 +4,17 @@ export const managedCopyPath =
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const recoveryManifestLimit = 16 * 1024 * 1024;
 const encoder = new TextEncoder();
-const magic = encoder.encode('ROXIR001');
+const legacyMagic = encoder.encode('ROXIR001');
+const scopedMagic = encoder.encode('ROXIR002');
 const hex = (bytes: Uint8Array) =>
     Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-export type RecoveryBinding = { id: string; secret: string };
+export type RecoveryBinding = {
+    id: string;
+    secret: string;
+    scope?: string;
+    trustedDigest?: string;
+    pending?: { previous: string | null; digest: string };
+};
 export type RecoveryCode = RecoveryBinding & { directory: string };
 
 export function createRecoveryCode(directory: string): string {
@@ -71,11 +78,12 @@ function associatedData(
         throw new Error('Invalid offline recovery scope.');
     return encoder.encode(
         JSON.stringify([
-            'roxifile-recovery-v1',
+            binding.scope ? 'roxifile-recovery-v2' : 'roxifile-recovery-v1',
             origin,
             account,
             directory,
             binding.id,
+            ...(binding.scope ? [binding.scope] : []),
         ]),
     );
 }
@@ -86,7 +94,9 @@ export async function sealRecoveryManifest(
     binding: RecoveryBinding,
     records: unknown[],
 ): Promise<Blob> {
-    const payload = encoder.encode(JSON.stringify({ version: 1, records }));
+    const payload = encoder.encode(
+        JSON.stringify({ version: binding.scope ? 2 : 1, records }),
+    );
     if (payload.length > recoveryManifestLimit)
         throw new Error('Offline recovery manifest is too large.');
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -99,7 +109,7 @@ export async function sealRecoveryManifest(
         await recoveryKey(binding),
         payload,
     );
-    return new Blob([magic, iv, encrypted]);
+    return new Blob([binding.scope ? scopedMagic : legacyMagic, iv, encrypted]);
 }
 
 export async function openRecoveryManifest(
@@ -112,6 +122,7 @@ export async function openRecoveryManifest(
         throw new Error('Invalid offline recovery manifest.');
     try {
         const bytes = new Uint8Array(await file.arrayBuffer());
+        const magic = binding.scope ? scopedMagic : legacyMagic;
         if (!magic.every((byte, index) => bytes[index] === byte))
             throw new Error('Unknown manifest version');
         const clear = await crypto.subtle.decrypt(
@@ -127,7 +138,7 @@ export async function openRecoveryManifest(
             new TextDecoder('utf-8', { fatal: true }).decode(clear),
         );
         if (
-            payload?.version !== 1 ||
+            payload?.version !== (binding.scope ? 2 : 1) ||
             !Array.isArray(payload.records) ||
             payload.records.length > 100000
         )
@@ -171,3 +182,14 @@ export async function offlineFingerprint(
 }
 export const validOfflineFingerprint = (value: unknown): value is string =>
     typeof value === 'string' && /^v1:[0-9a-f]{64}$/.test(value);
+
+// The manifest is bounded to 16 MiB, so standard SHA-256 is safe here.
+export async function recoveryManifestDigest(file: Blob): Promise<string> {
+    if (file.size < 36 || file.size > recoveryManifestLimit + 36)
+        throw new Error('Invalid offline recovery manifest.');
+    return hex(
+        new Uint8Array(
+            await crypto.subtle.digest('SHA-256', await file.arrayBuffer()),
+        ),
+    );
+}

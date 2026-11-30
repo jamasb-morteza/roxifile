@@ -1,3 +1,4 @@
+import { offlineScopeHeaders, requireOfflineWrite } from './browserStorageAccount.ts';
 import type { OfflineStorageDriverId } from './offlineStorage';
 import type { BrowserSnapshot, MediaTag } from './browserDownloads';
 export type MusicConnection = { id: number; name: string; shared: boolean };
@@ -39,11 +40,12 @@ export function chatBrowserSnapshot(track: ChatTrack): BrowserSnapshot {
 
 export async function saveChatMusicOffline(account: number, track: ChatTrack, signal: AbortSignal, progress: (bytes: number, total: number) => void, expectedDriver?: OfflineStorageDriverId, pinOnly = false) {
     const { installOfflineShell, saveBrowserCopy, selectedDownloadDriver, browserAccount, browserLogoutEpoch } = await import('./browserDownloads');
+    requireOfflineWrite(account);
     const epoch = browserLogoutEpoch(account);
     const driver = await selectedDownloadDriver(account);
     if (expectedDriver && driver !== expectedDriver) throw new Error('Offline storage preference changed. Retry the download.');
     await installOfflineShell();
-    const response = await fetch(chatStreamUrl(track.id), { credentials: 'same-origin', signal });
+    const response = await fetch(chatStreamUrl(track.id), { credentials: 'same-origin', headers: offlineScopeHeaders(account), cache: 'no-store', signal });
     if (response.status !== 200 || !response.headers.get('Content-Type')?.startsWith('audio/')) {
         await response.body?.cancel();
         throw new Error('Telegram music could not be downloaded. Try again online.');

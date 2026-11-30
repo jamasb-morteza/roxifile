@@ -99,6 +99,9 @@ return [
 
     'key' => env('APP_KEY'),
 
+    // Distinct installations sharing APP_KEY must set a different stable ID.
+    'offline_instance_id' => env('ROXIFILE_OFFLINE_INSTANCE_ID', ''),
+
     'previous_keys' => [
         ...array_filter(
             explode(',', (string) env('APP_PREVIOUS_KEYS', '')),

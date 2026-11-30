@@ -161,7 +161,7 @@ defineOptions({
     layout: { breadcrumbs: [{ title: 'Media Player', href: mediaIndex() }] },
 });
 const account = Number(usePage().props.auth.user.id);
-const logoutEpoch = browserLogoutEpoch(account);
+let logoutEpoch = browserLogoutEpoch(account);
 const mediaTheme = ref<MediaTheme>('default');
 const player = ref<InstanceType<typeof MediaPlayback> | null>(null);
 const copies = ref<BrowserCopy[]>([]);
@@ -763,7 +763,9 @@ function addTrackToPlaylist(track: Track, playlistId: number): void {
     submit('patch', updatePlaylist.url(playlistId), { add_file_id: track.id }, () => toast.success('Added to playlist'));
 }
 
+let copyRefreshGeneration=0;
 async function refreshCopies(): Promise<void> {
+    const generation=++copyRefreshGeneration;
     if (
         browserAccount() !== account ||
         browserLogoutEpoch(account) !== logoutEpoch
@@ -774,9 +776,13 @@ async function refreshCopies(): Promise<void> {
         player.value?.stop();
         for (const request of requests) request.abort();
         copies.value = [];
-        return;
+        logoutEpoch=browserLogoutEpoch(account);
+        if (browserAccount()!==account) return;
+        cachePlaylists();
     }
-    copies.value = await listBrowserCopies(account).catch(() => []);
+    const epoch=browserLogoutEpoch(account);
+    const rows=await listBrowserCopies(account).catch(()=>[]);
+    if(generation===copyRefreshGeneration && browserAccount()===account && browserLogoutEpoch(account)===epoch) copies.value=rows;
 }
 
 async function remotePlaybackUrl(id: number, signal: AbortSignal): Promise<string> {

@@ -100,7 +100,10 @@ function recordPlayback(fileId: number, eventId: string = crypto.randomUUID(), l
     }
     void syncHistory();
 }
+let refreshGeneration=0;
 async function refresh(): Promise<void> {
+    const generation=++refreshGeneration;
+    const account=props.account;
     if (browserAccount() !== props.account) {
         player.value?.stop();
         copies.value = [];
@@ -113,7 +116,9 @@ async function refresh(): Promise<void> {
         logoutEpoch = epoch;
         player.value?.stop();
     }
-    copies.value = await listBrowserCopies(props.account).catch(() => []);
+    const rows=await listBrowserCopies(account).catch(()=>[]);
+    if(generation!==refreshGeneration||props.account!==account||browserAccount()!==account||browserLogoutEpoch(account)!==epoch)return;
+    copies.value=rows;
     playlists.value = cachedMediaPlaylists(props.account);
     refreshFavorites();
 }

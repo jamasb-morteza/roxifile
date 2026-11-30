@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     listBrowserCopies, saveBrowserCopy, resolveBrowserCopy, readBrowserCopy,
-    removeBrowserCopy, logoutBrowserCopies, retainBrowserCopies, setBrowserAccount,
+    removeBrowserCopy, logoutBrowserCopies, retainBrowserCopies, setBrowserAccount, activateBrowserAccount, browserAccount,
     selectedDownloadDriver, preferredBrowserCopies, availableBrowserCopyIds, freeUnpinnedOfflineSpace, cacheMediaPlaylists, cachedMediaPlaylists,
     migrateOfflineCopies, removeVerifiedMigrationSources,
     inspectOfflineRecovery, enableOfflineRecovery, recoverOfflineCatalog, cleanRegisteredOfflineOrphans, cleanPrivateOfflineOrphans, reconcileBrowserCopies,
 } from '../../resources/js/lib/browserDownloads.ts';
+import { createHash } from 'node:crypto';
 import { parseRecoveryCode, recoveryManifestName, sealRecoveryManifest, offlineFingerprint } from '../../resources/js/lib/offlineRecoveryManifest.ts';
 import { readPins, setOfflinePin, setPinBudget, setPinPaused, pinMembers, mutatePins } from '../../resources/js/lib/offlinePinState.ts';
 import { runOfflinePinSync } from '../../resources/js/lib/offlinePinSync.ts';
@@ -1189,4 +1190,280 @@ test('pinned encrypted file writes preserve ciphertext and protected snapshot me
     assert.deepEqual(row.protected_metadata,snapshotEncrypted.protected_metadata);
     assert.deepEqual(new Uint8Array(await (await readBrowserCopy(7,1)).arrayBuffer()),ciphertext);
     assert.ok(!JSON.stringify(readPins(7)).includes('sealed'));
+});
+
+async function scopedSetup(context, existing) {
+    const env = existing ?? setup(context);
+    const scope = { instance: 'a'.repeat(64), account: 'b'.repeat(64) };
+    const server = {
+        scope,
+        authenticated: true,
+        anchors: new Map(),
+        losePutResponse: false,
+    };
+    const fetchBefore = globalThis.fetch;
+    context.after(() => {
+        globalThis.fetch = fetchBefore;
+    });
+    globalThis.fetch = async (url, options) => {
+        if (
+            !server.authenticated ||
+            options.headers['X-Roxifile-Offline-Scope'] !== server.scope.account
+        )
+            return new Response(null, { status: 409 });
+        if (url === '/offline/scope') return Response.json(server.scope);
+        assert.match(url, /^\/offline\/recovery-anchor\//);
+        const id = url.split('/').at(-1);
+        const existing = server.anchors.get(id) ?? {
+            digest: null,
+            revoked: false,
+        };
+        if (options.method === 'GET') return Response.json(existing);
+        const { expected, digest, revoke } = JSON.parse(options.body);
+        if (!(existing.digest === digest && existing.revoked === revoke)) {
+            if (existing.revoked || existing.digest !== expected)
+                return new Response(null, { status: 409 });
+            server.anchors.set(id, { digest, revoked: revoke });
+        }
+        if (server.losePutResponse) {
+            server.losePutResponse = false;
+            return new Response(null, { status: 503 });
+        }
+        return Response.json(server.anchors.get(id));
+    };
+    await activateBrowserAccount(7, scope, () => true);
+    return { ...env, scope, server };
+}
+
+test('server instance and reused numeric account are quarantined without destroying existing OPFS bytes', async (context) => {
+    const { scope, server, values, db } = await scopedSetup(context);
+    await save('hello');
+    const original = (await listBrowserCopies(7))[0];
+    server.scope = { instance: 'c'.repeat(64), account: 'd'.repeat(64) };
+    await assert.rejects(
+        activateBrowserAccount(7, server.scope, () => true),
+        /different server or account/,
+    );
+    assert.equal(browserAccount(), null);
+    await assert.rejects(readBrowserCopy(7, 1));
+    await logoutBrowserCopies(7); // Must not delete quarantined bytes.
+    // localStorage-only loss must not permit binding a different installation.
+    values.clear();
+    await assert.rejects(
+        activateBrowserAccount(7, server.scope, () => true),
+        /different server or account/,
+    );
+    assert.equal(browserAccount(), null);
+    server.scope = { ...scope, account: 'e'.repeat(64) };
+    values.clear();
+    await assert.rejects(
+        activateBrowserAccount(7, server.scope, () => true),
+        /different server or account/,
+    );
+    assert.ok(db.databases.has('roxifile-browser-downloads'));
+    server.scope = scope;
+    await activateBrowserAccount(7, scope, () => true);
+    assert.equal((await listBrowserCopies(7))[0].path, original.path);
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+});
+
+test('server anchor rejects an older authentic manifest after complete browser data loss and revokes on logout', async (context) => {
+    const { local, db, values, scope, server } = await scopedSetup(context);
+    await localFilesystemStorage.select(7);
+    setPreferredOfflineDriver(7, 'local', 'ready');
+    await save('hello');
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const binding = parseRecoveryCode(code);
+    const managed = [...local.entries.values()].find((entry) => entry.entries);
+    const name = recoveryManifestName(binding);
+    const old = managed.entries.get(name);
+    assert.equal(await old.slice(0, 8).text(), 'ROXIR002');
+    const oldDigest = server.anchors.get(binding.id).digest;
+    await save('world', { id: 2 });
+    const latest = managed.entries.get(name);
+    assert.notEqual(server.anchors.get(binding.id).digest, oldDigest);
+    managed.entries.set(name, old);
+    assert.equal(
+        (await inspectOfflineRecovery(7, true)).manifest,
+        'unavailable',
+    );
+    values.clear();
+    db.databases.clear();
+    await activateBrowserAccount(7, scope, () => true);
+    await assert.rejects(recoverOfflineCatalog(7, code), /stale or revoked/);
+    assert.deepEqual(await localFilesystemStorage.registeredPaths(7), []);
+    managed.entries.set(name, latest);
+    assert.deepEqual(await recoverOfflineCatalog(7, code), {
+        restored: 2,
+        skipped: 0,
+    });
+    const backup = new Map(managed.entries);
+    await logoutBrowserCopies(7);
+    assert.equal(server.anchors.get(binding.id).revoked, true);
+    for (const [path, file] of backup) managed.entries.set(path, file);
+    values.clear();
+    db.databases.clear();
+    await activateBrowserAccount(7, scope, () => true);
+    await assert.rejects(recoverOfflineCatalog(7, code), /stale or revoked/);
+    assert.deepEqual(await listBrowserCopies(7), []);
+});
+
+test('lost anchor response is retried idempotently and offline changes keep the last anchored manifest until reconnect', async (context) => {
+    const { local, server } = await scopedSetup(context);
+    await localFilesystemStorage.select(7);
+    setPreferredOfflineDriver(7, 'local', 'ready');
+    await save('hello');
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    server.losePutResponse = true;
+    await save('world', { id: 2 });
+    assert.equal(await localFilesystemStorage.recoveryNeedsAnchor(7), true);
+    assert.equal((await inspectOfflineRecovery(7, true)).manifest, 'current');
+    assert.equal(await localFilesystemStorage.recoveryNeedsAnchor(7), false);
+    const name = recoveryManifestName(parseRecoveryCode(code));
+    const managed = [...local.entries.values()].find((entry) => entry.entries);
+    const before = managed.entries.get(name);
+    navigator.onLine = false;
+    await save('third', { id: 3 });
+    assert.equal(managed.entries.get(name), before);
+    assert.equal(
+        (await inspectOfflineRecovery(7, true)).manifest,
+        'unavailable',
+    );
+    navigator.onLine = true;
+    assert.equal((await inspectOfflineRecovery(7, true)).manifest, 'current');
+    assert.notEqual(managed.entries.get(name), before);
+    assert.equal((await localFilesystemStorage.manifestRecords(7)).length, 3);
+});
+
+test('existing v1 manifest upgrades from its trusted local binding without losing copies', async (context) => {
+    const env = setup(context);
+    await localFilesystemStorage.select(7);
+    setPreferredOfflineDriver(7, 'local', 'ready');
+    await save('hello');
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const binding = parseRecoveryCode(code);
+    const managed = [...env.local.entries.values()].find(
+        (entry) => entry.entries,
+    );
+    const name = recoveryManifestName(binding);
+    const legacy = managed.entries.get(name);
+    assert.equal(await legacy.slice(0, 8).text(), 'ROXIR001');
+    const { server } = await scopedSetup(context, env);
+    assert.equal((await inspectOfflineRecovery(7, true)).manifest, 'current');
+    assert.equal(
+        await managed.entries.get(name).slice(0, 8).text(),
+        'ROXIR002',
+    );
+    assert.ok(server.anchors.get(binding.id).digest);
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+    managed.entries.set(name, legacy);
+    assert.equal(
+        (await inspectOfflineRecovery(7, true)).manifest,
+        'unavailable',
+    );
+});
+
+test('retained logout holds its lock through server sign-out and denies new writes until fresh authentication', async (context) => {
+    const { scope, server } = await scopedSetup(context);
+    await save('hello');
+    await logoutBrowserCopies(8);
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+    retainBrowserCopies(7, true);
+    const release = await logoutBrowserCopies(7, true);
+    assert.equal(typeof release, 'function');
+    let settled = false;
+    const stale = activateBrowserAccount(7, scope, () => true).finally(() => {
+        settled = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false);
+    server.authenticated = false;
+    release();
+    await assert.rejects(stale, /Sign in/);
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+    await assert.rejects(save('world'), /Sign in/);
+    await assert.rejects(setOfflinePin(7, 'file', 1, true), /Sign in/);
+    server.authenticated = true;
+    await activateBrowserAccount(7, scope, () => true);
+    await save('world');
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'world');
+});
+
+test('same-size response with wrong server checksum cannot replace a complete copy', async (context) => {
+    setup(context);
+    const checksum = createHash('sha256').update('hello').digest('hex');
+    await save('hello', { checksum });
+    const old = (await listBrowserCopies(7))[0];
+    assert.equal(old.checksum, checksum);
+    await assert.rejects(save('world', { checksum }), /server checksum/);
+    assert.equal((await listBrowserCopies(7))[0].path, old.path);
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+});
+
+test('selected membership scan reads only selected bytes and a targeted read checks current contents', async (context) => {
+    const { root } = setup(context);
+    for (let id = 1; id <= 50; id++) await save('hello', { id });
+    const folder = root.entries.get('roxifile-browser-copies').entries.get('7');
+    const original = folder.getFileHandle;
+    let reads = 0;
+    folder.getFileHandle = async (...args) => {
+        reads++;
+        return original(...args);
+    };
+    const rows = await listBrowserCopies(7, new Set([1]));
+    assert.equal(rows.length, 50);
+    assert.equal(reads, 1);
+    assert.equal(rows.filter((row) => row.available).length, 1);
+    reads = 0;
+    await Promise.all([
+        listBrowserCopies(7),
+        listBrowserCopies(7),
+        listBrowserCopies(7),
+    ]);
+    assert.equal(reads, 50);
+    const row = rows.find((row) => row.id === 1);
+    folder.entries.set(row.path, new File(['wrong'], row.path));
+    await assert.rejects(readBrowserCopy(7, 1), /contents changed/);
+});
+
+test('rapid account switch back to same numeric ID invalidates an in-flight copy', async (context) => {
+    setup(context);
+    await save('hello');
+    await assert.rejects(
+        save('world', {}, undefined, () => {
+            setBrowserAccount(8);
+            setBrowserAccount(7);
+        }),
+    );
+    assert.equal(await (await readBrowserCopy(7, 1)).text(), 'hello');
+});
+
+test('confirmed offline removal leaves a durable tombstone until the server-anchored manifest catches up', async (context) => {
+    const { local, server } = await scopedSetup(context);
+    await localFilesystemStorage.select(7);
+    setPreferredOfflineDriver(7, 'local', 'ready');
+    await save('hello');
+    await save('world', { id: 2 });
+    const code = await localFilesystemStorage.prepareRecoveryCode(7);
+    await enableOfflineRecovery(7, code);
+    const row = (await listBrowserCopies(7)).find((copy) => copy.id === 1);
+    const binding = parseRecoveryCode(code);
+    const digest = server.anchors.get(binding.id).digest;
+    navigator.onLine = false;
+    await removeBrowserCopy(7, 1);
+    assert.deepEqual(await localFilesystemStorage.retiredPaths(7), [row.path]);
+    assert.equal(server.anchors.get(binding.id).digest, digest);
+    navigator.onLine = true;
+    assert.equal((await inspectOfflineRecovery(7, true)).manifest, 'current');
+    assert.deepEqual(
+        (await localFilesystemStorage.manifestRecords(7)).map(
+            (copy) => copy.id,
+        ),
+        [2],
+    );
+    assert.deepEqual(await localFilesystemStorage.retiredPaths(7), []);
+    assert.notEqual(server.anchors.get(binding.id).digest, digest);
 });

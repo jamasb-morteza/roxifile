@@ -4,6 +4,7 @@ import {
     listBrowserCopies,
     selectedDownloadDriver,
 } from './browserDownloads';
+import { offlineScopeHeaders, isRetainedLogout } from './browserStorageAccount';
 import { downloadToBrowser } from './browserDownloadTransfer';
 import { saveChatMusicOffline } from './chatMusic';
 import {
@@ -36,7 +37,10 @@ async function resolvePin(
         {
             credentials: 'same-origin',
             cache: 'no-store',
-            headers: { Accept: 'application/json' },
+            headers: {
+                Accept: 'application/json',
+                ...offlineScopeHeaders(account),
+            },
             signal,
         },
     );
@@ -77,7 +81,8 @@ export function startForegroundPinSync(
             pinSyncResult.value = undefined;
         }
         try {
-            if (id !== null && readPins(id).paused) abort();
+            if (id !== null && (isRetainedLogout(id) || readPins(id).paused))
+                abort();
         } catch {
             abort();
         }
@@ -93,7 +98,7 @@ export function startForegroundPinSync(
         )
             return;
         const id = account();
-        if (!id || browserAccount() !== id) return;
+        if (!id || browserAccount() !== id || isRetainedLogout(id)) return;
         try {
             const state = readPins(id);
             if (state.paused || !state.pins.length) return;
@@ -120,7 +125,7 @@ export function startForegroundPinSync(
                 request.signal,
                 {
                     resolve: (pin, signal) => resolvePin(id, pin, signal),
-                    list: () => listBrowserCopies(id),
+                    list: (ids) => listBrowserCopies(id, ids),
                     driver: () => selectedDownloadDriver(id),
                     async download(member, driver, signal, progress) {
                         if (member.id > 0)

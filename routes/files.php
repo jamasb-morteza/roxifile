@@ -23,6 +23,7 @@ use App\Domains\Files\Http\Controllers\ListTagsController;
 use App\Domains\Files\Http\Controllers\MoveDirectoryController;
 use App\Domains\Files\Http\Controllers\MoveFileController;
 use App\Domains\Files\Http\Controllers\OfflinePinMembersController;
+use App\Domains\Files\Http\Controllers\OfflineRecoveryAnchorController;
 use App\Domains\Files\Http\Controllers\PrepareDownloadController;
 use App\Domains\Files\Http\Controllers\PublicFileRequestController;
 use App\Domains\Files\Http\Controllers\PublicFileShareController;
@@ -41,6 +42,7 @@ use App\Domains\Files\Http\Controllers\UpdateProtectedMetadataController;
 use App\Domains\Files\Http\Controllers\UpdateTagController;
 use App\Domains\Files\Http\Controllers\UploadFileController;
 use App\Domains\Files\Http\Controllers\WorkspaceController;
+use App\Domains\Identity\Services\OfflineScope;
 use App\Domains\Media\Http\Controllers\ChatMusicDiscoveryController;
 use App\Domains\Media\Http\Controllers\ChatMusicPlaylistController;
 use App\Domains\Media\Http\Controllers\MediaLibraryController;
@@ -65,6 +67,7 @@ use App\Domains\Telegram\Http\Controllers\UpdateBotCredentialsController;
 use App\Domains\Telegram\Http\Controllers\UpdateTelegramConnectionController;
 use App\Domains\Telegram\Http\Controllers\VerifyTelegramConnectionController;
 use App\Http\Middleware\RequireVerifiedSharingAccount;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('s/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-shares.')->group(function (): void {
@@ -118,6 +121,8 @@ Route::middleware(['auth'])->group(function (): void {
             Route::get('entries/{entry}/stream', [SharedPlaylistController::class, 'stream'])->whereNumber('entry')->middleware('throttle:120,1,playlist-stream')->name('entries.stream');
         });
     });
+    Route::get('offline/scope', fn (Request $request, OfflineScope $scope) => response()->json($scope->forUser($request->user()))->header('Cache-Control', 'private, no-store'))->middleware('throttle:120,1')->name('offline.scope');
+    Route::match(['GET', 'PUT'], 'offline/recovery-anchor/{manifest}', OfflineRecoveryAnchorController::class)->whereUuid('manifest')->middleware('throttle:120,1')->name('offline.recovery-anchor');
     Route::get('offline/pin-members/{kind}/{id}', OfflinePinMembersController::class)->whereIn('kind', ['file', 'folder', 'playlist', 'favorites', 'chat'])->whereNumber('id')->middleware('throttle:120,1')->name('offline.pin-members');
     Route::get('media', [MediaLibraryController::class, 'index'])->name('media.index');
     Route::patch('media/library', [MediaLibraryController::class, 'directory'])->name('media.library');

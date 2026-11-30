@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import OfflinePinManager from '@/components/OfflinePinManager.vue';
+import { offlineScopeBlocked } from '@/lib/browserStorageAccount';
 import { Head, usePage } from '@inertiajs/vue3';
 import { FolderOpen, HardDrive, RefreshCw } from '@lucide/vue';
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
@@ -82,6 +83,7 @@ let disposed = false;
 let stopCopiesChanged: (() => void) | undefined;
 let recoveryEpoch = browserLogoutEpoch(account.value);
 
+const scopeBlocked = ref(false);
 const recoveryReport = ref<OfflineRecoveryReport>();
 const recoveryCode = ref('');
 const recoveryCodeSaved = ref(false);
@@ -276,6 +278,7 @@ const drivers = [
 
 async function refresh(): Promise<void> {
     if (disposed || busy.value) return;
+    scopeBlocked.value=offlineScopeBlocked();
     const id = account.value;
     const current = ++generation;
     const validAccount = offlineSettingsGuard(id);
@@ -1181,7 +1184,7 @@ onUnmounted(() => {
                     <p class="text-muted-foreground text-sm">
                         {{
                             t(
-                                'Enter your saved code and choose the original parent directory. Only authenticated records with matching file bytes are restored. Your current download preference is unchanged.',
+                                'Sign in online, enter your saved code and choose the original parent directory. Only records from the latest server-verified manifest with matching file bytes are restored. Your current download preference is unchanged.',
                             )
                         }}
                     </p>
@@ -1326,6 +1329,7 @@ onUnmounted(() => {
                 </div>
             </CardContent>
         </Card>
+        <p v-if="scopeBlocked" role="alert" class="text-destructive text-sm">{{ t('Offline storage belongs to a different server or account. Use its original origin.') }}</p>
         <OfflinePinManager :account="account" />
     </div>
 </template>

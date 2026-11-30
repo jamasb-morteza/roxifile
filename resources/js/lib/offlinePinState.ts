@@ -1,4 +1,8 @@
-import { browserAccount, browserLogoutEpoch } from './browserStorageAccount.ts';
+import {
+    browserAccount,
+    browserLogoutEpoch,
+    requireOfflineWrite,
+} from './browserStorageAccount.ts';
 
 export type PinKind = 'file' | 'folder' | 'playlist' | 'favorites' | 'chat';
 export type OfflinePin = {
@@ -88,6 +92,7 @@ export async function mutatePins(
     account: number,
     update: (state: PinState) => void,
 ): Promise<PinState> {
+    requireOfflineWrite(account);
     const check = pinGuard(account);
     return navigator.locks.request('roxifile-browser-' + account, async () => {
         check();
@@ -145,6 +150,7 @@ export async function setPinPaused(
     account: number,
     paused: boolean,
 ): Promise<PinState> {
+    requireOfflineWrite(account);
     pinGuard(account);
     localStorage.setItem(pauseKey(account), paused ? 'yes' : 'no');
     if (paused) window.dispatchEvent(new Event(pinPauseRequested));
@@ -182,4 +188,9 @@ export function assertPinBudget(
         throw new Error(
             'Offline storage budget reached. Free up space or increase the budget.',
         );
+}
+
+export function pinSyncPaused(account: number): boolean {
+    const paused = localStorage.getItem(pauseKey(account));
+    return paused === null ? readPins(account).paused : paused === 'yes';
 }

@@ -1,3 +1,5 @@
+import { offlineScopeHeaders, isRetainedLogout, browserLogoutEpoch } from './browserStorageAccount.ts';
+
 export type PendingPlayback = { fileId: number; eventId: string; listenedMs?: number };
 
 function storageKey(account: number): string {
@@ -56,6 +58,9 @@ export async function syncMediaPlayback(
         typeof document === 'undefined'
     )
         return [];
+    if (isRetainedLogout(account)) return [];
+    const epoch=browserLogoutEpoch(account);
+    const headers=offlineScopeHeaders(account);
     const token = decodeURIComponent(
         document.cookie
             .split('; ')
@@ -64,7 +69,7 @@ export async function syncMediaPlayback(
     );
     const synced: number[] = [];
     for (const item of readPending(storage, account)) {
-        if (Number(storage.getItem('roxifile.browser-account')) !== account)
+        if (Number(storage.getItem('roxifile.browser-account')) !== account || browserLogoutEpoch(account)!==epoch || isRetainedLogout(account))
             break;
         try {
             const response = await fetch(endpoint(item.fileId), {
@@ -73,11 +78,13 @@ export async function syncMediaPlayback(
                     Accept: 'application/json',
                     'Content-Type': 'application/json',
                     'X-XSRF-TOKEN': token,
+                    ...headers,
                 },
                 body: JSON.stringify({ event_id: item.eventId, ...(item.listenedMs === undefined ? {} : { listened_ms: item.listenedMs }) }),
                 keepalive: true,
             });
             if (!response.ok) continue;
+            if (browserLogoutEpoch(account)!==epoch || isRetainedLogout(account) || Number(storage.getItem('roxifile.browser-account'))!==account) break;
             const remaining = readPending(storage, account).filter(
                 (pending) => pending.eventId !== item.eventId || (pending.listenedMs ?? 0) > (item.listenedMs ?? 0),
             );

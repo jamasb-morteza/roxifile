@@ -1,9 +1,11 @@
+import { requireOfflineWrite } from './browserStorageAccount.ts';
 import type { ChatTrack } from './chatMusic';
 import type { BrowserCopy } from './browserDownloads';
 import type { OfflineStorageDriverId } from './offlineStorage';
 import {
     mutatePins,
     pinGuard,
+    pinSyncPaused,
     pinMembers,
     readPins,
     assertPinBudget,
@@ -28,7 +30,7 @@ export type PinSyncResult = {
 };
 export type PinSyncDependencies = {
     resolve: (pin: OfflinePin, signal: AbortSignal) => Promise<PinMember[]>;
-    list: () => Promise<BrowserCopy[]>;
+    list: (ids: ReadonlySet<number>) => Promise<BrowserCopy[]>;
     driver: () => Promise<OfflineStorageDriverId>;
     download: (
         member: PinMember,
@@ -77,11 +79,13 @@ export async function runOfflinePinSync(
     dependencies: PinSyncDependencies,
     progress: (update: PinProgress) => void,
 ): Promise<PinSyncResult> {
+    requireOfflineWrite(account);
     const guard = pinGuard(account);
     const check = () => {
         guard();
+        requireOfflineWrite(account);
         signal.throwIfAborted();
-        if (readPins(account).paused)
+        if (pinSyncPaused(account))
             throw new DOMException('Paused', 'AbortError');
     };
     const result: PinSyncResult = {
@@ -149,7 +153,9 @@ export async function runOfflinePinSync(
                 }
                 check();
                 if (!resolved.size) return result;
-                const copies = await dependencies.list();
+                const copies = await dependencies.list(
+                    new Set(resolved.keys()),
+                );
                 let used = copies.reduce((sum, copy) => sum + copy.size, 0);
                 check();
                 const available = new Set(
