@@ -86,11 +86,14 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 | P1 | SHARE-10: authorized save-to-library | Implemented (3c29b87); release QA pending |
 | P1 | SHARE-11: collaboration extensions | Pending |
 | P1 | PLAYLIST-02–10: collaborative playlists, track copies, guests, artwork and smart snapshots | Implemented except full bulk cross-owner cloning and external preview/release validation |
+| P1 | MUSIC-11: Media Player — Go to Page | Pending |
 | P2 | Canonical music catalog, complete unified history and search; additional smart playlist rules | Partial |
 | P2 | File content indexing, native embeddings / hybrid search | Pending |
 | P2 | Versioned REST API and scoped credentials; automation and webhooks | Pending |
-| P2 | Storage dashboard, backup/recovery, versioning and duplicates | Pending |
-| P3 | Native sync agent (depends on API), WebDAV, Connect, social music and AI | Pending |
+| P2 | Native sync agent (depends on API), WebDAV, PWA and RoxiFile Connect (v0.6) | Pending |
+| P2 | Storage dashboard, backup/recovery | Pending |
+| P3 | Social music | Pending |
+| P3 | AI-assisted organization, version history, duplicate detection and music recommendations (v0.8) | Pending |
 
 ## Feature requests and release validation
 
@@ -155,6 +158,16 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 - **Scope:** authorized staging environment and independent review of IDOR/BOLA, nested-folder scope/move races, recipient account isolation, token entropy/storage/leakage, password brute-force and grant invalidation, CSRF, XSS/active content, cache/referrer headers, expiration, revocation, quota concurrency, abuse/resource exhaustion, worker authorization, secret redaction, and encryption boundaries.
 - **Acceptance:** documented threat model and findings with severity, remediation and retest evidence; no unresolved critical/high findings before public production release. Review encrypted sharing design separately before enabling it.
 
+### MUSIC-11 — Media Player: Go to Page (P1)
+
+- [ ] **Status:** accepted; pending implementation.
+- **Requested date:** 2026-11-30.
+- **Problem / user value:** large music libraries and synced Telegram playlists require repeated previous/next navigation to reach distant pages.
+- **Scope:** add only a compact numeric page input and a Go button inline in the existing Media Player pagination row, supporting Enter. Reuse the existing page indicators; do not introduce a separate row, toolbar, or dedicated label for Go to Page. Apply to paginated track lists where a reliable total page count is available.
+- **Dependencies:** reuse existing pagination and authorized track queries; preserve current playlist, search, filters, sort order and selected page size.
+- **Acceptance criteria:** jump directly to any valid page, including first and last; reject empty, fractional, non-numeric and out-of-range values; handle empty results and changing page counts gracefully; request only the target page for server-paginated lists. Navigation must not interrupt current playback, change the queue or reset playback position. Keep controls keyboard-accessible, responsive and localized for English and Persian RTL.
+- **Validation:** automated pagination and input validation tests; manual browser checks with large synced playlists and active playback. No implementation or validation performed yet.
+
 ### Additional follow-up items from implemented features
 
 - [ ] **ORG-QA-01 (P1):** Real browser QA for advanced tag dialogs, bulk editing, saved-search editor, advanced condition builder, sidebar navigation, pagination and protected metadata boundaries.
@@ -210,9 +223,9 @@ The checklist below reconciles the README roadmap with the implemented code and 
 | v0.3 | Secure file/folder sharing, shared workspaces, playlist sharing and collaboration |
 | v0.4 | File content indexing, native embedding search, music discovery, artists and albums |
 | v0.5 | Versioned REST API, file automation, Telegram inbox and integrations |
-| v0.6 | AI-assisted file organization, version history, duplicate detection and music recommendations |
+| v0.6 | Desktop synchronization, WebDAV, PWA and RoxiFile Connect |
 | v0.7 | Storage management, backup and recovery, social music and listening insights |
-| v0.8 | Desktop synchronization, WebDAV, PWA and RoxiFile Connect |
+| v0.8 | AI-assisted file organization, version history, duplicate detection and music recommendations |
 | v1.0 | Stable, secure, API-first self-hosted platform |
 
 ### P0 — Local filesystem offline storage (next implementation priority)
@@ -387,6 +400,7 @@ The native agent is not a dependency of the P0 browser-local filesystem mileston
 - [x] **MUSIC-06:** Extend smart playlists to Telegram tracks with tag, metadata, rating and favorite rules. See 9c8011c, 73fe397.
 - [ ] **MUSIC-07:** Extend minimum-play and other listening-history rules to discovered Telegram tracks (current code explicitly skips chat candidates for minimum_plays).
 - [ ] **MUSIC-10:** Detect duplicate tracks through checksums and, later, optional audio fingerprinting.
+- [ ] **MUSIC-11 (P1):** Add Go to Page controls to paginated Media Player track lists, preserving active playback and current filters; see the detailed feature request above.
 
 ### Playlist sharing and collaboration
 

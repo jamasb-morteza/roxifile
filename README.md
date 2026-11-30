@@ -14,9 +14,9 @@
 
 **Turn Telegram into your own cloud storage.** RoxiFile is a self-hosted, web-based file manager that lets you organize documents, photos, videos, archives, backups, and music using the cloud storage available with your Telegram account. Make use of Telegram's free storage without subscribing to a separate cloud storage service.
 
-Think of a personal cloud drive with familiar folders, file previews, searchable descriptions, flexible tagging, bulk operations, and browser offline access. Your files belong in an organized workspace, not buried in a never-ending chat history.
+Think of a personal cloud drive with familiar folders, file previews, searchable descriptions, advanced tagging, smart folders, secure sharing, bulk operations, and offline access through browser storage or a selected local directory. Your files belong in an organized workspace, not buried in a never-ending chat history.
 
-And when it comes to music, RoxiFile turns Telegram channels and conversations into a personal streaming library, with synced playlists, a full-featured player, and offline listening.
+And when it comes to music, RoxiFile turns Telegram channels and conversations into a personal streaming library, with synced and collaborative playlists, a full-featured player, listening statistics, and offline listening.
 
 Telegram holds the file bytes; RoxiFile manages your virtual filesystem, metadata, playlists, and permissions in PostgreSQL. You choose the storage connections and host the application yourself.
 
@@ -63,16 +63,36 @@ Manage direct access, SOCKS5 and HTTP CONNECT proxy profiles, test Telegram conn
 
 - **Free Telegram-backed storage:** use storage available with your Telegram account rather than paying for a separate cloud drive subscription, subject to Telegram and application limits.
 - **Desktop-style virtual filesystem:** create nested folders, upload, download, rename, move, and copy files without reorganizing Telegram messages.
-- **Flexible file tagging:** create, rename, and delete personal tags; attach or remove tags on individual files and apply tags to multiple files at once. Organize the same file by project, topic, document type, or purpose without duplicating its contents.
+- **Advanced tagging and organization:** colors, icons, descriptions, categories, nested tags, aliases, file/folder tagging, Tag Explorer, usage counts, merging and bulk tag replacement/removal. Organize files without duplicating their contents.
+- **Smart folders and saved searches:** reusable virtual views with nested AND/OR rules, metadata, tags, dates, sizes and storage filters; protected metadata is excluded from server-side smart views.
 - **Powerful search and filters:** search filenames, descriptions, tags, and folder paths across your authorized library. Filter by file type, MIME type, tags, storage connection, or date; sort and browse paginated results.
 - **Rich file previews:** open supported images, audio, video, and other supported formats directly in your browser, using grid or list views.
 - **Bulk operations and trash:** manage multiple files, move or delete selections, recover deleted files and folders, or permanently delete items to reclaim quota.
-- **Browser offline copies:** save supported files locally for access without an active Telegram connection, and export them when needed.
+- **Offline copies:** save supported files locally for access without an active Telegram connection using browser storage or a user-selected directory.
 - **Transfer management:** asynchronous transfers with live progress, retries, cancellation where safe, recent history, and recovery for interrupted operations.
 - **Multiple storage connections:** organize files across authorized Telegram groups and channels using shared Roxi, bot, invite, or personal account connections.
 - **Private by design:** authenticated workspaces and optional browser-side encryption keep ownership and access separate from the physical Telegram storage.
 
-**Next up:** secure file and folder sharing, collaborative workspaces, smart folders, advanced tagging, content indexing, and backup and synchronization tools. See the [file manager roadmap](#file-manager-sharing-and-collaboration).
+### File sharing and shared workspaces
+
+- **Secure share links:** share files, folders and selected collections through revocable links with optional passwords, expiry and transfer limits; previews also consume a transfer. Public links and verified-recipient links have separately enforced access rules.
+- **Sharing dashboards:** manage Shared by me and Shared with me, view authorized previews/downloads, and send share URLs through Telegram without exposing Telegram credentials.
+- **Shared workspaces:** explicit membership, six cumulative roles, inherited access to eligible descendants, delegated uploads and edits, member management, discussions, activity history and unread indicators.
+- **File requests:** upload-only public links with optional password, expiry, submission limits and private receipts; recipients cannot browse the owner's files.
+- **Save to personal library:** eligible verified recipients can make independent copies of download-authorized files into their own unencrypted storage, subject to quota and authorization checks.
+
+Encrypted content is excluded from sharing for now. Revocation blocks future server-mediated access, not copies already obtained. Browser QA, real Telegram integration and independent security review remain release gates.
+
+### Offline storage and selective sync
+
+- **Two storage drivers:** OPFS/IndexedDB browser storage by default and a real, user-selected local directory on browsers supporting the File System Access API. Unsupported browsers retain browser storage; unavailable selected directories require an explicit fallback.
+- **Offline Storage & Sync settings:** per-device/account preferences, permissions, usage, reconnect and storage management.
+- **Verified transfers and migration:** stream downloads, check sizes and available checksums, and migrate existing copies in either direction without deleting the source before verification and explicit approval.
+- **Recovery and reconciliation:** detect missing or changed local files, reconnect directories, and recover the catalog using encrypted recovery manifests and a separately saved recovery code with an authenticated online check.
+- **Selective pin sync:** pin files, folders and supported playlists/favorites, reconcile while the app is active and online, set storage budgets and reclaim local space without deleting Telegram originals.
+- **Offline media:** validated local copies are used before authorized online streaming; encrypted bytes remain encrypted on disk.
+
+This is browser-managed foreground synchronization, not a native background desktop sync service or bidirectional filesystem mirror. Headless Chromium/Firefox checks and synthetic large-catalog benchmarks are recorded in the [detailed roadmap](docs/ROADMAP.md); manual native-picker, Safari, realistic workload and independent security validation are still pending.
 
 ### Your Telegram music collection, reimagined
 
@@ -83,8 +103,14 @@ Manage direct access, SOCKS5 and HTTP CONNECT proxy profiles, test Telegram conn
 - **Streaming and playback:** HTTP Range streaming where supported, playback queue, shuffle, repeat, next/previous, adjustable crossfade, and keyboard/media-key controls where supported by the browser.
 - **Make it yours:** player themes, equalizer, volume control, and live audio visualizer modes (wave by default, spectrum, orbit) with a saved browser preference.
 - **Stay in sync with playback:** current-track indicators, jump to the playing track across pages, track name in the browser tab, and the original RoxiFile favicon changing color during playback.
-- **Listen offline:** save individual tracks or supported playlists to browser storage, see inline download progress, and open a dedicated offline player. Saved copies stay on the current browser and device.
-- **Music library extras:** favorites, ratings, tags, playback history, and export for supported file-based tracks.
+- **Resume playback:** restore the saved playlist/queue, current track and playback position on the same browser, subject to browser autoplay restrictions and source availability.
+- **Listen offline:** save tracks and supported playlists using the selected offline storage driver, see inline progress, and open a dedicated offline player.
+- **Music library extras:** favorites, half-star ratings, personal track/playlist tags, per-track play counts and listening duration for both file-based and discovered Telegram tracks; dashboard listening totals and existing file-centric history views.
+- **Collaborative playlists:** revocable links, private invitations, unlisted/public discovery, listener and collaborator permissions, controlled contributions and ordering, likes, follows and owner-managed covers.
+- **Share and keep music:** opt-in guest playback for eligible public/unlisted playlists, Telegram share links with preview metadata, manual snapshots of smart playlists, and independent per-track copies when the contributor explicitly authorizes them. Authenticated shared listening contributes to personal statistics.
+- **Compact playlist actions:** sharing in the playlist toolbar and context actions in the playlist list.
+
+Encrypted track sharing, shared offline playback, bulk cross-owner playlist cloning and live Telegram crawler preview validation remain pending.
 
 ### Connections, accounts and worker management
 
@@ -98,8 +124,9 @@ Manage direct access, SOCKS5 and HTTP CONNECT proxy profiles, test Telegram conn
 ### Security and personalization
 
 - Authenticated workspaces with user ownership and access checks.
-- Account security settings, two-factor authentication, passkeys, and Google sign-in when configured.
+- Account security settings, email verification, two-factor authentication, passkeys, and Google sign-in when configured; administrators can configure SMTP and send a test email. Collaboration requires verified accounts where applicable.
 - Optional browser-side encryption for file contents, including a mode for protected metadata. This feature is marked as a preview; save the recovery file before enabling it.
+- Experimental encrypted-sharing foundation: account-scoped sharing-device enrollment, explicit trusted-recipient contact cards and signed key-distribution primitives. These are development/review features, not enabled encrypted-file sharing. See [protocol and threat boundaries](docs/SHARING-TRUST.md).
 - English and Persian interfaces, including right-to-left layout, and customizable appearance.
 - Self-hosted deployment with PostgreSQL, Redis, and dedicated background processes.
 
@@ -110,7 +137,9 @@ Manage direct access, SOCKS5 and HTTP CONNECT proxy profiles, test Telegram conn
 ```mermaid
 flowchart LR
     Browser[Browser / Vue] --> App[Laravel / Octane]
-    Browser --> Offline[(Browser offline storage)]
+    Browser --> Offline[Offline storage drivers]
+    Offline --> OPFS[(OPFS / IndexedDB)]
+    Offline --> Local[(Selected local directory)]
     App --> DB[(PostgreSQL<br/>files, metadata and playlists)]
     App --> Queue[Redis queue]
     Queue --> Worker[Telegram worker / MadelineProto]
@@ -156,7 +185,7 @@ The media library maintains its own Telegram track and playlist membership recor
 | Database | PostgreSQL |
 | Queues and realtime | Redis, Horizon, Reverb |
 | Telegram integration | MadelineProto (MTProto) and Telegram Bot API |
-| Browser media and offline | Web Audio API, Media Session API, Service Workers, local browser storage |
+| Browser media and offline | Web Audio API, Media Session API, Service Workers, OPFS, IndexedDB, File System Access API |
 
 ## Roadmap
 
@@ -164,7 +193,7 @@ The media library maintains its own Telegram track and playlist membership recor
 
 The goal is to make Telegram-backed storage useful as a complete personal cloud drive: store and organize files, share them securely, find information through tags and semantic search, and automate everyday file workflows. Alongside that, bring a Spotify-like experience to your own music collection. Telegram remains the storage layer; RoxiFile owns the interface, metadata, permissions, discovery, and automation. Your files and music should remain under your control whether you use the browser, a mobile client, a Telegram bot, or your own scripts.
 
-The following items are planned, not claims of existing functionality. The release numbers and priorities are tentative; features may be delivered incrementally.
+The milestone table describes planned release focus, including features already delivered incrementally. The checklists below distinguish implemented features from pending work. Implementation is not production acceptance; see [the detailed roadmap and release gates](docs/ROADMAP.md) for evidence and limitations. Release numbers remain tentative.
 
 | Milestone | Focus |
 | --- | --- |
@@ -172,16 +201,16 @@ The following items are planned, not claims of existing functionality. The relea
 | v0.3 | Secure file/folder sharing, shared workspaces, playlist sharing and collaboration |
 | v0.4 | File content indexing, native embedding search, music discovery, artists and albums |
 | v0.5 | Versioned REST API, file automation, Telegram inbox and integrations |
-| v0.6 | AI-assisted file organization, version history, duplicate detection and music recommendations |
+| v0.6 | Desktop synchronization, WebDAV, PWA and RoxiFile Connect |
 | v0.7 | Storage management, backup and recovery, social music and listening insights |
-| v0.8 | Desktop synchronization, WebDAV, PWA and RoxiFile Connect |
+| v0.8 | AI-assisted file organization, version history, duplicate detection and music recommendations |
 | v1.0 | Stable, secure, API-first self-hosted platform |
 
-### P0 — Local filesystem offline storage (next implementation priority)
+### P0 — Local filesystem offline storage (implemented; release validation pending)
 
-Allow users to keep offline files and music in a real, user-selected directory using the browser File System Access API. Preserve the current Origin Private File System (OPFS) implementation as the default until a user opts in, and as the fallback for browsers without external directory access. No native installation is required for this milestone.
+Users can keep offline files and music in a real, user-selected directory using the browser File System Access API. Origin Private File System (OPFS) remains the default until a user opts in and the fallback for unsupported browsers. No native installation is required. The remaining P0 work is release validation.
 
-Implementation order:
+Implementation status:
 
 - [x] **1. Offline storage abstraction:** refactor the existing `resources/js/lib/browserDownloads.ts` storage operations behind a common client-side interface for capability detection, reading, streamed writing, listing, validation, deletion and cancellation. Keep IndexedDB as the account-scoped metadata catalog; version its schema and preserve existing OPFS copies, account guards, locks and encryption metadata.
     - OPFS driver and versioned IndexedDB catalog implemented; Chromium upgrade tests pass (see [Roadmap](docs/ROADMAP.md)).
@@ -206,23 +235,26 @@ Out of scope: OS-level file watchers, always-on background transfers, automatic 
 
 ### File manager sharing and collaboration
 
-- [ ] Share individual files, folders, or selected collections through secure, revocable links with optional expiration, password protection, and download limits.
-- [ ] Invite specific RoxiFile users to shared files and folders with distinct viewer, downloader, uploader, editor, and manager permissions.
-- [ ] Provide a Shared with me view and a central Shared by me dashboard for managing active links, recipients, and access.
-- [ ] Add shared folders and team workspaces with explicit membership, inherited permissions, and per-resource authorization.
-- [ ] Create upload-only file request links so recipients can submit documents without seeing the owner's storage.
-- [ ] Add comments, activity history, notifications, and an audit trail for shared resources.
-- [ ] Share files directly to Telegram and provide lightweight preview/download pages for authorized recipients without exposing Telegram credentials.
-- [ ] Allow recipients to save authorized shared files into their own library, with clear copy and storage accounting.
+- [x] Share individual files, folders, or selected collections through revocable links with optional expiration, password protection, and transfer limits (including previews).
+- [x] Invite verified RoxiFile users with viewer/downloader link permissions; authenticated workspaces support additional uploader, editor and manager roles.
+- [x] Provide a Shared with me view and a central Shared by me dashboard for managing active links, recipients, and access.
+- [x] Add shared folders and team workspaces with explicit membership, inherited permissions, and per-resource authorization.
+- [x] Create upload-only file request links so recipients can submit documents without seeing the owner's storage.
+- [x] Workspace discussions, collaboration activity, unread indicators and initial sharing audit events.
+- [ ] Extend file-specific comments, push/email notifications, invitation acceptance, delegated subfolder mutations and audit coverage.
+- [ ] Enable reviewed client-side encrypted sharing; experimental device identity and recipient trust foundations exist, but actual encrypted sharing remains disabled.
+- [x] Send share URLs via Telegram and provide lightweight preview/download pages for authorized recipients without exposing Telegram credentials.
+- [x] Allow verified recipients to save download-authorized shared files into their own unencrypted library, with copy and storage accounting.
 
 Sharing should be private by default. Validate file permissions on every preview, download, upload, and mutation, including nested folder contents. Revoking a link must prevent future server-mediated access; it cannot recall copies already downloaded. Encrypted storage must retain its client-side trust boundary.
 
 ### Advanced file tagging and organization
 
-- [ ] Extend existing file tags with colors, icons, descriptions, categories, hierarchical tags, and aliases.
-- [ ] Add folder tags, multi-tag AND/OR/NOT filters, bulk tag removal and replacement, and tag autocomplete.
-- [ ] Provide a dedicated tag explorer, tag usage counts, tag merging, and duplicate tag cleanup.
-- [ ] Add smart folders and saved searches based on tags, file type, dates, size, storage source, and metadata.
+- [x] Extend existing file tags with colors, icons, descriptions, categories, hierarchical tags, and aliases.
+- [x] Add folder tags, multi-tag AND/OR/NOT filters, bulk tag removal and replacement, and alias-aware tag autocomplete.
+- [x] Provide a dedicated tag explorer, tag usage counts and tag merging.
+- [ ] Add assisted duplicate-tag detection and cleanup.
+- [x] Add smart folders and saved searches based on tags, file type, dates, size, storage source, and metadata, including nested conditions.
 - [ ] Add starred files and folders, pinned locations, recently opened files, and custom collections spanning multiple folders.
 - [ ] Support custom metadata fields, file notes, and document attributes such as project, status, and expiry date.
 - [ ] Suggest tags and classifications from file metadata and supported content, with user approval and optional local AI.
@@ -245,7 +277,8 @@ Smart folders and collections should reference files rather than duplicate their
 ### Telegram cloud storage management
 
 - [ ] Add a storage dashboard with usage by account, connection, folder, file type, trash, and temporary transfers.
-- [ ] Expose configurable per-user and per-connection quotas, upload limits, available headroom, and quota alerts.
+- [x] Application per-user storage/temporary-transfer quotas and upload limits.
+- [ ] Extend per-connection quotas, headroom visibility, quota alerts and storage-management UX.
 - [ ] Support user-controlled storage placement rules across authorized Telegram connections, with predictable accounting.
 - [ ] Add verified migration and copy workflows between storage chats/accounts, with progress, integrity checks, and recovery.
 - [ ] Detect missing Telegram messages, orphaned metadata, failed transfers, and inaccessible storage connections.
@@ -278,31 +311,39 @@ The native agent is not a dependency of the P0 browser-local filesystem mileston
 ### Unified music library and tagging
 
 - [ ] Unify file-based music and directly discovered Telegram tracks under a consistent track identity, without duplicating the stored audio.
-- [ ] Support favorites, ratings, playback history, and personal tags for all track sources.
-- [ ] Add track and playlist tags, bulk tagging, and typed categories such as genre, mood, and activity (Focus, Chill, Coding, Workout).
+- [x] Favorites, half-star ratings, personal tags, per-track play counts and listening time for file and discovered Telegram tracks.
+- [ ] Complete unified Recently Played / Most Played history and rankings across sources.
+- [x] Track and playlist tags with canonical tags, categories, aliases and filters.
+- [ ] Dedicated bulk music/playlist tagging and typed categories such as genre, mood, and activity.
 - [ ] Extract and normalize audio metadata (title, artist, album, year, genre, duration, artwork) from ID3 and other supported formats.
 - [ ] Add artist and album pages, multiple artist credits, artwork management, and bulk metadata editing.
-- [ ] Extend smart playlists to Telegram tracks, with rules based on tags, metadata, ratings, favorites, and listening history.
+- [x] Extend smart playlists to Telegram tracks with tag, metadata, rating and favorite rules.
+- [ ] Extend listening-history and minimum-play rules to discovered tracks.
 - [ ] Detect duplicate tracks through checksums and, later, optional audio fingerprinting.
+- [ ] Media Player Go to Page: compact numeric input and Go button in the existing pagination row, without interrupting playback.
 
 ### Playlist sharing and collaboration
 
-- [ ] Share playlists through revocable, optionally expiring links.
-- [ ] Support private invitations, unlisted links, and opt-in public playlists where the underlying music may be shared.
-- [ ] Provide separate listen-only and collaborative permissions, including controlled editing and track ordering.
-- [ ] Follow, like, and clone playlists while respecting each track's access permissions.
-- [ ] Share a playlist to Telegram with its title, description, artwork, and link.
-- [ ] Support collaborative playlists spanning multiple authorized Telegram sources.
-- [ ] Add playlist descriptions, covers, tags, and public discovery where enabled.
+- [x] Share playlists through revocable, optionally expiring links.
+- [x] Support private invitations, unlisted links, opt-in public discovery and separately opt-in guest listening.
+- [x] Provide separate listener, collaborator and owner permissions, including controlled contributions and track ordering.
+- [x] Follow, like, own-track reference cloning and independent copies of explicitly authorized contributed tracks.
+- [ ] Bulk cross-owner cloning into a complete personal playlist.
+- [x] Telegram share links with title/description and Open Graph artwork metadata for guest-enabled playlists.
+- [ ] Validate actual Telegram crawler preview and cache behavior.
+- [x] Support collaborative playlists spanning multiple authorized Telegram sources.
+- [x] Add playlist descriptions, covers, tags, and public discovery where enabled.
+- [x] Manual smart-playlist snapshots and authenticated shared listening statistics.
+- [ ] Encrypted playlist sharing and shared offline playback.
 
 Sharing a playlist must never expose a Telegram session, account credentials, private chat access, or encrypted file contents. Playlist visibility and track-level streaming authorization must be checked independently. Access revocation, expiry, and source removal must be enforced when serving tracks, not just when rendering the playlist.
 
 ### Music discovery and search
 
-- [ ] Introduce a dedicated music home with Liked Songs, Recently Played, personal mixes, and newly synced tracks.
+- [ ] Complete a unified music home and personal mixes; favorites and history views already exist.
 - [ ] Browse by artist, album, genre, mood, activity, and Telegram source.
-- [ ] Search the entire authorized music library by filename, title, artist, album, and tags.
-- [ ] Discover music across authorized Telegram channels, groups, and conversations.
+- [ ] Complete canonical cross-source music search; file/library and paginated chat playlist search already exist.
+- [x] Discover and sync music across authorized Telegram channels, groups, and conversations.
 - [ ] Add track radio and related tracks using metadata and listening preferences.
 - [ ] Support Telegram deep links to original messages when the user can access them.
 
@@ -354,11 +395,14 @@ The API should cover the full server-side feature set, not just read-only access
 
 ### Social music experience
 
-- [ ] Opt-in music profiles, public playlists, following users, and playlist likes.
+- [x] Opt-in public playlist discovery, following playlists and playlist likes.
+- [ ] Opt-in music profiles and following users.
 - [ ] Privacy-controlled listening activity and currently playing status.
-- [ ] Collaborative playlists and synchronized listening rooms.
+- [x] Collaborative playlists.
+- [ ] Synchronized listening rooms.
 - [ ] Explore community playlists and opt-in weekly music charts.
-- [ ] Record listening duration and completed/skipped plays with appropriate privacy controls.
+- [x] Record per-user listening time, play counts and unique tracks across file/chat sources and authenticated shared playback.
+- [ ] Completion/skip analytics, granular privacy and time/source breakdowns.
 - [ ] Introduce RoxiFile Wrapped: monthly or yearly listening summaries, favorite artists, genres, tracks, and shareable statistics.
 
 ### RoxiFile Connect and offline experience
@@ -367,13 +411,15 @@ The API should cover the full server-side feature set, not just read-only access
 - [ ] Synchronize the queue, current track, seek position, repeat/shuffle state, and volume across supported devices.
 - [ ] Transfer playback between devices, subject to source permissions and browser autoplay restrictions.
 - [ ] Improve installable PWA support for mobile and desktop, including media controls.
-- [ ] Add automatic offline mixes, user-defined storage budgets, and opt-in offline synchronization.
+- [x] User-defined storage budgets and opt-in foreground selective offline sync.
+- [ ] Automatic offline mixes.
 - [ ] Add a sleep timer and optional synchronized lyrics from authorized sources.
 
 ### Architecture and reliability
 
 - [ ] Evolve existing media tables toward a canonical track catalog with separate storage locations, artist/album relationships, tags, user preferences, playback events, and playlist memberships.
-- [ ] Introduce dedicated records for playlist shares, collaborators, followers, social relationships, and embeddings as required, preserving existing data through migrations.
+- [x] Dedicated playlist share, collaborator and follower records.
+- [ ] Broader social relationships and embedding records as required.
 - [ ] Keep all API, search, sharing, and recommendation queries permission-aware and add indexes based on actual PostgreSQL query plans.
 - [ ] Retain Telegram as the media storage layer; avoid unnecessary copies, respect API limits, and bound transfer concurrency, caches, and temporary storage.
 - [ ] Add integration tests for access revocation, streaming, API authorization, sync recovery, and large libraries.
