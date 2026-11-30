@@ -1,5 +1,8 @@
 import { localFilesystemStorageDriver } from './localFilesystemStorage.ts';
-import { writeOfflineFile } from './offlineStorageStream.ts';
+import {
+    writeOfflineFile,
+    requestOfflinePersistence,
+} from './offlineStorageStream.ts';
 
 export type OfflineStorageDriverId = 'opfs' | 'local';
 
@@ -42,9 +45,7 @@ export const opfsStorageDriver: OfflineStorageDriver = {
             typeof globalThis.FileSystemFileHandle.prototype.createWritable ===
                 'function'),
     async persist() {
-        return (
-            (await navigator.storage.persist?.().catch(() => false)) ?? false
-        );
+        return requestOfflinePersistence();
     },
     async open(account) {
         const folder = await (

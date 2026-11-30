@@ -82,3 +82,23 @@ export async function writeOfflineFile(
         }
     }
 }
+
+// Persistence is optional: a browser may wait indefinitely for a permission
+// prompt. Continue with best-effort storage instead of blocking a download.
+export async function requestOfflinePersistence(
+    timeoutMs = 1500,
+): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            Promise.resolve()
+                .then(() => navigator.storage?.persist?.() ?? false)
+                .catch(() => false),
+            new Promise<boolean>((resolve) => {
+                timer = setTimeout(() => resolve(false), timeoutMs);
+            }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}

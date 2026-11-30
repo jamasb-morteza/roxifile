@@ -7,6 +7,7 @@ import {
 import type { OfflineStorageDriver } from './offlineStorage.ts';
 import {
     writeOfflineFile,
+    requestOfflinePersistence,
     OfflineStagingCleanupError,
 } from './offlineStorageStream.ts';
 import {
@@ -357,10 +358,7 @@ export function createLocalFilesystemStorage(
         available: supported,
         // External bytes are not subject to OPFS eviction; the catalog still is.
         async persist() {
-            return (
-                (await navigator.storage?.persist?.().catch(() => false)) ??
-                false
-            );
+            return requestOfflinePersistence();
         },
         async open(account) {
             const check = accountGuard(account);

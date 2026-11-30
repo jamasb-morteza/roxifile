@@ -199,3 +199,10 @@ test('missing native writable API is capability-detected without user agent snif
     });
     assert.equal(defaultOfflineStorageDriver.available(), false);
 });
+
+test('an unanswered persistence permission prompt cannot block saving indefinitely', async context => {
+    setup(context);
+    const {requestOfflinePersistence} = await import('../../resources/js/lib/offlineStorageStream.ts');
+    navigator.storage.persist = () => new Promise(() => {});
+    assert.equal(await requestOfflinePersistence(5), false);
+});

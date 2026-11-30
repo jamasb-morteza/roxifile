@@ -24,6 +24,7 @@ void test(
         });
         let missingOriginal = false;
         let preparedBytes = 'hello';
+        const recoveryAnchors = new Map();
         const audio = Buffer.alloc(16_044, 128);
         audio.write('RIFF', 0);
         audio.writeUInt32LE(16_036, 4);
@@ -45,11 +46,9 @@ void test(
                     req.url === '/browser-downloads-sw.js'
                 ) {
                     try {
-                        const target = path.join(
-                            root,
-                            'public',
-                            new URL(req.url, 'http://localhost').pathname,
-                        );
+                        const target = req.url.startsWith('/build/') && process.env.BROWSER_BUILD_DIR
+                        ? path.join(process.env.BROWSER_BUILD_DIR, new URL(req.url, 'http://localhost').pathname.slice('/build/'.length))
+                        : path.join(root, 'public', new URL(req.url, 'http://localhost').pathname);
                         const type = target.endsWith('.html')
                             ? 'text/html'
                             : target.endsWith('.js')
@@ -66,6 +65,27 @@ void test(
                     return;
                 }
 
+                if (req.url === '/offline/scope') {
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify({ instance: 'a'.repeat(64), account: 'b'.repeat(64) }));
+                    return;
+                }
+                if (req.url.startsWith('/offline/recovery-anchor/')) {
+                    if (req.headers['x-roxifile-offline-scope'] !== 'b'.repeat(64)) {
+                        res.statusCode=409;res.end();return;
+                    }
+                    const id=req.url.split('/').at(-1);
+                    const current=recoveryAnchors.get(id)??{digest:null,revoked:false};
+                    res.setHeader('Content-Type','application/json');
+                    if(req.method==='GET'){res.end(JSON.stringify(current));return;}
+                    const chunks=[];for await(const chunk of req)chunks.push(chunk);
+                    const {expected,digest,revoke}=JSON.parse(Buffer.concat(chunks).toString());
+                    if(current.digest!==digest || current.revoked!==revoke){
+                        if(current.revoked || current.digest!==expected){res.statusCode=409;res.end();return;}
+                        recoveryAnchors.set(id,{digest,revoked:revoke});
+                    }
+                    res.end(JSON.stringify(recoveryAnchors.get(id)));return;
+                }
                 if (req.url.startsWith('/files?')) {
                     const file = Number(
                         new URL(req.url, 'http://localhost').searchParams.get(
@@ -90,6 +110,13 @@ void test(
                             },
                         }),
                     );
+                    return;
+                }
+                // The fixture exercises the explicitly unsupported streaming
+                // response, which permits the prepared-download fallback.
+                if (/^\/files\/(1|4|6)\/stream-download$/.test(req.url)) {
+                    res.statusCode = 501;
+                    res.end();
                     return;
                 }
                 if (/^\/files\/(1|4|6)\/prepare-download$/.test(req.url)) {
@@ -323,6 +350,16 @@ window.ready=true;
                     let blocked=false;
                     try {await workflow.saveBrowserCopy(7,{...snapshot,id:97},new Response('other'),signal,()=>{});} catch {blocked=true;}
                     Object.defineProperty(window,'showDirectoryPicker',{configurable:true,value:async()=>root});
+                    const permission=Object.getOwnPropertyDescriptor(FileSystemHandle.prototype,'queryPermission');
+                    Object.defineProperty(FileSystemHandle.prototype,'queryPermission',{configurable:true,value:async()=> 'denied'});
+                    let denied;
+                    try {
+                        denied=await local.status(7)==='permission-denied' && await (await workflow.readBrowserCopy(7,97)).text()==='hello';
+                        try{await workflow.saveBrowserCopy(7,{...snapshot,id:97},new Response('other'),signal,()=>{});denied=false;}catch{}
+                    } finally {
+                        if(permission)Object.defineProperty(FileSystemHandle.prototype,'queryPermission',permission);
+                        else delete FileSystemHandle.prototype.queryPermission;
+                    }
                     settings.setPreferredOfflineDriver(7,'opfs','ready');
                     await workflow.removeBrowserCopy(7,97);
                     // Migration uses only saved bytes and native catalog transactions.
@@ -338,6 +375,7 @@ window.ready=true;
                     settings.setPreferredOfflineDriver(7,'local','ready');
                     await workflow.saveBrowserCopy(7,{...snapshot,id:95},new Response('hello'),signal,()=>{});
                     const code=await local.prepareRecoveryCode(7);
+                    window.localRecoveryCode=code;
                     await workflow.enableOfflineRecovery(7,code);
                     for (const name of ['roxifile-browser-downloads','roxifile-local-filesystem']) {
                         await new Promise((resolve,reject)=>{
@@ -350,14 +388,14 @@ window.ready=true;
                     const recoveredText=await (await workflow.readBrowserCopy(7,95)).text();
                     await workflow.removeBrowserCopy(7,95);
                     settings.setPreferredOfflineDriver(7,'opfs','ready');
-                    return {status,text,remaining:await Array.fromAsync(reopened.list()),count:rows.length,preferred,opfs,fallback,blocked,
+                    return {status,text,remaining:await Array.fromAsync(reopened.list()),count:rows.length,preferred,opfs,fallback,blocked,denied,
                         migration:{copied:migrated.copied,verified:resumed.verified,both,removed:removed.removed,reversed:reversed.copied,removedLocal:removedLocal.removed,text:migratedText},recovery:{...recovered,text:recoveredText}};
                 } finally {
                     if(picker)Object.defineProperty(window,'showDirectoryPicker',picker);
                     else delete window.showDirectoryPicker;
                 }
             })()`);
-            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [], count: 2, preferred: 'world', opfs: 'hello', fallback: 'hello', blocked: true, migration: { copied: 1, verified: 1, both: 2, removed: 1, reversed: 1, removedLocal: 1, text: 'hello' }, recovery: { restored: 1, skipped: 0, text: 'hello' } });
+            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [], count: 2, preferred: 'world', opfs: 'hello', fallback: 'hello', blocked: true, denied: true, migration: { copied: 1, verified: 1, both: 2, removed: 1, reversed: 1, removedLocal: 1, text: 'hello' }, recovery: { restored: 1, skipped: 0, text: 'hello' } });
             await evaluate('workflow.installOfflineShell()');
             const saved = await evaluate(
                 `(async()=>{Object.defineProperty(navigator.storage,'persist',{configurable:true,value:async()=>false});const result=await transfer.downloadToBrowser(7,1,new AbortController().signal,()=>{});return {text:await (await workflow.readBrowserCopy(7,1)).text(),rows:await workflow.listBrowserCopies(7),persistent:result.persistent};})()`,
@@ -413,6 +451,83 @@ window.ready=true;
                 ),
                 'hello',
             );
+            assert.equal(await evaluate(`(async()=>{try{await workflow.saveBrowserCopy(7,snapshot,new Response('world'),new AbortController().signal,()=>{});return false;}catch(error){return error.message.includes('Sign in');}})()`), true);
+            // A retained logout is read-only until a fresh authenticated scope check.
+            await evaluate("workflow.activateBrowserAccount(7,{instance:'a'.repeat(64),account:'b'.repeat(64)},()=>true)");
+            // Upgrade the legacy manifest to the scoped server-anchored format,
+            // then exercise replay after registry loss in the native browser.
+            assert.deepEqual(await evaluate(`(async()=>{
+                const {localFilesystemStorage:local}=await import('/resources/js/lib/localFilesystemStorage.ts');
+                const settings=await import('/resources/js/lib/offlineStorageSettings.ts');
+                const manifest=await import('/resources/js/lib/offlineRecoveryManifest.ts');
+                const root=await (await navigator.storage.getDirectory()).getDirectoryHandle('local-driver-test');
+                const picker=Object.getOwnPropertyDescriptor(window,'showDirectoryPicker');
+                Object.defineProperty(window,'showDirectoryPicker',{configurable:true,value:async()=>root});
+                try {
+                    const code=window.localRecoveryCode;
+                    const binding=manifest.parseRecoveryCode(code);
+                    const folder=await root.getDirectoryHandle('roxifile-offline-'+binding.directory);
+                    const name=manifest.recoveryManifestName(binding);
+                    settings.setPreferredOfflineDriver(7,'local','ready');
+                    const signal=new AbortController().signal;
+                    await workflow.saveBrowserCopy(7,{...snapshot,id:95},new Response('hello'),signal,()=>{});
+                    const old=await (await folder.getFileHandle(name)).getFile();
+                    const format=await old.slice(0,8).text();
+                    const oldBytes=await old.arrayBuffer();
+                    await workflow.saveBrowserCopy(7,{...snapshot,id:96},new Response('world'),signal,()=>{});
+                    const latest=await (await folder.getFileHandle(name)).getFile();
+                    const latestBytes=await latest.arrayBuffer();
+                    const put=async bytes=>{const writer=await(await folder.getFileHandle(name)).createWritable();await writer.write(bytes);await writer.close();};
+                    await put(oldBytes);
+                    await new Promise((resolve,reject)=>{
+                        const request=indexedDB.deleteDatabase('roxifile-local-filesystem');
+                        request.onsuccess=resolve;request.onerror=()=>reject(request.error);
+                        request.onblocked=()=>reject(new Error('Registry remained open'));
+                    });
+                    let rejected=false;
+                    try{await workflow.recoverOfflineCatalog(7,code);}catch(error){rejected=error.message.includes('stale or revoked');}
+                    await put(latestBytes);
+                    const restored=await workflow.recoverOfflineCatalog(7,code);
+                    await workflow.removeBrowserCopy(7,95);await workflow.removeBrowserCopy(7,96);
+                    settings.setPreferredOfflineDriver(7,'opfs','ready');
+                    return {format,rejected,...restored};
+                } finally {
+                    if(picker)Object.defineProperty(window,'showDirectoryPicker',picker);
+                    else delete window.showDirectoryPicker;
+                }
+            })()`),{format:'ROXIR002',rejected:true,restored:2,skipped:0});
+            // Real second tab: its active write must stop on the first tab's
+            // logout epoch change, and retained copies remain read-only.
+            const second = await send('Target.createTarget', {url:'about:blank'});
+            const attached = await send('Target.attachToTarget', {targetId:second.targetId,flatten:true});
+            const secondSession = attached.sessionId;
+            async function secondEvaluate(expression) {
+                const result=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true},secondSession);
+                assert.equal(result.exceptionDetails,undefined,JSON.stringify(result.exceptionDetails));
+                return result.result.value;
+            }
+            try {
+                await send('Page.navigate',{url:origin+'/__browser_test'},secondSession);
+                for(let i=0;i<200 && !await secondEvaluate('window.ready===true');i++)
+                    await new Promise(resolve=>setTimeout(resolve,25));
+                assert.equal(await secondEvaluate('window.ready===true'),true);
+                await secondEvaluate(`(()=>{
+                    window.writeStarted=false;
+                    const stream=new ReadableStream({start(controller){controller.enqueue(new TextEncoder().encode('ab'));}});
+                    window.writeOutcome=workflow.saveBrowserCopy(7,snapshot,new Response(stream),new AbortController().signal,()=>{window.writeStarted=true;}).then(()=> 'committed',error=>error.name);
+                    return true;
+                })()`);
+                for(let i=0;i<200 && !await secondEvaluate('window.writeStarted');i++)
+                    await new Promise(resolve=>setTimeout(resolve,25));
+                assert.equal(await secondEvaluate('window.writeStarted'),true);
+                await evaluate('workflow.logoutBrowserCopies(7)');
+                assert.equal(await secondEvaluate('window.writeOutcome'),'AbortError');
+                assert.equal(await secondEvaluate('(async()=>await(await workflow.readBrowserCopy(7,1)).text())()'),'hello');
+                assert.equal(await secondEvaluate(`(async()=>{try{await workflow.saveBrowserCopy(7,snapshot,new Response('world'),new AbortController().signal,()=>{});return false;}catch(error){return error.message.includes('Sign in');}})()`),true);
+                await evaluate("workflow.activateBrowserAccount(7,{instance:'a'.repeat(64),account:'b'.repeat(64)},()=>true)");
+            } finally {
+                await send('Target.closeTarget',{targetId:second.targetId});
+            }
             await send(
                 'Storage.overrideQuotaForOrigin',
                 { origin, quotaSize: 1 },
@@ -462,6 +577,7 @@ window.ready=true;
             await evaluate('workflow.retainBrowserCopies(7,false)');
             await evaluate('workflow.logoutBrowserCopies(7)');
             assert.equal(await evaluate('workflow.browserAccount()'), null);
+            assert.equal([...recoveryAnchors.values()].filter(anchor=>anchor.revoked).length,1);
             await evaluate('workflow.setBrowserAccount(7)');
             assert.deepEqual(
                 await evaluate('workflow.listBrowserCopies(7)'),
@@ -640,7 +756,7 @@ window.ready=true;
             assert.equal(
                 await offlineEvaluate(`(async()=>{
                 const section = document.querySelector('[aria-label="Offline media player"]');
-                const playlist = Array.from(section.querySelectorAll('nav button')).find(button => button.textContent.trim() === 'Saved mix');
+                const playlist = Array.from(section.querySelectorAll('nav button')).find(button => button.querySelector('span')?.textContent.trim() === 'Saved mix');
                 if (!playlist) return false;
                 playlist.click();
                 await new Promise(resolve => setTimeout(resolve, 0));
