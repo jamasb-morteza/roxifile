@@ -1,0 +1,260 @@
+<?php
+
+namespace Tests\Live;
+
+use App\Domains\Telegram\Runtime\RoxiRuntime;
+use RuntimeException;
+
+/** Allowlisted, run-scoped adapter used by the real RoxiTelegramStorageDriver. */
+final class QaMtprotoRuntime extends RoxiRuntime
+{
+    private array $messages = [];
+
+    private ?array $upload = null;
+
+    private ?array $pending = null;
+
+    private ?array $media = null;
+
+    private array $digests = [];
+
+    private int $injectedFailures = 0;
+
+    public function __construct(
+        private readonly QaMtprotoClient $transport,
+        private readonly array $chats,
+        private readonly string $journal,
+        private readonly string $downloadRoot,
+        private readonly bool $injectFirstSenderDownloadFailure = false,
+    ) {
+        if (count($chats) !== 2 || count(array_unique($chats)) !== 2 || file_exists($journal) || is_link($journal)) {
+            throw new RuntimeException('QA destinations or unfinished journal require review.');
+        }
+    }
+
+    public function isRunning(): bool
+    {
+        return true;
+    }
+
+    public function uploadFromCallable(callable $read, int $size, string $mime, string $name, callable $cb, bool $seekable): array
+    {
+        if ($this->upload !== null || $this->pending !== null || count($this->messages) >= 2
+            || $size < 80 || $size > 2 * 1024 * 1024 || $mime !== 'application/octet-stream'
+            || ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $name) || $seekable) {
+            throw new RuntimeException('QA permits only bounded encrypted fixture uploads.');
+        }
+        // Validate the actual stream bytes before giving anything to Telegram.
+        $bytes = '';
+        while (strlen($bytes) < $size) {
+            $chunk = $read(strlen($bytes), min(65536, $size - strlen($bytes)), null);
+            if (! is_string($chunk) || $chunk === '' || strlen($chunk) > $size - strlen($bytes)) {
+                throw new RuntimeException('Invalid QA fixture stream.');
+            }
+            $bytes .= $chunk;
+        }
+        if (substr($bytes, 0, 8) !== 'ROXIF001') {
+            throw new RuntimeException('Only ROXIF001 ciphertext is permitted.');
+        }
+        $file = $this->transport->upload(static fn (int $offset, int $length): string => substr($bytes, $offset, $length), $size, $mime, $name, $cb);
+        $this->upload = ['file' => $file, 'name' => $name, 'size' => $size, 'sha256' => hash('sha256', $bytes)];
+
+        return $file;
+    }
+
+    public function methodCallAsyncRead(string $method, array $arguments): array
+    {
+        $chat = $arguments['peer'] ?? null;
+        $media = $arguments['media'] ?? [];
+        $upload = $this->upload;
+        if ($method !== 'messages.sendMedia' || ! in_array($chat, $this->chats, true) || $upload === null
+            || isset($this->messages[$chat]) || $this->pending !== null
+            || ($media['_'] ?? null) !== 'inputMediaUploadedDocument'
+            || ($media['file'] ?? null) !== $upload['file'] || ($media['mime_type'] ?? null) !== 'application/octet-stream'
+            || ($media['attributes'] ?? null) !== [['_' => 'documentAttributeFilename', 'file_name' => $upload['name']]]
+            || ! is_int($arguments['random_id'] ?? null)) {
+            throw new RuntimeException('Unexpected QA Telegram method or destination.');
+        }
+        $this->upload = null;
+        unset($upload['file']);
+        $this->pending = ['chat' => $chat, ...$upload];
+        $this->persist();
+        // Keep the original driver random_id, but never transmit app URLs or captions.
+        $result = $this->transport->send([
+            'peer' => $chat, 'media' => $media, 'random_id' => $arguments['random_id'],
+            'message' => 'RoxiFile QA '.$upload['name'], 'entities' => [],
+        ]);
+        $messageId = null;
+        if (($result['_'] ?? '') === 'updateShortSentMessage') {
+            $messageId = $result['id'] ?? null;
+        } else {
+            foreach ($result['updates'] ?? [] as $update) {
+                if (($update['_'] ?? '') !== 'updateNewChannelMessage') {
+                    continue;
+                }
+                $message = $update['message'] ?? [];
+                if ($this->matches($chat, $message, $upload)) {
+                    $messageId = $message['id'] ?? null;
+                    break;
+                }
+            }
+        }
+        if (! is_int($messageId) || $messageId <= 0) {
+            throw new RuntimeException('QA send outcome unknown; manual review required.');
+        }
+        $this->messages[$chat] = ['id' => $messageId, ...$upload];
+        $this->pending = null;
+        $this->persist();
+
+        // Return only the acknowledged message to the production driver.
+        return ['_' => 'updateShortSentMessage', 'id' => $messageId];
+    }
+
+    public function getMessages(int $chatId, array $messageIds): array
+    {
+        $record = $this->requireRecord($chatId, $messageIds);
+        $this->media = null;
+        $result = $this->transport->messages($chatId, $messageIds);
+        foreach ($result['messages'] ?? [] as $message) {
+            if (($message['id'] ?? null) === $record['id'] && $this->matches($chatId, $message, $record)) {
+                $this->media = ['chat' => $chatId, 'media' => $message['media']];
+
+                return ['messages' => [$message]];
+            }
+        }
+        throw new RuntimeException('QA message identity or metadata mismatch.');
+    }
+
+    public function downloadToFile(array $media, string $path): void
+    {
+        $permitted = $this->media;
+        $this->media = null;
+        if ($permitted === null || $permitted['media'] !== $media
+            || realpath(dirname($path)) !== $this->downloadRoot || file_exists($path) || is_link($path)) {
+            throw new RuntimeException('Unexpected QA download or staging path.');
+        }
+        $this->transport->download($media, $path);
+        $record = $this->messages[$permitted['chat']];
+        // A deterministic fault in the local staging path, AFTER a real
+        // transport download. Never modify the remote document.
+        if ($this->injectFirstSenderDownloadFailure && $permitted['chat'] === $this->chats['sender'] && $this->injectedFailures === 0) {
+            if (hash_file('sha256', $path) !== $record['sha256'] || filesize($path) !== $record['size']) {
+                throw new RuntimeException('QA transport failed before fault injection.');
+            }
+            $stream = fopen($path, 'r+b');
+            if ($stream === false) {
+                throw new RuntimeException('QA fault injection could not open staging.');
+            }
+            try {
+                if (fseek($stream, 64) !== 0 || strlen($byte = fread($stream, 1)) !== 1 || fseek($stream, 64) !== 0
+                    || fwrite($stream, chr(ord($byte) ^ 1)) !== 1) {
+                    throw new RuntimeException('QA fault injection could not modify staging.');
+                }
+            } finally {
+                fclose($stream);
+            }
+            $this->injectedFailures++;
+        }
+        $digest = hash_file('sha256', $path);
+        if ($digest !== $record['sha256'] || filesize($path) !== $record['size']) {
+            throw new RuntimeException('QA Telegram bytes did not match the original ciphertext.');
+        }
+        $this->digests[$permitted['chat']] = $digest;
+    }
+
+    public function deleteMessages(int $chatId, array $messageIds): void
+    {
+        $record = $this->requireRecord($chatId, $messageIds);
+        // Verify remote identity before deleting; never delete an unconfirmed ID.
+        $this->getMessages($chatId, $messageIds);
+        $this->transport->delete($chatId, $messageIds);
+        $result = $this->transport->messages($chatId, $messageIds);
+        $confirmed = false;
+        foreach ($result['messages'] ?? [] as $message) {
+            if (($message['id'] ?? null) === $record['id']) {
+                if (($message['_'] ?? '') !== 'messageEmpty') {
+                    throw new RuntimeException('QA remote cleanup not verified.');
+                }
+                $confirmed = true;
+            }
+        }
+        if (! $confirmed) {
+            throw new RuntimeException('QA remote deletion was not explicitly confirmed.');
+        }
+        unset($this->messages[$chatId]);
+        $this->media = null;
+        $this->persist();
+    }
+
+    public function injectedFailures(): int
+    {
+        return $this->injectedFailures;
+    }
+
+    public function downloadedDigest(int $chatId): ?string
+    {
+        return $this->digests[$chatId] ?? null;
+    }
+
+    /** Always attempt cleanup of confirmed messages. Unknown sends are never guessed. */
+    public function cleanup(): void
+    {
+        $failed = false;
+        foreach ($this->messages as $chat => $record) {
+            try {
+                $this->deleteMessages($chat, [$record['id']]);
+            } catch (\Throwable) {
+                $failed = true;
+            }
+        }
+        if ($failed || $this->pending !== null) {
+            throw new RuntimeException('Live QA cleanup incomplete; inspect the private recovery journal.');
+        }
+        if (is_file($this->journal)) {
+            unlink($this->journal);
+        }
+    }
+
+    private function requireRecord(int $chat, array $ids): array
+    {
+        $record = $this->messages[$chat] ?? null;
+        if ($record === null || $ids !== [$record['id']]) {
+            throw new RuntimeException('QA may access only messages created by this run.');
+        }
+
+        return $record;
+    }
+
+    private function matches(int $chat, array $message, array $record): bool
+    {
+        $peer = $message['peer_id'] ?? null;
+        $peer = is_array($peer) ? ($peer['channel_id'] ?? null) : $peer;
+        $document = $message['media']['document'] ?? [];
+        $names = array_values(array_filter($document['attributes'] ?? [], fn (array $attribute): bool => ($attribute['_'] ?? '') === 'documentAttributeFilename'));
+
+        return QaMtprotoSession::channelId($peer) === $chat
+            && ($document['_'] ?? null) === 'document'
+            && ($document['size'] ?? null) === $record['size']
+            && ($document['mime_type'] ?? null) === 'application/octet-stream'
+            && count($names) === 1 && ($names[0]['file_name'] ?? null) === $record['name'];
+    }
+
+    private function persist(): void
+    {
+        $temporary = tempnam(dirname($this->journal), 'journal-');
+        if ($temporary === false) {
+            throw new RuntimeException('Could not create QA recovery journal.');
+        }
+        try {
+            chmod($temporary, 0600);
+            if (file_put_contents($temporary, json_encode(['pending' => $this->pending, 'messages' => $this->messages], JSON_THROW_ON_ERROR)) === false
+                || ! rename($temporary, $this->journal)) {
+                throw new RuntimeException('Could not persist QA recovery journal.');
+            }
+        } finally {
+            if (is_file($temporary)) {
+                unlink($temporary);
+            }
+        }
+    }
+}

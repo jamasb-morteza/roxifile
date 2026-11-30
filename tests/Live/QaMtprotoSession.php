@@ -1,0 +1,421 @@
+<?php
+
+namespace Tests\Live;
+
+use Amp\TimeoutCancellation;
+use danog\DialogId\DialogId;
+use danog\MadelineProto\API;
+use danog\MadelineProto\LocalFile;
+use danog\MadelineProto\Logger;
+use danog\MadelineProto\Settings;
+use danog\MadelineProto\Settings\Connection;
+use danog\MadelineProto\Settings\Database\Memory;
+use danog\MadelineProto\Stream\MTProtoTransport\AbridgedStream;
+use danog\MadelineProto\Stream\MTProtoTransport\IntermediateStream;
+use danog\MadelineProto\Stream\Proxy\SocksProxy;
+use RuntimeException;
+
+use function Amp\async;
+
+/** Test-only session: never reads Laravel's Telegram credentials or state. */
+final class QaMtprotoSession implements QaMtprotoClient
+{
+    public const TITLES = [
+        'sender' => 'RoxiFile Sharing QA Sender',
+        'recipient' => 'RoxiFile Sharing QA Recipient',
+    ];
+
+    private const CONFIG = 'config.json';
+
+    public const DEFAULT_PROXY_PORT = 2080;
+
+    private $lock;
+
+    private API $api;
+
+    private array $configuration;
+
+    private ?QaTcpFaultRelay $faultRelay = null;
+
+    private ?Connection $originalConnection = null;
+
+    private bool $interruptionRecovered = false;
+
+    public function __construct(public readonly string $root)
+    {
+        self::assertPrivateDirectory($root);
+        $lockPath = $root.'/qa.lock';
+        if (is_link($lockPath)) {
+            throw new RuntimeException('Invalid QA lock.');
+        }
+        // Do not inherit the QA lock into a spawned MadelineProto IPC worker.
+        $this->lock = fopen($lockPath, 'ce');
+        if (! is_resource($this->lock) || ! flock($this->lock, LOCK_EX | LOCK_NB)) {
+            throw new RuntimeException('QA session already in use.');
+        }
+        chmod($lockPath, 0600);
+    }
+
+    public static function assertPrivateDirectory(string $root): void
+    {
+        if (! str_ends_with($root, '/.local/share/roxifile-sharing-qa')
+            || realpath($root) !== $root || ! is_dir($root)
+            || fileowner($root) !== posix_geteuid() || (fileperms($root) & 0777) !== 0700) {
+            throw new RuntimeException('Dedicated private QA directory required.');
+        }
+    }
+
+    public function hasConfig(): bool
+    {
+        return is_file($this->root.'/'.self::CONFIG);
+    }
+
+    public function initialize(int $appId, string $appHash, string $protectedUsernameHash): void
+    {
+        if ($this->hasConfig() || file_exists($this->root.'/session')
+            || $appId <= 0 || ! preg_match('/^[a-f0-9]{32}$/D', $appHash)
+            || ! preg_match('/^[a-f0-9]{64}$/D', $protectedUsernameHash)) {
+            throw new RuntimeException('Invalid fresh QA configuration.');
+        }
+        $this->writeConfig([
+            'app_id' => $appId, 'api_hash' => $appHash,
+            'protected_username_hash' => $protectedUsernameHash,
+            'account_id' => null, 'chats' => [],
+        ]);
+    }
+
+    /** Only the interactive setup path can perform login. */
+    public function connect(bool $interactive = false, ?string $protectedUsernameHash = null, ?int $proxyOverride = null, bool $resumeOnly = false, bool $interruptDownload = false): void
+    {
+        $path = $this->root.'/'.self::CONFIG;
+        if (! is_file($path) || is_link($path) || (fileperms($path) & 0777) !== 0600 || fileowner($path) !== posix_geteuid()) {
+            throw new RuntimeException('QA configuration missing or not private.');
+        }
+        $this->configuration = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        $c = $this->configuration;
+        if (! is_int($c['app_id'] ?? null) || $c['app_id'] <= 0
+            || ! preg_match('/^[a-f0-9]{32}$/D', $c['api_hash'] ?? '')
+            || ! preg_match('/^[a-f0-9]{64}$/D', $c['protected_username_hash'] ?? '')
+            || $protectedUsernameHash === null || ! hash_equals($c['protected_username_hash'], $protectedUsernameHash)
+            || (! $interactive && (! is_int($c['account_id'] ?? null) || $c['account_id'] <= 0 || array_keys($c['chats'] ?? []) !== array_keys(self::TITLES)))) {
+            throw new RuntimeException('Complete the dedicated QA login and destination setup first.');
+        }
+        $port = $interactive ? ($proxyOverride ?? $c['proxy_port'] ?? self::DEFAULT_PROXY_PORT) : ($c['proxy_port'] ?? null);
+        if (! is_int($port) || $port < 1 || $port > 65535) {
+            throw new RuntimeException('QA SOCKS5 proxy configuration missing or invalid. Run the setup again.');
+        }
+        if ($interactive && ($c['proxy_port'] ?? null) !== $port) {
+            $c['proxy_port'] = $port;
+            $this->configuration = $c;
+            $this->writeConfig($c);
+        }
+        self::assertProxyAvailable($port);
+        if ($interactive) {
+            fwrite(STDOUT, "Connecting to Telegram through SOCKS5 127.0.0.1:$port. Waiting for MTProto initialization...\n");
+        }
+        $session = $this->root.'/session';
+        if (is_link($session) || (file_exists($session) && (! is_dir($session) || realpath($session) !== $session
+            || (fileperms($session) & 0777) !== 0700 || fileowner($session) !== posix_geteuid()))) {
+            throw new RuntimeException('Unsafe QA session directory.');
+        }
+        if ((! $interactive || $resumeOnly) && (! is_file($session.'/safe.php') || is_link($session.'/safe.php'))) {
+            throw new RuntimeException('QA session is not authorized. Run interactive setup and finish the login.');
+        }
+        if (is_dir($session)) {
+            foreach (new \FilesystemIterator($session) as $entry) {
+                if ($entry->isLink()) {
+                    throw new RuntimeException('Symlinks are not allowed in the QA session.');
+                }
+            }
+        }
+        $settings = new Settings;
+        $settings->getAppInfo()->setApiId($c['app_id'])->setApiHash($c['api_hash'])
+            ->setShowPrompt(false)->setDeviceModel('RoxiFile isolated sharing QA');
+        // Small disposable QA accounts only: independent serialized session state,
+        // never the application's PostgreSQL, Redis, or existing Madeline state.
+        $settings->setDb(new Memory);
+        $settings->getLogger()->setType(Logger::FILE_LOGGER)->setExtra($this->root.'/madeline-qa.log')->setLevel(Logger::NOTICE);
+        $settings->getRpc()->setFloodTimeout(5)->setRpcDropTimeout(25);
+        // Keep the dedicated QA proxy from being saturated by parallel parts.
+        $settings->getFiles()->setUploadParallelChunks(1)->setDownloadParallelChunks(1);
+        $framing = getenv('ROXI_QA_FRAMING') ?: 'abridged';
+        if ($interruptDownload) {
+            if ($interactive) {
+                throw new RuntimeException('Interruption testing requires a non-interactive QA run.');
+            }
+            $this->originalConnection = self::networkSettings($port, $framing);
+            $this->faultRelay = new QaTcpFaultRelay($port);
+            $port = $this->faultRelay->port;
+        }
+        $settings->setConnection(self::networkSettings($port, $framing));
+        $this->api = new API($session, $settings);
+        if ($interactive && ! $resumeOnly && $this->api->getAuthorization() !== API::LOGGED_IN) {
+            $this->api->start();
+        }
+        if ($this->api->getAuthorization() !== API::LOGGED_IN) {
+            throw new RuntimeException('QA session is not authorized. Run interactive setup and finish the login.');
+        }
+        // A newly authorized IPC session can return stale cached identity data.
+        $self = $this->api->fullGetSelf();
+        if (! is_array($self) || empty($self['id'])) {
+            throw new RuntimeException('QA login succeeded, but Telegram identity could not be fetched. Retry setup.');
+        }
+        if (! empty($self['bot'])) {
+            throw new RuntimeException('QA requires a Telegram user account, not a bot.');
+        }
+        $username = strtolower((string) ($self['username'] ?? ''));
+        if ($username === '') {
+            throw new RuntimeException('QA account has no username. Set a username in Telegram Settings and retry setup.');
+        }
+        if (hash_equals($c['protected_username_hash'], hash('sha256', $username))) {
+            throw new RuntimeException('QA login belongs to the main Roxi account. Use the separate QA account.');
+        }
+        if ($c['account_id'] !== null && $c['account_id'] !== (int) $self['id']) {
+            throw new RuntimeException('QA account does not match the previously authorized identity.');
+        }
+        if ($interactive && $c['account_id'] === null) {
+            $this->configuration['account_id'] = (int) $self['id'];
+            $this->writeConfig($this->configuration);
+        }
+
+        // The API constructor queues updates when attaching to an existing IPC
+        // process. Explicitly apply and check the effective transport profile.
+        $this->api->updateSettings($settings->getConnection());
+        $this->api->updateSettings($settings->getFiles());
+        $this->api->updateSettings($settings->getRpc());
+        $effective = $this->api->getSettings();
+        $connection = $effective->getConnection();
+        if ($connection->getProxies() !== $settings->getConnection()->getProxies()
+            || $connection->getRetry() || $connection->getProtocol() !== $settings->getConnection()->getProtocol()
+            || $connection->getMaxMediaSocketCount() !== 1
+            || $effective->getFiles()->getUploadParallelChunks() !== 1
+            || $effective->getFiles()->getDownloadParallelChunks() !== 1) {
+            throw new RuntimeException('QA transport profile did not reach the IPC session.');
+        }
+        unset($effective);
+        fwrite(STDERR, "QA MTProto framing=$framing, media_socket_limit=1, upload_parallel=1, download_parallel=1, direct_retry=off\n");
+
+    }
+
+    public static function networkSettings(int $port, string $framing = 'abridged'): Connection
+    {
+        if ($port < 1 || $port > 65535) {
+            throw new RuntimeException('QA SOCKS5 proxy port is invalid.');
+        }
+
+        $protocol = match ($framing) {
+            'abridged' => AbridgedStream::class,
+            'intermediate' => IntermediateStream::class,
+            default => throw new RuntimeException('Invalid QA MTProto framing.'),
+        };
+
+        return (new Connection)->setTimeout(5)->setRetry(false)->setIpv6(false)
+            ->setMaxMediaSocketCount(1)->setProtocol($protocol)
+            ->addProxy(SocksProxy::class, ['address' => '127.0.0.1', 'port' => $port]);
+    }
+
+    private static function assertProxyAvailable(int $port): void
+    {
+        $socket = @stream_socket_client('tcp://127.0.0.1:'.$port, $errno, $error, 3);
+        if (! is_resource($socket)) {
+            throw new RuntimeException('QA SOCKS5 proxy is not listening. Start your local proxy and retry.');
+        }
+        try {
+            stream_set_timeout($socket, 3);
+            // SOCKS5, one authentication method, no authentication.
+            if (fwrite($socket, "\x05\x01\x00") !== 3 || fread($socket, 2) !== "\x05\x00") {
+                throw new RuntimeException('QA SOCKS5 proxy did not accept the no-authentication handshake.');
+            }
+        } finally {
+            fclose($socket);
+        }
+    }
+
+    /** Discover only two deliberately named private, single-member QA channels. */
+    public function discover(): void
+    {
+        $matches = array_fill_keys(array_keys(self::TITLES), []);
+        foreach ($this->api->getDialogIds() as $id) {
+            if (! DialogId::isSupergroupOrChannel($id)) {
+                continue;
+            }
+            $info = $this->api->getInfo($id);
+            $role = array_search($info['Chat']['title'] ?? null, self::TITLES, true);
+            if ($role !== false) {
+                $matches[$role][] = $id;
+            }
+        }
+        foreach ($matches as $role => $ids) {
+            if (count($ids) !== 1) {
+                throw new RuntimeException('Create exactly one private channel for each required QA title.');
+            }
+            $this->assertDestination($ids[0], $role);
+        }
+        $this->configuration['chats'] = array_map(fn (array $ids): int => $ids[0], $matches);
+        $this->writeConfig($this->configuration);
+    }
+
+    /** @return array{sender: int, recipient: int} */
+    public function destinations(): array
+    {
+        $chats = $this->configuration['chats'] ?? [];
+        if (array_keys($chats) !== array_keys(self::TITLES) || $chats['sender'] === $chats['recipient']) {
+            throw new RuntimeException('Two independent QA channels are required.');
+        }
+        foreach ($chats as $role => $id) {
+            if (! is_int($id)) {
+                throw new RuntimeException('Invalid QA destination.');
+            }
+            $this->assertDestination($id, $role);
+        }
+
+        return $chats;
+    }
+
+    private function assertDestination(int $id, string $role): void
+    {
+        if (! DialogId::isSupergroupOrChannel($id)) {
+            throw new RuntimeException('QA requires private channels.');
+        }
+        // MadelineProto disallows direct channels.getFullChannel calls.
+        // Refresh both peer caches before checking the actual destination.
+        $this->api->refreshPeerCache($id);
+        $this->api->refreshFullPeerCache($id);
+        $result = $this->api->getFullInfo($id);
+        self::assertChannel($id, $role, $result['Chat'] ?? [], $result['full'] ?? []);
+        // Refuse to send into a channel with previous content. Creation service
+        // messages are harmless; an unknown previous send requires manual review.
+        $history = $this->api->messages->getHistory(peer: $id, limit: 1, floodWaitLimit: 5);
+        if (! is_array($history['messages'] ?? null) || (int) ($history['count'] ?? count($history['messages'])) > count($history['messages'])) {
+            throw new RuntimeException('QA channel is not empty. Review existing messages manually.');
+        }
+        foreach ($history['messages'] as $message) {
+            if (($message['_'] ?? '') !== 'messageService') {
+                throw new RuntimeException('QA channel is not empty. Review existing messages manually.');
+            }
+        }
+    }
+
+    public static function assertChannel(int $id, string $role, array $chat, array $full): void
+    {
+        if (! isset(self::TITLES[$role]) || self::channelId($chat['id'] ?? null) !== $id
+            || ($chat['_'] ?? '') !== 'channel' || ($chat['title'] ?? null) !== self::TITLES[$role]
+            || empty($chat['creator']) || empty($chat['broadcast']) || ! empty($chat['megagroup'])
+            || ! empty($chat['left']) || ! empty($chat['username']) || ! empty($chat['usernames'])
+            || ($full['participants_count'] ?? null) !== 1 || ! empty($full['linked_chat_id'])) {
+            throw new RuntimeException('QA destination must be a dedicated private channel owned solely by the QA user.');
+        }
+    }
+
+    public static function channelId(mixed $id): ?int
+    {
+        if (! is_int($id)) {
+            return null;
+        }
+        if ($id > 0) {
+            return DialogId::fromSupergroupOrChannelId($id);
+        }
+
+        return DialogId::isSupergroupOrChannel($id) ? $id : null;
+    }
+
+    public function upload(callable $read, int $size, string $mime, string $name, callable $progress): array
+    {
+        // The dedicated API may connect to an existing MadelineProto IPC
+        // process. Do not send non-serializable callbacks/cancellations across
+        // IPC. Stage only the already validated, bounded ciphertext.
+        if ($size < 80 || $size > 2 * 1024 * 1024 || $mime !== 'application/octet-stream') {
+            throw new RuntimeException('QA upload must contain bounded ciphertext.');
+        }
+        $bytes = $read(0, $size);
+        if (! is_string($bytes) || strlen($bytes) !== $size || substr($bytes, 0, 8) !== 'ROXIF001') {
+            throw new RuntimeException('QA upload ciphertext is invalid.');
+        }
+        $path = tempnam(sys_get_temp_dir(), 'roxifile-qa-cipher-');
+        if ($path === false) {
+            throw new RuntimeException('QA ciphertext staging failed.');
+        }
+        try {
+            chmod($path, 0600);
+            if (file_put_contents($path, $bytes) !== $size) {
+                throw new RuntimeException('QA ciphertext staging failed.');
+            }
+            $result = async(fn () => $this->api->upload(new LocalFile($path), $name))
+                ->await(new TimeoutCancellation(75));
+            $progress(100.0);
+
+            return $result;
+        } finally {
+            unlink($path);
+        }
+    }
+
+    public function send(array $arguments): array
+    {
+        return $this->api->messages->sendMedia(...$arguments, floodWaitLimit: 5);
+    }
+
+    public function messages(int $chat, array $ids): array
+    {
+        return $this->api->channels->getMessages(channel: $chat, id: $ids, floodWaitLimit: 5);
+    }
+
+    public function download(array $media, string $path): void
+    {
+        if ($this->faultRelay !== null && ! $this->interruptionRecovered) {
+            $this->faultRelay->arm();
+            $this->api->downloadToFile($media, $path);
+            $this->faultRelay->assertRecovered();
+            $this->interruptionRecovered = true;
+
+            return;
+        }
+        $this->api->downloadToFile($media, $path);
+    }
+
+    public function interruptionRecovered(): bool
+    {
+        return $this->interruptionRecovered;
+    }
+
+    public function restoreTransport(): void
+    {
+        if ($this->faultRelay === null) {
+            return;
+        }
+        try {
+            if (isset($this->api) && $this->originalConnection !== null) {
+                $this->api->updateSettings($this->originalConnection);
+                if ($this->api->getSettings()->getConnection()->getProxies() !== $this->originalConnection->getProxies()) {
+                    throw new RuntimeException('QA proxy restoration not verified.');
+                }
+            }
+        } finally {
+            $this->faultRelay->close();
+        }
+    }
+
+    public function delete(int $chat, array $ids): void
+    {
+        $this->api->channels->deleteMessages(channel: $chat, id: $ids, floodWaitLimit: 5);
+    }
+
+    private function writeConfig(array $configuration): void
+    {
+        $path = $this->root.'/'.self::CONFIG;
+        $temporary = tempnam($this->root, 'config-');
+        if ($temporary === false) {
+            throw new RuntimeException('Cannot write private QA configuration.');
+        }
+        try {
+            chmod($temporary, 0600);
+            if (file_put_contents($temporary, json_encode($configuration, JSON_THROW_ON_ERROR)) === false || ! rename($temporary, $path)) {
+                throw new RuntimeException('Cannot save QA configuration.');
+            }
+        } finally {
+            if (is_file($temporary)) {
+                unlink($temporary);
+            }
+        }
+    }
+}

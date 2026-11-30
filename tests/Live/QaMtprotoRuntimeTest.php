@@ -1,0 +1,185 @@
+<?php
+
+namespace Tests\Live;
+
+use danog\MadelineProto\Stream\MTProtoTransport\AbridgedStream;
+use danog\MadelineProto\Stream\MTProtoTransport\IntermediateStream;
+use danog\MadelineProto\Stream\Proxy\SocksProxy;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
+
+final class QaMtprotoRuntimeTest extends TestCase
+{
+    private const SENDER = -1000000000101;
+
+    private const RECIPIENT = -1000000000102;
+
+    private const NAME = '11111111-2222-4333-8444-555555555555';
+
+    private string $root;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->root = sys_get_temp_dir().'/qa-adapter-'.bin2hex(random_bytes(8));
+        mkdir($this->root, 0700);
+    }
+
+    protected function tearDown(): void
+    {
+        foreach (new \FilesystemIterator($this->root) as $entry) {
+            if ($entry->isFile()) {
+                unlink($entry->getPathname());
+            }
+        }
+        rmdir($this->root);
+        parent::tearDown();
+    }
+
+    private function runtime(QaMtprotoClient $client): QaMtprotoRuntime
+    {
+        return new QaMtprotoRuntime($client, [self::SENDER, self::RECIPIENT], $this->root.'/pending.json', $this->root);
+    }
+
+    private function fixture(): string
+    {
+        return 'ROXIF001'.random_bytes(72);
+    }
+
+    private function arguments(array $upload, int $chat = self::SENDER): array
+    {
+        return [
+            'peer' => $chat,
+            'media' => [
+                '_' => 'inputMediaUploadedDocument', 'file' => $upload, 'mime_type' => 'application/octet-stream',
+                'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => self::NAME]],
+            ],
+            'random_id' => 12345,
+            'message' => 'never forward the app URL',
+        ];
+    }
+
+    private function upload(QaMtprotoRuntime $runtime, string $bytes): array
+    {
+        return $runtime->uploadFromCallable(static fn (int $offset, int $length): string => substr($bytes, $offset, $length),
+            strlen($bytes), 'application/octet-stream', self::NAME, static fn (float $p) => null, false);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_qa_proxy_uses_only_loopback_socks5_without_direct_retry(): void
+    {
+        $connection = QaMtprotoSession::networkSettings(2080);
+        $this->assertSame([
+            SocksProxy::class => [
+                ['address' => '127.0.0.1', 'port' => 2080],
+            ],
+        ], $connection->getProxies());
+        $this->assertFalse($connection->getRetry());
+        $this->assertFalse($connection->getIpv6());
+        $this->assertSame(5.0, $connection->getTimeout());
+        $this->assertSame(1, $connection->getMaxMediaSocketCount());
+        $this->assertSame(AbridgedStream::class, $connection->getProtocol());
+        $alternative = QaMtprotoSession::networkSettings(2080, 'intermediate');
+        $this->assertSame(IntermediateStream::class, $alternative->getProtocol());
+        $this->assertSame($connection->getProxies(), $alternative->getProxies());
+        $this->assertFalse($alternative->getRetry());
+        $this->expectException(RuntimeException::class);
+        QaMtprotoSession::networkSettings(65536);
+    }
+
+    public function test_only_created_ciphertext_can_be_downloaded_and_cleaned(): void
+    {
+        $client = new QaSyntheticMtprotoClient;
+        $runtime = $this->runtime($client);
+        $bytes = $this->fixture();
+        $upload = $this->upload($runtime, $bytes);
+        $result = $runtime->methodCallAsyncRead('messages.sendMedia', $this->arguments($upload));
+        $id = $result['id'];
+        $this->assertFileExists($this->root.'/pending.json');
+
+        $media = $runtime->getMessages(self::SENDER, [$id])['messages'][0]['media'];
+        $runtime->downloadToFile($media, $this->root.'/download');
+        $this->assertSame($bytes, file_get_contents($this->root.'/download'));
+        $this->assertSame(hash('sha256', $bytes), $runtime->downloadedDigest(self::SENDER));
+
+        $runtime->cleanup();
+        $this->assertSame('messageEmpty', $client->messages(self::SENDER, [$id])['messages'][0]['_']);
+        $this->assertFileDoesNotExist($this->root.'/pending.json');
+    }
+
+    public function test_foreign_chat_and_unknown_message_are_rejected_before_network(): void
+    {
+        $client = $this->createMock(QaMtprotoClient::class);
+        $client->expects($this->once())->method('upload')->willReturn(['id' => 1]);
+        $client->expects($this->never())->method('send');
+        $client->expects($this->never())->method('messages');
+        $client->expects($this->never())->method('delete');
+        $runtime = $this->runtime($client);
+        $upload = $this->upload($runtime, $this->fixture());
+        foreach ([
+            fn () => $runtime->methodCallAsyncRead('messages.sendMedia', $this->arguments($upload, -1000000000999)),
+            fn () => $runtime->methodCallAsyncRead('channels.deleteMessages', $this->arguments($upload)),
+            fn () => $runtime->getMessages(self::RECIPIENT, [1]),
+            fn () => $runtime->deleteMessages(self::SENDER, [1]),
+        ] as $call) {
+            try {
+                $call();
+                $this->fail('Unexpected QA access was permitted.');
+            } catch (RuntimeException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+        $this->assertFileDoesNotExist($this->root.'/pending.json');
+    }
+
+    public function test_plaintext_is_rejected_without_transport_upload(): void
+    {
+        $client = $this->createMock(QaMtprotoClient::class);
+        $client->expects($this->never())->method('upload');
+        $runtime = $this->runtime($client);
+        $this->expectException(RuntimeException::class);
+        $this->upload($runtime, str_repeat('plaintext', 10));
+    }
+
+    public function test_unknown_send_keeps_private_journal_and_never_guesses_a_delete(): void
+    {
+        $client = $this->createMock(QaMtprotoClient::class);
+        $client->method('upload')->willReturn(['id' => 1]);
+        $client->expects($this->once())->method('send')->willThrowException(new RuntimeException('Unknown network result'));
+        $client->expects($this->never())->method('delete');
+        $runtime = $this->runtime($client);
+        try {
+            $runtime->methodCallAsyncRead('messages.sendMedia', $this->arguments($this->upload($runtime, $this->fixture())));
+            $this->fail('Expected network failure.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('Unknown network result', $error->getMessage());
+        }
+        $record = json_decode(file_get_contents($this->root.'/pending.json'), true);
+        $this->assertSame(self::SENDER, $record['pending']['chat']);
+        $this->assertSame(0600, fileperms($this->root.'/pending.json') & 0777);
+        $this->expectException(RuntimeException::class);
+        $runtime->cleanup();
+    }
+
+    public function test_public_shared_or_wrongly_named_channel_is_rejected(): void
+    {
+        $chat = ['_' => 'channel', 'id' => self::SENDER, 'creator' => true, 'broadcast' => true, 'title' => QaMtprotoSession::TITLES['sender']];
+        QaMtprotoSession::assertChannel(self::SENDER, 'sender', $chat, ['participants_count' => 1]);
+        foreach ([
+            [array_replace($chat, ['username' => 'public_name']), ['participants_count' => 1]],
+            [$chat, ['participants_count' => 2]],
+            [array_replace($chat, ['creator' => false]), ['participants_count' => 1]],
+            [array_replace($chat, ['title' => 'Other channel']), ['participants_count' => 1]],
+        ] as [$candidate, $full]) {
+            try {
+                QaMtprotoSession::assertChannel(self::SENDER, 'sender', $candidate, $full);
+                $this->fail('Unexpected destination accepted.');
+            } catch (RuntimeException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+}

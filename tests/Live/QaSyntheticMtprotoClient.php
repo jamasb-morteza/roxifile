@@ -1,0 +1,65 @@
+<?php
+
+namespace Tests\Live;
+
+/** Network double at the exact MTProto boundary; the Roxi driver stays real. */
+final class QaSyntheticMtprotoClient implements QaMtprotoClient
+{
+    private array $uploads = [];
+
+    private array $messages = [];
+
+    private int $nextId = 900;
+
+    public function upload(callable $read, int $size, string $mime, string $name, callable $progress): array
+    {
+        $bytes = '';
+        while (strlen($bytes) < $size) {
+            $chunk = $read(strlen($bytes), min(65536, $size - strlen($bytes)));
+            if ($chunk === '') {
+                throw new \RuntimeException('Synthetic MTProto stream truncated.');
+            }
+            $bytes .= $chunk;
+        }
+        $id = ++$this->nextId;
+        $this->uploads[$id] = compact('bytes', 'mime', 'name');
+        $progress(100.0);
+
+        return ['_' => 'inputFile', 'id' => $id, 'name' => $name, 'parts' => 1, 'md5_checksum' => md5($bytes)];
+    }
+
+    public function send(array $arguments): array
+    {
+        $uploadId = $arguments['media']['file']['id'];
+        $upload = $this->uploads[$uploadId];
+        $id = ++$this->nextId;
+        $chat = $arguments['peer'];
+        $message = [
+            '_' => 'message', 'id' => $id, 'peer_id' => $chat,
+            'media' => ['_' => 'messageMediaDocument', 'document' => [
+                '_' => 'document', 'id' => $uploadId, 'size' => strlen($upload['bytes']), 'mime_type' => $upload['mime'],
+                'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => $upload['name']]],
+            ]],
+        ];
+        $this->messages[$chat][$id] = $message;
+
+        return ['_' => 'updates', 'updates' => [['_' => 'updateNewChannelMessage', 'message' => $message]]];
+    }
+
+    public function messages(int $chat, array $ids): array
+    {
+        return ['_' => 'messages.channelMessages', 'messages' => array_map(fn (int $id): array => $this->messages[$chat][$id] ?? ['_' => 'messageEmpty', 'id' => $id], $ids)];
+    }
+
+    public function download(array $media, string $path): void
+    {
+        file_put_contents($path, $this->uploads[$media['document']['id']]['bytes']);
+    }
+
+    public function delete(int $chat, array $ids): void
+    {
+        foreach ($ids as $id) {
+            unset($this->messages[$chat][$id]);
+        }
+    }
+}

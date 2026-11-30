@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+source_root="$PWD"
+for binary in php node python3 timeout; do command -v "$binary" >/dev/null; done
+if [[ $(id -u) == 0 ]]; then echo "Run as an unprivileged user." >&2; exit 1; fi
+chrome=$(command -v "${CHROME_BIN:-chromium}")
+umask 077
+mode=synthetic
+interrupt_download=0
+qa_session=
+primary_hash=
+time_limit=240s
+filter_args=()
+framing="${ROXI_QA_FRAMING:-abridged}"
+case "$framing" in
+    abridged|intermediate) ;;
+    *) echo "Invalid ROXI_QA_FRAMING (abridged|intermediate)." >&2; exit 2 ;;
+esac
+tests=(tests/Live/EncryptedSharingIsolatedTest.php tests/Live/QaMtprotoRuntimeTest.php
+    tests/Feature/Files/EncryptedGrantTest.php tests/Feature/Settings/SharingDeviceTest.php
+    tests/Feature/Settings/SharingContactTest.php tests/Feature/Telegram/RoxiStorageRoundtripTest.php)
+case "${1:-}" in
+    '') ;;
+    --live)
+        if [[ $# -gt 2 ]]; then exit 2; fi
+        mode=live
+        if [[ $# == 2 ]]; then
+            case "$2" in
+                --fixture=empty) filter_args=(--filter 'with data set "empty"') ;;
+                --fixture=small) filter_args=(--filter 'with data set "small"') ;;
+                --fixture=multi-chunk) filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
+                --fixture=interrupted-download) interrupt_download=1; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
+                *) echo "Invalid fixture; choose empty, small, multi-chunk or interrupted-download." >&2; exit 2 ;;
+            esac
+        fi
+        qa_session="$(php -r 'echo posix_getpwuid(posix_geteuid())["dir"];')/.local/share/roxifile-sharing-qa"
+        if [[ ! -f "$qa_session/config.json" || ! -f "$qa_session/session/safe.php" || -e "$qa_session/pending.json" ]]; then
+            echo "Live QA refused: dedicated session not configured or prior cleanup unresolved." >&2
+            echo "Run php tests/Live/setup-qa-mtproto.php in your own private terminal." >&2
+            exit 1
+        fi
+        primary_hash=$(php tests/Live/qa-primary-username-hash.php)
+        time_limit=600s
+        if [[ ${#filter_args[@]} -gt 0 ]]; then time_limit=240s; fi
+        tests=(tests/Live/EncryptedSharingIsolatedTest.php)
+        ;;
+    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|interrupted-download]]" >&2; exit 2 ;;
+esac
+root=$(mktemp -d /tmp/roxifile-sharing-qa.XXXXXXXX)
+cleanup() {
+    python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1])' "$root"
+}
+trap cleanup EXIT
+mkdir -p "$root"/{home,tmp,bootstrap/cache,database,storage/app/private,storage/framework/cache,storage/framework/sessions,storage/framework/views,storage/logs,public}
+# Copy only source. The dedicated MTProto session stays outside the browser's
+# temporary project; the primary .env, storage, databases and session never enter it.
+cp -a app config routes resources lang tests composer.json package.json phpunit.xml "$root/"
+cp -a bootstrap/app.php bootstrap/providers.php "$root/bootstrap/"
+cp -a database/migrations database/factories database/seeders "$root/database/"
+ln -s "$source_root/vendor" "$root/vendor"
+ln -s "$source_root/node_modules" "$root/node_modules"
+touch "$root/.env.testing"
+cd "$root"
+key=$(php -r 'echo base64_encode(random_bytes(32));')
+instance=$(php -r 'echo bin2hex(random_bytes(32));')
+echo "Isolated encrypted sharing QA ($mode transport)."
+env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root/tmp" \
+    APP_BASE_PATH="$root" LARAVEL_STORAGE_PATH="$root/storage" \
+    APP_ENV=testing APP_KEY="base64:$key" APP_DEBUG=false APP_URL=http://127.0.0.1 \
+    ROXIFILE_OFFLINE_INSTANCE_ID="$instance" ROXI_SHARING_QA_ROOT="$root" \
+    ROXI_QA_TRANSPORT="$mode" ROXI_QA_INTERRUPT_DOWNLOAD="$interrupt_download" ROXI_QA_FRAMING="$framing" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
+    APP_CONFIG_CACHE="$root/bootstrap/cache/config.testing.php" \
+    APP_ROUTES_CACHE="$root/bootstrap/cache/routes.php" APP_EVENTS_CACHE="$root/bootstrap/cache/events.php" \
+    APP_PACKAGES_CACHE="$root/bootstrap/cache/packages.php" APP_SERVICES_CACHE="$root/bootstrap/cache/services.php" \
+    DB_CONNECTION=sqlite DB_DATABASE=:memory: DB_URL= DB_HOST=test-database-disabled DB_USERNAME= DB_PASSWORD= \
+    CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync BROADCAST_CONNECTION=null MAIL_MAILER=array \
+    TELEGRAM_APP_ID= TELEGRAM_API_HASH= TELEGRAM_DB_HOST=test-database-disabled TELEGRAM_DB_DATABASE=qa-disabled \
+    TELEGRAM_DB_USERNAME= TELEGRAM_DB_PASSWORD= TELEGRAM_UPLOAD_BRIDGE_URL=http://127.0.0.1:1 \
+    LOG_CHANNEL=stderr CHROME_BIN="$chrome" \
+    timeout --kill-after=10s "$time_limit" php -d variables_order=EGPCS vendor/bin/phpunit --configuration "$root/phpunit.xml" \
+    --do-not-cache-result --fail-on-empty-test-suite "${filter_args[@]}" "${tests[@]}"
