@@ -21,10 +21,14 @@ class ManageEncryptedCollections
         $this->devices->assertScope($user, $scope);
     }
 
-    private function collection(string $id): object
+    public function lockActiveCollection(string $id): object
     {
+        RequireEncryptedGrantCandidate::enforce();
         $row = DB::table('encrypted_collections')->where('id', $id)->whereNull('revoked_at')->lockForUpdate()->first();
         abort_unless($row, 404);
+        $owner = User::query()->whereKey($row->owner_id)->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->first();
+        abort_unless($owner, 404);
+        $this->member($row, $owner);
 
         return $row;
     }
@@ -78,6 +82,7 @@ class ManageEncryptedCollections
         $this->verify($actor, $scope);
 
         return DB::table('encrypted_collections as c')->join('encrypted_collection_members as m', 'm.collection_id', '=', 'c.id')
+            ->join('users as owner', 'owner.id', '=', 'c.owner_id')->whereNotNull('owner.email_verified_at')->whereNull('owner.deletion_requested_at')
             ->where('m.user_id', $actor->id)->where('m.account_scope', $scope)->whereNull('m.revoked_at')->whereNull('c.revoked_at')
             ->orderBy('c.id')->paginate(30, ['c.id', 'c.kind', 'c.label', 'c.owner_id', 'm.role', 'm.id as member_id'])->toArray();
     }
@@ -87,7 +92,7 @@ class ManageEncryptedCollections
         $this->verify($actor, $scope);
 
         return DB::transaction(function () use ($actor, $id): array {
-            $collection = $this->collection($id);
+            $collection = $this->lockActiveCollection($id);
             $member = $this->member($collection, $actor);
             // Members can see explicit entry IDs/order and contributor IDs, never source
             // names, locators, vault material or file IDs owned by another member.
@@ -114,8 +119,10 @@ class ManageEncryptedCollections
     {
         $this->verify($actor, $scope);
 
-        return DB::transaction(function () use ($actor, $id, $userId, $role): array {
-            $collection = $this->collection($id);
+        return DB::transaction(function () use ($actor, $scope, $id, $userId, $role): array {
+            $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+            $this->verify($actor, $scope);
+            $collection = $this->lockActiveCollection($id);
             abort_unless($this->member($collection, $actor)->role === 'owner' && $actor->id !== $userId, 403);
             abort_unless(in_array($role, ['reader', 'contributor'], true) && ($role !== 'contributor' || $collection->kind === 'playlist'), 422);
             $user = User::query()->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->findOrFail($userId);
@@ -162,7 +169,7 @@ class ManageEncryptedCollections
         return DB::transaction(function () use ($actor, $scope, $id, $fileId, $playlist): array {
             $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
             $this->verify($actor, $scope);
-            $collection = $this->collection($id);
+            $collection = $this->lockActiveCollection($id);
             $member = $this->member($collection, $actor);
             $file = File::query()->where('user_id', $actor->id)->lockForUpdate()->findOrFail($fileId);
             $this->eligible($collection, $member, $file, $playlist);
@@ -184,7 +191,7 @@ class ManageEncryptedCollections
         RequireEncryptedGrantCandidate::enforce();
         abort_unless(array_is_list($context) && count($context) === 4, 404);
         [$collectionId, $entryId, $contributorId, $recipientId] = $context;
-        $collection = $this->collection($collectionId);
+        $collection = $this->lockActiveCollection($collectionId);
         abort_unless(User::query()->whereKey($collection->owner_id)->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->exists(), 404);
         $sender = $this->member($collection, $owner, $contributorId);
         $this->member($collection, $recipient, $recipientId);
@@ -198,12 +205,15 @@ class ManageEncryptedCollections
     public function retire(User $actor, string $scope, string $id, string $kind, ?string $target): void
     {
         $this->verify($actor, $scope);
-        DB::transaction(function () use ($actor, $id, $kind, $target): void {
-            $collection = $this->collection($id);
+        DB::transaction(function () use ($actor, $scope, $id, $kind, $target): void {
+            $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+            $this->verify($actor, $scope);
+            $collection = $this->lockActiveCollection($id);
             $member = $this->member($collection, $actor);
             if ($kind === 'collection') {
                 abort_unless($member->role === 'owner', 403);
                 DB::table('encrypted_collections')->where('id', $id)->update(['revoked_at' => now()]);
+                $this->eraseGrants($actor->id, $id, 'collection', null);
 
                 return;
             }
@@ -212,6 +222,7 @@ class ManageEncryptedCollections
                 abort_unless($row && $row->role !== 'owner' && ($member->role === 'owner' || $row->id === $member->id), 404);
                 DB::table('encrypted_collection_members')->where('id', $row->id)->update(['revoked_at' => now()]);
                 DB::table('encrypted_collection_entries')->where('contributor_member_id', $row->id)->whereNull('revoked_at')->update(['revoked_at' => now()]);
+                $this->eraseGrants($actor->id, $id, 'member', $row->id);
 
                 return;
             }
@@ -219,6 +230,24 @@ class ManageEncryptedCollections
             $entry = DB::table('encrypted_collection_entries')->where('collection_id', $id)->where('id', $target)->whereNull('revoked_at')->first();
             abort_unless($entry && ($member->role === 'owner' || $entry->contributor_member_id === $member->id), 404);
             DB::table('encrypted_collection_entries')->where('id', $entry->id)->update(['revoked_at' => now()]);
+            $this->eraseGrants($actor->id, $id, 'entry', $entry->id);
+        });
+    }
+
+    private function eraseGrants(int $actor, string $collectionId, string $kind, ?string $target): void
+    {
+        $grants = DB::table('encrypted_file_grants')->where('collection_id', $collectionId)->whereNull('revoked_at');
+        if ($kind === 'member') {
+            $grants->where(fn ($q) => $q->where('collection_sender_id', $target)->orWhere('collection_recipient_id', $target));
+        } elseif ($kind === 'entry') {
+            $grants->where('collection_entry_id', $target);
+        }
+        // Stable order and bounded chunks limit memory and parameter count.
+        $grants->select('id')->orderBy('id')->lockForUpdate()->chunkById(100, function ($rows) use ($actor): void {
+            $ids = $rows->pluck('id');
+            DB::table('encrypted_file_grants')->whereIn('id', $ids)->update(['revoked_at' => now(), 'signed_envelope' => '', 'presentation_manifest' => null, 'metadata_sidecar' => null]);
+            DB::table('encrypted_grant_challenges')->whereIn('grant_id', $ids)->delete();
+            DB::table('encrypted_grant_events')->insert($ids->map(fn ($id) => ['grant_id' => $id, 'actor_id' => $actor, 'event' => 'collection_retired', 'created_at' => now()])->all());
         });
     }
 }

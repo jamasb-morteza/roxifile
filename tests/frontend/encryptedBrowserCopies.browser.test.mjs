@@ -24,7 +24,20 @@ void test(
             configFile: false,
             root,
             cacheDir: path.join(directory, 'vite-cache'),
-            optimizeDeps: { noDiscovery: true, include: ['vue', '@inertiajs/vue3', '@vueuse/core', '@lucide/vue', 'vue-sonner', 'clsx', 'class-variance-authority', 'reka-ui', 'tailwind-merge'] },
+            optimizeDeps: {
+                noDiscovery: true,
+                include: [
+                    'vue',
+                    '@inertiajs/vue3',
+                    '@vueuse/core',
+                    '@lucide/vue',
+                    'vue-sonner',
+                    'clsx',
+                    'class-variance-authority',
+                    'reka-ui',
+                    'tailwind-merge',
+                ],
+            },
             resolve: { alias: { '@': path.join(root, 'resources/js') } },
             plugins: [vue()],
             server: { host: '127.0.0.1', port: 0, watch: null },
@@ -36,9 +49,21 @@ void test(
                     req.url.startsWith('/build/') ||
                     req.url === '/browser-downloads-sw.js'
                 ) {
-                    const target = req.url.startsWith('/build/') && process.env.BROWSER_BUILD_DIR
-                        ? path.join(process.env.BROWSER_BUILD_DIR, new URL(req.url, 'http://localhost').pathname.slice('/build/'.length))
-                        : path.join(root, 'public', new URL(req.url, 'http://localhost').pathname);
+                    const target =
+                        req.url.startsWith('/build/') &&
+                        process.env.BROWSER_BUILD_DIR
+                            ? path.join(
+                                  process.env.BROWSER_BUILD_DIR,
+                                  new URL(
+                                      req.url,
+                                      'http://localhost',
+                                  ).pathname.slice('/build/'.length),
+                              )
+                            : path.join(
+                                  root,
+                                  'public',
+                                  new URL(req.url, 'http://localhost').pathname,
+                              );
                     const type = target.endsWith('.html')
                         ? 'text/html'
                         : target.endsWith('.js')
@@ -192,13 +217,10 @@ void test(
                 true,
             );
             await evaluate(
-                `(async()=>{const field=document.querySelector('input[type=password]');field.value='wrong password';field.dispatchEvent(new Event('input',{bubbles:true}));Array.from(document.querySelectorAll('button')).find(button=>button.textContent.trim()==='Unlock saved copy').click();await new Promise(resolve=>setTimeout(resolve,300));})()`,
+                `(async()=>{const field=document.querySelector('input[type=password]');field.value='wrong password';field.dispatchEvent(new Event('input',{bubbles:true}));Array.from(document.querySelectorAll('button')).find(button=>button.textContent.trim()==='Unlock saved copy').click();})()`,
             );
-            assert.equal(
-                await evaluate(
-                    'document.body.innerText.includes("wrong credential")',
-                ),
-                true,
+            await waitFor(
+                'document.body.innerText.includes("wrong credential")',
             );
             await evaluate(
                 `(async()=>{const field=document.querySelector('input[type=password]');field.value='separate offline vault password';field.dispatchEvent(new Event('input',{bubbles:true}));Array.from(document.querySelectorAll('button')).find(button=>button.textContent.trim()==='Unlock saved copy').click();})()`,

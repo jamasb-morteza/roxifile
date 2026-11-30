@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Files;
 
+use App\Domains\Files\Actions\ManageEncryptedGrants;
 use App\Domains\Files\Actions\MoveDirectory;
 use App\Domains\Files\Actions\MoveFile;
 use App\Domains\Files\Models\Directory;
@@ -467,6 +468,10 @@ class EncryptedGrantTest extends TestCase
         $proof = $this->proof($f, 'key');
         $this->authenticate($f['owner']);
         $this->deleteJson('/encrypted-collections/'.$id.'/member/'.$member)->assertNoContent();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'signed_envelope' => '', 'presentation_manifest' => null, 'metadata_sidecar' => null]);
+        $this->assertDatabaseCount('encrypted_grant_challenges', 0);
+        $this->assertDatabaseHas('encrypted_grant_events', ['grant_id' => $f['id'], 'event' => 'collection_retired']);
+
         $replacement = $this->postJson('/encrypted-collections/'.$id.'/members', ['user_id' => $f['recipient']->id, 'role' => 'reader'])->assertCreated()->json('id');
         $this->assertNotSame($member, $replacement);
         $this->authenticate($f['recipient']);
@@ -595,5 +600,52 @@ class EncryptedGrantTest extends TestCase
         app(MoveDirectory::class)->handle($child, $f['directory']->id);
         $this->assertNotNull(DB::table('encrypted_collection_entries')->where('id', $entry)->value('revoked_at'));
         $this->postJson($this->path($f, 'access', 'key'), $proof)->assertNotFound();
+    }
+
+    public function test_gate_rejects_a_database_url_and_an_attached_database_even_with_test_configuration(): void
+    {
+        $this->authenticate(User::factory()->create());
+        config(['encrypted-sharing.test_candidate' => true]);
+        $this->getJson('/encrypted-grants')->assertOk();
+        config(['database.connections.sqlite.url' => 'sqlite:///not-an-isolated-database']);
+        $this->getJson('/encrypted-grants')->assertNotFound();
+        config(['database.connections.sqlite.url' => null]);
+        DB::statement("ATTACH DATABASE ':memory:' AS extra");
+        try {
+            $this->getJson('/encrypted-grants')->assertNotFound();
+        } finally {
+            DB::statement('DETACH DATABASE extra');
+        }
+        $this->getJson('/encrypted-grants')->assertOk();
+    }
+
+    public function test_sensitive_validation_errors_do_not_flash_payload_and_unexpected_errors_are_redacted(): void
+    {
+        $this->authenticate(User::factory()->create());
+        config(['encrypted-sharing.test_candidate' => true, 'app.debug' => true]);
+        $secret = 'test-only-sensitive-envelope';
+        $this->post('/encrypted-grants', ['signed_envelope' => $secret], ['Accept' => 'text/html'])
+            ->assertUnprocessable()->assertHeader('Cache-Control', 'no-store, private')->assertDontSee($secret);
+        $this->assertNull(session()->getOldInput('signed_envelope'));
+        $this->mock(ManageEncryptedGrants::class, function ($mock) use ($secret): void {
+            $mock->shouldReceive('listing')->once()->andThrow(new \RuntimeException($secret));
+        });
+        $this->getJson('/encrypted-grants')->assertStatus(500)->assertExactJson(['message' => 'Sharing operation failed.'])
+            ->assertHeader('Cache-Control', 'no-store, private')->assertDontSee($secret);
+    }
+
+    public function test_direct_grant_rejects_a_trashed_ancestor_and_directory_cycles(): void
+    {
+        $f = $this->fixture();
+        $child = Directory::factory()->forParent($f['directory'])->create();
+        $f['file']->update(['directory_id' => $child->id]);
+        $this->createGrant($f);
+        $this->authenticate($f['recipient']);
+        $proof = $this->proof($f, 'key');
+        $f['directory']->delete();
+        $this->postJson($this->path($f, 'access', 'key'), $proof)->assertNotFound();
+        $f['directory']->restore();
+        $f['directory']->update(['parent_id' => $child->id]);
+        $this->postJson($this->path($f, 'challenge', 'key'))->assertNotFound();
     }
 }

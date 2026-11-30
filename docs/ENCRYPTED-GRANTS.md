@@ -120,3 +120,16 @@ The isolated candidate now requires a signed presentation manifest and supports
 optional encrypted metadata sidecar, account-only received inventory and a gated
 protected copy upload. See [ENCRYPTED-GRANT-INTEGRATION.md](ENCRYPTED-GRANT-INTEGRATION.md)
 for the updated contract; the original Phase C security gate remains unchanged.
+
+
+## Phase F internal review
+
+The isolated candidate gate now verifies the actual resolved SQLite PDO,
+rejects database URL overrides and attached databases, and retains explicit
+in-code opt-in. Direct grant source validation walks the full live directory
+ancestry. Collection retirement erases associated delivery material and
+challenges under collection/grant locks. Sensitive sharing API errors do
+not flash request payloads, unexpected errors are redacted and error responses
+carry no-store. This does not audit external telemetry, worker logs or deployed
+reverse-proxy logs. See Phase F in ROADMAP.md for the release NO-GO decision
+and outstanding independent review, dependency and live integration gates.

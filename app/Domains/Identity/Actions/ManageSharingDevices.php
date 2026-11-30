@@ -85,10 +85,11 @@ class ManageSharingDevices
         return hash_hmac('sha256', 'roxifile:sharing-device:session:1:'.$sessionId.':'.$user->getAuthPassword(), (string) config('app.key'));
     }
 
-    private function assertCapacity(User $user): void
+    private function hasCapacity(User $user): bool
     {
         $devices = DB::table('sharing_devices')->where('user_id', $user->id);
-        abort_if((clone $devices)->whereNull('revoked_at')->count() >= self::MAX_ACTIVE || $devices->count() >= self::MAX_HISTORY, 409, 'Sharing device limit reached.');
+
+        return (clone $devices)->whereNull('revoked_at')->count() < self::MAX_ACTIVE && $devices->count() < self::MAX_HISTORY;
     }
 
     public function begin(User $user, string $scope, string $sessionId, SharingDeviceEnrollmentData $data): array
@@ -98,7 +99,7 @@ class ManageSharingDevices
 
         return DB::transaction(function () use ($user, $scope, $sessionId, $data, $key): array {
             $current = $this->lockUser($user, $scope);
-            $this->assertCapacity($current);
+            abort_unless($this->hasCapacity($current), 409, 'Sharing device limit reached.');
             abort_if(DB::table('sharing_devices')->where('fingerprint', $data->fingerprint)->exists(), 409, 'Sharing device key is already registered or revoked.');
             $challenges = DB::table('sharing_device_challenges')->where('user_id', $current->id);
             (clone $challenges)->where('expires_at', '<=', now())->delete();
@@ -134,7 +135,9 @@ class ManageSharingDevices
             if (now()->gte(Carbon::parse($challenge->expires_at)) || ! hash_equals($challenge->proof_hash, hash('sha256', $data->proof))) {
                 return false;
             }
-            $this->assertCapacity($current);
+            if (! $this->hasCapacity($current)) {
+                return false;
+            }
 
             // Global fingerprint uniqueness prevents cross-account key reuse or reactivation.
             return DB::table('sharing_devices')->insertOrIgnore([

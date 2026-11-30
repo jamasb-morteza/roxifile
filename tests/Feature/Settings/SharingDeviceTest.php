@@ -160,4 +160,20 @@ class SharingDeviceTest extends TestCase
         $this->assertDatabaseHas('sharing_devices', ['fingerprint' => $newPayload['fingerprint'], 'revoked_at' => null]);
         $this->assertNotNull(DB::table('sharing_devices')->where('fingerprint', $oldPayload['fingerprint'])->value('revoked_at'));
     }
+
+    public function test_enrollment_proof_is_consumed_if_capacity_changes_after_challenge(): void
+    {
+        $user = User::factory()->create();
+        $this->authenticate($user);
+        [$private,$payload] = $this->key();
+        $challenge = $this->begin($payload);
+        $proof = $this->proof($user, $private, $payload, $challenge);
+        for ($i = 0; $i < 10; $i++) {
+            DB::table('sharing_devices')->insert(['fingerprint' => hash('sha256', 'fixture-'.$i), 'user_id' => $user->id, 'scope' => $this->scope($user), 'name' => 'Fixture', 'public_key' => $payload['public_key'], 'created_at' => now()]);
+        }
+        $this->postJson(route('settings.sharing-devices.finish'), $proof)->assertUnprocessable();
+        $this->assertDatabaseCount('sharing_device_challenges', 0);
+        DB::table('sharing_devices')->where('fingerprint', hash('sha256', 'fixture-0'))->update(['revoked_at' => now()]);
+        $this->postJson(route('settings.sharing-devices.finish'), $proof)->assertNotFound();
+    }
 }

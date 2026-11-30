@@ -647,3 +647,26 @@ void test('replacement recovery kits recover existing bytes and reject damaged o
     await output.dispose();
     await encrypted.dispose();
 });
+
+void test('download cancellation interrupts a stalled response and never returns staged bytes', async () => {
+    const abort = new AbortController();
+    let cancelled = false;
+    let pullStarted;
+    const started = new Promise((resolve) => {
+        pullStarted = resolve;
+    });
+    const stream = new ReadableStream({
+        pull() {
+            pullStarted();
+        },
+        cancel() {
+            cancelled = true;
+        },
+    });
+    const pending = stageDownload(new Response(stream), 10, abort.signal);
+    await started;
+    abort.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    assert.equal(cancelled, true);
+    await assert.rejects(stageDownload(new Response('x'), NaN));
+});

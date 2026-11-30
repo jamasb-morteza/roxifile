@@ -994,13 +994,21 @@ export async function stageDownload(
         throw new Error(
             'The download expired or is unavailable. Prepare it again.',
         );
+    signal?.throwIfAborted();
+    if (!Number.isSafeInteger(expectedSize) || expectedSize < 0)
+        throw new Error('Invalid encrypted download size.');
     const sink = await staging(expectedSize);
     const reader = response.body.getReader();
     let received = 0;
+    const cancel = () => {
+        void reader.cancel(signal?.reason).catch(() => {});
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
     try {
         while (true) {
             signal?.throwIfAborted();
             const { done, value } = await reader.read();
+            signal?.throwIfAborted();
             if (done) break;
             received += value.byteLength;
             if (received > expectedSize)
@@ -1009,12 +1017,15 @@ export async function stageDownload(
         }
         if (received !== expectedSize)
             throw new Error('The download is incomplete.');
-        return { file: await sink.finish(), dispose: sink.dispose };
+        const file = await sink.finish();
+        signal?.throwIfAborted();
+        return { file, dispose: sink.dispose };
     } catch (error) {
         await reader.cancel().catch(() => {});
         await sink.dispose();
         throw error;
     } finally {
+        signal?.removeEventListener('abort', cancel);
         reader.releaseLock();
     }
 }

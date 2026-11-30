@@ -4,6 +4,7 @@ namespace App\Domains\Files\Actions;
 
 use App\Domains\Files\Data\EncryptedGrantData;
 use App\Domains\Files\Enums\FileStatus;
+use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Services\EncryptedGrantEnvelope;
 use App\Domains\Identity\Actions\ManageSharingContacts;
@@ -67,7 +68,14 @@ class ManageEncryptedGrants
             && $file->size >= 80 && $file->size <= self::MAX_BYTES
             && is_string($file->checksum) && preg_match('/^[a-f0-9]{64}$/D', $file->checksum)
             && is_string($file->encryption_header), 404);
-        abort_if($file->directory_id !== null && ! $file->directory()->where('user_id', $ownerId)->where('purging', false)->exists(), 404);
+        $ancestor = $file->directory_id;
+        $seen = [];
+        while ($ancestor !== null) {
+            abort_if(isset($seen[$ancestor]) || count($seen) >= 256, 404);
+            $seen[$ancestor] = true;
+            $directory = Directory::query()->where('user_id', $ownerId)->where('purging', false)->findOrFail($ancestor);
+            $ancestor = $directory->parent_id;
+        }
         $header = base64_decode($file->encryption_header, true);
         abort_unless(is_string($header) && strlen($header) === 64 && base64_encode($header) === $file->encryption_header && substr($header, 0, 8) === 'ROXIF001', 404);
         $fields = unpack('Jsize/Jconnection/Nchunk/Nreserved', substr($header, 40));
@@ -248,12 +256,15 @@ class ManageEncryptedGrants
         RequireEncryptedGrantCandidate::enforce();
 
         return DB::transaction(function () use ($actor, $scope, $id, $operation): mixed {
-            $initial = DB::table('encrypted_file_grants')->where('id', $id)->where('recipient_id', $actor->id)->first(['owner_id', 'recipient_id']);
+            $initial = DB::table('encrypted_file_grants')->where('id', $id)->where('recipient_id', $actor->id)->first(['owner_id', 'recipient_id', 'collection_id']);
             abort_unless($initial, 404);
             [$owner, $recipient] = $this->accounts((int) $initial->owner_id, (int) $initial->recipient_id);
             $this->devices->assertScope($recipient, $scope);
+            if ($initial->collection_id !== null) {
+                $this->collections->lockActiveCollection($initial->collection_id);
+            }
             $grant = DB::table('encrypted_file_grants')->where('id', $id)->where('recipient_id', $recipient->id)->lockForUpdate()->first();
-            abort_unless($grant && (int) $grant->owner_id === $owner->id && $grant->revoked_at === null && is_string($grant->presentation_manifest)
+            abort_unless($grant && $grant->collection_id === $initial->collection_id && (int) $grant->owner_id === $owner->id && $grant->revoked_at === null && is_string($grant->presentation_manifest)
                 && now()->lt(Carbon::parse($grant->expires_at))
                 && hash_equals($grant->owner_scope, $this->devices->scope($owner))
                 && hash_equals($grant->recipient_scope, $scope)

@@ -61,10 +61,13 @@ occurs. Ordinary source trash retains the existing grant revocation path.
 
 Revoked collection-context grants are denied on every future access and
 excluded from received discovery on explicit collection/member/entry
-retirement. Their encrypted envelopes and historical grant rows are retained
-until the file owner explicitly revokes the grant or the source is deleted;
-they may count toward the existing historical/active grant caps. A pending
-proof issued before membership removal cannot authorize a later delivery.
+retirement. Phase F locks the collection before grant delivery locks and
+explicit retirement erases the associated signed envelopes, manifests,
+sidecars and pending challenges, retaining grant tombstones and audit events.
+Source-move or playlist membership changes retire entry generations; those
+invalidated grant envelopes may remain until explicit grant retirement or
+source deletion, and count toward caps. A pending proof issued before
+membership removal cannot authorize a later delivery.
 An already accepted stream or already downloaded key/plaintext cannot be
 recalled. Unrelated direct grants are not revoked by collection removal.
 Production concurrency and cleanup semantics need independent review.

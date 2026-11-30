@@ -185,6 +185,19 @@ test(
         try {
             await server.listen();
             const browser = await start();
+            const sharing = await browser.evaluate(
+                "(async()=>{const fixture=await import('/tests/frontend/encryptedGrantBrowserFixture.mjs');return JSON.stringify(await fixture.runGrantIntegrationBrowser());})()",
+            );
+            assert.deepEqual(sharing, {
+                created: true,
+                opened: true,
+                metadataHidden: true,
+                uploadVerified: true,
+                proofs: 4,
+                staleDenied: true,
+                saved: true,
+            });
+
             const hash = createHash('sha256');
             for (let i = 0; i < 33; i++)
                 hash.update(Buffer.alloc(1024 * 1024, 97));
