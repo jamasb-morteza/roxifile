@@ -298,8 +298,20 @@ void test(
             socket?.close();
             chrome?.kill();
             await server.close();
-            if (chrome && chrome.exitCode === null) await once(chrome, 'exit');
-            await rm(directory, { recursive: true, force: true });
+            if (
+                chrome &&
+                chrome.exitCode === null &&
+                chrome.signalCode === null
+            )
+                await once(chrome, 'exit');
+            // Chromium child processes can finish writing profile files after
+            // the browser process exits; retry transient cleanup errors.
+            await rm(directory, {
+                recursive: true,
+                force: true,
+                maxRetries: 5,
+                retryDelay: 100,
+            });
         }
     },
 );
