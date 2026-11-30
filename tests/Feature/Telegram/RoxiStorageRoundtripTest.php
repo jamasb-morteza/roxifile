@@ -67,31 +67,41 @@ class RoxiStorageRoundtripTest extends TestCase
         $this->assertSame($bytes, $download->streamedContent());
     }
 
-    #[TestWith(['valid'])]
+    #[TestWith(['valid', 0])]
+    #[TestWith(['valid', 73])]
+    #[TestWith(['valid', 1048593])]
     #[TestWith(['truncated'])]
     #[TestWith(['changed_header'])]
     #[TestWith(['changed_body'])]
-    public function test_protected_ciphertext_roundtrip_validates_worker_download_before_completion(string $variant): void
+    public function test_protected_ciphertext_roundtrip_validates_worker_download_before_completion(string $variant, int $size = 1048593): void
     {
         $user = User::factory()->create();
         $connection = TelegramConnection::factory()->connected()->create([
             'user_id' => $user->id, 'method' => 'invite', 'chat_id' => 123456, 'chat_type' => 'private',
             'encryption_mode' => 'contents_and_metadata',
         ]);
-        // Test-only client fixture: real AES-GCM ROXIF001 with two chunks.
-        $plaintext = str_repeat('synthetic-qa-payload-', 53000);
+        // Test-only client fixture: empty, short and multi-chunk AES-GCM ROXIF001.
+        $plaintext = substr(str_repeat('synthetic-qa-payload-', 53000), 0, $size);
+        $chunks = $plaintext === '' ? [''] : str_split($plaintext, 1048576);
         $master = random_bytes(32);
         $salt = random_bytes(32);
         $header = 'ROXIF001'.$salt.pack('JJNN', strlen($plaintext), $connection->id, 1048576, 0);
         $key = hash_hkdf('sha256', $master, 32, "roxifile:vault:1:{$user->id}:{$connection->id}:contents:1", $salt);
         $bytes = $header;
-        foreach (str_split($plaintext, 1048576) as $index => $chunk) {
+        foreach ($chunks as $index => $chunk) {
             $ciphertext = openssl_encrypt($chunk, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 8).pack('N', $index), $tag, $header.pack('N', $index));
             $this->assertIsString($ciphertext);
             $bytes .= $ciphertext.$tag;
         }
         $name = (string) Str::uuid();
-        $meta = ['version' => 1, 'salt' => base64_encode(random_bytes(32)), 'iv' => base64_encode(random_bytes(12)), 'ciphertext' => base64_encode(random_bytes(32))];
+        $metadata = ['name' => 'private-qa.txt', 'mime' => 'text/plain', 'description' => 'private test description', 'tags' => ['private-tag']];
+        $metadataSalt = random_bytes(32);
+        $metadataIv = random_bytes(12);
+        $label = "roxifile:vault:1:{$user->id}:{$connection->id}:metadata:1:{$name}";
+        $metadataKey = hash_hkdf('sha256', $master, 32, $label, $metadataSalt);
+        $encryptedMetadata = openssl_encrypt(json_encode($metadata, JSON_THROW_ON_ERROR), 'aes-256-gcm', $metadataKey, OPENSSL_RAW_DATA, $metadataIv, $metadataTag, $label);
+        $this->assertIsString($encryptedMetadata);
+        $meta = ['version' => 1, 'salt' => base64_encode($metadataSalt), 'iv' => base64_encode($metadataIv), 'ciphertext' => base64_encode($encryptedMetadata.$metadataTag)];
         $runtime = $this->partialMock(RoxiRuntime::class);
         $runtime->shouldReceive('uploadFromCallable')->once()->andReturnUsing(function (callable $read, int $size, string $mime, string $filename, callable $cb) use ($bytes, $name): array {
             $this->assertSame('application/octet-stream', $mime);
@@ -110,6 +120,9 @@ class RoxiStorageRoundtripTest extends TestCase
             $this->assertSame($name, $args['media']['attributes'][0]['file_name']);
             $this->assertSame('application/octet-stream', $args['media']['mime_type']);
             $this->assertStringNotContainsString('synthetic-qa-payload', $args['message']);
+            foreach (['private-qa.txt', 'private test description', 'private-tag'] as $secret) {
+                $this->assertStringNotContainsString($secret, $args['message']);
+            }
 
             return $args['peer'] === 123456;
         }))->once()->andReturn(['_' => 'updateShortSentMessage', 'id' => 901]);
@@ -150,11 +163,18 @@ class RoxiStorageRoundtripTest extends TestCase
         $this->assertSame($bytes, $received);
         $offset = 64;
         $opened = '';
-        foreach (str_split($plaintext, 1048576) as $index => $chunk) {
+        foreach ($chunks as $index => $chunk) {
             $length = strlen($chunk);
-            $opened .= openssl_decrypt(substr($received, $offset, $length), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 8).pack('N', $index), substr($received, $offset + $length, 16), $header.pack('N', $index));
+            $decoded = openssl_decrypt(substr($received, $offset, $length), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 8).pack('N', $index), substr($received, $offset + $length, 16), $header.pack('N', $index));
+            $this->assertIsString($decoded);
+            $opened .= $decoded;
             $offset += $length + 16;
         }
+        $this->assertSame(strlen($received), $offset);
         $this->assertSame($plaintext, $opened);
+        $stored = base64_decode($file->metadata['protected_metadata']['ciphertext'], true);
+        $decodedMetadata = openssl_decrypt(substr($stored, 0, -16), 'aes-256-gcm', $metadataKey, OPENSSL_RAW_DATA, $metadataIv, substr($stored, -16), $label);
+        $this->assertIsString($decodedMetadata);
+        $this->assertSame($metadata, json_decode($decodedMetadata, true, flags: JSON_THROW_ON_ERROR));
     }
 }
