@@ -16,6 +16,7 @@ use App\Domains\Files\Events\FileUploadProgress;
 use App\Domains\Files\Events\FileUploadStarted;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Services\EncryptedFileFormat;
 use App\Domains\Media\Data\SharedChatCopySource;
 use App\Domains\Telegram\Actions\DownloadSharedChatTrack;
 use App\Domains\Telegram\Data\TelegramUploadResult;
@@ -43,6 +44,7 @@ class TelegramOperationProcessor
         private readonly WorkerHealth $health,
         private readonly OperationLease $lease,
         private readonly TelegramUploadStreamBridge $uploadStreams,
+        private readonly EncryptedFileFormat $encryptedFormat,
     ) {}
 
     /**
@@ -280,6 +282,7 @@ class TelegramOperationProcessor
                 $file,
                 Storage::disk('local')->path($destination),
             );
+            $this->encryptedFormat->assertPreparedCiphertext($file, Storage::disk('local')->path($destination));
             $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($destination): void {
                 if (! empty($current->metadata['cancel_requested_at'])) {
                     throw new \DomainException('Transfer cancellation requested.');

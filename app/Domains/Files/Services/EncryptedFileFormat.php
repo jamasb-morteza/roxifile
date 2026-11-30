@@ -2,6 +2,7 @@
 
 namespace App\Domains\Files\Services;
 
+use App\Domains\Files\Models\File;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Validation\ValidationException;
 
@@ -34,5 +35,44 @@ class EncryptedFileFormat
         }
 
         return base64_encode($header);
+    }
+
+    /**
+     * Verify stored ciphertext before a worker publishes a prepared download.
+     * The expected header and digest come from the original upload, not Telegram.
+     * This is transport integrity only; the client still authenticates AES-GCM.
+     */
+    public function assertPreparedCiphertext(File $file, string $path): void
+    {
+        if ($file->encryption_header === null) {
+            return;
+        }
+
+        $expected = base64_decode($file->encryption_header, true);
+        if (! is_string($expected) || strlen($expected) !== 64 || substr($expected, 0, 8) !== 'ROXIF001'
+            || base64_encode($expected) !== $file->encryption_header
+            || ! is_string($file->checksum) || ! preg_match('/^[a-f0-9]{64}$/D', $file->checksum)
+            || $file->size < 80 || ! is_file($path)) {
+            throw new \RuntimeException('Encrypted download integrity verification failed.');
+        }
+
+        $stream = @fopen($path, 'rb');
+        if ($stream === false) {
+            throw new \RuntimeException('Encrypted download integrity verification failed.');
+        }
+
+        try {
+            $stat = fstat($stream);
+            if (! $stat || $stat['size'] !== $file->size || fread($stream, 64) !== $expected || ! rewind($stream)) {
+                throw new \RuntimeException('Encrypted download integrity verification failed.');
+            }
+            $hash = hash_init('sha256');
+            $read = hash_update_stream($hash, $stream, $file->size + 1);
+            if ($read !== $file->size || ! hash_equals($file->checksum, hash_final($hash))) {
+                throw new \RuntimeException('Encrypted download integrity verification failed.');
+            }
+        } finally {
+            fclose($stream);
+        }
     }
 }

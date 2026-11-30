@@ -14,6 +14,8 @@ use App\Domains\Media\Actions\ManageMediaLibrary;
 use App\Domains\Media\Data\UpdateMediaLibraryData;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\RoxiRuntime;
+use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
@@ -647,5 +649,38 @@ class EncryptedGrantTest extends TestCase
         $f['directory']->restore();
         $f['directory']->update(['parent_id' => $child->id]);
         $this->postJson($this->path($f, 'challenge', 'key'))->assertNotFound();
+    }
+
+    public function test_grant_download_uses_worker_preparation_and_can_recover_from_corrupt_remote_bytes(): void
+    {
+        $f = $this->fixture();
+        $f['file']->update(['telegram_chat_id' => $f['connection']->chat_id]);
+        $runtime = $this->partialMock(RoxiRuntime::class);
+        $runtime->shouldReceive('getMessages')->with($f['connection']->chat_id, [$f['file']->telegram_message_id])->twice()
+            ->andReturn(['messages' => [['_' => 'message', 'id' => $f['file']->telegram_message_id, 'media' => ['_' => 'messageMediaDocument']]]]);
+        $attempt = 0;
+        $runtime->shouldReceive('downloadToFile')->twice()->andReturnUsing(function (array $media, string $path) use ($f, &$attempt): void {
+            $bytes = $f['bytes'];
+            if ($attempt++ === 0) {
+                $bytes[64] = chr(ord($bytes[64]) ^ 1);
+            }
+            file_put_contents($path, $bytes);
+        });
+        $this->createGrant($f);
+        $this->authenticate($f['recipient']);
+        $this->postJson($this->path($f, 'access', 'prepare'), $this->proof($f, 'prepare'))->assertAccepted();
+        $op = FileOperation::query()->where('file_id', $f['file']->id)->where('operation', 'download')->latest('id')->firstOrFail();
+        (new TelegramOperationJob($op->id))->handle(app(TelegramOperationProcessor::class));
+        $this->assertSame('failed', $op->fresh()->status->value);
+        $this->postJson($this->path($f, 'access', 'status'), $this->proof($f, 'status'))->assertJsonPath('ready', false);
+        $this->postJson($this->path($f, 'access', 'download'), $this->proof($f, 'download'))->assertConflict();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'download_count' => 0]);
+        $this->postJson($this->path($f, 'access', 'prepare'), $this->proof($f, 'prepare'))->assertAccepted();
+        $retry = FileOperation::query()->where('file_id', $f['file']->id)->where('operation', 'download')->latest('id')->firstOrFail();
+        $this->assertNotSame($op->id, $retry->id);
+        (new TelegramOperationJob($retry->id))->handle(app(TelegramOperationProcessor::class));
+        $this->postJson($this->path($f, 'access', 'status'), $this->proof($f, 'status'))->assertJsonPath('ready', true);
+        $this->assertSame($f['bytes'], $this->postJson($this->path($f, 'access', 'download'), $this->proof($f, 'download'))->assertOk()->streamedContent());
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'download_count' => 1]);
     }
 }
