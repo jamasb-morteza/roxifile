@@ -3,6 +3,7 @@
 use App\Domains\Identity\Http\Controllers\Settings\MailSettingsController;
 use App\Domains\Identity\Http\Controllers\Settings\ProfileController;
 use App\Domains\Identity\Http\Controllers\Settings\SecurityController;
+use App\Domains\Identity\Http\Controllers\Settings\SharingContactController;
 use App\Domains\Identity\Http\Controllers\Settings\SharingDeviceController;
 use App\Domains\Identity\Http\Controllers\Settings\UserManagementController;
 use App\Domains\Telegram\Http\Controllers\AdminTelegramConnectionController;
@@ -85,6 +86,13 @@ Route::middleware(['auth'])->group(function () {
         Route::post('challenge', [SharingDeviceController::class, 'begin'])->middleware('throttle:10,1')->name('begin');
         Route::post('confirm', [SharingDeviceController::class, 'finish'])->middleware('throttle:10,1')->name('finish');
         Route::delete('{fingerprint}', [SharingDeviceController::class, 'destroy'])->where('fingerprint', '[a-f0-9]{64}')->middleware('throttle:10,1')->name('destroy');
+    });
+
+    Route::prefix('settings/trusted-recipients')->name('settings.trusted-recipients.')->middleware(['verified', RequirePassword::using('password.confirm', 300)])->group(function () {
+        Route::get('/', [SharingContactController::class, 'index'])->name('index');
+        Route::get('inventory', [SharingContactController::class, 'inventory'])->middleware('throttle:60,1,sharing-contact-inventory')->name('inventory');
+        Route::put('card', [SharingContactController::class, 'change'])->middleware('throttle:10,1,sharing-contact-change')->name('change');
+        Route::post('status', [SharingContactController::class, 'status'])->middleware('throttle:120,1,sharing-contact-status')->name('status');
     });
 
     Route::get('settings/security', [SecurityController::class, 'edit'])

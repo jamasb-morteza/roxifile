@@ -40,12 +40,15 @@ void test(
                         `<html><body><video controls></video><script type="module">
                         import { encryptFile, decryptFileStream, createSharingDeviceKey, sharingDeviceFingerprint, wrapSharedFileKey, openSharedFileStream } from '/resources/js/lib/contentsEncryption.ts';
                         import { createLocalSharingDevice, localSharingDevices, sharingDevicePublicKey, proveSharingDevice, forgetLocalSharingDevice } from '/resources/js/lib/sharingDeviceIdentity.ts';
+                        import { newOwnContactCard, ownContactCards, trustedContacts, pinContact, revokeContactTrust, forgetOwnContactCard } from '/resources/js/lib/sharingContactStore.ts';
+                        import { wrapAuthenticatedFileKey, openAuthenticatedFileStream } from '/resources/js/lib/sharingContactCrypto.ts';
                         window.createDeviceTest = async () => {
                             const scope = 'a'.repeat(64);
                             const device = await createLocalSharingDevice(scope, 'Chromium test');
-                            return { fingerprint: device.fingerprint, publicKey: await sharingDevicePublicKey(device, scope), extractable: device.privateKey.extractable };
+                            const card = await newOwnContactCard(scope, 'c'.repeat(64), 7, device);
+                            return { fingerprint: device.fingerprint, publicKey: await sharingDevicePublicKey(device, scope), extractable: device.privateKey.extractable, cardDigest: card.digest };
                         };
-                        window.proveDeviceTest = async (challenge, fingerprint) => {
+                        window.proveDeviceTest = async (challenge, fingerprint, cardDigest) => {
                             const scope = 'a'.repeat(64);
                             const rows = await localSharingDevices(scope);
                             const device = rows.find(row => row.fingerprint === fingerprint);
@@ -57,9 +60,48 @@ void test(
                             let wrongScopeDenied = false;
                             try { await proveSharingDevice(wrong, 'b'.repeat(64), challenge); } catch { wrongDeviceDenied = true; }
                             try { await proveSharingDevice(device, 'b'.repeat(64), challenge); } catch { wrongScopeDenied = true; }
+                            const instance = 'c'.repeat(64);
+                            const otherScope = 'b'.repeat(64);
+                            const persisted = (await ownContactCards(scope, instance, 7)).find(row => row.digest === cardDigest);
+                            const signingPersisted = !!persisted && !persisted.signingKeys.privateKey.extractable;
+                            if (!signingPersisted) throw new Error('Signing key not persisted');
+                            const peer = await newOwnContactCard(otherScope, instance, 9, wrong);
+                            const replacement = await newOwnContactCard(otherScope, instance, 9, wrong);
+                            let wrongPinDenied = false;
+                            let replacementDenied = false;
+                            let revokedDenied = false;
+                            try { await pinContact(scope, instance, 7, peer.jws, 'f'.repeat(64), 'Peer'); } catch { wrongPinDenied = true; }
+                            await pinContact(scope, instance, 7, peer.jws, peer.digest, 'Peer');
+                            try { await pinContact(scope, instance, 7, replacement.jws, replacement.digest, 'Peer'); } catch { replacementDenied = true; }
+                            await revokeContactTrust(scope, peer.digest);
+                            try { await pinContact(scope, instance, 7, peer.jws, peer.digest, 'Peer'); } catch { revokedDenied = true; }
+                            await pinContact(scope, instance, 7, replacement.jws, replacement.digest, 'Peer');
+                            const extra = await createLocalSharingDevice(otherScope, 'Second device');
+                            const extraCard = await newOwnContactCard(otherScope, instance, 9, extra);
+                            await pinContact(scope, instance, 7, extraCard.jws, extraCard.digest, 'Peer 2');
+                            const pins = await trustedContacts(scope, instance);
+                            const contactIsolation = (await trustedContacts(otherScope, instance)).length === 0;
+                            const multipleDevices = pins.filter(row => !row.revoked).length === 2;
+                            const master = await crypto.subtle.importKey('raw', crypto.getRandomValues(new Uint8Array(32)), 'HKDF', false, ['deriveKey']);
+                            const owner = { userId: 7, connectionId: 19 };
+                            const encrypted = await encryptFile(new Blob(['signed browser fixture']), master, owner);
+                            let authenticatedRoundTrip = false;
+                            try {
+                                const header = btoa(String.fromCharCode(...new Uint8Array(await encrypted.file.slice(0, 64).arrayBuffer())));
+                                const fileScope = { instance, grantId: 'browser-grant', owner, fileId: 8, recipientId: 9, recipientFingerprint: wrong.fingerprint, header };
+                                const envelope = await wrapAuthenticatedFileKey(master, persisted.jws, persisted.digest, persisted.signingKeys.privateKey, replacement.jws, replacement.digest, fileScope);
+                                const stream = await openAuthenticatedFileStream(encrypted.file, wrong.privateKey, persisted.jws, persisted.digest, replacement.jws, replacement.digest, fileScope, envelope);
+                                authenticatedRoundTrip = await new Response(stream).text() === 'signed browser fixture';
+                            } finally { await encrypted.dispose(); }
+                            await forgetOwnContactCard(scope, persisted.digest);
+                            const signingRemoved = (await ownContactCards(scope, instance, 7)).length === 0;
+                            await forgetOwnContactCard(otherScope, peer.digest);
+                            await forgetOwnContactCard(otherScope, replacement.digest);
+                            await forgetOwnContactCard(otherScope, extraCard.digest);
+                            await forgetLocalSharingDevice(otherScope, extra.fingerprint);
                             await forgetLocalSharingDevice(scope, fingerprint);
                             await forgetLocalSharingDevice('b'.repeat(64), wrong.fingerprint);
-                            return { proof, isolated, wrongDeviceDenied, wrongScopeDenied, removed: (await localSharingDevices(scope)).length === 0 };
+                            return { proof, isolated, wrongDeviceDenied, wrongScopeDenied, removed: (await localSharingDevices(scope)).length === 0, signingPersisted, signingRemoved, wrongPinDenied, replacementDenied, revokedDenied, contactIsolation, multipleDevices, authenticatedRoundTrip };
                         };
                         window.runEncryptedSharingTest = async () => {
                             const owner = { userId: 7, connectionId: 19 };
@@ -326,7 +368,7 @@ void test(
                 undefined,
                 JSON.stringify(created.exceptionDetails),
             );
-            const { publicKey, fingerprint, extractable } =
+            const { publicKey, fingerprint, extractable, cardDigest } =
                 created.result.value;
             assert.equal(extractable, false);
             const secret = randomBytes(32);
@@ -391,6 +433,8 @@ void test(
                         JSON.stringify({ challenge_id, ciphertext }) +
                         ',' +
                         JSON.stringify(fingerprint) +
+                        ',' +
+                        JSON.stringify(cardDigest) +
                         ')',
                     awaitPromise: true,
                     returnByValue: true,
@@ -408,6 +452,14 @@ void test(
                 wrongDeviceDenied: true,
                 wrongScopeDenied: true,
                 removed: true,
+                signingPersisted: true,
+                signingRemoved: true,
+                wrongPinDenied: true,
+                replacementDenied: true,
+                revokedDenied: true,
+                contactIsolation: true,
+                multipleDevices: true,
+                authenticatedRoundTrip: true,
             });
             await send('Target.closeTarget', { targetId: secondTarget });
             await send('Target.activateTarget', { targetId });
