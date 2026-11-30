@@ -3,6 +3,7 @@
 namespace App\Domains\Files\Actions;
 
 use App\Domains\Files\Models\Directory;
+use App\Domains\Files\Models\File;
 use App\Domains\Files\Services\DirectoryPathService;
 use App\Domains\Identity\Models\User;
 use Illuminate\Database\UniqueConstraintViolationException;
@@ -44,6 +45,13 @@ class MoveDirectory
             }
 
             try {
+                if ($directory->parent_id !== $newParent?->id) {
+                    DB::table('encrypted_collection_entries')->whereNull('source_playlist_id')->whereNull('revoked_at')
+                        ->whereIn('file_id', File::query()->where('user_id', $directory->user_id)
+                            ->whereIn('directory_id', Directory::query()->where('user_id', $directory->user_id)
+                                ->where(fn ($q) => $q->whereKey($directory->id)->orWhereRaw('SUBSTR(path, 1, ?) = ?', [mb_strlen($directory->path) + 1, $directory->path.'/']))->select('id'))
+                            ->select('id'))->update(['revoked_at' => now()]);
+                }
                 $this->paths->move($directory, $newParent);
             } catch (UniqueConstraintViolationException) {
                 throw new \InvalidArgumentException('A directory with that name already exists in the target location.');

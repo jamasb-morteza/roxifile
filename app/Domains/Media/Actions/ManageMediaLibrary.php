@@ -248,9 +248,7 @@ class ManageMediaLibrary
     {
         DB::transaction(function () use ($data, $id): void {
             $movesFolder = array_key_exists('folder_id', $data->changes);
-            if ($movesFolder) {
-                $this->lockFolderChanges($data->userId);
-            }
+            $this->lockFolderChanges($data->userId);
 
             $query = DB::table('media_playlists')->where('user_id', $data->userId)->where('id', $id);
             $playlist = $query->lockForUpdate()->first();
@@ -284,6 +282,8 @@ class ManageMediaLibrary
             if (count($ids) + DB::table('media_playlist_tracks')->where('media_playlist_id', $id)->count() > 1000 && $playlist->media_source_id === null) {
                 throw ValidationException::withMessages(['file_ids' => 'A playlist can hold up to 1,000 files.']);
             }
+            DB::table('encrypted_collection_entries')->where('source_playlist_id', $id)->whereNull('revoked_at')
+                ->when(! isset($changes['smart_rules']), fn ($q) => $q->whereNotIn('file_id', $ids))->update(['revoked_at' => now()]);
             $query->update([
                 'name' => $changes['name'] ?? $playlist->name,
                 ...(isset($changes['smart_rules']) ? ['smart_rules' => json_encode($changes['smart_rules'], JSON_THROW_ON_ERROR)] : []),

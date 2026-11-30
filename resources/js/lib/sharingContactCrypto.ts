@@ -382,7 +382,9 @@ export async function openAuthenticatedFileStream(
     );
 }
 
+export type CollectionGrantContext = readonly [string, string, string, string];
 export type PresentationCommitment = Readonly<{
+    collectionContext?: CollectionGrantContext | null;
     size: number;
     checksum: string;
     expiresAt: string;
@@ -425,8 +427,23 @@ async function manifestPayload(
                 sidecar.envelope.length > 8192))
     )
         return fail();
+    const context =
+        data.collectionContext == null ? null : [...data.collectionContext];
+    if (
+        context !== null &&
+        (context.length !== 4 ||
+            context.some(
+                (value) =>
+                    !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(
+                        value,
+                    ),
+            ))
+    )
+        return fail();
     return [
-        'roxifile:grant-presentation:experimental:1',
+        context === null
+            ? 'roxifile:grant-presentation:experimental:1'
+            : 'roxifile:grant-presentation:experimental:2',
         s.instance,
         s.grantId,
         s.owner.userId,
@@ -449,6 +466,7 @@ async function manifestPayload(
                   sidecar.checksum,
                   await digest(encoder.encode(sidecar.envelope)),
               ],
+        ...(context === null ? [] : [context]),
     ];
 }
 export async function signGrantPresentation(

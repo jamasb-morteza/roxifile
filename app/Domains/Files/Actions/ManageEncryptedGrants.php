@@ -26,6 +26,7 @@ class ManageEncryptedGrants
     private const MAX_BYTES = 64 * 1024 * 1024;
 
     public function __construct(
+        private readonly ManageEncryptedCollections $collections,
         private readonly ManageSharingDevices $devices,
         private readonly ManageSharingContacts $contacts,
         private readonly OfflineScope $scopes,
@@ -113,7 +114,11 @@ class ManageEncryptedGrants
             $this->envelopes->assertDistribution($p['signed_envelope'], $distribution, $senderCard['signing_key']);
             $expires = Carbon::parse($p['expires_at'])->utc();
             abort_unless($expires->isFuture() && $expires->lte(now()->addDays(30)), 422);
-            $this->envelopes->assertPresentation($p['presentation_manifest'], $distribution, $p['signed_envelope'], $file->size, $file->checksum, $expires->format('Y-m-d\TH:i:s\Z'), (int) $p['download_limit'], $p['metadata_sidecar'], $senderCard['signing_key']);
+            $context = $p['collection_context'] ?? null;
+            if ($context !== null) {
+                $this->collections->authorizeGrant($context, $owner, $recipient, $file);
+            }
+            $this->envelopes->assertPresentation($p['presentation_manifest'], $distribution, $p['signed_envelope'], $file->size, $file->checksum, $expires->format('Y-m-d\TH:i:s\Z'), (int) $p['download_limit'], $p['metadata_sidecar'], $senderCard['signing_key'], $context);
             $existing = DB::table('encrypted_file_grants')->where('owner_id', $owner->id);
             abort_if((clone $existing)->count() >= 1000 || (clone $existing)->whereNull('revoked_at')->where('expires_at', '>', now())->count() >= 200, 409);
             // The browser chooses the immutable UUID before signing. Never overwrite/reuse a grant.
@@ -124,6 +129,8 @@ class ManageEncryptedGrants
                 'recipient_fingerprint' => $recipientCard['fingerprint'], 'recipient_digest' => $recipientCard['digest'],
                 'snapshot' => $this->snapshot($file), 'signed_envelope' => $p['signed_envelope'],
                 'presentation_manifest' => $p['presentation_manifest'],
+                'collection_id' => $context[0] ?? null, 'collection_entry_id' => $context[1] ?? null,
+                'collection_sender_id' => $context[2] ?? null, 'collection_recipient_id' => $context[3] ?? null,
                 'metadata_sidecar' => $p['metadata_sidecar'] === null ? null : json_encode($p['metadata_sidecar'], JSON_THROW_ON_ERROR),
                 'expires_at' => $expires, 'download_limit' => (int) $p['download_limit'], 'created_at' => now(),
             ]) === 1, 409);
@@ -182,22 +189,41 @@ class ManageEncryptedGrants
     }
 
     /** Account-only discovery. No ciphertext, envelope, metadata or contact card is exposed. */
-    public function received(User $actor, string $scope): array
+    public function received(User $actor, string $scope, ?string $collectionId = null, ?string $entryId = null): array
     {
         RequireEncryptedGrantCandidate::enforce();
         $this->devices->assertScope($actor, $scope);
 
         return DB::table('encrypted_file_grants as grants')
             ->join('files', 'files.id', '=', 'grants.file_id')
+            ->leftJoin('encrypted_collection_entries as entry', 'entry.id', '=', 'grants.collection_entry_id')
+            ->when($collectionId !== null, fn ($q) => $q->where('grants.collection_id', $collectionId))
+            ->when($entryId !== null, fn ($q) => $q->where('grants.collection_entry_id', $entryId))
             ->where('grants.recipient_id', $actor->id)->where('grants.recipient_scope', $scope)
             ->whereNull('grants.revoked_at')->whereNotNull('grants.presentation_manifest')->whereNull('files.deleted_at')
             ->where('grants.expires_at', '>', now())->whereColumn('grants.download_count', '<', 'grants.download_limit')
-            ->orderByDesc('grants.created_at')->orderBy('grants.id')->paginate(30, [
+            ->where(function ($query): void {
+                $query->whereNull('grants.collection_id')->orWhereExists(function ($q): void {
+                    $q->selectRaw('1')->from('encrypted_collections as c')
+                        ->join('encrypted_collection_entries as e', 'e.collection_id', '=', 'c.id')
+                        ->join('encrypted_collection_members as s', 's.id', '=', 'e.contributor_member_id')
+                        ->join('encrypted_collection_members as r', 'r.collection_id', '=', 'c.id')
+                        ->whereColumn('c.id', 'grants.collection_id')->whereColumn('e.id', 'grants.collection_entry_id')
+                        ->whereColumn('s.id', 'grants.collection_sender_id')->whereColumn('r.id', 'grants.collection_recipient_id')
+                        ->whereNull('c.revoked_at')->whereNull('e.revoked_at')->whereNull('s.revoked_at')->whereNull('r.revoked_at');
+                });
+            })
+            ->when($collectionId !== null, fn ($q) => $q->orderBy('entry.position'))->orderByDesc('grants.created_at')->orderBy('grants.id')->paginate(30, [
                 'grants.id', 'grants.owner_id', 'grants.recipient_id', 'grants.file_id',
                 'files.telegram_connection_id as connection_id', 'files.encryption_header as header',
                 'grants.sender_fingerprint', 'grants.sender_digest', 'grants.recipient_fingerprint', 'grants.recipient_digest',
-                'grants.expires_at', 'grants.download_limit', 'grants.download_count',
-            ])->through(fn ($row) => [...(array) $row, 'expires_at' => Carbon::parse($row->expires_at)->utc()->format('Y-m-d\TH:i:s\Z')])->toArray();
+                'grants.expires_at', 'grants.download_limit', 'grants.download_count', 'grants.collection_id', 'grants.collection_entry_id', 'grants.collection_sender_id', 'grants.collection_recipient_id', 'entry.position as collection_position',
+            ])->through(fn ($row) => [...(array) $row, 'expires_at' => Carbon::parse($row->expires_at)->utc()->format('Y-m-d\TH:i:s\Z'), 'collection_context' => $this->collectionContext($row)])->toArray();
+    }
+
+    private function collectionContext(object $row): ?array
+    {
+        return $row->collection_id === null ? null : [$row->collection_id, $row->collection_entry_id, $row->collection_sender_id, $row->collection_recipient_id];
     }
 
     public function revoke(User $actor, string $scope, string $id): void
@@ -236,6 +262,9 @@ class ManageEncryptedGrants
             $key = $this->contacts->activeDeviceKey($recipient, $grant->recipient_fingerprint, $grant->recipient_digest);
             $file = $this->source($owner->id, (int) $grant->file_id);
             abort_unless(hash_equals($grant->snapshot, $this->snapshot($file)), 404);
+            if (($context = $this->collectionContext($grant)) !== null) {
+                $this->collections->authorizeGrant($context, $owner, $recipient, $file);
+            }
 
             return $operation($grant, $file, $recipient, $key);
         });

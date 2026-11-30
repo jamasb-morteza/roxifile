@@ -24,6 +24,7 @@ import {
     type ReceivedGrant,
     type OwnedGrant,
     type Destination,
+    type CollectionDetails,
 } from '@/lib/encryptedGrantClient';
 import {
     inertTextPreview,
@@ -48,6 +49,22 @@ const choices = shallowRef<Awaited<ReturnType<Client['devices']>>>({
     peer: [],
 });
 const destinations = shallowRef<Destination[]>([]);
+const contextCollection = shallowRef<CollectionDetails | null>(null);
+const contextEntry = ref('');
+const audioUrl = ref<string | null>(null);
+const collectionRequested = ref(false);
+const peerOptions = computed(() =>
+    contextCollection.value
+        ? choices.value.peer.filter((peer) =>
+              contextCollection.value?.members.some(
+                  (member) =>
+                      member.user_id === peer.userId &&
+                      member.id !== contextCollection.value?.member_id,
+              ),
+          )
+        : choices.value.peer,
+);
+
 const fileId = ref<number | undefined>(undefined),
     sender = ref(''),
     recipient = ref(''),
@@ -80,6 +97,7 @@ let controller: AbortController | null = null,
     alive = true;
 const canCreate = computed(
     () =>
+        (!collectionRequested.value || !!contextCollection.value) &&
         !!fileId.value &&
         !!sender.value &&
         !!recipient.value &&
@@ -94,6 +112,8 @@ const canCreate = computed(
 function clearOpened() {
     if (url.value) URL.revokeObjectURL(url.value);
     url.value = null;
+    if (audioUrl.value) URL.revokeObjectURL(audioUrl.value);
+    audioUrl.value = null;
     opened.value = null;
     destinationPassword.value = '';
     result.value = null;
@@ -106,6 +126,11 @@ function reset() {
     received.value = [];
     choices.value = { own: [], peer: [] };
     destinations.value = [];
+    contextCollection.value = null;
+    contextEntry.value = '';
+    collectionRequested.value =
+        new URLSearchParams(window.location.search).has('collection') ||
+        new URLSearchParams(window.location.search).has('entry');
     fileId.value = undefined;
     sender.value = '';
     recipient.value = '';
@@ -156,7 +181,11 @@ function run(operation: (client: Client, check: () => void) => Promise<void>) {
 async function refresh(client: Client, check: () => void) {
     const [sent, inbox, devices, targets] = await Promise.all([
         client.owned(ownedPage.value),
-        client.received(receivedPage.value),
+        client.received(
+            receivedPage.value,
+            new URLSearchParams(window.location.search).get('inbox'),
+            new URLSearchParams(window.location.search).get('received_entry'),
+        ),
         client.devices(),
         client.destinations(),
     ]);
@@ -172,6 +201,32 @@ function create() {
     if (!canCreate.value || !fileId.value) return;
     const credential = password.value;
     password.value = '';
+    const collection = contextCollection.value;
+    const peer = choices.value.peer.find(
+        (row) => row.digest === recipient.value,
+    );
+    const entry = collection?.entries.find(
+        (row) => row.id === contextEntry.value && row.file_id === fileId.value,
+    );
+    const member = collection?.members.find(
+        (row) => row.user_id === peer?.userId,
+    );
+    if (
+        collectionRequested.value &&
+        (!collection || !entry || !member || !peer)
+    ) {
+        error.value = true;
+        return;
+    }
+    const collectionContext =
+        collection && entry && member
+            ? ([
+                  collection.id,
+                  entry.id,
+                  collection.member_id,
+                  member.id,
+              ] as const)
+            : null;
     const input = {
         fileId: fileId.value,
         credential,
@@ -182,6 +237,7 @@ function create() {
             .toISOString()
             .replace(/\.\d{3}Z$/, 'Z'),
         downloadLimit: limit.value,
+        collectionContext,
     };
     run(async (client, check) => {
         await client.create(input);
@@ -201,6 +257,22 @@ function open(row: ReceivedGrant) {
         check();
         opened.value = { ...file, preview };
         url.value = URL.createObjectURL(file.file);
+        if (
+            row.collection_context &&
+            [
+                'audio/mpeg',
+                'audio/ogg',
+                'audio/wav',
+                'audio/flac',
+                'audio/mp4',
+                'audio/webm',
+                'audio/aac',
+            ].includes(file.details.mime ?? '')
+        ) {
+            audioUrl.value = URL.createObjectURL(
+                new Blob([file.file], { type: file.details.mime }),
+            );
+        }
         await refresh(client, check);
     });
 }
@@ -252,7 +324,29 @@ watch(
     },
     { flush: 'sync' },
 );
-onMounted(() => run(refresh));
+onMounted(() =>
+    run(async (client, check) => {
+        const params = new URLSearchParams(window.location.search);
+        const collection = params.get('collection'),
+            entry = params.get('entry');
+        collectionRequested.value = collection !== null || entry !== null;
+        await refresh(client, check);
+        if (collectionRequested.value) {
+            if (!collection || !entry)
+                throw new Error('Incomplete collection context');
+            const details = await client.collection(collection);
+            check();
+            const selected = details.entries.find(
+                (row) => row.id === entry && row.file_id !== null,
+            );
+            if (!selected || selected.file_id === null)
+                throw new Error('Invalid collection entry');
+            contextCollection.value = details;
+            contextEntry.value = entry;
+            fileId.value = selected.file_id;
+        }
+    }),
+);
 onBeforeUnmount(() => {
     alive = false;
     reset();
@@ -306,10 +400,23 @@ onBeforeUnmount(() => {
             >
             <CardContent
                 ><form class="space-y-3" @submit.prevent="create">
+                    <p
+                        v-if="contextCollection"
+                        class="rounded border p-2 text-sm"
+                    >
+                        {{ contextCollection.label }} ·
+                        {{ t('Collection grant') }}
+                    </p>
+                    <a
+                        href="/encrypted-collections/manage"
+                        class="text-primary text-sm underline"
+                        >{{ t('Encrypted collections') }}</a
+                    >
                     <Label for="grant-source">{{ t('Source file ID') }}</Label
                     ><Input
                         id="grant-source"
                         v-model.number="fileId"
+                        :readonly="collectionRequested"
                         type="number"
                         min="1"
                         required
@@ -348,7 +455,7 @@ onBeforeUnmount(() => {
                             {{ t('Select device') }}
                         </option>
                         <option
-                            v-for="row in choices.peer"
+                            v-for="row in peerOptions"
                             :key="row.digest"
                             :value="row.digest"
                         >
@@ -488,7 +595,9 @@ onBeforeUnmount(() => {
                     <div class="min-w-0 text-sm">
                         <code dir="ltr" class="break-all">{{ row.id }}</code>
                         <p>
-                            #{{ row.owner_id }} · {{ row.download_count }} /
+                            <span v-if="row.collection_position != null"
+                                >{{ row.collection_position }} · </span
+                            >#{{ row.owner_id }} · {{ row.download_count }} /
                             {{ row.download_limit }} ·
                             {{ new Date(row.expires_at).toLocaleString() }}
                         </p>
@@ -540,6 +649,13 @@ onBeforeUnmount(() => {
                     v-if="opened.preview !== null"
                     class="bg-muted rounded p-3 text-sm break-all whitespace-pre-wrap"
                     >{{ opened.preview }}</pre>
+                <audio
+                    v-if="audioUrl"
+                    :src="audioUrl"
+                    controls
+                    preload="none"
+                    class="w-full"
+                />
                 <div class="flex gap-2">
                     <Button v-if="url" as-child variant="outline"
                         ><a :href="url" download="shared-file.bin">{{

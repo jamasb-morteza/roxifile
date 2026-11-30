@@ -135,6 +135,54 @@ void test('signed presentation commits exact bytes, both pins, policy and option
     await assert.rejects(
         verifyGrantPresentation(manifest, scope, sender, 'f'.repeat(64), data),
     );
+    const collectionContext = Array.from({ length: 4 }, () =>
+        crypto.randomUUID(),
+    );
+    const collectionData = { ...data, collectionContext };
+    const bound = await signGrantPresentation(
+        scope,
+        sender,
+        recipientDigest,
+        collectionData,
+        signing.privateKey,
+    );
+    await verifyGrantPresentation(
+        bound,
+        scope,
+        sender,
+        recipientDigest,
+        collectionData,
+    );
+    const collectionPayload = JSON.parse(
+        Buffer.from(bound.split('.')[1], 'base64url'),
+    );
+    assert.equal(
+        collectionPayload[0],
+        'roxifile:grant-presentation:experimental:2',
+    );
+    assert.deepEqual(collectionPayload.at(-1), collectionContext);
+    await assert.rejects(
+        verifyGrantPresentation(bound, scope, sender, recipientDigest, data),
+    );
+    await assert.rejects(
+        verifyGrantPresentation(
+            manifest,
+            scope,
+            sender,
+            recipientDigest,
+            collectionData,
+        ),
+    );
+    for (let i = 0; i < 4; i++) {
+        const changed = [...collectionContext];
+        changed[i] = crypto.randomUUID();
+        await assert.rejects(
+            verifyGrantPresentation(bound, scope, sender, recipientDigest, {
+                ...data,
+                collectionContext: changed,
+            }),
+        );
+    }
     const absent = await signGrantPresentation(
         scope,
         sender,

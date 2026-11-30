@@ -110,7 +110,7 @@ class EncryptedGrantEnvelope
     }
 
     /** Canonical manifest binds content bytes, policy, and the exact optional metadata sidecar. */
-    public function assertPresentation(string $manifest, array $distribution, string $envelope, int $size, string $checksum, string $expires, int $limit, ?array $sidecar, OpenSSLAsymmetricKey $key): void
+    public function assertPresentation(string $manifest, array $distribution, string $envelope, int $size, string $checksum, string $expires, int $limit, ?array $sidecar, OpenSSLAsymmetricKey $key, ?array $context = null): void
     {
         $sidecarCommitment = null;
         if ($sidecar !== null) {
@@ -138,6 +138,10 @@ class EncryptedGrantEnvelope
             ...array_slice($distribution, 1, 10),
             $size, $checksum, $expires, $limit, hash('sha256', $envelope), $sidecarCommitment,
         ];
+        if ($context !== null) {
+            $expected[0] = 'roxifile:grant-presentation:experimental:2';
+            $expected[] = $context;
+        }
         $parsed = $this->parse($manifest, 'roxifile-grant-presentation+jws');
         if ($parsed[0] !== $expected) {
             $this->fail();

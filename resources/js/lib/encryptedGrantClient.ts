@@ -26,6 +26,7 @@ import {
     verifyGrantPresentation,
     validContactDigest,
     type PresentationCommitment,
+    type CollectionGrantContext,
 } from './sharingContactCrypto.ts';
 import { ownContactCards, trustedContacts } from './sharingContactStore.ts';
 import {
@@ -50,6 +51,8 @@ export type ReceivedGrant = Readonly<{
     expires_at: string;
     download_limit: number;
     download_count: number;
+    collection_context?: CollectionGrantContext | null;
+    collection_position?: number | null;
 }>;
 type SidecarWire = {
     header: string;
@@ -90,6 +93,26 @@ export type OwnedGrant = {
     download_limit: number;
     download_count: number;
     revoked_at: string | null;
+};
+export type CollectionKind = 'folder' | 'workspace' | 'playlist';
+export type CollectionSummary = {
+    id: string;
+    kind: CollectionKind;
+    label: string;
+    owner_id: number;
+    role: 'owner' | 'reader' | 'contributor';
+    member_id: string;
+};
+export type CollectionDetails = Omit<CollectionSummary, 'owner_id'> & {
+    root_id: number | null;
+    members: { id: string; user_id: number; role: CollectionSummary['role'] }[];
+    entries: {
+        id: string;
+        position: number;
+        contributor_id: number;
+        file_id: number | null;
+        source_playlist_id: number | null;
+    }[];
 };
 type Operation = 'prepare' | 'status' | 'key' | 'download';
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -171,8 +194,10 @@ async function commitment(
     downloadLimit: number,
     disclosure: Disclosure | null,
     signal?: AbortSignal,
+    collectionContext?: CollectionGrantContext | null,
 ): Promise<PresentationCommitment> {
     return {
+        collectionContext,
         size: data.size,
         checksum: data.checksum,
         expiresAt,
@@ -289,14 +314,25 @@ export function encryptedGrantClient(
         };
     }
     return {
-        async received(page = 1) {
+        async received(
+            page = 1,
+            collection?: string | null,
+            entry?: string | null,
+        ) {
+            if (
+                (collection && !uuid.test(collection)) ||
+                (entry && (!collection || !uuid.test(entry)))
+            )
+                return reject();
             return json<{
                 data: ReceivedGrant[];
                 current_page: number;
                 last_page: number;
             }>(
                 '/encrypted-grants/received?page=' +
-                    Math.max(1, Math.floor(page)),
+                    Math.max(1, Math.floor(page)) +
+                    (collection ? '&collection=' + collection : '') +
+                    (entry ? '&entry=' + entry : ''),
             );
         },
         async owned(page = 1) {
@@ -309,6 +345,71 @@ export function encryptedGrantClient(
         async revoke(grantId: string) {
             if (!uuid.test(grantId)) reject();
             await request('/encrypted-grants/' + grantId, 'DELETE');
+        },
+        async collections(page = 1) {
+            return json<{
+                data: CollectionSummary[];
+                last_page: number;
+                current_page: number;
+            }>('/encrypted-collections?page=' + Math.max(1, Math.floor(page)));
+        },
+        async collection(collectionId: string) {
+            if (!uuid.test(collectionId)) return reject();
+            return json<CollectionDetails>(
+                '/encrypted-collections/' + collectionId,
+            );
+        },
+        async createCollection(
+            kind: CollectionKind,
+            label: string,
+            rootId: number | null,
+        ) {
+            return json<{ id: string }>('/encrypted-collections', 'POST', {
+                kind,
+                label,
+                root_id: rootId,
+            });
+        },
+        async inviteCollection(
+            collectionId: string,
+            userId: number,
+            role: 'reader' | 'contributor',
+        ) {
+            if (!uuid.test(collectionId) || !id(userId)) return reject();
+            return json<{ id: string }>(
+                '/encrypted-collections/' + collectionId + '/members',
+                'POST',
+                { user_id: userId, role },
+            );
+        },
+        async addCollectionEntry(
+            collectionId: string,
+            fileId: number,
+            sourcePlaylistId: number | null,
+        ) {
+            if (!uuid.test(collectionId) || !id(fileId)) return reject();
+            return json<{ id: string }>(
+                '/encrypted-collections/' + collectionId + '/entries',
+                'POST',
+                { file_id: fileId, source_playlist_id: sourcePlaylistId },
+            );
+        },
+        async retireCollection(
+            collectionId: string,
+            kind?: 'member' | 'entry',
+            target?: string,
+        ) {
+            if (
+                !uuid.test(collectionId) ||
+                (kind && (!target || !uuid.test(target)))
+            )
+                return reject();
+            await request(
+                '/encrypted-collections/' +
+                    collectionId +
+                    (kind ? '/' + kind + '/' + target : ''),
+                'DELETE',
+            );
         },
         async devices() {
             check();
@@ -351,6 +452,7 @@ export function encryptedGrantClient(
             selection: DisclosureSelection;
             expiresAt: string;
             downloadLimit: number;
+            collectionContext?: CollectionGrantContext | null;
         }) {
             const {
                 fileId,
@@ -361,6 +463,12 @@ export function encryptedGrantClient(
                 credential,
             } = input;
             const selection = { ...input.selection };
+            const context =
+                input.collectionContext == null
+                    ? null
+                    : (Object.freeze([
+                          ...input.collectionContext,
+                      ]) as CollectionGrantContext);
             if (!id(fileId)) reject();
             const source = await json<Source>(
                 '/encrypted-grants/source/' + fileId,
@@ -473,6 +581,7 @@ export function encryptedGrantClient(
                         downloadLimit,
                         sidecar,
                         signal,
+                        context,
                     ),
                     own.signingKeys.privateKey,
                 );
@@ -488,6 +597,7 @@ export function encryptedGrantClient(
                     signed_envelope: delivery.signed_envelope,
                     presentation_manifest: delivery.presentation_manifest,
                     metadata_sidecar: delivery.metadata_sidecar,
+                    collection_context: context,
                     expires_at: expiresAt,
                     download_limit: downloadLimit,
                 });
@@ -574,7 +684,15 @@ export function encryptedGrantClient(
                 stage: 'prepare' | 'status' | 'download' | 'verify',
             ) => void,
         ) {
-            const row = Object.freeze({ ...rowInput });
+            const row = Object.freeze({
+                ...rowInput,
+                collection_context:
+                    rowInput.collection_context == null
+                        ? null
+                        : (Object.freeze([
+                              ...rowInput.collection_context,
+                          ]) as CollectionGrantContext),
+            });
             const scope = scopeFor(row, identity);
             const pins = await localPins(
                 row.recipient_digest,
@@ -657,6 +775,7 @@ export function encryptedGrantClient(
                     row.download_limit,
                     disclosure,
                     signal,
+                    row.collection_context,
                 ),
             );
             await online(row.owner_id, peer.fingerprint, peer.digest);

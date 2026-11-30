@@ -60,6 +60,9 @@ export async function runGrantIntegrationBrowser() {
         sender.digest,
         'Sender',
     );
+    const collectionContext = Array.from({ length: 4 }, () =>
+        crypto.randomUUID(),
+    );
     const credential = 'test-vault-password-123';
     const originContext = { userId: owner.userId, connectionId: 71 },
         destination = { userId: recipient.userId, connectionId: 72 };
@@ -156,6 +159,7 @@ export async function runGrantIntegrationBrowser() {
                               recipient_fingerprint: receiver.fingerprint,
                               recipient_digest: receiver.digest,
                               expires_at: stored.expires_at,
+                              collection_context: stored.collection_context,
                               download_limit: 1,
                               download_count: 0,
                           },
@@ -284,6 +288,7 @@ export async function runGrantIntegrationBrowser() {
         const signal = new AbortController().signal;
         const senderClient = encryptedGrantClient(owner, () => active, signal);
         const created = await senderClient.create({
+            collectionContext,
             fileId: 8,
             credential,
             senderDigest: sender.digest,
@@ -294,6 +299,11 @@ export async function runGrantIntegrationBrowser() {
                 .replace(/\.\d{3}Z$/, 'Z'),
             downloadLimit: 1,
         });
+        if (
+            JSON.stringify(stored.collection_context) !==
+            JSON.stringify(collectionContext)
+        )
+            throw new Error('Collection context not sent');
         active = recipient;
         let staleDenied = false;
         try {

@@ -18,6 +18,8 @@ class CreateEncryptedGrantRequest extends FormRequest
             'sender_digest' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/D'],
             'recipient_digest' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/D'],
             'signed_envelope' => ['required', 'string', 'max:8192'],
+            'collection_context' => ['sometimes', 'nullable', 'array', 'list', 'size:4'],
+            'collection_context.*' => ['required', 'uuid', 'regex:/^[a-f0-9-]{36}$/D'],
             'presentation_manifest' => ['required', 'string', 'max:8192'],
             'metadata_sidecar' => ['present', 'nullable', 'array:header,ciphertext,signed_envelope', 'required_array_keys:header,ciphertext,signed_envelope'],
             'metadata_sidecar.header' => ['required_with:metadata_sidecar', 'string', 'size:88'],

@@ -14,6 +14,7 @@ use App\Domains\Files\Http\Controllers\DeleteFileController;
 use App\Domains\Files\Http\Controllers\DeleteTagController;
 use App\Domains\Files\Http\Controllers\DetachTagController;
 use App\Domains\Files\Http\Controllers\DownloadFileController;
+use App\Domains\Files\Http\Controllers\EncryptedCollectionController;
 use App\Domains\Files\Http\Controllers\EncryptedGrantController;
 use App\Domains\Files\Http\Controllers\FileRequestController;
 use App\Domains\Files\Http\Controllers\FileShareController;
@@ -168,6 +169,19 @@ Route::middleware(['auth'])->group(function (): void {
         Route::get('file-requests/{fileRequest}/submissions', [FileRequestController::class, 'submissions'])->whereNumber('fileRequest')->name('file-requests.submissions');
     });
     // Isolated review candidate: middleware denies all non-test environments.
+    Route::prefix('encrypted-collections')->name('encrypted-collections.')
+        ->middleware([RequireEncryptedGrantCandidate::class, RequireVerifiedSharingAccount::class, RequirePassword::using('password.confirm', 300), 'throttle:60,1,encrypted-collections'])
+        ->group(function (): void {
+            Route::get('manage', [EncryptedCollectionController::class, 'page'])->name('manage');
+            Route::get('/', [EncryptedCollectionController::class, 'index'])->name('index');
+            Route::post('/', [EncryptedCollectionController::class, 'store'])->name('store');
+            Route::get('{collection}', [EncryptedCollectionController::class, 'show'])->whereUuid('collection')->name('show');
+            Route::post('{collection}/members', [EncryptedCollectionController::class, 'invite'])->whereUuid('collection')->name('invite');
+            Route::post('{collection}/entries', [EncryptedCollectionController::class, 'add'])->whereUuid('collection')->name('add');
+            Route::delete('{collection}/{kind}/{target}', [EncryptedCollectionController::class, 'retire'])->whereUuid(['collection', 'target'])->whereIn('kind', ['member', 'entry'])->name('retire-item');
+            Route::delete('{collection}', [EncryptedCollectionController::class, 'retire'])->whereUuid('collection')->name('retire');
+        });
+
     Route::prefix('encrypted-grants')->name('encrypted-grants.')
         ->middleware([RequireEncryptedGrantCandidate::class, RequireVerifiedSharingAccount::class, RequirePassword::using('password.confirm', 300)])
         ->group(function (): void {

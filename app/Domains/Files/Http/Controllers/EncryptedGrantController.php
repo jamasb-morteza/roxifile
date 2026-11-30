@@ -33,7 +33,10 @@ class EncryptedGrantController
 
     public function received(Request $request, ManageEncryptedGrants $grants): Response
     {
-        return response()->json($grants->received($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope')));
+        $filters = $request->validate(['collection' => ['nullable', 'uuid'], 'entry' => ['nullable', 'uuid']]);
+        abort_if(isset($filters['entry']) && ! isset($filters['collection']), 422);
+
+        return response()->json($grants->received($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope'), $filters['collection'] ?? null, $filters['entry'] ?? null));
     }
 
     public function store(CreateEncryptedGrantRequest $request, ManageEncryptedGrants $grants): Response
