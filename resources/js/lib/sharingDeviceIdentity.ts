@@ -194,3 +194,52 @@ export async function proveSharingDevice(
         '',
     );
 }
+
+/** Experimental Phase C: a new challenge is needed for each exact grant operation.
+ * The current recipient fingerprint must come from the independently verified grant,
+ * not from the challenge response. This is intentionally not used by production UI. */
+export async function proveEncryptedGrant(
+    device: LocalSharingDevice,
+    scope: string,
+    grantId: string,
+    operation: 'prepare' | 'status' | 'key' | 'download',
+    expectedFingerprint: string,
+    challenge: DeviceChallenge,
+): Promise<string> {
+    await validateDevice(device, scope);
+    const uuid =
+        /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+    if (
+        device.fingerprint !== expectedFingerprint ||
+        !uuid.test(grantId) ||
+        !uuid.test(challenge.challenge_id) ||
+        !['prepare', 'status', 'key', 'download'].includes(operation) ||
+        typeof challenge.ciphertext !== 'string' ||
+        challenge.ciphertext.length !== 512
+    ) {
+        throw new Error('Invalid encrypted grant challenge.');
+    }
+    const bytes = Uint8Array.from(atob(challenge.ciphertext), (char) =>
+        char.charCodeAt(0),
+    );
+    if (bytes.length !== 384 || encode(bytes) !== challenge.ciphertext)
+        throw new Error('Invalid encrypted grant challenge.');
+    const key = await crypto.subtle.unwrapKey(
+        'raw',
+        bytes,
+        device.privateKey,
+        { name: 'RSA-OAEP' },
+        { name: 'HMAC', hash: 'SHA-256', length: 256 },
+        false,
+        ['sign'],
+    );
+    const message = new TextEncoder().encode(
+        `roxifile:encrypted-grant-proof:v1:${grantId}:${challenge.challenge_id}:${operation}:${scope}:${expectedFingerprint}`,
+    );
+    const proof = new Uint8Array(
+        await crypto.subtle.sign('HMAC', key, message),
+    );
+    return Array.from(proof, (byte) => byte.toString(16).padStart(2, '0')).join(
+        '',
+    );
+}

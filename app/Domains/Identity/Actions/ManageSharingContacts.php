@@ -64,6 +64,21 @@ class ManageSharingContacts
         });
     }
 
+    /** Internal only. Caller holds the account row lock in the same transaction. */
+    public function activeDeviceKey(User $user, string $fingerprint, string $digest): string
+    {
+        $scope = $this->devices->scope($user);
+        $key = DB::table('sharing_devices as devices')
+            ->join('sharing_contact_cards as cards', 'cards.fingerprint', '=', 'devices.fingerprint')
+            ->where('devices.user_id', $user->id)->where('devices.scope', $scope)
+            ->where('devices.fingerprint', $fingerprint)->where('cards.digest', $digest)
+            ->whereNull('devices.revoked_at')->whereNull('cards.revoked_at')
+            ->value('devices.public_key');
+        abort_unless(is_string($key), 404);
+
+        return $key;
+    }
+
     /** Exact-card status oracle; absence, replacement and revocation are indistinguishable. */
     public function active(SharingContactStatusData $data): bool
     {

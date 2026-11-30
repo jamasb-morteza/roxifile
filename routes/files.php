@@ -14,6 +14,7 @@ use App\Domains\Files\Http\Controllers\DeleteFileController;
 use App\Domains\Files\Http\Controllers\DeleteTagController;
 use App\Domains\Files\Http\Controllers\DetachTagController;
 use App\Domains\Files\Http\Controllers\DownloadFileController;
+use App\Domains\Files\Http\Controllers\EncryptedGrantController;
 use App\Domains\Files\Http\Controllers\FileRequestController;
 use App\Domains\Files\Http\Controllers\FileShareController;
 use App\Domains\Files\Http\Controllers\ListDirectoriesController;
@@ -66,7 +67,9 @@ use App\Domains\Telegram\Http\Controllers\TelegramWorkerStatusController;
 use App\Domains\Telegram\Http\Controllers\UpdateBotCredentialsController;
 use App\Domains\Telegram\Http\Controllers\UpdateTelegramConnectionController;
 use App\Domains\Telegram\Http\Controllers\VerifyTelegramConnectionController;
+use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use App\Http\Middleware\RequireVerifiedSharingAccount;
+use Illuminate\Auth\Middleware\RequirePassword;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
@@ -163,6 +166,17 @@ Route::middleware(['auth'])->group(function (): void {
         Route::delete('file-requests/{fileRequest}', [FileRequestController::class, 'revoke'])->whereNumber('fileRequest')->name('file-requests.revoke');
         Route::get('file-requests/{fileRequest}/submissions', [FileRequestController::class, 'submissions'])->whereNumber('fileRequest')->name('file-requests.submissions');
     });
+    // Isolated review candidate: middleware denies all non-test environments.
+    Route::prefix('encrypted-grants')->name('encrypted-grants.')
+        ->middleware([RequireEncryptedGrantCandidate::class, RequireVerifiedSharingAccount::class, RequirePassword::using('password.confirm', 300)])
+        ->group(function (): void {
+            Route::get('/', [EncryptedGrantController::class, 'index'])->middleware('throttle:60,1,encrypted-grant-list')->name('index');
+            Route::post('/', [EncryptedGrantController::class, 'store'])->middleware('throttle:10,1,encrypted-grant-create')->name('store');
+            Route::delete('{grant}', [EncryptedGrantController::class, 'revoke'])->whereUuid('grant')->middleware('throttle:30,1,encrypted-grant-revoke')->name('revoke');
+            Route::post('{grant}/challenge/{operation}', [EncryptedGrantController::class, 'challenge'])->whereUuid('grant')->whereIn('operation', ['prepare', 'status', 'key', 'download'])->middleware('throttle:60,1,encrypted-grant-challenge')->name('challenge');
+            Route::post('{grant}/access/{operation}', [EncryptedGrantController::class, 'access'])->whereUuid('grant')->whereIn('operation', ['prepare', 'status', 'key', 'download'])->middleware('throttle:60,1,encrypted-grant-access')->name('access');
+        });
+
     Route::get('shares', [FileShareController::class, 'index'])->name('shares.index');
     Route::post('shares', [FileShareController::class, 'store'])->middleware('throttle:20,1')->name('shares.store');
     Route::put('shares/{share}', [FileShareController::class, 'update'])->whereNumber('share')->name('shares.update');

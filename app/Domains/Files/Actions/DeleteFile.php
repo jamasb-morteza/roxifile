@@ -7,24 +7,33 @@ use App\Domains\Files\Enums\FileOperationType;
 use App\Domains\Files\Enums\FileStatus;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use Illuminate\Support\Facades\DB;
 
 class DeleteFile
 {
+    public function __construct(private readonly RevokeEncryptedGrantsForFiles $encryptedGrants) {}
+
     public function handle(File $file, bool $permanent = false): ?FileOperation
     {
         if (! $permanent) {
-            if (FileOperation::query()->where('file_id', $file->id)->whereIn('operation', ['upload', 'copy'])
-                ->whereNotIn('status', ['completed', 'cancelled', 'failed'])->exists()) {
-                throw new \InvalidArgumentException('Finish or cancel the transfer before moving this file to Trash.');
-            }
-            $file->delete();
+            DB::transaction(function () use ($file): void {
+                User::query()->whereKey($file->user_id)->lockForUpdate()->firstOrFail();
+                $file = File::query()->lockForUpdate()->findOrFail($file->id);
+                if (FileOperation::query()->where('file_id', $file->id)->whereIn('operation', ['upload', 'copy'])
+                    ->whereNotIn('status', ['completed', 'cancelled', 'failed'])->exists()) {
+                    throw new \InvalidArgumentException('Finish or cancel the transfer before moving this file to Trash.');
+                }
+                $this->encryptedGrants->handle($file->user_id, File::query()->whereKey($file->id));
+                $file->delete();
+            });
 
             return null;
         }
 
         $operation = DB::transaction(function () use ($file): ?FileOperation {
+            User::query()->whereKey($file->user_id)->lockForUpdate()->firstOrFail();
             $file = File::withTrashed()->lockForUpdate()->findOrFail($file->id);
             if (FileOperation::query()->where('user_id', $file->user_id)->where('operation', FileOperationType::Copy)
                 ->where('metadata->source_file_id', $file->id)->whereNotIn('status', ['completed', 'cancelled', 'failed'])->exists()) {
@@ -41,6 +50,7 @@ class DeleteFile
                 throw new \InvalidArgumentException('Wait for the active transfer to finish before permanently deleting this file.');
             }
 
+            $this->encryptedGrants->handle($file->user_id, File::withTrashed()->whereKey($file->id));
             $file->delete();
 
             if ($file->telegram_message_id === null) {

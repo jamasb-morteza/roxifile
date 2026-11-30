@@ -11,6 +11,8 @@ use Illuminate\Support\Str;
 
 class DeleteDirectory
 {
+    public function __construct(private readonly RevokeEncryptedGrantsForFiles $encryptedGrants) {}
+
     public function handle(Directory $directory): void
     {
         DB::transaction(function () use ($directory): void {
@@ -23,6 +25,7 @@ class DeleteDirectory
             }
             $attributes = ['deleted_at' => now(), 'deletion_batch' => (string) Str::ulid()];
 
+            $this->encryptedGrants->handle($directory->user_id, File::query()->where('user_id', $directory->user_id)->whereIn('directory_id', $ids));
             Directory::query()->whereIn('id', $ids)->update($attributes);
             File::query()->where('user_id', $directory->user_id)->whereIn('directory_id', $ids)->update($attributes);
         });

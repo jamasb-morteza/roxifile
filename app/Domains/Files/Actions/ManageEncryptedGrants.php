@@ -1,0 +1,297 @@
+<?php
+
+namespace App\Domains\Files\Actions;
+
+use App\Domains\Files\Data\EncryptedGrantData;
+use App\Domains\Files\Enums\FileStatus;
+use App\Domains\Files\Models\File;
+use App\Domains\Files\Services\EncryptedGrantEnvelope;
+use App\Domains\Identity\Actions\ManageSharingContacts;
+use App\Domains\Identity\Actions\ManageSharingDevices;
+use App\Domains\Identity\Models\User;
+use App\Domains\Identity\Services\OfflineScope;
+use App\Domains\Telegram\Enums\TelegramConnectionStatus;
+use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Services\TelegramTempStorage;
+use App\Http\Middleware\RequireEncryptedGrantCandidate;
+use Closure;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+
+class ManageEncryptedGrants
+{
+    // Bound checksum work while holding locks during this test-only review candidate.
+    private const MAX_BYTES = 64 * 1024 * 1024;
+
+    public function __construct(
+        private readonly ManageSharingDevices $devices,
+        private readonly ManageSharingContacts $contacts,
+        private readonly OfflineScope $scopes,
+        private readonly EncryptedGrantEnvelope $envelopes,
+        private readonly DownloadFile $downloads,
+        private readonly TelegramTempStorage $storage,
+    ) {}
+
+    private function audit(string $id, int $actor, string $event): void
+    {
+        DB::table('encrypted_grant_events')->insert([
+            'grant_id' => $id, 'actor_id' => $actor, 'event' => $event, 'created_at' => now(),
+        ]);
+    }
+
+    private function accounts(int $ownerId, int $recipientId): array
+    {
+        abort_if($ownerId === $recipientId, 404);
+        $users = User::query()->whereIn('id', [$ownerId, $recipientId])->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+        foreach ([$ownerId, $recipientId] as $id) {
+            $user = $users->get($id);
+            abort_unless($user && $user->hasVerifiedEmail() && $user->deletion_requested_at === null, 404);
+        }
+
+        return [$users[$ownerId], $users[$recipientId]];
+    }
+
+    private function source(int $ownerId, int $fileId): File
+    {
+        // The owner account lock serializes ordinary connection/file operations.
+        $file = File::query()->where('user_id', $ownerId)->lockForUpdate()->findOrFail($fileId);
+        $connection = TelegramConnection::query()->where('user_id', $ownerId)->lockForUpdate()->findOrFail($file->telegram_connection_id);
+        abort_unless($file->status === FileStatus::Uploaded
+            && $connection->status === TelegramConnectionStatus::Connected
+            && in_array($connection->encryption_mode, ['contents', 'contents_and_metadata'], true)
+            && $file->telegram_account_id === $connection->telegram_account_id
+            && $file->telegram_chat_id !== null && $file->telegram_message_id !== null
+            && $file->size >= 80 && $file->size <= self::MAX_BYTES
+            && is_string($file->checksum) && preg_match('/^[a-f0-9]{64}$/D', $file->checksum)
+            && is_string($file->encryption_header), 404);
+        abort_if($file->directory_id !== null && ! $file->directory()->where('user_id', $ownerId)->where('purging', false)->exists(), 404);
+        $header = base64_decode($file->encryption_header, true);
+        abort_unless(is_string($header) && strlen($header) === 64 && base64_encode($header) === $file->encryption_header && substr($header, 0, 8) === 'ROXIF001', 404);
+        $fields = unpack('Jsize/Jconnection/Nchunk/Nreserved', substr($header, 40));
+        abort_unless($fields && $fields['size'] >= 0 && $fields['size'] <= self::MAX_BYTES
+            && $fields['connection'] === $connection->id && $fields['chunk'] === 1048576 && $fields['reserved'] === 0
+            && 64 + $fields['size'] + max(1, (int) ceil($fields['size'] / 1048576)) * 16 === $file->size, 404);
+        $file->setRelation('connection', $connection);
+
+        return $file;
+    }
+
+    private function snapshot(File $file): string
+    {
+        return hash('sha256', json_encode([
+            $file->uuid, $file->id, $file->user_id, $file->telegram_connection_id, $file->telegram_account_id,
+            $file->telegram_chat_id, $file->telegram_message_id, $file->telegram_media_id, $file->telegram_file_id,
+            $file->connection->method->value, $file->connection->chat_id, $file->connection->encryption_mode,
+            $file->size, $file->checksum, $file->encryption_header,
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    public function create(User $actor, string $scope, EncryptedGrantData $data): array
+    {
+        RequireEncryptedGrantCandidate::enforce();
+        $p = $data->attributes;
+
+        return DB::transaction(function () use ($actor, $scope, $p): array {
+            [$owner, $recipient] = $this->accounts($actor->id, (int) $p['recipient_id']);
+            $this->devices->assertScope($owner, $scope);
+            $recipientScope = $this->devices->scope($recipient);
+            $instance = $this->scopes->forUser($owner)['instance'];
+            $file = $this->source($owner->id, (int) $p['file_id']);
+            $senderCard = $this->envelopes->card($p['sender_card'], $p['sender_digest'], $instance, $owner->id);
+            $recipientCard = $this->envelopes->card($p['recipient_card'], $p['recipient_digest'], $instance, $recipient->id);
+            foreach ([[$owner, $senderCard], [$recipient, $recipientCard]] as [$user, $card]) {
+                abort_unless(hash_equals($this->contacts->activeDeviceKey($user, $card['fingerprint'], $card['digest']), $card['public_key']), 404);
+            }
+            $this->envelopes->assertDistribution($p['signed_envelope'], [
+                'roxifile:file-key-distribution:experimental:1', $instance, $p['id'],
+                $owner->id, $file->telegram_connection_id, $file->id, $recipient->id,
+                $recipientCard['fingerprint'], $file->encryption_header, $senderCard['digest'], $recipientCard['digest'],
+                1, 'RSA-OAEP-256',
+            ], $senderCard['signing_key']);
+            $expires = Carbon::parse($p['expires_at'])->utc();
+            abort_unless($expires->isFuture() && $expires->lte(now()->addDays(30)), 422);
+            $existing = DB::table('encrypted_file_grants')->where('owner_id', $owner->id);
+            abort_if((clone $existing)->count() >= 1000 || (clone $existing)->whereNull('revoked_at')->where('expires_at', '>', now())->count() >= 200, 409);
+            // The browser chooses the immutable UUID before signing. Never overwrite/reuse a grant.
+            abort_unless(DB::table('encrypted_file_grants')->insertOrIgnore([
+                'id' => $p['id'], 'owner_id' => $owner->id, 'recipient_id' => $recipient->id, 'file_id' => $file->id,
+                'owner_scope' => $scope, 'recipient_scope' => $recipientScope,
+                'sender_fingerprint' => $senderCard['fingerprint'], 'sender_digest' => $senderCard['digest'],
+                'recipient_fingerprint' => $recipientCard['fingerprint'], 'recipient_digest' => $recipientCard['digest'],
+                'snapshot' => $this->snapshot($file), 'signed_envelope' => $p['signed_envelope'],
+                'expires_at' => $expires, 'download_limit' => (int) $p['download_limit'], 'created_at' => now(),
+            ]) === 1, 409);
+            $this->audit($p['id'], $owner->id, 'created');
+
+            return ['id' => $p['id']];
+        });
+    }
+
+    public function listing(User $actor, string $scope): array
+    {
+        RequireEncryptedGrantCandidate::enforce();
+        $this->devices->assertScope($actor, $scope);
+
+        return DB::table('encrypted_file_grants')->where('owner_id', $actor->id)->where('owner_scope', $scope)
+            ->orderByDesc('created_at')->orderBy('id')->paginate(30, [
+                'id', 'file_id', 'recipient_id', 'recipient_fingerprint', 'recipient_digest',
+                'expires_at', 'download_limit', 'download_count', 'revoked_at', 'created_at',
+            ])->toArray();
+    }
+
+    public function revoke(User $actor, string $scope, string $id): void
+    {
+        RequireEncryptedGrantCandidate::enforce();
+        DB::transaction(function () use ($actor, $scope, $id): void {
+            $owner = User::query()->whereKey($actor->id)->lockForUpdate()->firstOrFail();
+            $this->devices->assertScope($owner, $scope);
+            $grant = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('id', $id)->lockForUpdate()->first();
+            abort_unless($grant, 404);
+            if ($grant->revoked_at === null) {
+                DB::table('encrypted_file_grants')->where('id', $id)->update(['revoked_at' => now(), 'signed_envelope' => '']);
+                DB::table('encrypted_grant_challenges')->where('grant_id', $id)->delete();
+                $this->audit($id, $owner->id, 'revoked');
+            }
+        });
+    }
+
+    /** All recipient operations share the same locked authorization boundary. */
+    private function withGrant(User $actor, string $scope, string $id, Closure $operation): mixed
+    {
+        RequireEncryptedGrantCandidate::enforce();
+
+        return DB::transaction(function () use ($actor, $scope, $id, $operation): mixed {
+            $initial = DB::table('encrypted_file_grants')->where('id', $id)->where('recipient_id', $actor->id)->first(['owner_id', 'recipient_id']);
+            abort_unless($initial, 404);
+            [$owner, $recipient] = $this->accounts((int) $initial->owner_id, (int) $initial->recipient_id);
+            $this->devices->assertScope($recipient, $scope);
+            $grant = DB::table('encrypted_file_grants')->where('id', $id)->where('recipient_id', $recipient->id)->lockForUpdate()->first();
+            abort_unless($grant && (int) $grant->owner_id === $owner->id && $grant->revoked_at === null
+                && now()->lt(Carbon::parse($grant->expires_at))
+                && hash_equals($grant->owner_scope, $this->devices->scope($owner))
+                && hash_equals($grant->recipient_scope, $scope)
+                && (int) $grant->download_count < (int) $grant->download_limit, 404);
+            $this->contacts->activeDeviceKey($owner, $grant->sender_fingerprint, $grant->sender_digest);
+            $key = $this->contacts->activeDeviceKey($recipient, $grant->recipient_fingerprint, $grant->recipient_digest);
+            $file = $this->source($owner->id, (int) $grant->file_id);
+            abort_unless(hash_equals($grant->snapshot, $this->snapshot($file)), 404);
+
+            return $operation($grant, $file, $recipient, $key);
+        });
+    }
+
+    private function binding(User $recipient, string $sessionId): string
+    {
+        return hash_hmac('sha256', 'roxifile:encrypted-grant-session:1:'.$sessionId.':'.$recipient->getAuthPassword(), (string) config('app.key'));
+    }
+
+    public function challenge(User $actor, string $scope, string $sessionId, string $id, string $operation): array
+    {
+        abort_unless(in_array($operation, ['prepare', 'status', 'key', 'download'], true), 404);
+
+        return $this->withGrant($actor, $scope, $id, function ($grant, File $file, User $recipient, string $publicKey) use ($scope, $sessionId, $id, $operation): array {
+            abort_unless($this->devices->available(), 503);
+            $der = base64_decode($publicKey, true);
+            abort_unless(is_string($der) && hash_equals($grant->recipient_fingerprint, hash('sha256', $der)), 404);
+            $key = openssl_pkey_get_public("-----BEGIN PUBLIC KEY-----\n".chunk_split($publicKey, 64, "\n")."-----END PUBLIC KEY-----\n");
+            abort_unless($key !== false, 404);
+            $details = openssl_pkey_get_details($key);
+            abort_unless($details && $details['type'] === OPENSSL_KEYTYPE_RSA && $details['bits'] === 3072 && ($details['rsa']['e'] ?? null) === "\x01\x00\x01", 404);
+            $binding = $this->binding($recipient, $sessionId);
+            $challenges = DB::table('encrypted_grant_challenges')->where('grant_id', $id);
+            (clone $challenges)->where('expires_at', '<=', now())->delete();
+            (clone $challenges)->where('session_binding', $binding)->where('operation', $operation)->delete();
+            abort_if($challenges->count() >= 10, 409);
+            $challengeId = (string) Str::uuid();
+            $secret = random_bytes(32);
+            abort_unless(openssl_public_encrypt($secret, $ciphertext, $key, OPENSSL_PKCS1_OAEP_PADDING, 'sha256'), 503);
+            $proof = hash_hmac('sha256', 'roxifile:encrypted-grant-proof:v1:'.$id.':'.$challengeId.':'.$operation.':'.$scope.':'.$grant->recipient_fingerprint, $secret);
+            DB::table('encrypted_grant_challenges')->insert([
+                'id' => $challengeId, 'grant_id' => $id, 'operation' => $operation, 'session_binding' => $binding,
+                'proof_hash' => hash('sha256', $proof), 'expires_at' => now()->addMinutes(2),
+            ]);
+
+            return ['challenge_id' => $challengeId, 'ciphertext' => base64_encode($ciphertext)];
+        });
+    }
+
+    public function access(User $actor, string $scope, string $sessionId, string $id, string $operation, EncryptedGrantData $data): array|StreamedResponse
+    {
+        abort_unless(in_array($operation, ['prepare', 'status', 'key', 'download'], true), 404);
+        // Consume in a separate transaction: failed proofs and failed operations cannot replay.
+        $accepted = $this->withGrant($actor, $scope, $id, function ($grant, File $file, User $recipient) use ($id, $operation, $sessionId, $data): ?string {
+            $challenge = DB::table('encrypted_grant_challenges')->where('grant_id', $id)->where('id', $data->attributes['challenge_id'])
+                ->where('operation', $operation)->lockForUpdate()->first();
+            abort_unless($challenge && hash_equals($challenge->session_binding, $this->binding($recipient, $sessionId)), 404);
+            DB::table('encrypted_grant_challenges')->where('id', $challenge->id)->delete();
+
+            return now()->lt(Carbon::parse($challenge->expires_at))
+                && hash_equals($challenge->proof_hash, hash('sha256', $data->attributes['proof']))
+                ? $challenge->session_binding : null;
+        });
+        abort_unless($accepted !== null, 422, 'Invalid or expired device proof.');
+
+        // Reauthorize after the proof transaction, including contact rotation, expiry and quotas.
+        return $this->withGrant($actor, $scope, $id, function ($grant, File $file, User $recipient) use ($operation, $id, $sessionId, $accepted): array|StreamedResponse {
+            abort_unless(hash_equals($accepted, $this->binding($recipient, $sessionId)), 404);
+            if ($operation === 'key') {
+                $this->audit($id, $recipient->id, 'key_delivered');
+
+                return ['signed_envelope' => $grant->signed_envelope, 'size' => $file->size, 'checksum' => $file->checksum];
+            }
+            if ($operation === 'prepare') {
+                $this->downloads->handle($file, deferDispatch: true);
+                $this->audit($id, $recipient->id, 'prepared');
+
+                return ['accepted' => true];
+            }
+            $prepared = $this->downloads->prepared($file, null);
+            $ready = $prepared !== null && $this->downloads->isReady($prepared);
+            if ($operation === 'status') {
+                return ['ready' => $ready, 'status' => $prepared?->status->value];
+            }
+            abort_unless($ready, 409, 'Prepare this download first.');
+
+            // Verify the exact prepared ciphertext through one open descriptor. No plaintext,
+            // owner operation ID, storage path, filename, range or vault metadata is returned.
+            $path = $prepared->metadata['downloaded_path'];
+            abort_unless(is_string($path) && preg_match('~^telegram-download/[A-Za-z0-9_-]+$~D', $path), 409);
+            try {
+                $stream = $this->storage->readStream($path);
+            } catch (\Throwable) {
+                abort(409, 'Prepared ciphertext is unavailable.');
+            }
+            try {
+                $stat = fstat($stream);
+                abort_unless($stat && $stat['size'] === $file->size && fread($stream, 64) === base64_decode($file->encryption_header, true), 409);
+                rewind($stream);
+                $hash = hash_init('sha256');
+                $read = hash_update_stream($hash, $stream, $file->size + 1);
+                abort_unless($read === $file->size && hash_equals($file->checksum, hash_final($hash)), 409, 'Prepared ciphertext changed.');
+                abort_unless(rewind($stream), 409);
+                DB::table('encrypted_file_grants')->where('id', $id)->increment('download_count');
+                $this->audit($id, $recipient->id, 'download_started');
+
+                return response()->stream(function () use ($stream): void {
+                    try {
+                        fpassthru($stream);
+                    } finally {
+                        fclose($stream);
+                    }
+                }, 200, [
+                    'Content-Type' => 'application/octet-stream',
+                    'Content-Disposition' => 'attachment; filename="encrypted.roxi"',
+                    'Content-Length' => (string) $file->size,
+                    'Cache-Control' => 'private, no-store',
+                    'Content-Security-Policy' => "sandbox; default-src 'none'",
+                    'Accept-Ranges' => 'none',
+                ]);
+            } catch (\Throwable $exception) {
+                fclose($stream);
+                throw $exception;
+            }
+        });
+    }
+}
