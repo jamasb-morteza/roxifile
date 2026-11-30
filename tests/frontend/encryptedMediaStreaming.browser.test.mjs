@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import {
+    createHmac,
+    publicEncrypt,
+    constants,
+    randomBytes,
+    randomUUID,
+} from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -32,6 +39,28 @@ void test(
                         req.url,
                         `<html><body><video controls></video><script type="module">
                         import { encryptFile, decryptFileStream, createSharingDeviceKey, sharingDeviceFingerprint, wrapSharedFileKey, openSharedFileStream } from '/resources/js/lib/contentsEncryption.ts';
+                        import { createLocalSharingDevice, localSharingDevices, sharingDevicePublicKey, proveSharingDevice, forgetLocalSharingDevice } from '/resources/js/lib/sharingDeviceIdentity.ts';
+                        window.createDeviceTest = async () => {
+                            const scope = 'a'.repeat(64);
+                            const device = await createLocalSharingDevice(scope, 'Chromium test');
+                            return { fingerprint: device.fingerprint, publicKey: await sharingDevicePublicKey(device, scope), extractable: device.privateKey.extractable };
+                        };
+                        window.proveDeviceTest = async (challenge, fingerprint) => {
+                            const scope = 'a'.repeat(64);
+                            const rows = await localSharingDevices(scope);
+                            const device = rows.find(row => row.fingerprint === fingerprint);
+                            if (!device) throw new Error('Persisted device is missing');
+                            const proof = await proveSharingDevice(device, scope, challenge);
+                            const isolated = (await localSharingDevices('b'.repeat(64))).length === 0;
+                            const wrong = await createLocalSharingDevice('b'.repeat(64), 'Other account');
+                            let wrongDeviceDenied = false;
+                            let wrongScopeDenied = false;
+                            try { await proveSharingDevice(wrong, 'b'.repeat(64), challenge); } catch { wrongDeviceDenied = true; }
+                            try { await proveSharingDevice(device, 'b'.repeat(64), challenge); } catch { wrongScopeDenied = true; }
+                            await forgetLocalSharingDevice(scope, fingerprint);
+                            await forgetLocalSharingDevice('b'.repeat(64), wrong.fingerprint);
+                            return { proof, isolated, wrongDeviceDenied, wrongScopeDenied, removed: (await localSharingDevices(scope)).length === 0 };
+                        };
                         window.runEncryptedSharingTest = async () => {
                             const owner = { userId: 7, connectionId: 19 };
                             const material = crypto.getRandomValues(new Uint8Array(32));
@@ -232,7 +261,11 @@ void test(
                 return new Promise((resolve, reject) => {
                     const timeout = setTimeout(() => {
                         pending.delete(id);
-                        reject(new Error(`CDP timeout: ${method}`));
+                        reject(
+                            new Error(
+                                `CDP timeout: ${method} ${params.expression?.slice(0, 40) ?? ''}`,
+                            ),
+                        );
                     }, 30000);
                     pending.set(id, {
                         resolve: (value) => {
@@ -279,6 +312,105 @@ void test(
                 }
                 await new Promise((resolve) => setTimeout(resolve, 25));
             }
+            const created = await send(
+                'Runtime.evaluate',
+                {
+                    expression: 'createDeviceTest()',
+                    awaitPromise: true,
+                    returnByValue: true,
+                },
+                sessionId,
+            );
+            assert.equal(
+                created.exceptionDetails,
+                undefined,
+                JSON.stringify(created.exceptionDetails),
+            );
+            const { publicKey, fingerprint, extractable } =
+                created.result.value;
+            assert.equal(extractable, false);
+            const secret = randomBytes(32);
+            const challenge_id = randomUUID();
+            const ciphertext = publicEncrypt(
+                {
+                    key: Buffer.from(publicKey, 'base64'),
+                    type: 'spki',
+                    format: 'der',
+                    padding: constants.RSA_PKCS1_OAEP_PADDING,
+                    oaepHash: 'sha256',
+                },
+                secret,
+            ).toString('base64');
+            const expected = createHmac('sha256', secret)
+                .update(
+                    'roxifile:device-enrollment:v1:' +
+                        challenge_id +
+                        ':' +
+                        'a'.repeat(64) +
+                        ':' +
+                        fingerprint,
+                )
+                .digest('hex');
+            const { targetId: secondTarget } = await send(
+                'Target.createTarget',
+                { url: 'about:blank' },
+            );
+            const { sessionId: secondSession } = await send(
+                'Target.attachToTarget',
+                { targetId: secondTarget, flatten: true },
+            );
+            await send('Runtime.enable', {}, secondSession);
+            await send('Page.enable', {}, secondSession);
+            await send(
+                'Page.navigate',
+                { url: origin + '/__encrypted_media_test' },
+                secondSession,
+            );
+            for (let attempt = 0; attempt < 200; attempt++) {
+                const ready = await send(
+                    'Runtime.evaluate',
+                    {
+                        expression:
+                            'typeof window.proveDeviceTest === "function"',
+                        returnByValue: true,
+                    },
+                    secondSession,
+                );
+                if (ready.result?.value) break;
+                if (attempt === 199)
+                    assert.fail(
+                        'Second device test page did not finish loading.',
+                    );
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            const proof = await send(
+                'Runtime.evaluate',
+                {
+                    expression:
+                        'proveDeviceTest(' +
+                        JSON.stringify({ challenge_id, ciphertext }) +
+                        ',' +
+                        JSON.stringify(fingerprint) +
+                        ')',
+                    awaitPromise: true,
+                    returnByValue: true,
+                },
+                secondSession,
+            );
+            assert.equal(
+                proof.exceptionDetails,
+                undefined,
+                JSON.stringify(proof.exceptionDetails),
+            );
+            assert.deepEqual(proof.result.value, {
+                proof: expected,
+                isolated: true,
+                wrongDeviceDenied: true,
+                wrongScopeDenied: true,
+                removed: true,
+            });
+            await send('Target.closeTarget', { targetId: secondTarget });
+            await send('Target.activateTarget', { targetId });
             const sharing = await send(
                 'Runtime.evaluate',
                 {

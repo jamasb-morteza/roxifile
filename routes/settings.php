@@ -3,6 +3,7 @@
 use App\Domains\Identity\Http\Controllers\Settings\MailSettingsController;
 use App\Domains\Identity\Http\Controllers\Settings\ProfileController;
 use App\Domains\Identity\Http\Controllers\Settings\SecurityController;
+use App\Domains\Identity\Http\Controllers\Settings\SharingDeviceController;
 use App\Domains\Identity\Http\Controllers\Settings\UserManagementController;
 use App\Domains\Telegram\Http\Controllers\AdminTelegramConnectionController;
 use App\Domains\Telegram\Http\Controllers\PollPersonalTelegramLoginController;
@@ -77,6 +78,14 @@ Route::middleware(['auth'])->group(function () {
 
 Route::middleware(['auth'])->group(function () {
     Route::delete('settings/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');
+
+    Route::prefix('settings/sharing-devices')->name('settings.sharing-devices.')->middleware(['verified', RequirePassword::using('password.confirm', 300)])->group(function () {
+        Route::get('/', [SharingDeviceController::class, 'index'])->name('index');
+        Route::get('devices', [SharingDeviceController::class, 'listing'])->middleware('throttle:60,1')->name('listing');
+        Route::post('challenge', [SharingDeviceController::class, 'begin'])->middleware('throttle:10,1')->name('begin');
+        Route::post('confirm', [SharingDeviceController::class, 'finish'])->middleware('throttle:10,1')->name('finish');
+        Route::delete('{fingerprint}', [SharingDeviceController::class, 'destroy'])->where('fingerprint', '[a-f0-9]{64}')->middleware('throttle:10,1')->name('destroy');
+    });
 
     Route::get('settings/security', [SecurityController::class, 'edit'])
         ->middleware(RequirePassword::class)

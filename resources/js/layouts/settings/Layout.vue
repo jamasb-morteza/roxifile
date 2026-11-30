@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { Link, usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
-import { Bot, Palette, ShieldCheck, UserRound, Users, Network, Mail, HardDrive } from '@lucide/vue';
+import { Bot, Palette, ShieldCheck, UserRound, Users, Network, Mail, HardDrive, KeyRound } from '@lucide/vue';
 import { useLocalization } from '@/composables/useLocalization';
+import { index as sharingDevices } from '@/routes/settings/sharing-devices';
 import { edit as editOfflineStorage } from '@/routes/settings/offline-storage';
 import { toUrl } from '@/lib/utils';
 import type { TranslationKey } from '@/lib/localization.js';
@@ -28,6 +29,11 @@ const sidebarNavItems = computed<(NavItem & { icon: NonNullable<NavItem['icon']>
         title: 'Security',
         href: editSecurity(),
         icon: ShieldCheck,
+    },
+    {
+        title: 'Sharing devices',
+        href: sharingDevices(),
+        icon: KeyRound,
     },
     {
         title: 'Appearance',
