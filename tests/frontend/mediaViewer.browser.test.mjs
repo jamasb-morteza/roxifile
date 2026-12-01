@@ -868,7 +868,7 @@ window.player = createApp(MediaPlayback, {
                 );
             }
             await evaluate(
-                `{ const send=XMLHttpRequest.prototype.send; XMLHttpRequest.prototype.send=function(...args){this.addEventListener('loadend',()=>{if(this.status===422)window.failedPreparationReceived=true;});return send.apply(this,args);}; }`,
+                `{ const originalFetch=window.fetch; window.fetch=async function(input,init){try{return await originalFetch.call(this,input,init);}catch(error){if(new URL(typeof input==='string'?input:input.url??input,location.href).pathname==='/files/1/prepare-download' && init?.signal?.aborted && error.name==='AbortError')window.earlierPreparationAborted=true;throw error;}}; }`,
             );
             await previewRow(1);
             for (let attempt = 0; attempt < 200 && !heldPreparation; attempt++)
@@ -884,7 +884,7 @@ window.player = createApp(MediaPlayback, {
             heldPreparation.end(
                 '{"message":"Failed earlier preparation","errors":{"file":["Failed earlier preparation"]}}',
             );
-            await waitFor('window.failedPreparationReceived === true');
+            await waitFor('window.earlierPreparationAborted === true');
             assert.equal(
                 await evaluate(
                     'document.querySelector("[data-test=media-viewer] [role=alert]") === null',

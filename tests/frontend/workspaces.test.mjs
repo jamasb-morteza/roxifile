@@ -19,5 +19,5 @@ test('workspace screens link through generated routes and expose role-gated cont
     assert.match(page, /v-if="canManage"/);
     assert.match(page, /filesRoutes.download.url/);
     assert.match(read('resources/js/components/AppSidebar.vue'), /href: workspacesIndex\(\)/);
-    assert.match(read('resources/js/pages/files/Index.vue'), /@workspace="router.get\(workspacesIndex.url\(\)/);
+    assert.match(read('resources/js/pages/files/Index.vue'), /@workspace="\s*router\.get\(workspacesIndex\.url\(\)/);
 });
