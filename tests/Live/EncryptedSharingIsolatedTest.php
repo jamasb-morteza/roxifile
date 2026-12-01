@@ -96,7 +96,11 @@ class EncryptedSharingIsolatedTest extends TestCase
         // The real queue honors delayed jobs. This isolated sync harness
         // explicitly drives eligible deliveries, never bypassing their lease.
         if (getenv('ROXI_QA_TRANSPORT') === 'live') {
-            config(['telegram.worker.max_attempts' => 3]);
+            config(['telegram.worker.max_attempts' => 3,
+                // The synchronous harness has no worker heartbeat; keep its
+                // private lease longer than a payload attempt plus RPC cleanup.
+                'telegram.worker.operation_lease_seconds' => $plaintextSize > 2 * 1024 * 1024 ? 600 : 120,
+            ]);
         }
         if ($allowReupload) {
             config(['telegram.storage.upload_retry_mode' => 'stream']);
@@ -110,7 +114,7 @@ class EncryptedSharingIsolatedTest extends TestCase
                     throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
                 }
                 $session = new QaMtprotoSession($state);
-                $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, interruptDirection: $interruptDirection);
+                $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, interruptDirection: $interruptDirection, fixtureBytes: $plaintextSize);
                 $chats = $session->destinations();
                 $journal = $state.'/pending.json';
             }

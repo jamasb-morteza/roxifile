@@ -14,6 +14,13 @@ primary_hash=
 time_limit=240s
 filter_args=()
 framing="${ROXI_QA_FRAMING:-abridged}"
+comparison="${ROXI_QA_COMPARE_PROXY_PORT:-}"
+if [[ -n "$comparison" ]]; then
+    if [[ "${1:-}" != --live || ( "${2:-}" != --fixture=large && "${2:-}" != --fixture=multi-chunk && "${2:-}" != --fixture=small ) || ! "$comparison" =~ ^[1-9][0-9]{0,4}$ ]] || (( comparison > 65535 )); then
+        echo "Comparison requires --live and an explicit small, multi-chunk or large fixture and authorized local SOCKS5 port." >&2
+        exit 2
+    fi
+fi
 case "$framing" in
     abridged|intermediate) ;;
     *) echo "Invalid ROXI_QA_FRAMING (abridged|intermediate)." >&2; exit 2 ;;
@@ -48,8 +55,9 @@ case "${1:-}" in
         fi
         primary_hash=$(php tests/Live/qa-primary-username-hash.php)
         # Each live fixture has its own browser budget; reserve cleanup time.
-        time_limit=4800s
+        time_limit=6600s
         if [[ ${#filter_args[@]} -gt 0 ]]; then time_limit=1200s; fi
+        if [[ "${2:-}" == --fixture=large ]]; then time_limit=2800s; fi
         tests=(tests/Live/EncryptedSharingIsolatedTest.php)
         ;;
     *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|large|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup]]" >&2; exit 2 ;;
@@ -76,7 +84,7 @@ env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root/tmp" \
     APP_BASE_PATH="$root" LARAVEL_STORAGE_PATH="$root/storage" \
     APP_ENV=testing APP_KEY="base64:$key" APP_DEBUG=false APP_URL=http://127.0.0.1 \
     ROXIFILE_OFFLINE_INSTANCE_ID="$instance" ROXI_SHARING_QA_ROOT="$root" \
-    ROXI_QA_TRANSPORT="$mode" ROXI_QA_PERSONAL="$personal" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
+    ROXI_QA_TRANSPORT="$mode" ROXI_QA_PERSONAL="$personal" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_COMPARE_PROXY_PORT="$comparison" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
     APP_CONFIG_CACHE="$root/bootstrap/cache/config.testing.php" \
     APP_ROUTES_CACHE="$root/bootstrap/cache/routes.php" APP_EVENTS_CACHE="$root/bootstrap/cache/events.php" \
     APP_PACKAGES_CACHE="$root/bootstrap/cache/packages.php" APP_SERVICES_CACHE="$root/bootstrap/cache/services.php" \

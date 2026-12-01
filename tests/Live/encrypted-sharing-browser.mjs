@@ -142,7 +142,7 @@ try {
     });
     await cdp('Page.navigate', { url: origin + '/__qa' }, sessionId);
     let result;
-    const deadline = performance.now() + qaBrowserBudget(initial.live).browserMs;
+    const deadline = performance.now() + qaBrowserBudget(initial.live, initial.plaintextSize).browserMs;
     while (performance.now() < deadline) {
         const value = await cdp(
             'Runtime.evaluate',

@@ -84,7 +84,7 @@ window.fetch = async (path, options = {}) => {
     });
     return response;
 };
-const signal = AbortSignal.timeout(qaBrowserBudget(live).clientMs);
+const signal = AbortSignal.timeout(qaBrowserBudget(live, plaintextSize).clientMs);
 async function api(path, method = 'GET', body) {
     const response = await fetch(path, {
         method,

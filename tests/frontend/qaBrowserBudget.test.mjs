@@ -16,3 +16,11 @@ test('synthetic QA retains its short client budget with browser cleanup grace', 
     assert.ok(browserMs > clientMs);
     assert.ok(browserMs < 240_000);
 });
+
+test('large live case retains all four operation retry budgets and cleanup grace', () => {
+    const { clientMs, browserMs } = qaBrowserBudget(true, 3_145_745);
+    assert.ok(clientMs > 4 * (3 * 180_000 + 5_000 + 10_000));
+    assert.ok(browserMs > clientMs);
+    assert.ok(browserMs < 2_800_000);
+    assert.equal(qaBrowserBudget(false, 3_145_745).clientMs, 90_000);
+});

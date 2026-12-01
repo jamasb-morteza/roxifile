@@ -45,6 +45,17 @@ final class QaMtprotoSession implements QaMtprotoClient
 
     private ?string $interruptDirection = null;
 
+    private int $attemptSeconds = 75;
+
+    public static function attemptSeconds(int $fixtureBytes): int
+    {
+        if ($fixtureBytes < 0 || $fixtureBytes > QaMtprotoRuntime::MAX_FIXTURE_BYTES) {
+            throw new RuntimeException('Invalid bounded QA fixture size.');
+        }
+
+        return $fixtureBytes > 2 * 1024 * 1024 ? 180 : 75;
+    }
+
     public function __construct(public readonly string $root)
     {
         self::assertPrivateDirectory($root);
@@ -89,7 +100,7 @@ final class QaMtprotoSession implements QaMtprotoClient
     }
 
     /** Only the interactive setup path can perform login. */
-    public function connect(bool $interactive = false, ?string $protectedUsernameHash = null, ?int $proxyOverride = null, bool $resumeOnly = false, ?string $interruptDirection = null): void
+    public function connect(bool $interactive = false, ?string $protectedUsernameHash = null, ?int $proxyOverride = null, bool $resumeOnly = false, ?string $interruptDirection = null, int $fixtureBytes = 0): void
     {
         $path = $this->root.'/'.self::CONFIG;
         if (! is_file($path) || is_link($path) || (fileperms($path) & 0777) !== 0600 || fileowner($path) !== posix_geteuid()) {
@@ -113,6 +124,18 @@ final class QaMtprotoSession implements QaMtprotoClient
             $this->configuration = $c;
             $this->writeConfig($c);
         }
+        $comparison = self::comparisonProxyPort(getenv('ROXI_QA_COMPARE_PROXY_PORT'), $port);
+        if ($comparison !== null) {
+            $root = getenv('ROXI_SHARING_QA_ROOT');
+            if ($interactive || $interruptDirection !== null || $fixtureBytes === 0
+                || getenv('ROXI_QA_TRANSPORT') !== 'live'
+                || ! is_string($root) || ! preg_match('~^/tmp/roxifile-sharing-qa\.[A-Za-z0-9]{8}$~D', $root)
+                || realpath($root) !== $root || getcwd() !== $root
+                || (fileperms($root) & 0777) !== 0700) {
+                throw new RuntimeException('Alternate proxy comparison requires an explicit isolated live fixture.');
+            }
+            self::assertProxyAvailable($comparison);
+        }
         self::assertProxyAvailable($port);
         if ($interactive) {
             fwrite(STDOUT, "Connecting to Telegram through SOCKS5 127.0.0.1:$port. Waiting for MTProto initialization...\n");
@@ -132,6 +155,7 @@ final class QaMtprotoSession implements QaMtprotoClient
                 }
             }
         }
+        $this->attemptSeconds = self::attemptSeconds($fixtureBytes);
         $settings = new Settings;
         $settings->getAppInfo()->setApiId($c['app_id'])->setApiHash($c['api_hash'])
             ->setShowPrompt(false)->setDeviceModel('RoxiFile isolated sharing QA');
@@ -140,8 +164,8 @@ final class QaMtprotoSession implements QaMtprotoClient
         $settings->setDb(new Memory);
         $settings->getLogger()->setType(Logger::FILE_LOGGER)->setExtra($this->root.'/madeline-qa.log')->setLevel(Logger::NOTICE);
         // Do not kill the IPC daemon through background update RPCs
-        // before a 75-second transfer deadline can take effect.
-        $settings->getRpc()->setFloodTimeout(5)->setRpcDropTimeout(120);
+        // before the bounded payload deadline can take effect.
+        $settings->getRpc()->setFloodTimeout(5)->setRpcDropTimeout(max(120, $this->attemptSeconds + 45));
         // Keep the dedicated QA proxy from being saturated by parallel parts.
         $settings->getFiles()->setUploadParallelChunks(1)->setDownloadParallelChunks(1);
         $framing = getenv('ROXI_QA_FRAMING') ?: 'abridged';
@@ -191,10 +215,20 @@ final class QaMtprotoSession implements QaMtprotoClient
             || $connection->getRetry() || $connection->getProtocol() !== $settings->getConnection()->getProtocol()
             || $connection->getMaxMediaSocketCount() !== 1
             || $effective->getFiles()->getUploadParallelChunks() !== 1
-            || $effective->getFiles()->getDownloadParallelChunks() !== 1) {
+            || $effective->getFiles()->getDownloadParallelChunks() !== 1
+            || $effective->getRpc()->getRpcDropTimeout() !== max(120, $this->attemptSeconds + 45)) {
             throw new RuntimeException('QA transport profile did not reach the IPC session.');
         }
         unset($effective);
+        if ($comparison !== null) {
+            // Only the pinned QA IPC session is restarted; its private config
+            // and the application's configured default proxy are never edited.
+            $this->originalConnection = self::networkSettings($port, $framing);
+            $candidate = self::networkSettings($comparison, $framing);
+            $this->api->updateSettings($candidate);
+            $this->refreshQaTransport($candidate);
+            fwrite(STDERR, "QA comparison route: explicitly authorized loopback SOCKS5 port $comparison.\n");
+        }
         if ($interruptDirection !== null) {
             $this->originalConnection = self::networkSettings($port, $framing);
             $this->faultRelay = new QaTcpFaultRelay($port, $interruptDirection);
@@ -203,7 +237,7 @@ final class QaMtprotoSession implements QaMtprotoClient
             $this->refreshQaTransport($relayConnection);
             $this->faultRelay->assertTraffic();
         }
-        fwrite(STDERR, "QA MTProto framing=$framing, media_socket_limit=1, upload_parallel=1, download_parallel=1, direct_retry=off\n");
+        fwrite(STDERR, "QA MTProto framing=$framing, media_socket_limit=1, upload_parallel=1, download_parallel=1, direct_retry=off, payload_deadline={$this->attemptSeconds}s\n");
 
     }
 
@@ -243,6 +277,19 @@ final class QaMtprotoSession implements QaMtprotoClient
         return (new Connection)->setTimeout(5)->setRetry(false)->setIpv6(false)
             ->setMaxMediaSocketCount(1)->setProtocol($protocol)
             ->addProxy(SocksProxy::class, ['address' => '127.0.0.1', 'port' => $port]);
+    }
+
+    public static function comparisonProxyPort(string|false $requested, int $configured): ?int
+    {
+        if ($requested === false || $requested === '') {
+            return null;
+        }
+        if (! preg_match('/^[1-9][0-9]{0,4}$/D', $requested)
+            || (int) $requested > 65535 || (int) $requested === $configured) {
+            throw new RuntimeException('Comparison requires a different, valid, explicitly authorized local SOCKS5 port.');
+        }
+
+        return (int) $requested;
     }
 
     private static function assertProxyAvailable(int $port): void
@@ -368,11 +415,26 @@ final class QaMtprotoSession implements QaMtprotoClient
                 $this->faultRelay->arm();
             }
         }
-        $deadline = new MadelineProtoTransferDeadline(75);
-        $result = MadelineProtoIpcTransfer::forApi($this->api)->upload(
-            static fn (int $offset, int $length): string => substr($bytes, $offset, $length),
-            $size, $mime, $name, $progress, $deadline,
-        );
+        $deadline = new MadelineProtoTransferDeadline($this->attemptSeconds);
+        $start = hrtime(true);
+        $acknowledged = 0.0;
+        fwrite(STDERR, "QA upload bytes=$size budget={$this->attemptSeconds}s\n");
+        try {
+            $result = MadelineProtoIpcTransfer::forApi($this->api)->upload(
+                static fn (int $offset, int $length): string => substr($bytes, $offset, $length),
+                $size, $mime, $name, static function (float $percent) use ($progress, $start, &$acknowledged): void {
+                    if ($percent > $acknowledged) {
+                        $acknowledged = $percent;
+                        $elapsed = round((hrtime(true) - $start) / 1e9, 1);
+                        fwrite(STDERR, 'QA upload Telegram-confirmed progress='.round($percent, 1)."% elapsed={$elapsed}s\n");
+                    }
+                    $progress($percent);
+                }, $deadline,
+            );
+        } finally {
+            $elapsed = round((hrtime(true) - $start) / 1e9, 1);
+            fwrite(STDERR, 'QA upload attempt ended confirmed='.round($acknowledged, 1)."% elapsed={$elapsed}s\n");
+        }
         if ($interrupt) {
             $this->faultRelay->assertRecovered();
             $this->interruptionRecovered = true;
@@ -400,13 +462,13 @@ final class QaMtprotoSession implements QaMtprotoClient
             } else {
                 $this->faultRelay->arm();
             }
-            MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline(75));
+            MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline($this->attemptSeconds));
             $this->faultRelay->assertRecovered();
             $this->interruptionRecovered = true;
 
             return;
         }
-        MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline(75));
+        MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline($this->attemptSeconds));
     }
 
     /** Only the explicitly selected disposable-account Saved Messages fixture. */
@@ -455,16 +517,18 @@ final class QaMtprotoSession implements QaMtprotoClient
 
     public function restoreTransport(): void
     {
-        if ($this->faultRelay === null) {
+        if ($this->faultRelay === null && $this->originalConnection === null) {
             return;
         }
         try {
             if (isset($this->api) && $this->originalConnection !== null) {
                 $this->api->updateSettings($this->originalConnection);
                 $this->refreshQaTransport($this->originalConnection);
+                fwrite(STDERR, "QA original transport restored.\n");
+                $this->originalConnection = null;
             }
         } finally {
-            $this->faultRelay->close();
+            $this->faultRelay?->close();
         }
     }
 

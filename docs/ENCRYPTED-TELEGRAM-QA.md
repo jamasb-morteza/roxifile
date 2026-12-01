@@ -710,3 +710,57 @@ independent penetration test. Composer locked and npm production audit
 reported no known vulnerability advisories. PHP regression before final
 response-header changes: 810 passed / 7202 assertions, 9 skipped; final
 targeted grant/device/contact/proxy tests: 31 passed / 898 assertions.
+
+
+### Large live fixture retest and reversible SOCKS comparison (2026-12-02)
+
+The previous large fixture had the same 75-second deadline as the small
+fixture, despite containing seven Telegram upload parts. Keep the 75-second
+interruption/small fixture budget and use 180 seconds for the bounded large
+fixture, with matching RPC, synchronous test lease, browser and launcher
+budgets. The production 900-second default and production retry/lease
+configuration are unchanged. QA logs monotonic elapsed time and the
+MadelineProto progress callbacks after Telegram confirms each part; a
+successful TCP write alone is not counted as acknowledged upload progress.
+
+The repeated real four-encryption-chunk fixture passed on the configured
+SOCKS5 route (3,145,745 plaintext bytes, 3,145,873 ciphertext bytes,
+seven Telegram parts per upload). All seven source parts were confirmed in
+87.0 seconds; all seven independent-copy parts in 95.1 seconds. Both
+completed on their first attempts, exceeding the former 75-second QA
+deadline. The complete browser/Laravel/Telegram test including decryption,
+checksum verification and remote cleanup passed (1 test / 299 assertions,
+220.964 seconds PHPUnit time, exit 0). This establishes the prior QA
+deadline as too short for the observed transfer, not a guarantee of
+unlimited file sizes or sustained upstream reliability.
+
+For comparison, supply the port of a second independently authorized
+local SOCKS5 listener; the launcher never discovers or chooses public
+proxies or falls back to direct access:
+
+```bash
+ROXI_QA_COMPARE_PROXY_PORT=2081 tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=large
+```
+
+Replace 2081 with the actual authorized alternate port. An explicit small
+or multi-chunk fixture is also supported. The identical configured port,
+invalid ports, synthetic mode and interruption runs are rejected.
+The dedicated QA identity is verified on the original route, the
+alternate profile is applied and verified after a QA-only IPC restart,
+and the original route is restored in finally. Neither the QA config
+file nor the application's shared proxy is rewritten. A real small
+fixture through a temporary loopback pass-through to the **same upstream**
+passed 479 assertions (21.066 seconds, exit 0), including expected integrity
+fault/retry, independent copy, remote cleanup and verified restoration.
+The temporary listener was closed; no pending QA journal remains.
+A restart-related IPC worker exception was logged during restoration, but
+the replacement daemon started and the original profile was verified.
+This smoke test does not constitute a second independent route. No such
+route was configured, and privileged upstream logs were unavailable.
+
+Final targeted regressions: eight QA adapter tests / 46 assertions,
+three browser-budget tests, Pint and launcher syntax/invalid-mode checks
+passed. Full PHP regression was not rerun because these changes are
+confined to the QA harness. Local Octane and the main Telegram worker
+remained active and were not restarted. Production encrypted-sharing
+release gate remains closed.

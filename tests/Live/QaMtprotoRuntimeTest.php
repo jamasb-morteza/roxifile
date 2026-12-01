@@ -90,6 +90,31 @@ final class QaMtprotoRuntimeTest extends TestCase
         QaMtprotoSession::networkSettings(65536);
     }
 
+    public function test_comparison_route_requires_an_explicit_distinct_port(): void
+    {
+        $this->assertNull(QaMtprotoSession::comparisonProxyPort(false, 2080));
+        $this->assertNull(QaMtprotoSession::comparisonProxyPort('', 2080));
+        $this->assertSame(2081, QaMtprotoSession::comparisonProxyPort('2081', 2080));
+        $this->assertSame(65535, QaMtprotoSession::comparisonProxyPort('65535', 2080));
+        foreach (['2080', '0', '65536', '02081', '127.0.0.1:2081', '2081abc'] as $invalid) {
+            try {
+                QaMtprotoSession::comparisonProxyPort($invalid, 2080);
+                $this->fail('Invalid or identical proxy port was accepted.');
+            } catch (RuntimeException $error) {
+                $this->assertStringContainsString('Comparison requires a different', $error->getMessage());
+            }
+        }
+    }
+
+    public function test_large_fixture_attempt_budget_is_bounded_and_small_budget_is_preserved(): void
+    {
+        $this->assertSame(75, QaMtprotoSession::attemptSeconds(0));
+        $this->assertSame(75, QaMtprotoSession::attemptSeconds(1048593));
+        $this->assertSame(180, QaMtprotoSession::attemptSeconds(3145745));
+        $this->expectException(RuntimeException::class);
+        QaMtprotoSession::attemptSeconds(QaMtprotoRuntime::MAX_FIXTURE_BYTES + 1);
+    }
+
     public function test_only_created_ciphertext_can_be_downloaded_and_cleaned(): void
     {
         $client = new QaSyntheticMtprotoClient;
