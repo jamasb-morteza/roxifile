@@ -520,3 +520,63 @@ storage-driver suite 11 tests / 72 assertions; targeted suite 46 tests /
 523 assertions; full PHP suite 794 passed / 7153 assertions, 9 skipped,
 exit 0; isolated browser/crypto regression 54 tests / 3559 assertions,
 exit 0. Real live recovery and full personal IPC deadline remain open.
+
+### F.3.5 IPC deadline and deployed worker follow-up (2026-12-02)
+
+MadelineProto 8.7's remote Cancellation wrapper cannot reliably serialize
+callbacks or subscriptions on PHP 8.5. The application now serializes only
+an absolute monotonic deadline; each process creates its own native
+TimeoutCancellation. Only upload/progress callbacks are wrapped by the
+vendor IPC transport. Personal IPC uploads and downloads use this adapter;
+non-IPC calls retain native cancellation. Source-stream reads also respect
+cancellation. An IPC response has a five-second acknowledgement grace
+period; expired deadlines are classified locally even when the vendor
+exception serialization loses the original timeout cause. This adapter
+uses internal MadelineProto 8.7 IPC APIs and requires regression checks on
+dependency upgrades. The Unix-socket regression exercises real vendor
+Client/Wrapper serialization and remote cancellation against a local
+test peer, not a real personal Telegram account. No vendor files or
+dependencies changed.
+
+The dedicated QA session now allows 120 seconds for background RPC drops
+(previously 25), while the payload attempt deadline remains 75 seconds.
+This prevents background update RPCs from prematurely ending the earlier
+transfer attempt. An initial live serializable-deadline upload test cut TCP
+after 65,554 bytes and observed 74,915 recovered bytes, but a background
+updates.getChannelDifference timeout terminated IPC and transport restoration
+failed. No pending journal remained. The subsequent live interrupted-download
+fixture passed: TCP cut after 67,718 download bytes, 67,495 bytes over a new
+connection, retry after five seconds, 1 test / 494 assertions, exit 0
+(207.528 seconds PHPUnit time). The full fixture verified content and cleanup.
+
+The deployed user Telegram worker had reached systemd start-limit-hit after
+DC4 connection failures. Reset and startup succeeded; Redis PING, Horizon,
+worker heartbeat, session_loaded and roxi_connected were verified. A delayed
+no-op TelegramOperationJob for an already completed download was pending
+for five seconds then completed via the real worker, without changing
+the operation's status, attempts or updated_at. No actual user file was
+transferred. A local systemd drop-in and service template now disable the
+restart limit and use a 30-second restart interval. The shared proxy and
+encrypted-sharing release gate were not modified. Four SOCKS5 CONNECT
+checks passed; they do not prove sustained MTProto reliability.
+
+Regression: 40 targeted tests / 521 assertions; full PHP suite 808 tests
+(799 passed, 9 skipped), 7189 assertions, exit 0; targeted PHPStan and Pint
+passed; isolated browser/crypto regression 54 tests / 3559 assertions,
+exit 0. The worker was then restarted while the queue and active transfer
+counts were zero; the new process reported a fresh heartbeat,
+roxi_connected=true and session_loaded=true. Full live personal-session
+transfer, independent route comparison and security review remain separate
+checks.
+
+Final interrupted-upload retest: the deliberate TCP cut occurred after
+65,554 upload bytes; 78,035 bytes were observed over a new connection.
+The same staged source operation retried after five seconds, completed,
+and advanced to recipient download and the controlled integrity fault.
+The independent copy upload subsequently timed out twice, retried after
+five and nine seconds, and the browser bridge closed before its final
+response (Broken pipe, 1 test / 376 assertions / 1 error, exit 2,
+376.779 seconds PHPUnit time). The dedicated IPC was restored and no
+pending journal remained. This demonstrates source upload recovery, but
+not a passing full interrupted-upload fixture or sustained route reliability.
+Do not close the overall F.3.5 gate on this evidence alone.

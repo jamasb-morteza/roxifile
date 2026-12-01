@@ -55,7 +55,7 @@ class RoxiTelegramStorageDriver implements TelegramDownloadStreamDriver, Telegra
                     $cancellation?->throwIfRequested();
                     app(OperationLease::class)->throwIfCancelled($operation->id);
 
-                    return $content->read(max(1, $size));
+                    return $content->read(max(1, $size), $cancellation);
                 },
                 $content->size(),
                 $file->mime_type,

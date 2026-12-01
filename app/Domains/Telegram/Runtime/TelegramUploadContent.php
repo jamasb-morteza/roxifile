@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Runtime;
 
 use Amp\ByteStream\ReadableStream;
+use Amp\Cancellation;
 use Closure;
 
 class TelegramUploadContent
@@ -16,7 +17,7 @@ class TelegramUploadContent
     private bool $closed = false;
 
     /**
-     * @param  Closure(int): (string|null)  $readChunk
+     * @param  Closure(int, ?Cancellation): (string|null)  $readChunk
      * @param  Closure(): void  $close
      */
     public function __construct(
@@ -35,7 +36,8 @@ class TelegramUploadContent
 
         return new self(
             $size,
-            static function (int $length) use ($stream): ?string {
+            static function (int $length, ?Cancellation $cancellation = null) use ($stream): ?string {
+                $cancellation?->throwIfRequested();
                 if ($length < 1) {
                     throw new \InvalidArgumentException('Upload reads must request at least one byte.');
                 }
@@ -59,8 +61,8 @@ class TelegramUploadContent
     {
         return new self(
             $size,
-            static function (int $length) use ($stream): ?string {
-                return $stream->read();
+            static function (int $length, ?Cancellation $cancellation = null) use ($stream): ?string {
+                return $stream->read($cancellation);
             },
             static function () use ($stream): void {
                 $stream->close();
@@ -68,12 +70,13 @@ class TelegramUploadContent
         );
     }
 
-    public function read(int $length): string
+    public function read(int $length, ?Cancellation $cancellation = null): string
     {
         if ($length < 1) {
             throw new \InvalidArgumentException('Upload reads must request at least one byte.');
         }
 
+        $cancellation?->throwIfRequested();
         $remaining = $this->size - $this->bytesRead;
         if ($remaining <= 0) {
             return '';
@@ -81,7 +84,7 @@ class TelegramUploadContent
 
         $wanted = min($length, $remaining);
         while (strlen($this->buffer) < $wanted) {
-            $chunk = ($this->readChunk)($wanted - strlen($this->buffer));
+            $chunk = ($this->readChunk)($wanted - strlen($this->buffer), $cancellation);
 
             if ($chunk === null || $chunk === '') {
                 throw new TelegramUploadStreamException('The upload stream ended before all file bytes arrived.');

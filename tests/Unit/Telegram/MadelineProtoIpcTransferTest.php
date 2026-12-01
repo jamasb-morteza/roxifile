@@ -1,0 +1,150 @@
+<?php
+
+namespace Tests\Unit\Telegram;
+
+use Amp\Cancellation;
+use Amp\CancelledException;
+use Amp\Ipc\IpcServer;
+use Amp\TimeoutCancellation;
+use Amp\TimeoutException;
+use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
+use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
+use App\Domains\Telegram\Runtime\TelegramUploadContent;
+use danog\MadelineProto\Ipc\Client;
+use danog\MadelineProto\Ipc\Wrapper;
+use danog\MadelineProto\Logger;
+use danog\MadelineProto\SessionPaths;
+use danog\MadelineProto\Settings\Logger as LoggerSettings;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
+use PHPUnit\Framework\TestCase;
+
+use function Amp\async;
+use function Amp\delay;
+use function Amp\Ipc\connect;
+
+final class MadelineProtoIpcTransferTest extends TestCase
+{
+    public function test_deadline_serialization_keeps_original_expiry_without_serializing_subscribers(): void
+    {
+        $deadline = new MadelineProtoTransferDeadline(30);
+        $subscription = $deadline->subscribe(static fn () => null);
+
+        $remote = unserialize(serialize($deadline));
+
+        $this->assertInstanceOf(MadelineProtoTransferDeadline::class, $remote);
+        $this->assertSame($deadline->__serialize(), $remote->__serialize());
+        $this->assertFalse($remote->isRequested());
+        $deadline->unsubscribe($subscription);
+
+        $remote->__unserialize(['expires_at' => hrtime(true) - 1]);
+        $this->assertTrue($remote->isRequested());
+        $this->expectException(CancelledException::class);
+        $remote->throwIfRequested();
+    }
+
+    public function test_cancelled_deadline_never_consumes_upload_source(): void
+    {
+        $content = new TelegramUploadContent(5, function (): string {
+            $this->fail('An expired transfer must not read its source.');
+        }, static fn () => null);
+        $deadline = new MadelineProtoTransferDeadline(30);
+        $deadline->__unserialize(['expires_at' => hrtime(true) - 1]);
+
+        $this->expectException(CancelledException::class);
+        $content->read(5, $deadline);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_ipc_roundtrip_serializes_callbacks_and_enforces_deadline_in_remote_loop(): void
+    {
+        $root = sys_get_temp_dir().'/roxi-ipc-'.bin2hex(random_bytes(6));
+        mkdir($root, 0700);
+        $session = new SessionPaths($root);
+        $logger = Logger::constructorFromSettings((new LoggerSettings)->setType(Logger::CALLABLE_LOGGER)->setExtra(static fn () => null));
+        $main = new IpcServer($session->getIpcPath(), IpcServer::TYPE_UNIX);
+        $callbacks = new IpcServer($session->getIpcCallbackPath(), IpcServer::TYPE_UNIX);
+        $client = new Client(connect($session->getIpcPath()), $session, $logger);
+        $bytes = str_repeat('opaque-ciphertext', 4096);
+        $cancelledRemotely = false;
+        $server = async(function () use ($main, $callbacks, $bytes, &$cancelledRemotely): void {
+            $socket = $main->accept();
+            try {
+                for ($i = 0; $i < 3; $i++) {
+                    $callback = $callbacks->accept();
+                    $callback->send($i);
+                    [$method, $wrapper] = $socket->receive();
+                    $this->assertInstanceOf(Wrapper::class, $wrapper);
+                    $this->assertSame($i, $wrapper->getRemoteId());
+                    $args = $wrapper->unwrap($callback);
+                    if ($i === 0) {
+                        $this->assertSame('uploadFromCallable', $method);
+                        [$read, $size, $mime, $name, $progress, $seekable, $encrypted, $deadline] = $args;
+                        $this->assertInstanceOf(MadelineProtoTransferDeadline::class, $deadline);
+                        $this->assertSame($bytes, $read(0, $size, $deadline));
+                        $progress(100.0, 0.0, 1.0);
+                        $socket->send([$i, ['id' => 42]]);
+                    } elseif ($i === 1) {
+                        $this->assertSame('downloadToFile', $method);
+                        $this->assertInstanceOf(MadelineProtoTransferDeadline::class, $args[3]);
+                        file_put_contents($args[1], $bytes);
+                        $socket->send([$i, $args[1]]);
+                    } else {
+                        $this->assertSame('downloadToFile', $method);
+                        $this->assertInstanceOf(MadelineProtoTransferDeadline::class, $args[3]);
+                        try {
+                            delay(5, cancellation: $args[3]);
+                            $this->fail('IPC deadline failed to cancel remote I/O.');
+                        } catch (CancelledException $error) {
+                            $cancelledRemotely = $error->getPrevious() instanceof TimeoutException;
+                        }
+                        $socket->send([$i, $args[1]]);
+                    }
+                    $wrapper->disconnect();
+                }
+            } finally {
+                // Keep the main socket open until the test-side Client stops.
+                // Its normal reconnect behavior must never start a real session.
+            }
+        });
+        try {
+            $transfer = new MadelineProtoIpcTransfer($client);
+            $progress = [];
+            $result = async(function () use ($transfer, $bytes, &$progress): array {
+                return $transfer->upload(
+                    static fn (int $offset, int $size, Cancellation $deadline): string => substr($bytes, $offset, $size),
+                    strlen($bytes), 'application/octet-stream', 'fixture.bin',
+                    function (float $percent) use (&$progress): void {
+                        $progress[] = $percent;
+                    },
+                    new MadelineProtoTransferDeadline(3),
+                );
+            })->await(new TimeoutCancellation(5));
+            $this->assertSame(['id' => 42], $result);
+            $this->assertSame([100.0], $progress);
+
+            $path = $root.'/download.bin';
+            async(fn () => $transfer->download(['id' => 42], $path, new MadelineProtoTransferDeadline(3)))->await(new TimeoutCancellation(5));
+            $this->assertSame($bytes, file_get_contents($path));
+            try {
+                async(fn () => $transfer->download(['id' => 42], $path, new MadelineProtoTransferDeadline(0.1)))->await(new TimeoutCancellation(3));
+                $this->fail('An expired transfer returned success.');
+            } catch (CancelledException $error) {
+                $this->assertInstanceOf(TimeoutException::class, $error->getPrevious());
+            }
+            $server->await(new TimeoutCancellation(2));
+            $this->assertTrue($cancelledRemotely);
+        } finally {
+            $client->unreference();
+            $callbacks->close();
+            $main->close();
+            foreach (glob($root.'/*') ?: [] as $path) {
+                if (file_exists($path)) {
+                    unlink($path);
+                }
+            }
+            rmdir($root);
+        }
+    }
+}

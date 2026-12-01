@@ -3,9 +3,10 @@
 namespace Tests\Live;
 
 use Amp\TimeoutCancellation;
+use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
+use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\API;
-use danog\MadelineProto\LocalFile;
 use danog\MadelineProto\Logger;
 use danog\MadelineProto\Settings;
 use danog\MadelineProto\Settings\Connection;
@@ -138,7 +139,9 @@ final class QaMtprotoSession implements QaMtprotoClient
         // never the application's PostgreSQL, Redis, or existing Madeline state.
         $settings->setDb(new Memory);
         $settings->getLogger()->setType(Logger::FILE_LOGGER)->setExtra($this->root.'/madeline-qa.log')->setLevel(Logger::NOTICE);
-        $settings->getRpc()->setFloodTimeout(5)->setRpcDropTimeout(25);
+        // Do not kill the IPC daemon through background update RPCs
+        // before a 75-second transfer deadline can take effect.
+        $settings->getRpc()->setFloodTimeout(5)->setRpcDropTimeout(120);
         // Keep the dedicated QA proxy from being saturated by parallel parts.
         $settings->getFiles()->setUploadParallelChunks(1)->setDownloadParallelChunks(1);
         $framing = getenv('ROXI_QA_FRAMING') ?: 'abridged';
@@ -349,10 +352,7 @@ final class QaMtprotoSession implements QaMtprotoClient
 
     public function upload(callable $read, int $size, string $mime, string $name, callable $progress): array
     {
-        // The dedicated API may connect to an existing MadelineProto IPC
-        // process. Use a LocalFile and the native cancellation argument (the
-        // IPC client wraps top-level cancellation objects). Do not abandon
-        // a still-running upload by only timing out the local Future.
+        // Exercise the same cancellable IPC payload transport as personal uploads.
         if ($size < 80 || $size > 2 * 1024 * 1024 || $mime !== 'application/octet-stream') {
             throw new RuntimeException('QA upload must contain bounded ciphertext.');
         }
@@ -360,34 +360,26 @@ final class QaMtprotoSession implements QaMtprotoClient
         if (! is_string($bytes) || strlen($bytes) !== $size || substr($bytes, 0, 8) !== 'ROXIF001') {
             throw new RuntimeException('QA upload ciphertext is invalid.');
         }
-        $path = tempnam(sys_get_temp_dir(), 'roxifile-qa-cipher-');
-        if ($path === false) {
-            throw new RuntimeException('QA ciphertext staging failed.');
+        $interrupt = $this->faultRelay !== null && $this->interruptDirection === 'upload' && ! $this->interruptionRecovered;
+        if ($interrupt) {
+            if ($this->faultRelay->wasCut()) {
+                $this->faultRelay->awaitBlackoutEnd();
+            } else {
+                $this->faultRelay->arm();
+            }
         }
-        try {
-            chmod($path, 0600);
-            if (file_put_contents($path, $bytes) !== $size) {
-                throw new RuntimeException('QA ciphertext staging failed.');
-            }
-            $interrupt = $this->faultRelay !== null && $this->interruptDirection === 'upload' && ! $this->interruptionRecovered;
-            if ($interrupt) {
-                if ($this->faultRelay->wasCut()) {
-                    $this->faultRelay->awaitBlackoutEnd();
-                } else {
-                    $this->faultRelay->arm();
-                }
-            }
-            $result = $this->withTransferDeadline(fn (TimeoutCancellation $deadline): array => $this->api->upload(new LocalFile($path), $name, cancellation: $deadline));
-            if ($interrupt) {
-                $this->faultRelay->assertRecovered();
-                $this->interruptionRecovered = true;
-            }
-            $progress(100.0);
+        $deadline = new MadelineProtoTransferDeadline(75);
+        $result = MadelineProtoIpcTransfer::forApi($this->api)->upload(
+            static fn (int $offset, int $length): string => substr($bytes, $offset, $length),
+            $size, $mime, $name, $progress, $deadline,
+        );
+        if ($interrupt) {
+            $this->faultRelay->assertRecovered();
+            $this->interruptionRecovered = true;
+        }
+        $progress(100.0);
 
-            return $result;
-        } finally {
-            unlink($path);
-        }
+        return $result;
     }
 
     public function send(array $arguments): array
@@ -408,40 +400,13 @@ final class QaMtprotoSession implements QaMtprotoClient
             } else {
                 $this->faultRelay->arm();
             }
-            $this->withTransferDeadline(fn (TimeoutCancellation $deadline) => $this->api->downloadToFile($media, $path, cancellation: $deadline));
+            MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline(75));
             $this->faultRelay->assertRecovered();
             $this->interruptionRecovered = true;
 
             return;
         }
-        $this->withTransferDeadline(fn (TimeoutCancellation $deadline) => $this->api->downloadToFile($media, $path, cancellation: $deadline));
-    }
-
-    /**
-     * Dedicated, serial QA transfers only. Preserve every other error and
-     * restore the original handler before returning to application tests.
-     *
-     * @template T
-     *
-     * @param  callable(TimeoutCancellation): T  $transfer
-     * @return T
-     */
-    private function withTransferDeadline(callable $transfer): mixed
-    {
-        $previousHandler = null;
-        $previousHandler = set_error_handler(static function (int $severity, string $message, string $file, int $line) use (&$previousHandler): bool {
-            if ($severity === E_DEPRECATED && str_ends_with($file, '/Ipc/Wrapper/WrappedCancellation.php')
-                && str_contains($message, 'Increment on non-numeric string is deprecated')) {
-                return true;
-            }
-
-            return $previousHandler !== null ? (bool) $previousHandler($severity, $message, $file, $line) : false;
-        });
-        try {
-            return $transfer(new TimeoutCancellation(75));
-        } finally {
-            restore_error_handler();
-        }
+        MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline(75));
     }
 
     public function interruptionObserved(): bool

@@ -3,10 +3,15 @@
 namespace App\Domains\Telegram\Runtime;
 
 use Amp\CancelledException;
+use Amp\Ipc\Sync\ChannelException;
+use Amp\Socket\ConnectException;
 use Amp\TimeoutException;
 use App\Domains\Telegram\Data\RetryDecision;
+use danog\MadelineProto\NothingInTheSocketException;
+use danog\MadelineProto\RPCError\RateLimitError;
 use danog\MadelineProto\RPCErrorException;
 use danog\MadelineProto\SecurityException as MadelineSecurityException;
+use Revolt\EventLoop\UncaughtThrowable;
 
 /**
  * Maps Telegram/AMPHP exceptions into application-level retry decisions.
@@ -22,6 +27,18 @@ class ErrorClassifier
      */
     public static function classify(\Throwable $e): RetryDecision
     {
+        if ($e instanceof UncaughtThrowable && $e->getPrevious() !== null) {
+            return self::classify($e->getPrevious());
+        }
+
+        if ($e instanceof ChannelException || $e instanceof ConnectException || $e instanceof NothingInTheSocketException) {
+            return new RetryDecision(retryable: true, delaySeconds: 5, kind: 'network');
+        }
+
+        if ($e instanceof RateLimitError) {
+            return new RetryDecision(retryable: true, delaySeconds: max(1, $e->getWaitTimeLeft()), kind: 'flood_wait');
+        }
+
         if ($e instanceof PersonalTelegramSessionUnavailable) {
             return new RetryDecision(retryable: false, delaySeconds: null, kind: 'personal_session_unavailable');
         }
@@ -35,7 +52,7 @@ class ErrorClassifier
         }
 
         if ($e instanceof RPCErrorException) {
-            $message = strtolower($e->getMessage());
+            $message = strtolower($e->rpc);
 
             if (str_starts_with($message, 'flood_wait_')) {
                 $delay = (int) substr($message, strlen('flood_wait_'));
@@ -115,6 +132,7 @@ class ErrorClassifier
             || str_contains($message, 'timed out')
             || str_contains($message, 'timeout while waiting for')
             || $message === 'the endpoint does not exist!'
+            || str_contains($message, 'could not connect to ipc socket')
             || str_contains($message, 'temporarily unavailable')
             || str_contains($message, 'worker runtime not available')
         ) {

@@ -3,8 +3,12 @@
 namespace Tests\Unit;
 
 use Amp\CancelledException;
+use Amp\Ipc\Sync\ChannelException;
+use Amp\Socket\ConnectException;
 use Amp\TimeoutException;
 use App\Domains\Telegram\Runtime\ErrorClassifier;
+use danog\MadelineProto\NothingInTheSocketException;
+use danog\MadelineProto\RPCError\FloodWaitError;
 use danog\MadelineProto\RPCErrorException;
 use PHPUnit\Framework\TestCase;
 
@@ -35,6 +39,27 @@ class ErrorClassifierTest extends TestCase
             $this->assertTrue($decision->retryable, $message.' must be retryable');
             $this->assertSame('network', $decision->kind);
         }
+    }
+
+    public function test_typed_ipc_and_socket_failures_are_retryable_even_without_message_text(): void
+    {
+        foreach ([new ChannelException, new ConnectException, new NothingInTheSocketException] as $error) {
+            $decision = ErrorClassifier::classify($error);
+            $this->assertTrue($decision->retryable);
+            $this->assertSame('network', $decision->kind);
+        }
+    }
+
+    public function test_native_flood_wait_respects_remaining_server_delay(): void
+    {
+        $error = new FloodWaitError('FLOOD_WAIT_120', 120, 420, 'tests');
+
+        $decision = ErrorClassifier::classify($error);
+
+        $this->assertTrue($decision->retryable);
+        $this->assertSame('flood_wait', $decision->kind);
+        $this->assertGreaterThanOrEqual(119, $decision->delaySeconds);
+        $this->assertLessThanOrEqual(120, $decision->delaySeconds);
     }
 
     public function test_flood_wait_is_retryable_with_the_requested_delay(): void
