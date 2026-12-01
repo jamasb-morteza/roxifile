@@ -1,3 +1,4 @@
+import { qaBrowserBudget } from './qa-browser-budget.mjs';
 import {
     createVault,
     encryptFile,
@@ -83,7 +84,7 @@ window.fetch = async (path, options = {}) => {
     });
     return response;
 };
-const signal = AbortSignal.timeout(live ? 360000 : 90000);
+const signal = AbortSignal.timeout(qaBrowserBudget(live).clientMs);
 async function api(path, method = 'GET', body) {
     const response = await fetch(path, {
         method,

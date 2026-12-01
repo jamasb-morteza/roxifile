@@ -260,15 +260,14 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
     /** @return array<string, mixed>|null */
     private function findMessage(API $api, int $messageId): ?array
     {
-        $result = $api->messages->getMessages(id: [$messageId]);
-
-        foreach ($result['messages'] ?? [] as $message) {
-            if ((int) ($message['id'] ?? 0) === $messageId && ($message['_'] ?? '') !== 'messageEmpty') {
-                return $message;
-            }
+        $self = $api->getSelf();
+        if (! is_array($self) || ! is_int($self['id'] ?? null) || $self['id'] < 1) {
+            throw new PersonalTelegramSessionUnavailable;
         }
 
-        return null;
+        $result = $api->messages->getMessages(id: [$messageId]);
+
+        return PersonalTelegramMessageLookup::find($result, $messageId, $self['id']);
     }
 
     /** @template T

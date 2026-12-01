@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { createServer } from 'vite';
+import { qaBrowserBudget } from './qa-browser-budget.mjs';
 
 const root = process.env.ROXI_SHARING_QA_ROOT;
 if (
@@ -141,7 +142,8 @@ try {
     });
     await cdp('Page.navigate', { url: origin + '/__qa' }, sessionId);
     let result;
-    for (let attempt = 0; attempt < (initial.live ? 1800 : 450); attempt++) {
+    const deadline = performance.now() + qaBrowserBudget(initial.live).browserMs;
+    while (performance.now() < deadline) {
         const value = await cdp(
             'Runtime.evaluate',
             { expression: 'window.qaResult', returnByValue: true },

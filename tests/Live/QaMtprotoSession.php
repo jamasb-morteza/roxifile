@@ -409,6 +409,40 @@ final class QaMtprotoSession implements QaMtprotoClient
         MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline(75));
     }
 
+    /** Only the explicitly selected disposable-account Saved Messages fixture. */
+    public function personalApi(): API
+    {
+        $self = $this->api->getSelf();
+        if (getenv('ROXI_QA_TRANSPORT') !== 'live' || ! in_array(getenv('ROXI_QA_PERSONAL'), ['1', 'cleanup'], true)
+            || $this->api->getSessionName() !== $this->root.'/session' || ! $this->api->isIpc()
+            || ! is_array($self) || ($self['id'] ?? null) !== $this->configuration['account_id']
+            || ! empty($self['bot']) || empty($self['username'])
+            || hash_equals($this->configuration['protected_username_hash'], hash('sha256', strtolower($self['username'])))) {
+            throw new RuntimeException('Refusing to expose a non-dedicated personal QA session.');
+        }
+
+        return $this->api;
+    }
+
+    public function armPersonalFault(): void
+    {
+        $this->personalApi();
+        if ($this->faultRelay === null) {
+            throw new RuntimeException('Personal QA requires the isolated fault relay.');
+        }
+        $this->faultRelay->arm();
+    }
+
+    public function confirmPersonalRecovery(): void
+    {
+        $this->personalApi();
+        if ($this->faultRelay === null) {
+            throw new RuntimeException('Personal QA requires the isolated fault relay.');
+        }
+        $this->faultRelay->assertRecovered();
+        $this->interruptionRecovered = true;
+    }
+
     public function interruptionObserved(): bool
     {
         return $this->faultRelay?->wasCut() ?? false;

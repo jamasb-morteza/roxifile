@@ -2,20 +2,33 @@
 
 namespace Tests\Live;
 
+use App\Domains\Files\Enums\FileOperationStatus;
+use App\Domains\Files\Enums\FileOperationType;
+use App\Domains\Files\Enums\FileType;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Identity\Models\User;
 use App\Domains\Identity\Services\OfflineScope;
+use App\Domains\Telegram\Contracts\PersonalTelegramSessionClient;
+use App\Domains\Telegram\Enums\TelegramAccountStatus;
+use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
+use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\MadelineProtoFactory;
+use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
+use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use App\Domains\Telegram\Runtime\WorkerHealth;
+use App\Domains\Telegram\StorageManager;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
+use danog\MadelineProto\API;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -115,6 +128,269 @@ class EncryptedSharingIsolatedTest extends TestCase
         } finally {
             $session?->restoreTransport();
         }
+    }
+
+    public function test_personal_ipc_roundtrip_recovers_a_real_tcp_interruption(): void
+    {
+        if (getenv('ROXI_QA_PERSONAL') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'live') {
+            $this->markTestSkipped('Explicit disposable-account personal QA fixture required.');
+        }
+
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        $direction = getenv('ROXI_QA_INTERRUPT_DIRECTION');
+        if (! is_string($state) || ! in_array($direction, ['upload', 'download'], true) || file_exists($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated personal QA session missing or prior cleanup unresolved.');
+        }
+        $this->artisan('migrate', ['--force' => true])->assertSuccessful();
+        config(['telegram.worker.max_attempts' => 3, 'telegram.worker.transfer_attempt_timeout_seconds' => 75]);
+        Queue::fake([TelegramOperationJob::class]);
+        $session = new QaMtprotoSession($state);
+        $journal = $state.'/pending.json';
+        $upload = null;
+        $client = null;
+        $sessionName = null;
+        $record = null;
+        $journalOwned = false;
+        try {
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, interruptDirection: $direction);
+            $api = $session->personalApi();
+            $accountId = (int) $api->getSelf()['id'];
+            $owner = User::factory()->create();
+            $account = TelegramAccount::factory()->forUser($owner)->create(['status' => TelegramAccountStatus::Connected]);
+            $connection = TelegramConnection::factory()->connected()->create([
+                'user_id' => $owner->id, 'telegram_account_id' => $account->id,
+                'method' => TelegramMethod::Personal, 'chat_id' => null, 'encryption_mode' => 'contents_and_metadata',
+            ]);
+            // Only replace the factory's persistence/bootstrap boundary: use the
+            // already verified dedicated Memory session, never production PostgreSQL.
+            $sessionName = app(PersonalTelegramRuntimeManager::class)->sessionNameFor($account);
+            $factory = new class($api, $sessionName) extends MadelineProtoFactory
+            {
+                public function __construct(private readonly API $api, private readonly string $allowed) {}
+
+                public function makePersonal(array $config, string $session): API
+                {
+                    if ($session !== $this->allowed) {
+                        throw new \RuntimeException('Unexpected personal QA session.');
+                    }
+
+                    return $this->api;
+                }
+            };
+            $client = new MadelineProtoPersonalTelegramSessionClient($factory);
+            $this->app->instance(PersonalTelegramSessionClient::class, $client);
+            $this->app->forgetInstance(PersonalTelegramRuntimeManager::class);
+            $this->app->forgetInstance(StorageManager::class);
+
+            $name = (string) Str::uuid();
+            $plaintext = random_bytes(1048593);
+            $salt = random_bytes(32);
+            $header = 'ROXIF001'.$salt.pack('JJNN', strlen($plaintext), $connection->id, 1048576, 0);
+            $key = hash_hkdf('sha256', random_bytes(32), 32, "roxifile:vault:1:{$owner->id}:{$connection->id}:contents:1", $salt);
+            $bytes = $header;
+            foreach (str_split($plaintext, 1048576) as $index => $chunk) {
+                $ciphertext = openssl_encrypt($chunk, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 8).pack('N', $index), $tag, $header.pack('N', $index));
+                $this->assertIsString($ciphertext);
+                $bytes .= $ciphertext.$tag;
+            }
+            $file = File::factory()->create([
+                'user_id' => $owner->id, 'telegram_account_id' => $account->id, 'telegram_connection_id' => $connection->id,
+                'name' => $name, 'original_name' => $name, 'extension' => null, 'mime_type' => 'application/octet-stream',
+                'file_type' => FileType::Other, 'size' => strlen($bytes), 'checksum' => hash('sha256', $bytes),
+                'encryption_header' => base64_encode($header),
+            ]);
+            $path = 'telegram-upload/'.$name;
+            Storage::disk('local')->put($path, $bytes);
+            $operationAttributes = [
+                'user_id' => $owner->id, 'file_id' => $file->id,
+                'telegram_account_id' => $account->id, 'telegram_connection_id' => $connection->id,
+                'reserved_temp_bytes' => $file->size,
+            ];
+            $randomId = random_int(1, PHP_INT_MAX);
+            $upload = FileOperation::factory()->create([...$operationAttributes, 'operation' => FileOperationType::Upload, 'metadata' => [
+                'temp_path' => $path, 'upload_source' => 'staged', 'random_id' => $randomId,
+            ]]);
+
+            // Write-ahead record before any possible publication. A crash or
+            // ambiguous send blocks future QA; never guess an ID for cleanup.
+            $record = ['personal_qa' => true, 'account_id' => $accountId, 'name' => $name, 'size' => strlen($bytes), 'sha256' => $file->checksum, 'random_id' => $randomId, 'message_id' => null];
+            $handle = fopen($journal, 'x');
+            if ($handle === false) {
+                throw new \RuntimeException('Personal QA journal already exists.');
+            }
+            $journalOwned = true;
+            try {
+                chmod($journal, 0600);
+                $encoded = json_encode($record, JSON_THROW_ON_ERROR);
+                $this->assertSame(strlen($encoded), fwrite($handle, $encoded));
+                fflush($handle);
+            } finally {
+                fclose($handle);
+            }
+
+            if ($direction === 'upload') {
+                $session->armPersonalFault();
+            }
+            (new TelegramOperationJob($upload->id))->handle(app(TelegramOperationProcessor::class));
+            $this->driveEligibleRetries($upload);
+            $this->assertSame(FileOperationStatus::Completed, $upload->fresh()->status, $upload->fresh()->error ?? '');
+            $file->refresh();
+            $this->assertSame($randomId, $upload->fresh()->metadata['random_id']);
+            $this->assertSame(0, $upload->fresh()->reserved_temp_bytes);
+            Storage::disk('local')->assertMissing($path);
+            $this->assertGreaterThan(0, $file->telegram_message_id);
+            $record['message_id'] = $file->telegram_message_id;
+            $this->writePersonalJournal($journal, $record);
+            $this->assertPersonalMessage($session, $record);
+            if ($direction === 'upload') {
+                $session->confirmPersonalRecovery();
+            }
+
+            if ($direction === 'download') {
+                $session->armPersonalFault();
+            }
+            $download = FileOperation::factory()->create([...$operationAttributes, 'operation' => FileOperationType::Download]);
+            (new TelegramOperationJob($download->id))->handle(app(TelegramOperationProcessor::class));
+            $this->driveEligibleRetries($download);
+            $download->refresh();
+            $this->assertSame(FileOperationStatus::Completed, $download->status, $download->error ?? '');
+            $received = Storage::disk('local')->get($download->metadata['downloaded_path']);
+            $this->assertSame(hash('sha256', $bytes), hash('sha256', $received));
+            $this->assertSame($bytes, $received);
+            Storage::disk('local')->delete($download->metadata['downloaded_path']);
+            if ($direction === 'download') {
+                $session->confirmPersonalRecovery();
+            }
+            fwrite(STDERR, "Personal QA upload and download completed with matching SHA-256.\n");
+        } finally {
+            try {
+                if ($journalOwned && $record !== null && is_file($journal) && $upload !== null) {
+                    $upload->refresh();
+                    $id = $upload->metadata['upload_result']['message_id'] ?? null;
+                    if (is_int($id) && $id > 0) {
+                        $record['message_id'] = $id;
+                        $this->writePersonalJournal($journal, $record);
+                        $this->assertPersonalMessage($session, $record);
+                        $client->delete($sessionName, $id);
+                        $this->assertPersonalMessageDeleted($session->personalApi(), $id, $record['account_id']);
+                        $this->assertFalse($client->exists($sessionName, $id));
+                        unlink($journal);
+                        fwrite(STDERR, "Personal QA remote fixture deletion verified.\n");
+                    } elseif (empty($upload->metadata['send_started_at'])) {
+                        unlink($journal);
+                    } else {
+                        throw new \RuntimeException('Unknown personal QA send outcome; private recovery journal retained.');
+                    }
+                }
+            } finally {
+                $session->restoreTransport();
+            }
+        }
+    }
+
+    public function test_personal_qa_cleanup_removes_only_the_confirmed_journal_message(): void
+    {
+        if (getenv('ROXI_QA_PERSONAL') !== 'cleanup' || getenv('ROXI_QA_TRANSPORT') !== 'live') {
+            $this->markTestSkipped('Explicit personal QA recovery required.');
+        }
+
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        $session = new QaMtprotoSession($state);
+        $journal = $state.'/pending.json';
+        if (! is_file($journal) || is_link($journal) || (fileperms($journal) & 0777) !== 0600 || fileowner($journal) !== posix_geteuid()) {
+            throw new \RuntimeException('Private personal QA journal required.');
+        }
+        $record = json_decode(file_get_contents($journal), true, flags: JSON_THROW_ON_ERROR);
+        if (($record['personal_qa'] ?? false) !== true || ! is_int($record['account_id'] ?? null)
+            || ! is_int($record['message_id'] ?? null) || $record['message_id'] < 1
+            || ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $record['name'] ?? '')
+            || ! is_int($record['size'] ?? null) || $record['size'] !== 1048689
+            || ! preg_match('/^[a-f0-9]{64}$/D', $record['sha256'] ?? '')) {
+            throw new \RuntimeException('Unknown or invalid personal QA journal; manual review required.');
+        }
+        $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null);
+        $api = $session->personalApi();
+        $this->assertSame($record['account_id'], $api->getSelf()['id']);
+        $id = $record['message_id'];
+        if (! $this->personalMessageAbsent($api, $id, $record['account_id'])) {
+            $this->assertPersonalMessage($session, $record);
+            $result = $api->messages->deleteMessages(id: [$id], revoke: false, floodWaitLimit: 5);
+            $this->assertSame('messages.affectedMessages', $result['_'] ?? null);
+            fwrite(STDERR, 'Personal QA local-delete acknowledgement; pts_count='.(int) ($result['pts_count'] ?? -1)."\n");
+        }
+        $this->assertPersonalMessageDeleted($api, $id, $record['account_id']);
+        $this->assertTrue(unlink($journal));
+        fwrite(STDERR, "Personal QA remote fixture deletion verified.\n");
+    }
+
+    private function personalMessageAbsent(API $api, int $id, int $accountId): bool
+    {
+        $result = $api->messages->getMessages(id: [$id], floodWaitLimit: 5);
+        $messages = $result['messages'] ?? null;
+        if (! is_array($messages) || count($messages) !== 1 || ($messages[0]['id'] ?? null) !== $id) {
+            throw new \RuntimeException('Personal QA message lookup did not explicitly confirm its identity.');
+        }
+
+        $message = $messages[0];
+        if (($message['_'] ?? null) === 'messageEmpty') {
+            return true;
+        }
+
+        // Telegram may replace a deleted Saved Messages document with a
+        // history-clear service marker, rather than a messageEmpty result.
+        $peer = $message['peer_id'] ?? null;
+        $peer = is_array($peer) ? ($peer['user_id'] ?? null) : $peer;
+
+        return $peer === $accountId && ($message['_'] ?? null) === 'messageService'
+            && ($message['action']['_'] ?? null) === 'messageActionHistoryClear'
+            && empty($message['media']) && empty($message['message']);
+    }
+
+    private function assertPersonalMessageDeleted(API $api, int $id, int $accountId): void
+    {
+        $absent = false;
+        for ($attempt = 0; $attempt < 5; $attempt++) {
+            $absent = $this->personalMessageAbsent($api, $id, $accountId);
+            if ($absent) {
+                break;
+            }
+            \Amp\delay(1);
+        }
+        $this->assertTrue($absent, 'Personal QA remote deletion not confirmed; recovery journal retained.');
+    }
+
+    private function writePersonalJournal(string $journal, array $record): void
+    {
+        $encoded = json_encode($record, JSON_THROW_ON_ERROR);
+        $temporary = tempnam(dirname($journal), 'journal-');
+        if ($temporary === false) {
+            throw new \RuntimeException('Could not write personal QA recovery journal.');
+        }
+        try {
+            chmod($temporary, 0600);
+            $this->assertSame(strlen($encoded), file_put_contents($temporary, $encoded));
+            $this->assertTrue(rename($temporary, $journal));
+        } finally {
+            if (is_file($temporary)) {
+                unlink($temporary);
+            }
+        }
+    }
+
+    private function assertPersonalMessage(QaMtprotoSession $session, array $record): void
+    {
+        $result = $session->personalApi()->messages->getMessages(id: [$record['message_id']]);
+        $message = $result['messages'][0] ?? [];
+        $peer = $message['peer_id'] ?? null;
+        $peer = is_array($peer) ? ($peer['user_id'] ?? null) : $peer;
+        $document = $message['media']['document'] ?? [];
+        $names = array_values(array_filter($document['attributes'] ?? [], fn (array $attr): bool => ($attr['_'] ?? '') === 'documentAttributeFilename'));
+        $this->assertSame($record['message_id'], $message['id'] ?? null);
+        $this->assertSame($record['account_id'], $peer);
+        $this->assertCount(1, $names);
+        $this->assertSame($record['name'], $names[0]['file_name'] ?? null);
+        $this->assertSame($record['size'], $document['size'] ?? null);
+        $this->assertSame('application/octet-stream', $document['mime_type'] ?? null);
     }
 
     private function runBrowserScenario(array $chats, QaMtprotoRuntime $runtime, ?QaMtprotoSession $session, int $plaintextSize, bool $exerciseFaults, bool $allowReupload, bool $syntheticReupload, bool $syntheticStagedRetry): void
@@ -356,6 +632,7 @@ class EncryptedSharingIsolatedTest extends TestCase
     /** Deliver only the same operation at its real scheduled retry time. */
     private function driveEligibleRetries(FileOperation $operation): void
     {
+        $operation->refresh();
         $limit = (int) config('telegram.worker.max_attempts');
         for ($delivery = 1; $delivery < $limit && $operation->status->value === 'retrying'; $delivery++) {
             $this->assertNotNull($operation->available_at);

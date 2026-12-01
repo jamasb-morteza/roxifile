@@ -8,6 +8,7 @@ chrome=$(command -v "${CHROME_BIN:-chromium}")
 umask 077
 mode=synthetic
 interrupt_direction=
+personal=0
 qa_session=
 primary_hash=
 time_limit=240s
@@ -31,22 +32,26 @@ case "${1:-}" in
                 --fixture=small) filter_args=(--filter 'with data set "small"') ;;
                 --fixture=multi-chunk) filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
                 --fixture=interrupted-download) interrupt_direction=download; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
+                --fixture=personal-cleanup) personal=cleanup; filter_args=(--filter 'test_personal_qa_cleanup') ;;
+                --fixture=personal-interrupted-upload) personal=1; interrupt_direction=upload; filter_args=(--filter 'test_personal_ipc_roundtrip') ;;
+                --fixture=personal-interrupted-download) personal=1; interrupt_direction=download; filter_args=(--filter 'test_personal_ipc_roundtrip') ;;
                 --fixture=interrupted-upload) interrupt_direction=upload; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
-                *) echo "Invalid fixture; choose empty, small, multi-chunk interrupted-download or interrupted-upload." >&2; exit 2 ;;
+                *) echo "Invalid fixture; choose empty, small, multi-chunk, interrupted-download, interrupted-upload, personal-interrupted-upload, personal-interrupted-download or personal-cleanup." >&2; exit 2 ;;
             esac
         fi
         qa_session="$(php -r 'echo posix_getpwuid(posix_geteuid())["dir"];')/.local/share/roxifile-sharing-qa"
-        if [[ ! -f "$qa_session/config.json" || ! -f "$qa_session/session/safe.php" || -e "$qa_session/pending.json" ]]; then
+        if [[ ! -f "$qa_session/config.json" || ! -f "$qa_session/session/safe.php" || ( -e "$qa_session/pending.json" && "$personal" != cleanup ) ]]; then
             echo "Live QA refused: dedicated session not configured or prior cleanup unresolved." >&2
             echo "Run php tests/Live/setup-qa-mtproto.php in your own private terminal." >&2
             exit 1
         fi
         primary_hash=$(php tests/Live/qa-primary-username-hash.php)
-        time_limit=600s
-        if [[ ${#filter_args[@]} -gt 0 && -z "$interrupt_direction" ]]; then time_limit=240s; fi
+        # Each live fixture has its own browser budget; reserve cleanup time.
+        time_limit=3600s
+        if [[ ${#filter_args[@]} -gt 0 ]]; then time_limit=1200s; fi
         tests=(tests/Live/EncryptedSharingIsolatedTest.php)
         ;;
-    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|interrupted-download|interrupted-upload]]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup]]" >&2; exit 2 ;;
 esac
 root=$(mktemp -d /tmp/roxifile-sharing-qa.XXXXXXXX)
 cleanup() {
@@ -70,7 +75,7 @@ env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root/tmp" \
     APP_BASE_PATH="$root" LARAVEL_STORAGE_PATH="$root/storage" \
     APP_ENV=testing APP_KEY="base64:$key" APP_DEBUG=false APP_URL=http://127.0.0.1 \
     ROXIFILE_OFFLINE_INSTANCE_ID="$instance" ROXI_SHARING_QA_ROOT="$root" \
-    ROXI_QA_TRANSPORT="$mode" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
+    ROXI_QA_TRANSPORT="$mode" ROXI_QA_PERSONAL="$personal" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
     APP_CONFIG_CACHE="$root/bootstrap/cache/config.testing.php" \
     APP_ROUTES_CACHE="$root/bootstrap/cache/routes.php" APP_EVENTS_CACHE="$root/bootstrap/cache/events.php" \
     APP_PACKAGES_CACHE="$root/bootstrap/cache/packages.php" APP_SERVICES_CACHE="$root/bootstrap/cache/services.php" \

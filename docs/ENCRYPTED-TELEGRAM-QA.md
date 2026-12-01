@@ -580,3 +580,79 @@ response (Broken pipe, 1 test / 376 assertions / 1 error, exit 2,
 pending journal remained. This demonstrates source upload recovery, but
 not a passing full interrupted-upload fixture or sustained route reliability.
 Do not close the overall F.3.5 gate on this evidence alone.
+
+
+### F.3.5 full source/copy and personal IPC follow-up (2026-12-02)
+
+The previous Browser Bridge Broken pipe was caused by the live browser's
+360-second budget expiring while the isolated synchronous driver was still
+delivering bounded retries. The live client now has 900 seconds, the
+browser driver 930 seconds (monotonic clock), and the single-fixture
+launcher 1200 seconds including session bootstrap and remote cleanup.
+The synthetic client remains at 90 seconds. Production attempt deadlines,
+retry policy and encrypted-sharing release gates are unchanged.
+
+The live interrupted-upload fixture reached PHPUnit success (1 test /
+494 assertions, 212.351 seconds), including the independent recipient
+copy, exact plaintext/ciphertext verification and remote cleanup.
+The actual cut was after 65,550 upload bytes and 78,503 bytes were
+observed over a new connection; the source operation retried after
+five seconds. The launcher script was edited while this invocation
+was running; a subsequent invalid invocation failed the isolation guard
+and the overall command returned exit 2. The first PHPUnit result and
+journal cleanup were confirmed, but a clean launcher exit still requires
+a stable rerun.
+
+The explicitly selected disposable-account personal fixtures exercise the
+real PersonalTelegramStorageDriver, runtime manager, session client,
+operation processor, leases and jobs. Only the session factory boundary
+is substituted to reuse the previously authorized pinned QA Memory
+session; no production PostgreSQL or Redis is used. They publish one
+synthetic AES-GCM ROXIF001 document to the dedicated QA account's own
+Saved Messages, verify its exact account, message ID, filename, size
+and SHA-256, and clean only that document. The fault relay targets one
+direction; same-operation retries preserve the staged ciphertext and
+random_id. No existing Saved Messages are enumerated or downloaded.
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=personal-interrupted-upload
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=personal-interrupted-download
+```
+
+A personal write-ahead journal is created before publication. Unknown
+sends remain blocked for manual review. For a known personal QA message,
+the explicit recovery-only fixture validates the private journal and
+pinned account and confirms the precise message identity before any
+delete; it never guesses a message ID or clears unknown outcomes:
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=personal-cleanup
+```
+
+Live personal interrupted upload cut at 65,550 bytes and recovered
+69,754 bytes over a new connection; the operation retried after five
+seconds and completed, then the actual Personal driver downloaded bytes
+with matching SHA-256. Initial final cleanup assertion failed because
+Telegram returned a messageService/messageActionHistoryClear tombstone
+instead of messageEmpty (45 assertions, 1 failure, exit 1). The personal
+client now recognizes only actual documents in the authenticated
+account's Saved Messages, not service markers, empty documents, text
+messages or other peers. Recovery verified that exact history-clear
+marker and removed the QA journal (1 test / 3 assertions, exit 0).
+Targeted Personal regressions: 20 tests / 81 assertions; full PHP
+817 tests (808 passed, 9 skipped), 7198 assertions, exit 0.
+Targeted PHPStan and two browser-budget unit tests passed.
+
+The independent SOCKS route comparison is still open: no other
+authorized local SOCKS endpoint was found and privileged proxy process
+inspection is unavailable from the remote tool. Successful transfers
+on one path do not guarantee sustained provider reliability.
+
+Live personal interrupted-download rerun with the corrected Saved Messages
+lookup passed (1 test / 46 assertions, exit 0, 138.302 seconds PHPUnit time).
+The actual TCP cut was after 66,801 download bytes; 66,930 bytes were observed
+on a new connection. The same operation retried after five seconds,
+completed with matching SHA-256 and verified deletion of the exact QA
+document. No production database, real user files or release gate changed.
+Final isolated browser/crypto regression: 54 passed / 3559 assertions,
+2 explicit live-only skips, exit 0.
