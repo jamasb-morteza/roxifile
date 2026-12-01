@@ -10,9 +10,9 @@ const page = readFileSync(
 test('file preview resolves a browser copy before preparing a remote download', () => {
     const preview = page.slice(
         page.indexOf('function preview('),
-        page.indexOf('const prepareDownloadForm'),
+        page.indexOf('const operationPoll'),
     );
-    assert.match(preview, /await resolveBrowserCopy\(vaultUserId, file.id,/);
+    assert.match(preview, /await resolveBrowserCopy\(\s*vaultUserId,\s*file\.id,/);
     assert.match(
         preview,
         /receiveEncryptedDownload\(file, null, true, local\)/,

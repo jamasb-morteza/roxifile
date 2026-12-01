@@ -50,8 +50,14 @@ import {
     selectedDownloadDriver,
 } from '@/lib/browserDownloads';
 import MediaViewer from '@/components/MediaViewer.vue';
-import { downloadToBrowser } from '@/lib/browserDownloadTransfer';
-import { downloadMediaBatch, type MediaDownloadProgress } from '@/lib/mediaDownloads';
+import {
+    downloadToBrowser,
+    preparedDownloadUrl,
+} from '@/lib/browserDownloadTransfer';
+import {
+    downloadMediaBatch,
+    type MediaDownloadProgress,
+} from '@/lib/mediaDownloads';
 import type { TranslationKey } from '@/lib/localization.js';
 import {
     decryptFile,
@@ -130,7 +136,13 @@ import type { ShareTarget } from '@/lib/fileShares';
 import SavedFileViews from '@/components/SavedFileViews.vue';
 import { savedFileFilters, type SavedFileView } from '@/lib/savedFileViews';
 
-type Tag = { id: number; name: string; color?: string | null; icon?: string | null; aliases?: string[] };
+type Tag = {
+    id: number;
+    name: string;
+    color?: string | null;
+    icon?: string | null;
+    aliases?: string[];
+};
 
 type FileEntry = ProtectedFileEntry & {
     encryption_header: string | null;
@@ -242,17 +254,44 @@ type Props = {
 const props = defineProps<Props>();
 const shareOpen = ref(false);
 const shareTarget = ref<ShareTarget | null>(null);
-function shareEntry(entry: FileEntry | DirectoryEntry, kind: 'file' | 'directory'): void {
-    if (kind === 'file' && (((entry as FileEntry).encryption_header !== null || (entry as FileEntry).metadata_protected || availableConnections.value.some(connection => connection.id === (entry as FileEntry).connection_id && connection.encryption_mode !== 'none')) || (entry as FileEntry).status !== 'uploaded')) {
-        toast.error(t('Some files are unavailable or encrypted and cannot be shared.'));
+function shareEntry(
+    entry: FileEntry | DirectoryEntry,
+    kind: 'file' | 'directory',
+): void {
+    if (
+        kind === 'file' &&
+        ((entry as FileEntry).encryption_header !== null ||
+            (entry as FileEntry).metadata_protected ||
+            availableConnections.value.some(
+                (connection) =>
+                    connection.id === (entry as FileEntry).connection_id &&
+                    connection.encryption_mode !== 'none',
+            ) ||
+            (entry as FileEntry).status !== 'uploaded')
+    ) {
+        toast.error(
+            t('Some files are unavailable or encrypted and cannot be shared.'),
+        );
         return;
     }
-    shareTarget.value = kind === 'directory' ? { kind: 'folder', name: entry.name, directory_id: entry.id } : { kind: 'files', name: entry.name, file_ids: [entry.id] };
+    shareTarget.value =
+        kind === 'directory'
+            ? { kind: 'folder', name: entry.name, directory_id: entry.id }
+            : { kind: 'files', name: entry.name, file_ids: [entry.id] };
     shareOpen.value = true;
 }
 function shareSelected(): void {
-    if (!selectedIds.value.length || selectedIds.value.length > 100 || privateConnection.value) return;
-    shareTarget.value = { kind: 'files', name: t('Selected files'), file_ids: [...selectedIds.value] };
+    if (
+        !selectedIds.value.length ||
+        selectedIds.value.length > 100 ||
+        privateConnection.value
+    )
+        return;
+    shareTarget.value = {
+        kind: 'files',
+        name: t('Selected files'),
+        file_ids: [...selectedIds.value],
+    };
     shareOpen.value = true;
 }
 const browserSaves = new Map<number, AbortController>();
@@ -306,18 +345,23 @@ const gridSortColumns = [
     { value: 'updated_at', label: 'Updated' },
 ] as const;
 type SortColumn = (typeof gridSortColumns)[number]['value'];
-const activeFilterCount = computed(() => [
-    connectionFilter.value !== '',
-    typeFilter.value !== 'all',
-    privateConnection.value ? tagFilter.value !== 'all' : serverTagIds.value.length > 0,
-    mimeFilter.value !== '',
-    descriptionFilter.value !== '',
-    minimumSize.value !== null,
-    maximumSize.value !== null,
-    createdAfter.value !== '',
-    createdBefore.value !== '',
-    searchEverywhere.value,
-].filter(Boolean).length);
+const activeFilterCount = computed(
+    () =>
+        [
+            connectionFilter.value !== '',
+            typeFilter.value !== 'all',
+            privateConnection.value
+                ? tagFilter.value !== 'all'
+                : serverTagIds.value.length > 0,
+            mimeFilter.value !== '',
+            descriptionFilter.value !== '',
+            minimumSize.value !== null,
+            maximumSize.value !== null,
+            createdAfter.value !== '',
+            createdBefore.value !== '',
+            searchEverywhere.value,
+        ].filter(Boolean).length,
+);
 
 function syncDraftFilters(): void {
     draftChatFilter.value = connectionFilter.value;
@@ -350,7 +394,11 @@ function updateDraftChat(value: AcceptableValue): void {
     }
 }
 function applyFilters(): void {
-    if (draftMinSize.value !== null && draftMaxSize.value !== null && draftMinSize.value > draftMaxSize.value) {
+    if (
+        draftMinSize.value !== null &&
+        draftMaxSize.value !== null &&
+        draftMinSize.value > draftMaxSize.value
+    ) {
         toast.error(t('Minimum size must not exceed maximum size.'));
         return;
     }
@@ -413,9 +461,15 @@ function visit(overrides: Record<string, unknown> = {}): void {
                 ? undefined
                 : mimeFilter.value || undefined,
             telegram_connection_id: connectionFilter.value || undefined,
-            description: privateConnection.value ? undefined : descriptionFilter.value || undefined,
-            min_size: privateConnection.value ? undefined : minimumSize.value ?? undefined,
-            max_size: privateConnection.value ? undefined : maximumSize.value ?? undefined,
+            description: privateConnection.value
+                ? undefined
+                : descriptionFilter.value || undefined,
+            min_size: privateConnection.value
+                ? undefined
+                : (minimumSize.value ?? undefined),
+            max_size: privateConnection.value
+                ? undefined
+                : (maximumSize.value ?? undefined),
             created_after: createdAfter.value || undefined,
             created_before: createdBefore.value || undefined,
             scope: searchEverywhere.value ? 'all' : 'folder',
@@ -501,7 +555,11 @@ function onSearchInput(): void {
 
 function openDirectory(id: number | null): void {
     if (activeSavedView.value) {
-        router.get(filesRoutes.index.url(), { directory_id: id ?? undefined }, { preserveState: false });
+        router.get(
+            filesRoutes.index.url(),
+            { directory_id: id ?? undefined },
+            { preserveState: false },
+        );
         return;
     }
     if (id !== null && serverTagIds.value.length > 0) {
@@ -513,15 +571,22 @@ function openDirectory(id: number | null): void {
 }
 
 function sortByColumn(column: SortColumn): void {
-    const direction = props.filters.sort === column
-        ? (props.filters.direction === 'asc' ? 'desc' : 'asc')
-        : (column === 'name' || column === 'file_type' ? 'asc' : 'desc');
+    const direction =
+        props.filters.sort === column
+            ? props.filters.direction === 'asc'
+                ? 'desc'
+                : 'asc'
+            : column === 'name' || column === 'file_type'
+              ? 'asc'
+              : 'desc';
     visit({ sort: column, direction, page: 1 });
 }
 
 function columnSortDirection(column: SortColumn): 'asc' | 'desc' | null {
     return props.filters.sort === column
-        ? (props.filters.direction === 'asc' ? 'asc' : 'desc')
+        ? props.filters.direction === 'asc'
+            ? 'asc'
+            : 'desc'
         : null;
 }
 
@@ -535,14 +600,25 @@ function toggleTrash(): void {
 
 function changePage(page: number): void {
     if (activeSavedView.value) {
-        router.get(filesRoutes.index.url(), { saved_search_id: activeSavedView.value.id, page }, { preserveState: true, preserveScroll: true });
+        router.get(
+            filesRoutes.index.url(),
+            { saved_search_id: activeSavedView.value.id, page },
+            { preserveState: true, preserveScroll: true },
+        );
         return;
     }
     visit({ page });
 }
 
 usePoll(30_000, {
-    only: ['files', 'directories', 'operations', 'workerStatus', 'active_saved_view', 'saved_view_unavailable'],
+    only: [
+        'files',
+        'directories',
+        'operations',
+        'workerStatus',
+        'active_saved_view',
+        'saved_view_unavailable',
+    ],
 });
 
 // ── Uploads (spec §20-23, §35) ──────────────────────────────────────
@@ -575,12 +651,15 @@ const availableConnections = computed(() => [
     ),
 ]);
 const connectionId = ref<number>(
-    props.filters.telegram_connection_id ?? (props.connections.length === 1 ? props.connections[0].id : 0),
+    props.filters.telegram_connection_id ??
+        (props.connections.length === 1 ? props.connections[0].id : 0),
 );
 watch(
     () => props.filters.telegram_connection_id,
     (chatId) => {
-        connectionId.value = chatId ?? (props.connections.length === 1 ? props.connections[0].id : 0);
+        connectionId.value =
+            chatId ??
+            (props.connections.length === 1 ? props.connections[0].id : 0);
     },
 );
 const selectedConnection = computed(() =>
@@ -596,30 +675,54 @@ const vaultGenerations = new Map<number, number>();
 const downloadAborts = new Set<AbortController>();
 const exportedDownloads = new Set<() => void>();
 const privateConnection = computed(() =>
-    activeSavedView.value ? undefined : availableConnections.value.find(
+    activeSavedView.value
+        ? undefined
+        : availableConnections.value.find(
+              (item) =>
+                  item.id === Number(connectionFilter.value) &&
+                  item.encryption_mode === 'contents_and_metadata',
+          ),
+);
+const savableConnections = computed(() =>
+    props.filter_connections.filter(
         (item) =>
-            item.id === Number(connectionFilter.value) &&
-            item.encryption_mode === 'contents_and_metadata',
+            !props.vault_connections.some(
+                (vault) =>
+                    vault.id === item.id &&
+                    vault.encryption_mode === 'contents_and_metadata',
+            ),
     ),
 );
-const savableConnections = computed(() => props.filter_connections.filter(item => !props.vault_connections.some(vault => vault.id === item.id && vault.encryption_mode === 'contents_and_metadata')));
-const currentSavedFilters = computed(() => activeSavedView.value?.filters ?? savedFileFilters(props.filters, props.directory?.id ?? null));
-watch(() => activeSavedView.value ? JSON.stringify(activeSavedView.value.filters) : null, (next, previous) => {
-    if (!next || next === previous) return;
-    const rules = activeSavedView.value!.filters;
-    search.value = rules.q ?? '';
-    descriptionFilter.value = rules.description ?? '';
-    minimumSize.value = rules.min_size;
-    maximumSize.value = rules.max_size;
-    typeFilter.value = rules.file_type ?? 'all';
-    mimeFilter.value = rules.mime_type ?? '';
-    connectionFilter.value = rules.telegram_connection_id === null ? '' : String(rules.telegram_connection_id);
-    createdAfter.value = rules.created_after ?? '';
-    createdBefore.value = rules.created_before ?? '';
-    serverTagIds.value = [...rules.tag_ids];
-    serverTagMode.value = rules.tag_mode;
-    searchEverywhere.value = rules.scope === 'all';
-});
+const currentSavedFilters = computed(
+    () =>
+        activeSavedView.value?.filters ??
+        savedFileFilters(props.filters, props.directory?.id ?? null),
+);
+watch(
+    () =>
+        activeSavedView.value
+            ? JSON.stringify(activeSavedView.value.filters)
+            : null,
+    (next, previous) => {
+        if (!next || next === previous) return;
+        const rules = activeSavedView.value!.filters;
+        search.value = rules.q ?? '';
+        descriptionFilter.value = rules.description ?? '';
+        minimumSize.value = rules.min_size;
+        maximumSize.value = rules.max_size;
+        typeFilter.value = rules.file_type ?? 'all';
+        mimeFilter.value = rules.mime_type ?? '';
+        connectionFilter.value =
+            rules.telegram_connection_id === null
+                ? ''
+                : String(rules.telegram_connection_id);
+        createdAfter.value = rules.created_after ?? '';
+        createdBefore.value = rules.created_before ?? '';
+        serverTagIds.value = [...rules.tag_ids];
+        serverTagMode.value = rules.tag_mode;
+        searchEverywhere.value = rules.scope === 'all';
+    },
+);
 
 const privateCatalog = ref<FileEntry[]>([]);
 const metadataLoading = ref(false);
@@ -702,10 +805,16 @@ async function loadPrivateCatalog(): Promise<void> {
                         directory_id: props.directory?.id,
                         scope: searchEverywhere.value ? 'all' : 'folder',
                         trash: props.filters.trash ? 1 : undefined,
-                        description: privateConnection.value ? undefined : descriptionFilter.value || undefined,
-            min_size: privateConnection.value ? undefined : minimumSize.value ?? undefined,
-            max_size: privateConnection.value ? undefined : maximumSize.value ?? undefined,
-            created_after: createdAfter.value || undefined,
+                        description: privateConnection.value
+                            ? undefined
+                            : descriptionFilter.value || undefined,
+                        min_size: privateConnection.value
+                            ? undefined
+                            : (minimumSize.value ?? undefined),
+                        max_size: privateConnection.value
+                            ? undefined
+                            : (maximumSize.value ?? undefined),
+                        created_after: createdAfter.value || undefined,
                         created_before: createdBefore.value || undefined,
                         per_page: 100,
                         page,
@@ -926,11 +1035,6 @@ function lockVault(id: number): void {
         );
     }
     vaultGenerations.set(id, (vaultGenerations.get(id) ?? 0) + 1);
-    exportDestinations.clear();
-    for (const [operationId, pending] of pendingDownloads.value) {
-        if (pending.file.connection_id === id)
-            pendingDownloads.value.delete(operationId);
-    }
     for (const card of uploadCards.value) {
         if (card.connectionId === id && card.status === 'uploading') {
             card.abort.abort();
@@ -945,6 +1049,7 @@ function lockVault(id: number): void {
 
 onBeforeUnmount(() => {
     for (const id of vaultKeys.keys()) lockVault(id);
+    for (const abort of downloadAborts) abort.abort();
     for (const card of uploadCards.value) card.abort.abort();
     uploadForm.cancel();
     catalogAbort?.abort();
@@ -955,6 +1060,7 @@ watch(
     (id) => {
         if (Number(id) !== vaultUserId) {
             previewOpen.value = false;
+            for (const abort of downloadAborts) abort.abort();
             for (const key of vaultKeys.keys()) lockVault(key);
         }
     },
@@ -993,7 +1099,12 @@ function fileChatName(file: FileEntry): string {
     const chat = props.filter_connections.find(
         (item) => item.id === file.connection_id,
     );
-    return chat?.chat_title || chat?.name || file.telegram.connection || t('Unknown chat');
+    return (
+        chat?.chat_title ||
+        chat?.name ||
+        file.telegram.connection ||
+        t('Unknown chat')
+    );
 }
 function openUploadPicker(): void {
     if (activeSavedView.value) return;
@@ -1019,9 +1130,18 @@ function confirmUploadDestination(): void {
 }
 const dragging = ref(false);
 
-function enqueueUploads(list: FileList | globalThis.File[] | null, destinationChosen = false): void {
+function enqueueUploads(
+    list: FileList | globalThis.File[] | null,
+    destinationChosen = false,
+): void {
     if (activeSavedView.value) return;
-    if (list && list.length && isCombinedView.value && props.connections.length > 1 && !destinationChosen) {
+    if (
+        list &&
+        list.length &&
+        isCombinedView.value &&
+        props.connections.length > 1 &&
+        !destinationChosen
+    ) {
         pendingUploadFiles.value = Array.from(list);
         uploadDestinationId.value = null;
         uploadDestinationOpen.value = true;
@@ -1216,7 +1336,13 @@ function dismissUpload(card: UploadCard): void {
 
 function refetch(): void {
     router.reload({
-        only: ['files', 'directories', 'operations', 'active_saved_view', 'saved_view_unavailable'],
+        only: [
+            'files',
+            'directories',
+            'operations',
+            'active_saved_view',
+            'saved_view_unavailable',
+        ],
         onSuccess: () => {
             void refreshTagOptions();
         },
@@ -1245,25 +1371,34 @@ const folderTagSearch = ref('');
 const folderTagForm = useHttp({ tag_ids: [] as number[] });
 const folderTagOptions = computed(() => {
     const query = folderTagSearch.value.trim().toLocaleLowerCase();
-    return tagOptions.value.filter(tag => !query || [tag.name, ...(tag.aliases ?? [])].some(name => name.toLocaleLowerCase().includes(query)));
+    return tagOptions.value.filter(
+        (tag) =>
+            !query ||
+            [tag.name, ...(tag.aliases ?? [])].some((name) =>
+                name.toLocaleLowerCase().includes(query),
+            ),
+    );
 });
 async function openFolderTags(folder: DirectoryEntry): Promise<void> {
     folderTagTarget.value = folder;
     folderTagSearch.value = '';
     folderTagForm.reset();
-    folderTagForm.tag_ids = folder.tags.map(tag => tag.id);
+    folderTagForm.tag_ids = folder.tags.map((tag) => tag.id);
     folderTagOpen.value = true;
     await refreshTagOptions();
 }
 function saveFolderTags(): void {
     if (!folderTagTarget.value) return;
-    folderTagForm.put(updateDirectoryTags({ directory: folderTagTarget.value.id }).url, {
-        onSuccess: () => {
-            folderTagOpen.value = false;
-            toast.success(t('Folder tags saved'));
-            refetch();
+    folderTagForm.put(
+        updateDirectoryTags({ directory: folderTagTarget.value.id }).url,
+        {
+            onSuccess: () => {
+                folderTagOpen.value = false;
+                toast.success(t('Folder tags saved'));
+                refetch();
+            },
         },
-    });
+    );
 }
 const newFolderForm = useHttp({ name: '', parent_id: null as number | null });
 
@@ -1445,7 +1580,9 @@ function submitMove(): void {
 }
 
 const selectedIds = ref<number[]>([]);
-const selectablePageIds = computed(() => fileListing.value.data.map((file) => file.id));
+const selectablePageIds = computed(() =>
+    fileListing.value.data.map((file) => file.id),
+);
 const allPageFilesSelected = computed(
     () =>
         selectablePageIds.value.length > 0 &&
@@ -1468,26 +1605,65 @@ type BulkTagMode = 'add' | 'remove' | 'replace';
 const bulkTagMode = ref<BulkTagMode>('add');
 const bulkReplacementDraft = ref('');
 const bulkTagError = ref('');
-const bulkChangeTagForm = useHttp({ file_ids: [] as number[], tags: [] as string[], replacement_tags: [] as string[] });
-const bulkTagChoices = computed(() => privateConnection.value ? displayedTagOptions.value : tagOptions.value);
+const bulkChangeTagForm = useHttp({
+    file_ids: [] as number[],
+    tags: [] as string[],
+    replacement_tags: [] as string[],
+});
+const bulkTagChoices = computed(() =>
+    privateConnection.value ? displayedTagOptions.value : tagOptions.value,
+);
 function parseTagNames(value: string): string[] {
-    return [...new Set(value.split(',').map(tag => tag.trim()).filter(Boolean))];
+    return [
+        ...new Set(
+            value
+                .split(',')
+                .map((tag) => tag.trim())
+                .filter(Boolean),
+        ),
+    ];
 }
-function transformFileTags(current: string[], source: string[], replacement: string[], mode: BulkTagMode): string[] {
+function transformFileTags(
+    current: string[],
+    source: string[],
+    replacement: string[],
+    mode: BulkTagMode,
+): string[] {
     if (mode === 'add') return [...new Set([...current, ...source])];
-    if (!current.some(tag => source.includes(tag))) return current;
-    return [...new Set([...current.filter(tag => !source.includes(tag)), ...(mode === 'replace' ? replacement : [])])];
+    if (!current.some((tag) => source.includes(tag))) return current;
+    return [
+        ...new Set([
+            ...current.filter((tag) => !source.includes(tag)),
+            ...(mode === 'replace' ? replacement : []),
+        ]),
+    ];
 }
 function bulkTagSuggestions(value: string): Tag[] {
     const token = value.split(',').at(-1)?.trim().toLocaleLowerCase() ?? '';
-    const exact = bulkTagChoices.value.some(tag => [tag.name, ...(tag.aliases ?? [])].some(name => name.toLocaleLowerCase() === token));
-    return bulkTagChoices.value.filter(tag => !token || exact || [tag.name, ...(tag.aliases ?? [])].some(name => name.toLocaleLowerCase().includes(token)));
+    const exact = bulkTagChoices.value.some((tag) =>
+        [tag.name, ...(tag.aliases ?? [])].some(
+            (name) => name.toLocaleLowerCase() === token,
+        ),
+    );
+    return bulkTagChoices.value.filter(
+        (tag) =>
+            !token ||
+            exact ||
+            [tag.name, ...(tag.aliases ?? [])].some((name) =>
+                name.toLocaleLowerCase().includes(token),
+            ),
+    );
 }
 function appendBulkTag(name: string, replacement = false): void {
     const draft = replacement ? bulkReplacementDraft : bulkTagDraft;
-    const parts = draft.value.split(',').map(part => part.trim());
+    const parts = draft.value.split(',').map((part) => part.trim());
     const last = parts.at(-1) ?? '';
-    if (last && !bulkTagChoices.value.some(tag => [tag.name, ...(tag.aliases ?? [])].includes(last))) {
+    if (
+        last &&
+        !bulkTagChoices.value.some((tag) =>
+            [tag.name, ...(tag.aliases ?? [])].includes(last),
+        )
+    ) {
         parts.pop();
     }
     draft.value = [...new Set([...parts.filter(Boolean), name])].join(', ');
@@ -1509,40 +1685,72 @@ const bulkDeleteForm = useHttp({ file_ids: [] as number[] });
 async function tagSelectedFiles(): Promise<void> {
     const mode = bulkTagMode.value;
     const tags = parseTagNames(bulkTagDraft.value);
-    const replacements = mode === 'replace' ? parseTagNames(bulkReplacementDraft.value) : [];
+    const replacements =
+        mode === 'replace' ? parseTagNames(bulkReplacementDraft.value) : [];
     bulkTagError.value = '';
     if (bulkChangeTagForm.processing) return;
     if (mode === 'replace' && !replacements.length) {
         bulkTagError.value = t('Choose at least one replacement tag.');
         return;
     }
-    if (tags.length > 20 || replacements.length > 20 || [...tags, ...replacements].some(tag => tag.length > 32)) {
-        bulkTagError.value = t('Choose up to 20 tags per field, each at most 32 characters.');
+    if (
+        tags.length > 20 ||
+        replacements.length > 20 ||
+        [...tags, ...replacements].some((tag) => tag.length > 32)
+    ) {
+        bulkTagError.value = t(
+            'Choose up to 20 tags per field, each at most 32 characters.',
+        );
         return;
     }
-    if (tags.some(tag => replacements.includes(tag))) {
-        bulkTagError.value = t('Source and replacement tags must be different.');
+    if (tags.some((tag) => replacements.includes(tag))) {
+        bulkTagError.value = t(
+            'Source and replacement tags must be different.',
+        );
         return;
     }
-    if (!selectedIds.value.length || !tags.length || bulkTagForm.processing || privateBulkTagProcessing.value) {
+    if (
+        !selectedIds.value.length ||
+        !tags.length ||
+        bulkTagForm.processing ||
+        privateBulkTagProcessing.value
+    ) {
         return;
     }
 
     if (privateConnection.value) {
         privateBulkTagProcessing.value = true;
         try {
-            const files = fileListing.value.data.filter(item => selectedIds.value.includes(item.id));
-            if (files.length !== selectedIds.value.length || files.some(file => !file.metadata_unlocked)) {
-                bulkTagError.value = t('One or more selected files are unavailable.');
+            const files = fileListing.value.data.filter((item) =>
+                selectedIds.value.includes(item.id),
+            );
+            if (
+                files.length !== selectedIds.value.length ||
+                files.some((file) => !file.metadata_unlocked)
+            ) {
+                bulkTagError.value = t(
+                    'One or more selected files are unavailable.',
+                );
                 return;
             }
             let updated = 0;
             for (const file of files) {
-                const current = file.tags.map(tag => tag.name);
-                const next = transformFileTags(current, tags, replacements, mode);
-                if (next.length === current.length && next.every((tag, index) => tag === current[index])) continue;
+                const current = file.tags.map((tag) => tag.name);
+                const next = transformFileTags(
+                    current,
+                    tags,
+                    replacements,
+                    mode,
+                );
+                if (
+                    next.length === current.length &&
+                    next.every((tag, index) => tag === current[index])
+                )
+                    continue;
                 if (!(await saveProtectedMetadata(file, { tags: next }))) {
-                    bulkTagError.value = t('Some changes could not be saved. Review the selected files before retrying.');
+                    bulkTagError.value = t(
+                        'Some changes could not be saved. Review the selected files before retrying.',
+                    );
                     return;
                 }
                 updated++;
@@ -1650,20 +1858,39 @@ async function saveSelectedOffline(): Promise<void> {
     const ids = [...selectedIds.value];
     try {
         const completed = await availableBrowserCopyIds(vaultUserId);
-        if (ids.every(id => completed.has(id))) return;
+        if (ids.every((id) => completed.has(id))) return;
         const driver = await selectedDownloadDriver(vaultUserId);
         const result = await downloadMediaBatch(
             ids,
             completed,
             request.signal,
-            (id, signal, progress) => downloadToBrowser(vaultUserId, id, signal, progress, driver),
-            update => { bulkOfflineProgress.value = update; },
+            (id, signal, progress) =>
+                downloadToBrowser(vaultUserId, id, signal, progress, driver),
+            (update) => {
+                bulkOfflineProgress.value = update;
+            },
         );
-        if (result.saved.length) toast.success(t(':count files saved offline', { count: result.saved.length }));
-        if (result.failures.length) toast.error(t(result.failures[0].message as TranslationKey));
-        if (result.cancelled) toast.info(t('Browser download canceled. Any previous complete copy is preserved.'));
+        if (result.saved.length)
+            toast.success(
+                t(':count files saved offline', { count: result.saved.length }),
+            );
+        if (result.failures.length)
+            toast.error(t(result.failures[0].message as TranslationKey));
+        if (result.cancelled)
+            toast.info(
+                t(
+                    'Browser download canceled. Any previous complete copy is preserved.',
+                ),
+            );
     } catch (cause) {
-        if (!request.signal.aborted) toast.error(t((cause instanceof Error ? cause.message : 'Offline storage usage is unavailable.') as TranslationKey));
+        if (!request.signal.aborted)
+            toast.error(
+                t(
+                    (cause instanceof Error
+                        ? cause.message
+                        : 'Offline storage usage is unavailable.') as TranslationKey,
+                ),
+            );
     } finally {
         bulkOfflineRequest.value = undefined;
         bulkOfflineProgress.value = undefined;
@@ -1841,9 +2068,7 @@ function purgeEntry(entry: { id: number }, kind: EntryKind): void {
     });
 }
 
-const pendingDownloads = ref(
-    new Map<number, { file: FileEntry; preview: boolean }>(),
-);
+const preparingDownloads = new Map<string, AbortController>();
 const previewOpen = ref(false);
 const previewFile = ref<FileEntry | null>(null);
 const previewUrl = ref('');
@@ -1901,9 +2126,6 @@ watch(
             clearPreviewResources();
             previewUrl.value = '';
             previewFile.value = null;
-            for (const [id, pending] of pendingDownloads.value) {
-                if (pending.preview) pendingDownloads.value.delete(id);
-            }
         }
     },
     { flush: 'sync' },
@@ -1917,9 +2139,6 @@ async function preview(file: FileEntry): Promise<void> {
     }
     previewGeneration++;
     clearPreviewResources();
-    for (const [id, pending] of pendingDownloads.value) {
-        if (pending.preview) pendingDownloads.value.delete(id);
-    }
     previewFile.value = file;
     previewUrl.value = '';
     previewError.value = '';
@@ -1989,9 +2208,14 @@ async function preview(file: FileEntry): Promise<void> {
         return;
     }
     const generation = previewGeneration;
-    const saved = await resolveBrowserCopy(vaultUserId, file.id, undefined, (copy) =>
-        copy.size === file.size && copy.encryption_header === (file.encryption_header ?? null) &&
-        copy.connection_id === (file.connection_id ?? null),
+    const saved = await resolveBrowserCopy(
+        vaultUserId,
+        file.id,
+        undefined,
+        (copy) =>
+            copy.size === file.size &&
+            copy.encryption_header === (file.encryption_header ?? null) &&
+            copy.connection_id === (file.connection_id ?? null),
     ).catch(() => null);
     const local = saved?.file;
     if (generation !== previewGeneration || !previewOpen.value) return;
@@ -2010,7 +2234,6 @@ async function preview(file: FileEntry): Promise<void> {
 
     void download(file, true);
 }
-const prepareDownloadForm = useHttp({});
 const operationPoll = usePoll(
     2000,
     { only: ['operations'] },
@@ -2020,7 +2243,6 @@ const operationPoll = usePoll(
 type SaveHandle = {
     createWritable: () => Promise<FileSystemWritableFileStream>;
 };
-const exportDestinations = new Map<number, SaveHandle>();
 async function download(file: FileEntry, showPreview = false): Promise<void> {
     const requestPreviewGeneration = previewGeneration;
     if (
@@ -2045,106 +2267,93 @@ async function download(file: FileEntry, showPreview = false): Promise<void> {
         );
         return;
     }
-    if (
-        file.encryption_header &&
-        file.size > 32 * 1024 * 1024 &&
-        !showPreview
-    ) {
-        const picker = (
-            window as Window & {
-                showSaveFilePicker?: (options: {
-                    suggestedName: string;
-                }) => Promise<SaveHandle>;
-            }
-        ).showSaveFilePicker;
-        if (!picker) {
-            toast.error(
-                'This browser cannot safely export encrypted files larger than 32 MiB. Use a browser with Save File support.',
-            );
-            return;
-        }
-        try {
-            exportDestinations.set(
-                file.id,
-                await picker.call(window, { suggestedName: file.name }),
-            );
-        } catch {
-            return;
-        }
-    }
-    toast.info('Preparing download…');
-    prepareDownloadForm.post(
-        filesRoutes.prepareDownload({ file: file.id }).url,
-        {
-            onSuccess: (response) => {
-                if (
-                    showPreview &&
-                    requestPreviewGeneration !== previewGeneration
-                )
-                    return;
-                if (
-                    file.encryption_header &&
-                    file.connection_id !== null &&
-                    (vaultGenerations.get(file.connection_id) ?? 0) !==
-                        generation
-                ) {
-                    exportDestinations.delete(file.id);
-                    return;
-                }
-                const operation = response as {
-                    operation_id: number;
-                    status: string;
-                };
-                if (operation.status === 'completed') {
-                    receiveDownload(file, operation.operation_id, showPreview);
-                } else {
-                    pendingDownloads.value.set(operation.operation_id, {
-                        file,
-                        preview: showPreview,
-                    });
-                    operationPoll.start();
-                    refetch();
-                }
-            },
-            onError: () => {
-                if (
-                    showPreview &&
-                    requestPreviewGeneration === previewGeneration
-                )
-                    previewError.value = 'Preparation failed. Try again.';
-                toast.error('The download could not be prepared.');
-            },
-            onHttpException: () => {
-                if (
-                    showPreview &&
-                    requestPreviewGeneration === previewGeneration
-                )
-                    previewError.value = 'Preparation failed. Try again.';
-                toast.error('The download could not be prepared.');
-                return false;
-            },
-        },
-    );
-}
+    const requestKey = `${file.id}:${showPreview ? 'preview' : 'export'}`;
+    const previous = preparingDownloads.get(requestKey);
+    if (previous && !previous.signal.aborted) return;
+    const abort = new AbortController();
+    preparingDownloads.set(requestKey, abort);
+    downloadAborts.add(abort);
+    if (showPreview) previewAbort = abort;
+    const stillCurrent = (): boolean =>
+        !abort.signal.aborted &&
+        sessionUserId.value === vaultUserId &&
+        (!showPreview ||
+            (previewOpen.value &&
+                requestPreviewGeneration === previewGeneration)) &&
+        (!file.encryption_header ||
+            (file.connection_id !== null &&
+                vaultKeys.has(file.connection_id) &&
+                (vaultGenerations.get(file.connection_id) ?? 0) ===
+                    generation));
 
-function receiveDownload(
-    file: FileEntry,
-    operationId: number,
-    showPreview = false,
-): void {
-    const url = filesRoutes.download(
-        { file: file.id },
-        { query: { operation_id: operationId, inline: showPreview ? 1 : 0 } },
-    ).url;
-    if (file.encryption_header) {
-        void receiveEncryptedDownload(file, url, showPreview);
-        return;
-    }
-    if (showPreview) {
-        if (previewOpen.value && previewFile.value?.id === file.id)
+    let exportDestination: SaveHandle | undefined;
+    try {
+        if (
+            file.encryption_header &&
+            file.size > 32 * 1024 * 1024 &&
+            !showPreview
+        ) {
+            const picker = (
+                window as Window & {
+                    showSaveFilePicker?: (options: {
+                        suggestedName: string;
+                    }) => Promise<SaveHandle>;
+                }
+            ).showSaveFilePicker;
+            if (!picker) {
+                toast.error(
+                    'This browser cannot safely export encrypted files larger than 32 MiB. Use a browser with Save File support.',
+                );
+                return;
+            }
+            const handle = await picker.call(window, {
+                suggestedName: file.name,
+            });
+            if (!stillCurrent()) return;
+            exportDestination = handle;
+        }
+        toast.info('Preparing download…');
+        // Wait on the individual operation, not on a partial Inertia page reload.
+        // Regular downloads use the authenticated session, not offline storage scope.
+        const url = await preparedDownloadUrl(
+            file.id,
+            AbortSignal.any([abort.signal, AbortSignal.timeout(300_000)]),
+            showPreview,
+            null,
+        );
+        if (!stillCurrent()) return;
+        if (file.encryption_header) {
+            await receiveEncryptedDownload(
+                file,
+                url,
+                showPreview,
+                undefined,
+                exportDestination,
+            );
+        } else if (showPreview) {
             previewUrl.value = url;
-    } else {
-        window.location.href = url;
+        } else {
+            window.location.href = url;
+        }
+    } catch (error) {
+        if (
+            !stillCurrent() ||
+            (error instanceof Error && error.name === 'AbortError')
+        )
+            return;
+        const message =
+            error instanceof Error && error.name === 'TimeoutError'
+                ? 'Download preparation timed out. Try again.'
+                : error instanceof Error
+                  ? error.message
+                  : 'The download could not be prepared. Try again.';
+        if (showPreview) previewError.value = message;
+        toast.error(message);
+    } finally {
+        if (preparingDownloads.get(requestKey) === abort)
+            preparingDownloads.delete(requestKey);
+        if (previewAbort === abort) previewAbort = undefined;
+        downloadAborts.delete(abort);
     }
 }
 
@@ -2153,6 +2362,7 @@ async function receiveEncryptedDownload(
     url: string | null,
     showPreview = false,
     local?: File,
+    exportDestination?: SaveHandle,
 ): Promise<void> {
     const key =
         file.connection_id === null
@@ -2172,8 +2382,9 @@ async function receiveEncryptedDownload(
     let plaintext: StagedFile | undefined;
     let destination: FileSystemWritableFileStream | undefined;
     try {
-        destination = await exportDestinations.get(file.id)?.createWritable();
-        exportDestinations.delete(file.id);
+        if (!showPreview)
+            destination = await exportDestination?.createWritable();
+        abort.signal.throwIfAborted();
         if (local) {
             ciphertext = { file: local, dispose: async () => {} };
         } else if (url) {
@@ -2301,7 +2512,10 @@ async function receiveEncryptedDownload(
         const anchor = document.createElement('a');
         anchor.href = objectUrl;
         anchor.download = file.name;
+        document.body.appendChild(anchor);
         anchor.click();
+        anchor.remove();
+        toast.success('File decrypted. Download started.');
         plaintext = undefined;
         setTimeout(release, 60_000);
     } catch (error) {
@@ -2337,12 +2551,9 @@ watch(
     () => props.operations,
     async (operations) => {
         const snapshots = [...operations];
-        const watchedIds = [
-            ...pendingDownloads.value.keys(),
-            ...uploadCards.value
-                .filter((card) => card.status === 'processing')
-                .map((card) => card.operationId),
-        ]
+        const watchedIds = uploadCards.value
+            .filter((card) => card.status === 'processing')
+            .map((card) => card.operationId)
             .filter((id): id is number => id !== undefined)
             .filter(
                 (id) =>
@@ -2371,24 +2582,6 @@ watch(
         for (const operation of snapshots) {
             if (operation.operation === 'upload')
                 uploadTracker.record(operation, uploadCards.value);
-            const pending = pendingDownloads.value.get(operation.operation_id);
-            if (!pending) continue;
-            if (operation.status === 'completed') {
-                pendingDownloads.value.delete(operation.operation_id);
-                receiveDownload(
-                    pending.file,
-                    operation.operation_id,
-                    pending.preview,
-                );
-            } else if (
-                ['failed', 'cancelled', 'needs_review'].includes(
-                    operation.status,
-                )
-            ) {
-                pendingDownloads.value.delete(operation.operation_id);
-                previewError.value = 'Preparation failed. Try again.';
-                toast.error('Download preparation failed. Please try again.');
-            }
         }
         if (
             operations.some((operation) =>
@@ -2402,7 +2595,7 @@ watch(
             )
         ) {
             operationPoll.start();
-        } else if (pendingDownloads.value.size === 0) {
+        } else {
             operationPoll.stop();
         }
     },
@@ -2567,7 +2760,7 @@ const { t } = useLocalization();
                             ($event.target as HTMLInputElement).files,
                             true,
                         );
-                        ($event.target as HTMLInputElement).value = ''
+                        ($event.target as HTMLInputElement).value = '';
                     "
                 />
             </div>
@@ -2575,11 +2768,29 @@ const { t } = useLocalization();
         <div class="flex flex-wrap items-center justify-between gap-3">
             <Heading
                 variant="small"
-                :title="activeSavedView?.name ?? (filters.trash ? 'Trash' : (directory?.name ?? (selectedChatName || t('File Manager'))))"
-                :description="activeSavedView ? t('Virtual view — files remain in their original folders.') : (selectedChatName ? t('Files in this storage chat') : t('Files from all storage chats'))"
+                :title="
+                    activeSavedView?.name ??
+                    (filters.trash
+                        ? 'Trash'
+                        : (directory?.name ??
+                          (selectedChatName || t('File Manager'))))
+                "
+                :description="
+                    activeSavedView
+                        ? t(
+                              'Virtual view — files remain in their original folders.',
+                          )
+                        : selectedChatName
+                          ? t('Files in this storage chat')
+                          : t('Files from all storage chats')
+                "
             />
 
-            <Badge v-if="selectedChatName" variant="secondary" data-test="active-storage-chat">
+            <Badge
+                v-if="selectedChatName"
+                variant="secondary"
+                data-test="active-storage-chat"
+            >
                 {{ selectedChatName }}
             </Badge>
             <Button v-if="!availableConnections.length" size="sm" as-child>
@@ -2591,7 +2802,11 @@ const { t } = useLocalization();
                 <DialogHeader>
                     <DialogTitle>{{ t('Choose a storage chat') }}</DialogTitle>
                     <DialogDescription>
-                        {{ t('Select which Telegram chat should store these files.') }}
+                        {{
+                            t(
+                                'Select which Telegram chat should store these files.',
+                            )
+                        }}
                     </DialogDescription>
                 </DialogHeader>
                 <Select v-model="uploadDestinationId">
@@ -2603,13 +2818,25 @@ const { t } = useLocalization();
                             v-for="connection in props.connections"
                             :key="connection.id"
                             :value="connection.id"
-                        >{{ connection.name }}</SelectItem>
+                            >{{ connection.name }}</SelectItem
+                        >
                     </SelectContent>
                 </Select>
                 <DialogFooter>
-                    <Button variant="outline" @click="uploadDestinationOpen = false">{{ t('Cancel') }}</Button>
-                    <Button :disabled="!uploadDestinationId" @click="confirmUploadDestination">
-                        {{ pendingUploadFiles.length ? t('Upload files') : t('Choose files') }}
+                    <Button
+                        variant="outline"
+                        @click="uploadDestinationOpen = false"
+                        >{{ t('Cancel') }}</Button
+                    >
+                    <Button
+                        :disabled="!uploadDestinationId"
+                        @click="confirmUploadDestination"
+                    >
+                        {{
+                            pendingUploadFiles.length
+                                ? t('Upload files')
+                                : t('Choose files')
+                        }}
                     </Button>
                 </DialogFooter>
             </DialogContent>
@@ -2622,7 +2849,6 @@ const { t } = useLocalization();
             To upload files, first connect a Telegram group or channel in
             Storage Chats.
         </p>
-
 
         <p
             v-if="privateConnection"
@@ -2647,11 +2873,22 @@ const { t } = useLocalization();
             </Badge>
         </div>
 
-        <p v-if="activeSavedView && saved_view_unavailable" class="text-destructive text-sm" role="alert">
-            {{ t('A saved view contains an unavailable tag, folder or storage source.') }}
+        <p
+            v-if="activeSavedView && saved_view_unavailable"
+            class="text-destructive text-sm"
+            role="alert"
+        >
+            {{
+                t(
+                    'A saved view contains an unavailable tag, folder or storage source.',
+                )
+            }}
         </p>
         <!-- Toolbar -->
-        <div class="flex flex-wrap items-center gap-2" data-test="file-manager-toolbar">
+        <div
+            class="flex flex-wrap items-center gap-2"
+            data-test="file-manager-toolbar"
+        >
             <div class="relative min-w-0 flex-1 basis-48 sm:max-w-xs">
                 <Search
                     class="text-muted-foreground pointer-events-none absolute start-2.5 top-2 size-4"
@@ -2699,7 +2936,9 @@ const { t } = useLocalization();
                     >
                         <SlidersHorizontal class="size-4" />
                         Filters
-                        <Badge v-if="activeFilterCount" variant="secondary">{{ activeFilterCount }}</Badge>
+                        <Badge v-if="activeFilterCount" variant="secondary">{{
+                            activeFilterCount
+                        }}</Badge>
                     </Button>
                 </SheetTrigger>
                 <SheetContent
@@ -2724,19 +2963,27 @@ const { t } = useLocalization();
                                 :model-value="draftChatFilter || 'all'"
                                 @update:model-value="updateDraftChat"
                             >
-                                <SelectTrigger class="w-full" data-test="chat-filter" aria-label="Filter by chat">
+                                <SelectTrigger
+                                    class="w-full"
+                                    data-test="chat-filter"
+                                    aria-label="Filter by chat"
+                                >
                                     <SelectValue placeholder="All chats" />
                                 </SelectTrigger>
                                 <SelectContent>
-                                    <SelectItem value="all">All chats</SelectItem>
+                                    <SelectItem value="all"
+                                        >All chats</SelectItem
+                                    >
                                     <SelectItem
                                         v-for="connection in filter_connections"
                                         :key="connection.id"
                                         :value="String(connection.id)"
                                     >
-                                        {{ connection.chat_title
-                                            ? `${connection.chat_title} (${connection.name})`
-                                            : connection.name }}
+                                        {{
+                                            connection.chat_title
+                                                ? `${connection.chat_title} (${connection.name})`
+                                                : connection.name
+                                        }}
                                     </SelectItem>
                                 </SelectContent>
                             </Select>
@@ -2744,19 +2991,36 @@ const { t } = useLocalization();
                         <div class="space-y-2">
                             <Label>File type</Label>
                             <Select v-model="draftTypeFilter">
-                                <SelectTrigger class="w-full" data-test="type-filter">
+                                <SelectTrigger
+                                    class="w-full"
+                                    data-test="type-filter"
+                                >
                                     <SelectValue placeholder="All types" />
                                 </SelectTrigger>
                                 <SelectContent>
-                                    <SelectItem value="all">All types</SelectItem>
-                                    <SelectItem value="image">Images</SelectItem>
-                                    <SelectItem value="video">Videos</SelectItem>
+                                    <SelectItem value="all"
+                                        >All types</SelectItem
+                                    >
+                                    <SelectItem value="image"
+                                        >Images</SelectItem
+                                    >
+                                    <SelectItem value="video"
+                                        >Videos</SelectItem
+                                    >
                                     <SelectItem value="audio">Audio</SelectItem>
                                     <SelectItem value="pdf">PDF</SelectItem>
-                                    <SelectItem value="document">Documents</SelectItem>
-                                    <SelectItem value="spreadsheet">Spreadsheets</SelectItem>
-                                    <SelectItem value="presentation">Presentations</SelectItem>
-                                    <SelectItem value="archive">Archives</SelectItem>
+                                    <SelectItem value="document"
+                                        >Documents</SelectItem
+                                    >
+                                    <SelectItem value="spreadsheet"
+                                        >Spreadsheets</SelectItem
+                                    >
+                                    <SelectItem value="presentation"
+                                        >Presentations</SelectItem
+                                    >
+                                    <SelectItem value="archive"
+                                        >Archives</SelectItem
+                                    >
                                     <SelectItem value="text">Text</SelectItem>
                                     <SelectItem value="other">Other</SelectItem>
                                 </SelectContent>
@@ -2862,11 +3126,53 @@ const { t } = useLocalization();
                                 v-model="draftMimeFilter"
                                 placeholder="application/pdf"
                         /></label>
-                        <template v-if="!availableConnections.some(item => item.id === Number(draftChatFilter) && item.encryption_mode === 'contents_and_metadata')">
-                            <label class="grid gap-1 text-sm">{{ t('Description contains') }}<Input v-model="draftDescription" maxlength="255" /></label>
+                        <template
+                            v-if="
+                                !availableConnections.some(
+                                    (item) =>
+                                        item.id === Number(draftChatFilter) &&
+                                        item.encryption_mode ===
+                                            'contents_and_metadata',
+                                )
+                            "
+                        >
+                            <label class="grid gap-1 text-sm"
+                                >{{ t('Description contains')
+                                }}<Input
+                                    v-model="draftDescription"
+                                    maxlength="255"
+                            /></label>
                             <div class="grid grid-cols-2 gap-2">
-                                <label class="grid gap-1 text-sm">{{ t('Minimum size (bytes)') }}<Input :model-value="draftMinSize ?? ''" type="number" min="0" step="1" @update:model-value="value => draftMinSize = value === '' ? null : Number(value)" /></label>
-                                <label class="grid gap-1 text-sm">{{ t('Maximum size (bytes)') }}<Input :model-value="draftMaxSize ?? ''" type="number" min="0" step="1" @update:model-value="value => draftMaxSize = value === '' ? null : Number(value)" /></label>
+                                <label class="grid gap-1 text-sm"
+                                    >{{ t('Minimum size (bytes)')
+                                    }}<Input
+                                        :model-value="draftMinSize ?? ''"
+                                        type="number"
+                                        min="0"
+                                        step="1"
+                                        @update:model-value="
+                                            (value) =>
+                                                (draftMinSize =
+                                                    value === ''
+                                                        ? null
+                                                        : Number(value))
+                                        "
+                                /></label>
+                                <label class="grid gap-1 text-sm"
+                                    >{{ t('Maximum size (bytes)')
+                                    }}<Input
+                                        :model-value="draftMaxSize ?? ''"
+                                        type="number"
+                                        min="0"
+                                        step="1"
+                                        @update:model-value="
+                                            (value) =>
+                                                (draftMaxSize =
+                                                    value === ''
+                                                        ? null
+                                                        : Number(value))
+                                        "
+                                /></label>
                             </div>
                         </template>
                         <label class="text-sm"
@@ -2885,16 +3191,37 @@ const { t } = useLocalization();
                                 type="checkbox"
                             />Search all folders</label
                         >
-                        <div class="flex items-center justify-between gap-2 pt-2">
-                            <Button type="button" variant="ghost" size="sm" @click="clearDraftFilters">
+                        <div
+                            class="flex items-center justify-between gap-2 pt-2"
+                        >
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                @click="clearDraftFilters"
+                            >
                                 Clear filters
                             </Button>
-                            <Button type="submit" size="sm">Apply filters</Button>
+                            <Button type="submit" size="sm"
+                                >Apply filters</Button
+                            >
                         </div>
                     </form>
                 </SheetContent>
             </Sheet>
-            <SavedFileViews :views="saved_views ?? []" :active="activeSavedView" :current="currentSavedFilters" :can-save-current="!privateConnection && !filters.trash && !saved_view_unavailable" :tags="tagOptions" :connections="savableConnections" :directory="directory" />
+            <SavedFileViews
+                :views="saved_views ?? []"
+                :active="activeSavedView"
+                :current="currentSavedFilters"
+                :can-save-current="
+                    !privateConnection &&
+                    !filters.trash &&
+                    !saved_view_unavailable
+                "
+                :tags="tagOptions"
+                :connections="savableConnections"
+                :directory="directory"
+            />
             <ConnectionVault
                 v-if="
                     selectedConnection &&
@@ -2911,12 +3238,35 @@ const { t } = useLocalization();
                 @unlocked="unlockConnection"
                 @locked="lockVault"
                 @configured="
-                    router.reload({ only: ['connections', 'vault_connections'] })
+                    router.reload({
+                        only: ['connections', 'vault_connections'],
+                    })
                 "
             />
-            <div v-if="activeSavedView" class="flex min-w-0 items-center gap-1 rounded-md border px-1.5" :title="t('Matching files update automatically. Changing filters opens a regular search.')">
-                <Badge variant="secondary">{{ activeSavedView.kind === 'smart_folder' ? t('Smart folder') : t('Saved search') }}</Badge>
-                <Button type="button" size="icon-sm" variant="ghost" class="size-7" :title="t('Close view')" :aria-label="t('Close view')" @click="openDirectory(null)"><X class="size-4" /></Button>
+            <div
+                v-if="activeSavedView"
+                class="flex min-w-0 items-center gap-1 rounded-md border px-1.5"
+                :title="
+                    t(
+                        'Matching files update automatically. Changing filters opens a regular search.',
+                    )
+                "
+            >
+                <Badge variant="secondary">{{
+                    activeSavedView.kind === 'smart_folder'
+                        ? t('Smart folder')
+                        : t('Saved search')
+                }}</Badge>
+                <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    class="size-7"
+                    :title="t('Close view')"
+                    :aria-label="t('Close view')"
+                    @click="openDirectory(null)"
+                    ><X class="size-4"
+                /></Button>
             </div>
             <div class="grow" />
 
@@ -3023,8 +3373,16 @@ const { t } = useLocalization();
                     >
                         {{ t('My Files') }}
                     </button>
-                    <template v-if="activeSavedView"><span>/</span><span class="text-foreground font-medium">{{ activeSavedView.name }}</span></template>
-                    <template v-for="crumb in activeSavedView ? [] : breadcrumbs" :key="crumb.path">
+                    <template v-if="activeSavedView"
+                        ><span>/</span
+                        ><span class="text-foreground font-medium">{{
+                            activeSavedView.name
+                        }}</span></template
+                    >
+                    <template
+                        v-for="crumb in activeSavedView ? [] : breadcrumbs"
+                        :key="crumb.path"
+                    >
                         <span>/</span>
                         <button
                             v-if="crumb.id"
@@ -3049,11 +3407,38 @@ const { t } = useLocalization();
                     role="group"
                     :aria-label="t('Selected file actions')"
                 >
-                    <Badge variant="secondary" class="me-1" data-test="selected-files-count">
+                    <Badge
+                        variant="secondary"
+                        class="me-1"
+                        data-test="selected-files-count"
+                    >
                         {{ selectedIds.length }} {{ t('selected') }}
                     </Badge>
-                    <Button type="button" variant="ghost" size="icon" class="size-8" :title="t('Save selected files offline')" :aria-label="t('Save selected files offline')" :disabled="!!bulkOfflineRequest" data-test="bulk-save-offline" @click="saveSelectedOffline"><Download class="size-4" /></Button>
-                    <Button type="button" variant="ghost" size="icon" class="size-8" :title="t('Share selected files')" :aria-label="t('Share selected files')" :disabled="selectedIds.length > 100 || !!privateConnection" @click="shareSelected"><Share2 class="size-4" /></Button>
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        class="size-8"
+                        :title="t('Save selected files offline')"
+                        :aria-label="t('Save selected files offline')"
+                        :disabled="!!bulkOfflineRequest"
+                        data-test="bulk-save-offline"
+                        @click="saveSelectedOffline"
+                        ><Download class="size-4"
+                    /></Button>
+                    <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        class="size-8"
+                        :title="t('Share selected files')"
+                        :aria-label="t('Share selected files')"
+                        :disabled="
+                            selectedIds.length > 100 || !!privateConnection
+                        "
+                        @click="shareSelected"
+                        ><Share2 class="size-4"
+                    /></Button>
                     <Button
                         type="button"
                         variant="ghost"
@@ -3093,53 +3478,165 @@ const { t } = useLocalization();
                     </Button>
                 </div>
             </nav>
-            <div v-if="bulkOfflineRequest" class="flex flex-wrap items-center gap-3 text-sm" role="status">
-                <span>{{ t('Saving selected files offline…') }} {{ bulkOfflineProgress?.position ?? 0 }} / {{ bulkOfflineProgress?.count ?? selectedIds.length }}</span>
-                <progress v-if="bulkOfflineProgress?.total" :value="bulkOfflineProgress.bytes" :max="bulkOfflineProgress.total" />
-                <Button size="sm" variant="outline" @click="bulkOfflineRequest?.abort()">{{ t('Cancel') }}</Button>
+            <div
+                v-if="bulkOfflineRequest"
+                class="flex flex-wrap items-center gap-3 text-sm"
+                role="status"
+            >
+                <span
+                    >{{ t('Saving selected files offline…') }}
+                    {{ bulkOfflineProgress?.position ?? 0 }} /
+                    {{ bulkOfflineProgress?.count ?? selectedIds.length }}</span
+                >
+                <progress
+                    v-if="bulkOfflineProgress?.total"
+                    :value="bulkOfflineProgress.bytes"
+                    :max="bulkOfflineProgress.total"
+                />
+                <Button
+                    size="sm"
+                    variant="outline"
+                    @click="bulkOfflineRequest?.abort()"
+                    >{{ t('Cancel') }}</Button
+                >
             </div>
             <Dialog v-model:open="bulkTagOpen">
                 <DialogContent class="sm:max-w-sm" data-test="bulk-tag-dialog">
                     <form class="space-y-4" @submit.prevent="tagSelectedFiles">
                         <DialogHeader>
-                            <DialogTitle>{{ t('Manage file tags') }}</DialogTitle>
+                            <DialogTitle>{{
+                                t('Manage file tags')
+                            }}</DialogTitle>
                             <DialogDescription>
-                                {{ selectedIds.length }} {{ t('Selected files') }} — {{ t('Replace changes matching tags only and keeps unrelated tags.') }}
+                                {{ selectedIds.length }}
+                                {{ t('Selected files') }} —
+                                {{
+                                    t(
+                                        'Replace changes matching tags only and keeps unrelated tags.',
+                                    )
+                                }}
                             </DialogDescription>
                         </DialogHeader>
-                        <Select v-model="bulkTagMode" :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing">
-                            <SelectTrigger class="w-full" data-test="bulk-tag-mode"><SelectValue /></SelectTrigger>
+                        <Select
+                            v-model="bulkTagMode"
+                            :disabled="
+                                bulkTagForm.processing ||
+                                privateBulkTagProcessing ||
+                                bulkChangeTagForm.processing
+                            "
+                        >
+                            <SelectTrigger
+                                class="w-full"
+                                data-test="bulk-tag-mode"
+                                ><SelectValue
+                            /></SelectTrigger>
                             <SelectContent>
-                                <SelectItem value="add">{{ t('Add tags') }}</SelectItem>
-                                <SelectItem value="remove">{{ t('Remove tags') }}</SelectItem>
-                                <SelectItem value="replace">{{ t('Replace tags') }}</SelectItem>
+                                <SelectItem value="add">{{
+                                    t('Add tags')
+                                }}</SelectItem>
+                                <SelectItem value="remove">{{
+                                    t('Remove tags')
+                                }}</SelectItem>
+                                <SelectItem value="replace">{{
+                                    t('Replace tags')
+                                }}</SelectItem>
                             </SelectContent>
                         </Select>
                         <div class="space-y-2">
-                            <Label for="bulk-tags-input">{{ bulkTagMode === 'add' ? t('Tags') : t('Tags to remove') }}</Label>
+                            <Label for="bulk-tags-input">{{
+                                bulkTagMode === 'add'
+                                    ? t('Tags')
+                                    : t('Tags to remove')
+                            }}</Label>
                             <Input
                                 id="bulk-tags-input"
                                 v-model="bulkTagDraft"
                                 autofocus
-                                :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing"
+                                :disabled="
+                                    bulkTagForm.processing ||
+                                    privateBulkTagProcessing ||
+                                    bulkChangeTagForm.processing
+                                "
                                 :placeholder="t('Tags, separated by commas')"
                                 data-test="bulk-tag-input"
                             />
-                            <div v-if="bulkTagChoices.length" class="flex max-h-24 flex-wrap gap-1 overflow-y-auto">
-                                <Button v-for="tag in bulkTagSuggestions(bulkTagDraft)" :key="tag.id" type="button" size="sm" variant="outline" class="h-6 px-2 text-xs" :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing" @click="appendBulkTag(tag.name)">
-                                    <span v-if="tag.color" class="size-2 rounded-full" :style="{ backgroundColor: tag.color }" />
+                            <div
+                                v-if="bulkTagChoices.length"
+                                class="flex max-h-24 flex-wrap gap-1 overflow-y-auto"
+                            >
+                                <Button
+                                    v-for="tag in bulkTagSuggestions(
+                                        bulkTagDraft,
+                                    )"
+                                    :key="tag.id"
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    class="h-6 px-2 text-xs"
+                                    :disabled="
+                                        bulkTagForm.processing ||
+                                        privateBulkTagProcessing ||
+                                        bulkChangeTagForm.processing
+                                    "
+                                    @click="appendBulkTag(tag.name)"
+                                >
+                                    <span
+                                        v-if="tag.color"
+                                        class="size-2 rounded-full"
+                                        :style="{ backgroundColor: tag.color }"
+                                    />
                                     {{ tag.name }}
                                 </Button>
                             </div>
                         </div>
                         <div v-if="bulkTagMode === 'replace'" class="space-y-2">
-                            <Label for="bulk-replacement-tags">{{ t('Replacement tags') }}</Label>
-                            <Input id="bulk-replacement-tags" v-model="bulkReplacementDraft" :placeholder="t('Tags, separated by commas')" :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing" />
-                            <div class="flex max-h-24 flex-wrap gap-1 overflow-y-auto">
-                                <Button v-for="tag in bulkTagSuggestions(bulkReplacementDraft)" :key="tag.id" type="button" size="sm" variant="outline" class="h-6 px-2 text-xs" :disabled="bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing" @click="appendBulkTag(tag.name, true)">{{ tag.name }}</Button>
+                            <Label for="bulk-replacement-tags">{{
+                                t('Replacement tags')
+                            }}</Label>
+                            <Input
+                                id="bulk-replacement-tags"
+                                v-model="bulkReplacementDraft"
+                                :placeholder="t('Tags, separated by commas')"
+                                :disabled="
+                                    bulkTagForm.processing ||
+                                    privateBulkTagProcessing ||
+                                    bulkChangeTagForm.processing
+                                "
+                            />
+                            <div
+                                class="flex max-h-24 flex-wrap gap-1 overflow-y-auto"
+                            >
+                                <Button
+                                    v-for="tag in bulkTagSuggestions(
+                                        bulkReplacementDraft,
+                                    )"
+                                    :key="tag.id"
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    class="h-6 px-2 text-xs"
+                                    :disabled="
+                                        bulkTagForm.processing ||
+                                        privateBulkTagProcessing ||
+                                        bulkChangeTagForm.processing
+                                    "
+                                    @click="appendBulkTag(tag.name, true)"
+                                    >{{ tag.name }}</Button
+                                >
                             </div>
                         </div>
-                        <p v-if="bulkTagError || bulkChangeTagForm.hasErrors" class="text-destructive text-sm" role="alert">{{ bulkTagError || Object.values(bulkChangeTagForm.errors).join(' ') }}</p>
+                        <p
+                            v-if="bulkTagError || bulkChangeTagForm.hasErrors"
+                            class="text-destructive text-sm"
+                            role="alert"
+                        >
+                            {{
+                                bulkTagError ||
+                                Object.values(bulkChangeTagForm.errors).join(
+                                    ' ',
+                                )
+                            }}
+                        </p>
                         <p
                             v-if="bulkTagForm.hasErrors"
                             class="text-destructive text-sm"
@@ -3148,12 +3645,23 @@ const { t } = useLocalization();
                             {{ Object.values(bulkTagForm.errors).join(' ') }}
                         </p>
                         <DialogFooter>
-                            <Button type="button" variant="outline" @click="bulkTagOpen = false">
+                            <Button
+                                type="button"
+                                variant="outline"
+                                @click="bulkTagOpen = false"
+                            >
                                 {{ t('Cancel') }}
                             </Button>
                             <Button
                                 type="submit"
-                                :disabled="!bulkTagDraft.trim() || (bulkTagMode === 'replace' && !bulkReplacementDraft.trim()) || bulkTagForm.processing || privateBulkTagProcessing || bulkChangeTagForm.processing"
+                                :disabled="
+                                    !bulkTagDraft.trim() ||
+                                    (bulkTagMode === 'replace' &&
+                                        !bulkReplacementDraft.trim()) ||
+                                    bulkTagForm.processing ||
+                                    privateBulkTagProcessing ||
+                                    bulkChangeTagForm.processing
+                                "
                                 data-test="bulk-tag-apply"
                             >
                                 {{ t('Apply tags') }}
@@ -3164,22 +3672,46 @@ const { t } = useLocalization();
             </Dialog>
             <div class="p-3">
                 <!-- Sortable columns remain accessible in grid view without a sort select. -->
-                <div v-if="view === 'grid'" class="mb-3 flex flex-wrap items-center gap-2" data-test="grid-sort-columns">
+                <div
+                    v-if="view === 'grid'"
+                    class="mb-3 flex flex-wrap items-center gap-2"
+                    data-test="grid-sort-columns"
+                >
                     <span class="text-muted-foreground text-xs">Sort by:</span>
-                    <div role="group" aria-label="Sort files" class="flex flex-wrap items-center gap-1">
+                    <div
+                        role="group"
+                        aria-label="Sort files"
+                        class="flex flex-wrap items-center gap-1"
+                    >
                         <Button
                             v-for="column in gridSortColumns"
                             :key="column.value"
                             type="button"
                             size="sm"
-                            :variant="columnSortDirection(column.value) ? 'secondary' : 'ghost'"
+                            :variant="
+                                columnSortDirection(column.value)
+                                    ? 'secondary'
+                                    : 'ghost'
+                            "
                             class="h-8 gap-1.5"
-                            :aria-pressed="columnSortDirection(column.value) !== null"
+                            :aria-pressed="
+                                columnSortDirection(column.value) !== null
+                            "
                             @click="sortByColumn(column.value)"
                         >
                             {{ column.label }}
-                            <ArrowUp v-if="columnSortDirection(column.value) === 'asc'" class="size-3.5" />
-                            <ArrowDown v-else-if="columnSortDirection(column.value) === 'desc'" class="size-3.5" />
+                            <ArrowUp
+                                v-if="
+                                    columnSortDirection(column.value) === 'asc'
+                                "
+                                class="size-3.5"
+                            />
+                            <ArrowDown
+                                v-else-if="
+                                    columnSortDirection(column.value) === 'desc'
+                                "
+                                class="size-3.5"
+                            />
                             <ArrowDownUp v-else class="size-3.5 opacity-50" />
                         </Button>
                     </div>
@@ -3189,7 +3721,16 @@ const { t } = useLocalization();
                     <TableHeader>
                         <TableRow>
                             <TableHead class="w-8" />
-                            <TableHead class="" :aria-sort="columnSortDirection('name') === 'asc' ? 'ascending' : columnSortDirection('name') === 'desc' ? 'descending' : 'none'">
+                            <TableHead
+                                class=""
+                                :aria-sort="
+                                    columnSortDirection('name') === 'asc'
+                                        ? 'ascending'
+                                        : columnSortDirection('name') === 'desc'
+                                          ? 'descending'
+                                          : 'none'
+                                "
+                            >
                                 <div class="flex items-center gap-2">
                                     <input
                                         v-if="!filters.trash"
@@ -3197,75 +3738,206 @@ const { t } = useLocalization();
                                         data-test="select-all-files"
                                         class="size-4 shrink-0"
                                         :checked="allPageFilesSelected"
-                                        :indeterminate="somePageFilesSelected && !allPageFilesSelected"
+                                        :indeterminate="
+                                            somePageFilesSelected &&
+                                            !allPageFilesSelected
+                                        "
                                         :disabled="!selectablePageIds.length"
-                                        :aria-label="t('Select all files on this page')"
-                                        @change="togglePageSelection(($event.target as HTMLInputElement).checked)"
+                                        :aria-label="
+                                            t('Select all files on this page')
+                                        "
+                                        @change="
+                                            togglePageSelection(
+                                                (
+                                                    $event.target as HTMLInputElement
+                                                ).checked,
+                                            )
+                                        "
                                     />
                                     <button
                                         type="button"
-                                        class="hover:text-foreground inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+                                        class="hover:text-foreground focus-visible:outline-ring inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2"
                                         data-test="sort-name"
                                         @click="sortByColumn('name')"
                                     >
                                         {{ t('Name') }}
-                                        <ArrowUp v-if="columnSortDirection('name') === 'asc'" class="size-3.5" />
-                                        <ArrowDown v-else-if="columnSortDirection('name') === 'desc'" class="size-3.5" />
-                                        <ArrowDownUp v-else class="size-3.5 opacity-50" />
+                                        <ArrowUp
+                                            v-if="
+                                                columnSortDirection('name') ===
+                                                'asc'
+                                            "
+                                            class="size-3.5"
+                                        />
+                                        <ArrowDown
+                                            v-else-if="
+                                                columnSortDirection('name') ===
+                                                'desc'
+                                            "
+                                            class="size-3.5"
+                                        />
+                                        <ArrowDownUp
+                                            v-else
+                                            class="size-3.5 opacity-50"
+                                        />
                                     </button>
                                 </div>
                             </TableHead>
-                            <TableHead data-test="file-chat-column">{{ t('Chat') }}</TableHead>
-                            <TableHead class="hidden lg:table-cell" :aria-sort="columnSortDirection('file_type') === 'asc' ? 'ascending' : columnSortDirection('file_type') === 'desc' ? 'descending' : 'none'">
+                            <TableHead data-test="file-chat-column">{{
+                                t('Chat')
+                            }}</TableHead>
+                            <TableHead
+                                class="hidden lg:table-cell"
+                                :aria-sort="
+                                    columnSortDirection('file_type') === 'asc'
+                                        ? 'ascending'
+                                        : columnSortDirection('file_type') ===
+                                            'desc'
+                                          ? 'descending'
+                                          : 'none'
+                                "
+                            >
                                 <button
                                     type="button"
-                                    class="hover:text-foreground inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+                                    class="hover:text-foreground focus-visible:outline-ring inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2"
                                     data-test="sort-file_type"
                                     @click="sortByColumn('file_type')"
                                 >
                                     Type
-                                    <ArrowUp v-if="columnSortDirection('file_type') === 'asc'" class="size-3.5" />
-                                    <ArrowDown v-else-if="columnSortDirection('file_type') === 'desc'" class="size-3.5" />
-                                    <ArrowDownUp v-else class="size-3.5 opacity-50" />
+                                    <ArrowUp
+                                        v-if="
+                                            columnSortDirection('file_type') ===
+                                            'asc'
+                                        "
+                                        class="size-3.5"
+                                    />
+                                    <ArrowDown
+                                        v-else-if="
+                                            columnSortDirection('file_type') ===
+                                            'desc'
+                                        "
+                                        class="size-3.5"
+                                    />
+                                    <ArrowDownUp
+                                        v-else
+                                        class="size-3.5 opacity-50"
+                                    />
                                 </button>
                             </TableHead>
-                            <TableHead class="hidden sm:table-cell" :aria-sort="columnSortDirection('size') === 'asc' ? 'ascending' : columnSortDirection('size') === 'desc' ? 'descending' : 'none'">
+                            <TableHead
+                                class="hidden sm:table-cell"
+                                :aria-sort="
+                                    columnSortDirection('size') === 'asc'
+                                        ? 'ascending'
+                                        : columnSortDirection('size') === 'desc'
+                                          ? 'descending'
+                                          : 'none'
+                                "
+                            >
                                 <button
                                     type="button"
-                                    class="hover:text-foreground inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+                                    class="hover:text-foreground focus-visible:outline-ring inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2"
                                     data-test="sort-size"
                                     @click="sortByColumn('size')"
                                 >
                                     Size
-                                    <ArrowUp v-if="columnSortDirection('size') === 'asc'" class="size-3.5" />
-                                    <ArrowDown v-else-if="columnSortDirection('size') === 'desc'" class="size-3.5" />
-                                    <ArrowDownUp v-else class="size-3.5 opacity-50" />
+                                    <ArrowUp
+                                        v-if="
+                                            columnSortDirection('size') ===
+                                            'asc'
+                                        "
+                                        class="size-3.5"
+                                    />
+                                    <ArrowDown
+                                        v-else-if="
+                                            columnSortDirection('size') ===
+                                            'desc'
+                                        "
+                                        class="size-3.5"
+                                    />
+                                    <ArrowDownUp
+                                        v-else
+                                        class="size-3.5 opacity-50"
+                                    />
                                 </button>
                             </TableHead>
-                            <TableHead class="hidden xl:table-cell" :aria-sort="columnSortDirection('created_at') === 'asc' ? 'ascending' : columnSortDirection('created_at') === 'desc' ? 'descending' : 'none'">
+                            <TableHead
+                                class="hidden xl:table-cell"
+                                :aria-sort="
+                                    columnSortDirection('created_at') === 'asc'
+                                        ? 'ascending'
+                                        : columnSortDirection('created_at') ===
+                                            'desc'
+                                          ? 'descending'
+                                          : 'none'
+                                "
+                            >
                                 <button
                                     type="button"
-                                    class="hover:text-foreground inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+                                    class="hover:text-foreground focus-visible:outline-ring inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2"
                                     data-test="sort-created_at"
                                     @click="sortByColumn('created_at')"
                                 >
                                     Created
-                                    <ArrowUp v-if="columnSortDirection('created_at') === 'asc'" class="size-3.5" />
-                                    <ArrowDown v-else-if="columnSortDirection('created_at') === 'desc'" class="size-3.5" />
-                                    <ArrowDownUp v-else class="size-3.5 opacity-50" />
+                                    <ArrowUp
+                                        v-if="
+                                            columnSortDirection(
+                                                'created_at',
+                                            ) === 'asc'
+                                        "
+                                        class="size-3.5"
+                                    />
+                                    <ArrowDown
+                                        v-else-if="
+                                            columnSortDirection(
+                                                'created_at',
+                                            ) === 'desc'
+                                        "
+                                        class="size-3.5"
+                                    />
+                                    <ArrowDownUp
+                                        v-else
+                                        class="size-3.5 opacity-50"
+                                    />
                                 </button>
                             </TableHead>
-                            <TableHead class="hidden md:table-cell" :aria-sort="columnSortDirection('updated_at') === 'asc' ? 'ascending' : columnSortDirection('updated_at') === 'desc' ? 'descending' : 'none'">
+                            <TableHead
+                                class="hidden md:table-cell"
+                                :aria-sort="
+                                    columnSortDirection('updated_at') === 'asc'
+                                        ? 'ascending'
+                                        : columnSortDirection('updated_at') ===
+                                            'desc'
+                                          ? 'descending'
+                                          : 'none'
+                                "
+                            >
                                 <button
                                     type="button"
-                                    class="hover:text-foreground inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2 focus-visible:outline-ring"
+                                    class="hover:text-foreground focus-visible:outline-ring inline-flex items-center gap-1.5 rounded-sm transition-colors focus-visible:outline-2"
                                     data-test="sort-updated_at"
                                     @click="sortByColumn('updated_at')"
                                 >
                                     Updated
-                                    <ArrowUp v-if="columnSortDirection('updated_at') === 'asc'" class="size-3.5" />
-                                    <ArrowDown v-else-if="columnSortDirection('updated_at') === 'desc'" class="size-3.5" />
-                                    <ArrowDownUp v-else class="size-3.5 opacity-50" />
+                                    <ArrowUp
+                                        v-if="
+                                            columnSortDirection(
+                                                'updated_at',
+                                            ) === 'asc'
+                                        "
+                                        class="size-3.5"
+                                    />
+                                    <ArrowDown
+                                        v-else-if="
+                                            columnSortDirection(
+                                                'updated_at',
+                                            ) === 'desc'
+                                        "
+                                        class="size-3.5"
+                                    />
+                                    <ArrowDownUp
+                                        v-else
+                                        class="size-3.5 opacity-50"
+                                    />
                                 </button>
                             </TableHead>
                             <TableHead class="w-10">Actions</TableHead>
@@ -3300,10 +3972,18 @@ const { t } = useLocalization();
                                 </button>
                             </TableCell>
                             <TableCell>—</TableCell>
-                            <TableCell class="hidden lg:table-cell">—</TableCell>
-                            <TableCell class="hidden sm:table-cell">—</TableCell>
-                            <TableCell class="hidden xl:table-cell">—</TableCell>
-                            <TableCell class="hidden md:table-cell">—</TableCell>
+                            <TableCell class="hidden lg:table-cell"
+                                >—</TableCell
+                            >
+                            <TableCell class="hidden sm:table-cell"
+                                >—</TableCell
+                            >
+                            <TableCell class="hidden xl:table-cell"
+                                >—</TableCell
+                            >
+                            <TableCell class="hidden md:table-cell"
+                                >—</TableCell
+                            >
                             <TableCell />
                         </TableRow>
                         <TableRow
@@ -3327,21 +4007,45 @@ const { t } = useLocalization();
                                                 : ''
                                         }}</span
                                     >
-                                    <Badge v-for="tag in dir.tags" :key="tag.id" variant="outline" class="shrink-0 text-xs">
-                                        <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                                    <Badge
+                                        v-for="tag in dir.tags"
+                                        :key="tag.id"
+                                        variant="outline"
+                                        class="shrink-0 text-xs"
+                                    >
+                                        <span
+                                            v-if="tag.color"
+                                            class="size-2 shrink-0 rounded-full"
+                                            :style="{
+                                                backgroundColor: tag.color,
+                                            }"
+                                            aria-hidden="true"
+                                        />
                                         {{ tag.name }}
                                     </Badge>
                                 </div>
                             </TableCell>
                             <TableCell>—</TableCell>
-                            <TableCell class="hidden lg:table-cell">—</TableCell>
-                            <TableCell class="hidden sm:table-cell">—</TableCell>
-                            <TableCell class="hidden xl:table-cell">—</TableCell>
+                            <TableCell class="hidden lg:table-cell"
+                                >—</TableCell
+                            >
+                            <TableCell class="hidden sm:table-cell"
+                                >—</TableCell
+                            >
+                            <TableCell class="hidden xl:table-cell"
+                                >—</TableCell
+                            >
                             <TableCell class="hidden md:table-cell">{{
                                 formatDate(dir.updated_at)
                             }}</TableCell>
                             <TableCell @click.stop>
-                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="folder" :id="dir.id" compact />
+                                <OfflinePinButton
+                                    v-if="!filters.trash"
+                                    :account="vaultUserId"
+                                    kind="folder"
+                                    :id="dir.id"
+                                    compact
+                                />
                                 <EntryMenu
                                     kind="directory"
                                     :in-trash="filters.trash"
@@ -3349,8 +4053,16 @@ const { t } = useLocalization();
                                     @rename="openRename(dir, 'directory')"
                                     @tags="openFolderTags(dir)"
                                     @share="shareEntry(dir, 'directory')"
-                                    @workspace="router.get(workspacesIndex.url(), { directory_id: dir.id })"
-                                    @file-request="router.get(fileRequestsIndex.url(), { directory_id: dir.id })"
+                                    @workspace="
+                                        router.get(workspacesIndex.url(), {
+                                            directory_id: dir.id,
+                                        })
+                                    "
+                                    @file-request="
+                                        router.get(fileRequestsIndex.url(), {
+                                            directory_id: dir.id,
+                                        })
+                                    "
                                     @move="openMove(dir, 'directory')"
                                     @delete="deleteEntry(dir, 'directory')"
                                     @restore="restoreEntry(dir, 'directory')"
@@ -3407,20 +4119,47 @@ const { t } = useLocalization();
                                         variant="outline"
                                         class="shrink-0 text-xs"
                                     >
-                                        <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                                        <span
+                                            v-if="tag.color"
+                                            class="size-2 shrink-0 rounded-full"
+                                            :style="{
+                                                backgroundColor: tag.color,
+                                            }"
+                                            aria-hidden="true"
+                                        />
                                         {{ tag.name }}
                                     </Badge>
                                 </div>
                             </TableCell>
                             <TableCell data-test="file-chat-cell">
                                 <Link
-                                    v-if="file.connection_id && props.filter_connections.some((chat) => chat.id === file.connection_id)"
-                                    :href="filesRoutes.index({ query: { telegram_connection_id: file.connection_id } })"
+                                    v-if="
+                                        file.connection_id &&
+                                        props.filter_connections.some(
+                                            (chat) =>
+                                                chat.id === file.connection_id,
+                                        )
+                                    "
+                                    :href="
+                                        filesRoutes.index({
+                                            query: {
+                                                telegram_connection_id:
+                                                    file.connection_id,
+                                            },
+                                        })
+                                    "
                                     class="text-muted-foreground hover:text-foreground text-sm hover:underline"
-                                >{{ fileChatName(file) }}</Link>
-                                <span v-else class="text-muted-foreground text-sm">{{ fileChatName(file) }}</span>
+                                    >{{ fileChatName(file) }}</Link
+                                >
+                                <span
+                                    v-else
+                                    class="text-muted-foreground text-sm"
+                                    >{{ fileChatName(file) }}</span
+                                >
                             </TableCell>
-                            <TableCell class="hidden lg:table-cell">{{ file.file_type }}</TableCell>
+                            <TableCell class="hidden lg:table-cell">{{
+                                file.file_type
+                            }}</TableCell>
                             <TableCell class="hidden sm:table-cell">{{
                                 formatSize(file.size)
                             }}</TableCell>
@@ -3468,7 +4207,13 @@ const { t } = useLocalization();
                                             <Trash2 class="size-4" />
                                         </Button>
                                     </div>
-                                    <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="file" :id="file.id" compact />
+                                    <OfflinePinButton
+                                        v-if="!filters.trash"
+                                        :account="vaultUserId"
+                                        kind="file"
+                                        :id="file.id"
+                                        compact
+                                    />
                                     <EntryMenu
                                         kind="file"
                                         :in-trash="filters.trash"
@@ -3509,7 +4254,13 @@ const { t } = useLocalization();
                                 class="size-8 fill-amber-400 text-amber-500"
                             />
                             <span @click.stop>
-                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="folder" :id="dir.id" compact />
+                                <OfflinePinButton
+                                    v-if="!filters.trash"
+                                    :account="vaultUserId"
+                                    kind="folder"
+                                    :id="dir.id"
+                                    compact
+                                />
                                 <EntryMenu
                                     kind="directory"
                                     :in-trash="filters.trash"
@@ -3517,8 +4268,16 @@ const { t } = useLocalization();
                                     @rename="openRename(dir, 'directory')"
                                     @tags="openFolderTags(dir)"
                                     @share="shareEntry(dir, 'directory')"
-                                    @workspace="router.get(workspacesIndex.url(), { directory_id: dir.id })"
-                                    @file-request="router.get(fileRequestsIndex.url(), { directory_id: dir.id })"
+                                    @workspace="
+                                        router.get(workspacesIndex.url(), {
+                                            directory_id: dir.id,
+                                        })
+                                    "
+                                    @file-request="
+                                        router.get(fileRequestsIndex.url(), {
+                                            directory_id: dir.id,
+                                        })
+                                    "
                                     @move="openMove(dir, 'directory')"
                                     @delete="deleteEntry(dir, 'directory')"
                                     @restore="restoreEntry(dir, 'directory')"
@@ -3531,13 +4290,34 @@ const { t } = useLocalization();
                             :title="dir.name"
                             >{{ dir.name }}</span
                         >
-                        <div v-if="dir.tags.length" class="flex flex-wrap gap-1">
-                            <Badge v-for="tag in dir.tags" :key="tag.id" variant="outline" class="text-xs">
-                                <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                        <div
+                            v-if="dir.tags.length"
+                            class="flex flex-wrap gap-1"
+                        >
+                            <Badge
+                                v-for="tag in dir.tags"
+                                :key="tag.id"
+                                variant="outline"
+                                class="text-xs"
+                            >
+                                <span
+                                    v-if="tag.color"
+                                    class="size-2 shrink-0 rounded-full"
+                                    :style="{ backgroundColor: tag.color }"
+                                    aria-hidden="true"
+                                />
                                 {{ tag.name }}
                             </Badge>
                         </div>
-                        <span v-if="serverTagIds.length && dir.parent_id !== (directory?.id ?? null)" class="text-muted-foreground truncate text-xs" :title="dir.path">{{ dir.path }}</span>
+                        <span
+                            v-if="
+                                serverTagIds.length &&
+                                dir.parent_id !== (directory?.id ?? null)
+                            "
+                            class="text-muted-foreground truncate text-xs"
+                            :title="dir.path"
+                            >{{ dir.path }}</span
+                        >
                         <span class="text-muted-foreground text-xs">{{
                             formatDate(dir.updated_at)
                         }}</span>
@@ -3565,12 +4345,18 @@ const { t } = useLocalization();
                                 class="text-muted-foreground size-8"
                             />
                             <span @click.stop>
-                                <OfflinePinButton v-if="!filters.trash" :account="vaultUserId" kind="file" :id="file.id" compact />
+                                <OfflinePinButton
+                                    v-if="!filters.trash"
+                                    :account="vaultUserId"
+                                    kind="file"
+                                    :id="file.id"
+                                    compact
+                                />
                                 <EntryMenu
                                     kind="file"
                                     :in-trash="filters.trash"
                                     @download="download(file)"
-                                        @share="shareEntry(file, 'file')"
+                                    @share="shareEntry(file, 'file')"
                                     @browser-download="
                                         saveBrowserDownload(file)
                                     "
@@ -3605,7 +4391,10 @@ const { t } = useLocalization();
                             {{ formatSize(file.size) }} ·
                             {{ formatDate(file.updated_at) }}
                         </span>
-                        <span class="text-muted-foreground truncate text-xs" data-test="grid-chat-label">
+                        <span
+                            class="text-muted-foreground truncate text-xs"
+                            data-test="grid-chat-label"
+                        >
                             {{ fileChatName(file) }}
                         </span>
                         <div
@@ -3618,7 +4407,12 @@ const { t } = useLocalization();
                                 variant="outline"
                                 class="text-xs"
                             >
-                                <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                                <span
+                                    v-if="tag.color"
+                                    class="size-2 shrink-0 rounded-full"
+                                    :style="{ backgroundColor: tag.color }"
+                                    aria-hidden="true"
+                                />
                                 {{ tag.name }}
                             </Badge>
                         </div>
@@ -3699,22 +4493,74 @@ const { t } = useLocalization();
                 <form class="space-y-4" @submit.prevent="saveFolderTags">
                     <DialogHeader>
                         <DialogTitle>{{ t('Manage folder tags') }}</DialogTitle>
-                        <DialogDescription>{{ folderTagTarget?.name }} — {{ t('Folder tags do not change the tags of files inside.') }}</DialogDescription>
+                        <DialogDescription
+                            >{{ folderTagTarget?.name }} —
+                            {{
+                                t(
+                                    'Folder tags do not change the tags of files inside.',
+                                )
+                            }}</DialogDescription
+                        >
                     </DialogHeader>
-                    <Input v-model="folderTagSearch" :placeholder="t('Search tags')" />
-                    <div class="border-input max-h-60 space-y-1 overflow-y-auto rounded-md border p-2">
-                        <label v-for="tag in folderTagOptions" :key="tag.id" class="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-sm">
-                            <input v-model="folderTagForm.tag_ids" type="checkbox" :value="tag.id" :disabled="folderTagForm.processing || (folderTagForm.tag_ids.length >= 100 && !folderTagForm.tag_ids.includes(tag.id))" class="size-4 accent-primary" />
-                            <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                    <Input
+                        v-model="folderTagSearch"
+                        :placeholder="t('Search tags')"
+                    />
+                    <div
+                        class="border-input max-h-60 space-y-1 overflow-y-auto rounded-md border p-2"
+                    >
+                        <label
+                            v-for="tag in folderTagOptions"
+                            :key="tag.id"
+                            class="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-sm"
+                        >
+                            <input
+                                v-model="folderTagForm.tag_ids"
+                                type="checkbox"
+                                :value="tag.id"
+                                :disabled="
+                                    folderTagForm.processing ||
+                                    (folderTagForm.tag_ids.length >= 100 &&
+                                        !folderTagForm.tag_ids.includes(tag.id))
+                                "
+                                class="accent-primary size-4"
+                            />
+                            <span
+                                v-if="tag.color"
+                                class="size-2 shrink-0 rounded-full"
+                                :style="{ backgroundColor: tag.color }"
+                                aria-hidden="true"
+                            />
                             {{ tag.name }}
                         </label>
-                        <p v-if="!folderTagOptions.length" class="text-muted-foreground p-3 text-center text-sm">{{ t('No matching tags') }}</p>
+                        <p
+                            v-if="!folderTagOptions.length"
+                            class="text-muted-foreground p-3 text-center text-sm"
+                        >
+                            {{ t('No matching tags') }}
+                        </p>
                     </div>
-                    <p class="text-muted-foreground text-xs">{{ folderTagForm.tag_ids.length }} / 100</p>
-                    <p v-if="folderTagForm.hasErrors" class="text-destructive text-sm" role="alert">{{ Object.values(folderTagForm.errors).join(' ') }}</p>
+                    <p class="text-muted-foreground text-xs">
+                        {{ folderTagForm.tag_ids.length }} / 100
+                    </p>
+                    <p
+                        v-if="folderTagForm.hasErrors"
+                        class="text-destructive text-sm"
+                        role="alert"
+                    >
+                        {{ Object.values(folderTagForm.errors).join(' ') }}
+                    </p>
                     <DialogFooter>
-                        <DialogClose as-child><Button type="button" variant="outline">{{ t('Cancel') }}</Button></DialogClose>
-                        <Button type="submit" :disabled="folderTagForm.processing">{{ t('Save') }}</Button>
+                        <DialogClose as-child
+                            ><Button type="button" variant="outline">{{
+                                t('Cancel')
+                            }}</Button></DialogClose
+                        >
+                        <Button
+                            type="submit"
+                            :disabled="folderTagForm.processing"
+                            >{{ t('Save') }}</Button
+                        >
                     </DialogFooter>
                 </form>
             </DialogContent>
@@ -3981,7 +4827,12 @@ const { t } = useLocalization();
                             :key="tag.id"
                             variant="outline"
                         >
-                            <span v-if="tag.color" class="size-2 shrink-0 rounded-full" :style="{ backgroundColor: tag.color }" aria-hidden="true" />
+                            <span
+                                v-if="tag.color"
+                                class="size-2 shrink-0 rounded-full"
+                                :style="{ backgroundColor: tag.color }"
+                                aria-hidden="true"
+                            />
                             {{ tag.name }}
                             <button class="ml-1" @click="detachTag(tag)">
                                 <X class="size-3" />
@@ -3994,16 +4845,29 @@ const { t } = useLocalization();
                             No tags yet.
                         </span>
                     </div>
-                    <datalist v-if="!detailsFile.metadata_protected" id="file-tag-suggestions">
+                    <datalist
+                        v-if="!detailsFile.metadata_protected"
+                        id="file-tag-suggestions"
+                    >
                         <template v-for="tag in tagOptions" :key="tag.id">
                             <option :value="tag.name" />
-                            <option v-for="alias in tag.aliases ?? []" :key="alias" :value="alias">{{ tag.name }}</option>
+                            <option
+                                v-for="alias in tag.aliases ?? []"
+                                :key="alias"
+                                :value="alias"
+                            >
+                                {{ tag.name }}
+                            </option>
                         </template>
                     </datalist>
                     <form class="flex gap-2" @submit.prevent="attachTag">
                         <Input
                             v-model="tagDraft"
-                            :list="detailsFile.metadata_protected ? undefined : 'file-tag-suggestions'"
+                            :list="
+                                detailsFile.metadata_protected
+                                    ? undefined
+                                    : 'file-tag-suggestions'
+                            "
                             placeholder="Add a tag…"
                             maxlength="32"
                         />

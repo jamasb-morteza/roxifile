@@ -8,7 +8,11 @@ import path from 'node:path';
 import { once } from 'node:events';
 void test(
     'browser snapshots survive restart offline and preserve complete copies through failures',
-    { skip: !process.env.CHROME_BIN, timeout: process.env.OFFLINE_FULL_SCAN_BENCHMARK==='1'?900000:240000 },
+    {
+        skip: !process.env.CHROME_BIN,
+        timeout:
+            process.env.OFFLINE_FULL_SCAN_BENCHMARK === '1' ? 900000 : 240000,
+    },
     async () => {
         const { createServer } = await import('vite');
         const root = path.resolve(import.meta.dirname, '../..');
@@ -25,6 +29,7 @@ void test(
         });
         let missingOriginal = false;
         let preparedBytes = 'hello';
+        let preparationPolls = 0;
         const recoveryAnchors = new Map();
         const audio = Buffer.alloc(16_044, 128);
         audio.write('RIFF', 0);
@@ -47,9 +52,22 @@ void test(
                     req.url === '/browser-downloads-sw.js'
                 ) {
                     try {
-                        const target = req.url.startsWith('/build/') && process.env.BROWSER_BUILD_DIR
-                        ? path.join(process.env.BROWSER_BUILD_DIR, new URL(req.url, 'http://localhost').pathname.slice('/build/'.length))
-                        : path.join(root, 'public', new URL(req.url, 'http://localhost').pathname);
+                        const target =
+                            req.url.startsWith('/build/') &&
+                            process.env.BROWSER_BUILD_DIR
+                                ? path.join(
+                                      process.env.BROWSER_BUILD_DIR,
+                                      new URL(
+                                          req.url,
+                                          'http://localhost',
+                                      ).pathname.slice('/build/'.length),
+                                  )
+                                : path.join(
+                                      root,
+                                      'public',
+                                      new URL(req.url, 'http://localhost')
+                                          .pathname,
+                                  );
                         const type = target.endsWith('.html')
                             ? 'text/html'
                             : target.endsWith('.js')
@@ -68,24 +86,51 @@ void test(
 
                 if (req.url === '/offline/scope') {
                     res.setHeader('Content-Type', 'application/json');
-                    res.end(JSON.stringify({ instance: 'a'.repeat(64), account: 'b'.repeat(64) }));
+                    res.end(
+                        JSON.stringify({
+                            instance: 'a'.repeat(64),
+                            account: 'b'.repeat(64),
+                        }),
+                    );
                     return;
                 }
                 if (req.url.startsWith('/offline/recovery-anchor/')) {
-                    if (req.headers['x-roxifile-offline-scope'] !== 'b'.repeat(64)) {
-                        res.statusCode=409;res.end();return;
+                    if (
+                        req.headers['x-roxifile-offline-scope'] !==
+                        'b'.repeat(64)
+                    ) {
+                        res.statusCode = 409;
+                        res.end();
+                        return;
                     }
-                    const id=req.url.split('/').at(-1);
-                    const current=recoveryAnchors.get(id)??{digest:null,revoked:false};
-                    res.setHeader('Content-Type','application/json');
-                    if(req.method==='GET'){res.end(JSON.stringify(current));return;}
-                    const chunks=[];for await(const chunk of req)chunks.push(chunk);
-                    const {expected,digest,revoke}=JSON.parse(Buffer.concat(chunks).toString());
-                    if(current.digest!==digest || current.revoked!==revoke){
-                        if(current.revoked || current.digest!==expected){res.statusCode=409;res.end();return;}
-                        recoveryAnchors.set(id,{digest,revoked:revoke});
+                    const id = req.url.split('/').at(-1);
+                    const current = recoveryAnchors.get(id) ?? {
+                        digest: null,
+                        revoked: false,
+                    };
+                    res.setHeader('Content-Type', 'application/json');
+                    if (req.method === 'GET') {
+                        res.end(JSON.stringify(current));
+                        return;
                     }
-                    res.end(JSON.stringify(recoveryAnchors.get(id)));return;
+                    const chunks = [];
+                    for await (const chunk of req) chunks.push(chunk);
+                    const { expected, digest, revoke } = JSON.parse(
+                        Buffer.concat(chunks).toString(),
+                    );
+                    if (
+                        current.digest !== digest ||
+                        current.revoked !== revoke
+                    ) {
+                        if (current.revoked || current.digest !== expected) {
+                            res.statusCode = 409;
+                            res.end();
+                            return;
+                        }
+                        recoveryAnchors.set(id, { digest, revoked: revoke });
+                    }
+                    res.end(JSON.stringify(recoveryAnchors.get(id)));
+                    return;
                 }
                 if (req.url.startsWith('/files?')) {
                     const file = Number(
@@ -122,7 +167,44 @@ void test(
                 }
                 if (/^\/files\/(1|4|6)\/prepare-download$/.test(req.url)) {
                     res.setHeader('Content-Type', 'application/json');
-                    res.end('{"operation_id":88,"status":"completed"}');
+                    res.end(
+                        JSON.stringify({
+                            operation_id: 88,
+                            status: req.url.startsWith('/files/1/')
+                                ? 'pending'
+                                : 'completed',
+                        }),
+                    );
+                    return;
+                }
+                if (req.url.startsWith('/file-operations?')) {
+                    const query = new URL(req.url, 'http://localhost')
+                        .searchParams;
+                    const ids = [...query.entries()]
+                        .filter(
+                            ([key]) => key.startsWith('ids[') || key === 'ids',
+                        )
+                        .map(([, value]) => value);
+                    if (!ids.includes('88')) {
+                        res.statusCode = 422;
+                        res.end('{}');
+                        return;
+                    }
+                    preparationPolls++;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(
+                        JSON.stringify({
+                            operations: [
+                                {
+                                    operation_id: 88,
+                                    status:
+                                        preparationPolls === 1
+                                            ? 'downloading'
+                                            : 'completed',
+                                },
+                            ],
+                        }),
+                    );
                     return;
                 }
                 if (/^\/files\/(1|4|6)\/download[?]/.test(req.url)) {
@@ -202,10 +284,15 @@ window.ready=true;
             function send(method, params = {}, sessionId) {
                 const id = ++sequence;
                 return new Promise((resolve, reject) => {
-                    const timeout = setTimeout(() => {
-                        pending.delete(id);
-                        reject(new Error(`CDP timeout: ${method}`));
-                    }, process.env.OFFLINE_FULL_SCAN_BENCHMARK==='1'?300000:120000);
+                    const timeout = setTimeout(
+                        () => {
+                            pending.delete(id);
+                            reject(new Error(`CDP timeout: ${method}`));
+                        },
+                        process.env.OFFLINE_FULL_SCAN_BENCHMARK === '1'
+                            ? 300000
+                            : 120000,
+                    );
                     pending.set(id, {
                         resolve: (value) => {
                             clearTimeout(timeout);
@@ -258,8 +345,6 @@ window.ready=true;
                     sessionId,
                 );
                 await waitFor('window.ready === true');
-
-
             }
             await open();
             // Seed the exact v1 catalog and OPFS layout before any v3 access.
@@ -281,7 +366,7 @@ window.ready=true;
                 });
                 db.close();
             })()`);
-            const legacy=await evaluate(`(async()=>{
+            const legacy = await evaluate(`(async()=>{
                 const row=(await workflow.listBrowserCopies(7)).find(row=>row.id===99);
                 return {row,text:await (await workflow.readBrowserCopy(7,99)).text()};
             })()`);
@@ -322,30 +407,46 @@ window.ready=true;
             assert.equal(upgradedV2.row.storage_driver, 'opfs');
             assert.equal(upgradedV2.text, 'hello');
             await evaluate('workflow.removeBrowserCopy(7,98)');
-                const hash=createHash('sha256');
-                for(let i=0;i<33;i++)hash.update(Buffer.alloc(1024*1024,97));
-                const expected=hash.update(Buffer.from([255])).digest('hex');
-                const large=await evaluate(`(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.verifyLargeOfflineChecksum('${expected}');})()`);
-                console.log('OFFLINE_SHA256 Chromium '+JSON.stringify(large));
-                assert.equal(large.maxSlice,1024*1024);
-                if(process.env.OFFLINE_BENCHMARK==='1'){
-                    const benchmark=await evaluate("(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.benchmarkOfflineCatalog();})()");
-                    console.log('OFFLINE_BENCHMARK Chromium '+JSON.stringify(benchmark));
-                    assert.deepEqual(benchmark.map(row=>row.count),[1000,10000,50000]);
-                }
-                if(process.env.OFFLINE_FULL_SCAN_BENCHMARK==='1'){
-                    try{
-                        for(const count of [1000,10000,50000]){
-                            const result=await evaluate(`(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.benchmarkFullOfflineScan(${count});})()`);
-                            console.log('OFFLINE_FULL_SCAN Chromium '+JSON.stringify(result));
-                            assert.equal(result.verified,count);
-                        }
-                    }finally{
-                        await evaluate("(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');await b.clearFullOfflineScan();})()");
+            const hash = createHash('sha256');
+            for (let i = 0; i < 33; i++)
+                hash.update(Buffer.alloc(1024 * 1024, 97));
+            const expected = hash.update(Buffer.from([255])).digest('hex');
+            const large = await evaluate(
+                `(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.verifyLargeOfflineChecksum('${expected}');})()`,
+            );
+            console.log('OFFLINE_SHA256 Chromium ' + JSON.stringify(large));
+            assert.equal(large.maxSlice, 1024 * 1024);
+            if (process.env.OFFLINE_BENCHMARK === '1') {
+                const benchmark = await evaluate(
+                    "(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.benchmarkOfflineCatalog();})()",
+                );
+                console.log(
+                    'OFFLINE_BENCHMARK Chromium ' + JSON.stringify(benchmark),
+                );
+                assert.deepEqual(
+                    benchmark.map((row) => row.count),
+                    [1000, 10000, 50000],
+                );
+            }
+            if (process.env.OFFLINE_FULL_SCAN_BENCHMARK === '1') {
+                try {
+                    for (const count of [1000, 10000, 50000]) {
+                        const result = await evaluate(
+                            `(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');return b.benchmarkFullOfflineScan(${count});})()`,
+                        );
+                        console.log(
+                            'OFFLINE_FULL_SCAN Chromium ' +
+                                JSON.stringify(result),
+                        );
+                        assert.equal(result.verified, count);
                     }
+                } finally {
+                    await evaluate(
+                        "(async()=>{const b=await import('/tests/frontend/offlineCatalogBenchmark.mjs');await b.clearFullOfflineScan();})()",
+                    );
                 }
-                await evaluate('workflow.setBrowserAccount(7)');
-
+            }
+            await evaluate('workflow.setBrowserAccount(7)');
 
             // Exercise native handle structured cloning and the local driver with
             // an OPFS-backed picker double. A real OS picker still needs manual QA.
@@ -422,10 +523,34 @@ window.ready=true;
                     else delete window.showDirectoryPicker;
                 }
             })()`);
-            assert.deepEqual(local, { status: 'ready', text: 'opaque', remaining: [], count: 2, preferred: 'world', opfs: 'hello', fallback: 'hello', blocked: true, denied: true, migration: { copied: 1, verified: 1, both: 2, removed: 1, reversed: 1, removedLocal: 1, text: 'hello' }, recovery: { restored: 1, skipped: 0, text: 'hello' } });
+            assert.deepEqual(local, {
+                status: 'ready',
+                text: 'opaque',
+                remaining: [],
+                count: 2,
+                preferred: 'world',
+                opfs: 'hello',
+                fallback: 'hello',
+                blocked: true,
+                denied: true,
+                migration: {
+                    copied: 1,
+                    verified: 1,
+                    both: 2,
+                    removed: 1,
+                    reversed: 1,
+                    removedLocal: 1,
+                    text: 'hello',
+                },
+                recovery: { restored: 1, skipped: 0, text: 'hello' },
+            });
             await evaluate('workflow.installOfflineShell()');
             const saved = await evaluate(
                 `(async()=>{Object.defineProperty(navigator.storage,'persist',{configurable:true,value:async()=>false});const result=await transfer.downloadToBrowser(7,1,new AbortController().signal,()=>{});return {text:await (await workflow.readBrowserCopy(7,1)).text(),rows:await workflow.listBrowserCopies(7),persistent:result.persistent};})()`,
+            );
+            assert.ok(
+                preparationPolls >= 2,
+                'prepared download waits for the scoped operation to complete',
             );
             assert.equal(saved.text, 'hello');
             assert.equal(saved.rows.length, 1);
@@ -478,12 +603,20 @@ window.ready=true;
                 ),
                 'hello',
             );
-            assert.equal(await evaluate(`(async()=>{try{await workflow.saveBrowserCopy(7,snapshot,new Response('world'),new AbortController().signal,()=>{});return false;}catch(error){return error.message.includes('Sign in');}})()`), true);
+            assert.equal(
+                await evaluate(
+                    `(async()=>{try{await workflow.saveBrowserCopy(7,snapshot,new Response('world'),new AbortController().signal,()=>{});return false;}catch(error){return error.message.includes('Sign in');}})()`,
+                ),
+                true,
+            );
             // A retained logout is read-only until a fresh authenticated scope check.
-            await evaluate("workflow.activateBrowserAccount(7,{instance:'a'.repeat(64),account:'b'.repeat(64)},()=>true)");
+            await evaluate(
+                "workflow.activateBrowserAccount(7,{instance:'a'.repeat(64),account:'b'.repeat(64)},()=>true)",
+            );
             // Upgrade the legacy manifest to the scoped server-anchored format,
             // then exercise replay after registry loss in the native browser.
-            assert.deepEqual(await evaluate(`(async()=>{
+            assert.deepEqual(
+                await evaluate(`(async()=>{
                 const {localFilesystemStorage:local}=await import('/resources/js/lib/localFilesystemStorage.ts');
                 const settings=await import('/resources/js/lib/offlineStorageSettings.ts');
                 const manifest=await import('/resources/js/lib/offlineRecoveryManifest.ts');
@@ -522,38 +655,80 @@ window.ready=true;
                     if(picker)Object.defineProperty(window,'showDirectoryPicker',picker);
                     else delete window.showDirectoryPicker;
                 }
-            })()`),{format:'ROXIR002',rejected:true,restored:2,skipped:0});
+            })()`),
+                { format: 'ROXIR002', rejected: true, restored: 2, skipped: 0 },
+            );
             // Real second tab: its active write must stop on the first tab's
             // logout epoch change, and retained copies remain read-only.
-            const second = await send('Target.createTarget', {url:'about:blank'});
-            const attached = await send('Target.attachToTarget', {targetId:second.targetId,flatten:true});
+            const second = await send('Target.createTarget', {
+                url: 'about:blank',
+            });
+            const attached = await send('Target.attachToTarget', {
+                targetId: second.targetId,
+                flatten: true,
+            });
             const secondSession = attached.sessionId;
             async function secondEvaluate(expression) {
-                const result=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true},secondSession);
-                assert.equal(result.exceptionDetails,undefined,JSON.stringify(result.exceptionDetails));
+                const result = await send(
+                    'Runtime.evaluate',
+                    { expression, awaitPromise: true, returnByValue: true },
+                    secondSession,
+                );
+                assert.equal(
+                    result.exceptionDetails,
+                    undefined,
+                    JSON.stringify(result.exceptionDetails),
+                );
                 return result.result.value;
             }
             try {
-                await send('Page.navigate',{url:origin+'/__browser_test'},secondSession);
-                for(let i=0;i<200 && !await secondEvaluate('window.ready===true');i++)
-                    await new Promise(resolve=>setTimeout(resolve,25));
-                assert.equal(await secondEvaluate('window.ready===true'),true);
+                await send(
+                    'Page.navigate',
+                    { url: origin + '/__browser_test' },
+                    secondSession,
+                );
+                for (
+                    let i = 0;
+                    i < 200 && !(await secondEvaluate('window.ready===true'));
+                    i++
+                )
+                    await new Promise((resolve) => setTimeout(resolve, 25));
+                assert.equal(await secondEvaluate('window.ready===true'), true);
                 await secondEvaluate(`(()=>{
                     window.writeStarted=false;
                     const stream=new ReadableStream({start(controller){controller.enqueue(new TextEncoder().encode('ab'));}});
                     window.writeOutcome=workflow.saveBrowserCopy(7,snapshot,new Response(stream),new AbortController().signal,()=>{window.writeStarted=true;}).then(()=> 'committed',error=>error.name);
                     return true;
                 })()`);
-                for(let i=0;i<200 && !await secondEvaluate('window.writeStarted');i++)
-                    await new Promise(resolve=>setTimeout(resolve,25));
-                assert.equal(await secondEvaluate('window.writeStarted'),true);
+                for (
+                    let i = 0;
+                    i < 200 && !(await secondEvaluate('window.writeStarted'));
+                    i++
+                )
+                    await new Promise((resolve) => setTimeout(resolve, 25));
+                assert.equal(await secondEvaluate('window.writeStarted'), true);
                 await evaluate('workflow.logoutBrowserCopies(7)');
-                assert.equal(await secondEvaluate('window.writeOutcome'),'AbortError');
-                assert.equal(await secondEvaluate('(async()=>await(await workflow.readBrowserCopy(7,1)).text())()'),'hello');
-                assert.equal(await secondEvaluate(`(async()=>{try{await workflow.saveBrowserCopy(7,snapshot,new Response('world'),new AbortController().signal,()=>{});return false;}catch(error){return error.message.includes('Sign in');}})()`),true);
-                await evaluate("workflow.activateBrowserAccount(7,{instance:'a'.repeat(64),account:'b'.repeat(64)},()=>true)");
+                assert.equal(
+                    await secondEvaluate('window.writeOutcome'),
+                    'AbortError',
+                );
+                assert.equal(
+                    await secondEvaluate(
+                        '(async()=>await(await workflow.readBrowserCopy(7,1)).text())()',
+                    ),
+                    'hello',
+                );
+                assert.equal(
+                    await secondEvaluate(
+                        `(async()=>{try{await workflow.saveBrowserCopy(7,snapshot,new Response('world'),new AbortController().signal,()=>{});return false;}catch(error){return error.message.includes('Sign in');}})()`,
+                    ),
+                    true,
+                );
+                await evaluate(
+                    "workflow.activateBrowserAccount(7,{instance:'a'.repeat(64),account:'b'.repeat(64)},()=>true)",
+                );
             } finally {
-                await send('Target.closeTarget',{targetId:second.targetId});
+                await send('Target.closeTarget', { targetId: second.targetId });
             }
             await send(
                 'Storage.overrideQuotaForOrigin',
@@ -604,7 +779,11 @@ window.ready=true;
             await evaluate('workflow.retainBrowserCopies(7,false)');
             await evaluate('workflow.logoutBrowserCopies(7)');
             assert.equal(await evaluate('workflow.browserAccount()'), null);
-            assert.equal([...recoveryAnchors.values()].filter(anchor=>anchor.revoked).length,1);
+            assert.equal(
+                [...recoveryAnchors.values()].filter((anchor) => anchor.revoked)
+                    .length,
+                1,
+            );
             await evaluate('workflow.setBrowserAccount(7)');
             assert.deepEqual(
                 await evaluate('workflow.listBrowserCopies(7)'),

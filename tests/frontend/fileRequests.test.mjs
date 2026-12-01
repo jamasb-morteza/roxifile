@@ -14,7 +14,7 @@ test('request status includes both count and aggregate-byte exhaustion', () => {
 test('file request actions are available from the sidebar and both folder views', () => {
     const read = path => readFileSync(new URL('../../'+path, import.meta.url),'utf8');
     assert.match(read('resources/js/components/AppSidebar.vue'), /href: fileRequestsIndex\(\)/);
-    assert.equal((read('resources/js/pages/files/Index.vue').match(/@file-request="router.get\(fileRequestsIndex.url\(\)/g)??[]).length,2);
+    assert.equal((read('resources/js/pages/files/Index.vue').match(/@file-request="\s*router\.get\(fileRequestsIndex\.url\(\)/g)??[]).length,2);
     const page = read('resources/views/public-file-request.blade.php');
     assert.match(page,/public-file-requests.submit/);
     assert.match(page,/public-file-requests.status/);

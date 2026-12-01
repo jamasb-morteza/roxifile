@@ -89,8 +89,8 @@ test('select-all checkbox sits before Name and replaces the page selection butto
     assert.match(header, /data-test="select-all-files"/);
     assert.ok(header.indexOf('data-test="select-all-files"') < header.indexOf('data-test="sort-name"'));
     assert.match(header, /:checked="allPageFilesSelected"/);
-    assert.match(header, /:indeterminate="somePageFilesSelected && !allPageFilesSelected"/);
-    assert.match(header, /@change="togglePageSelection/);
+    assert.match(header, /:indeterminate="\s*somePageFilesSelected\s*&&\s*!allPageFilesSelected\s*"/);
+    assert.match(header, /@change="\s*togglePageSelection/);
     assert.match(header, /v-if="!filters.trash"/);
 });
 
@@ -167,7 +167,7 @@ test('tag icon opens a dialog with a comma-delimited input and an apply action',
     assert.match(content, /data-test="bulk-tag-input"/);
     assert.match(content, /data-test="bulk-tag-apply"/);
     assert.match(content, /type="submit"/);
-    assert.match(content, /bulkTagForm\.processing \|\| privateBulkTagProcessing/);
+    assert.match(content, /bulkTagForm\.processing\s*\|\|\s*privateBulkTagProcessing/);
     assert.match(source, /bulkTagForm\.post\(filesRoutes\.bulkTags\.url\(\)/);
     assert.match(source, /bulkTagOpen\.value = false/);
 });
@@ -218,7 +218,7 @@ test('multi-tag selection and matching mode are sent only for unprotected file l
 });
 
 test('protected bulk tag transformations preserve unrelated tags and skip unmatched files', () => {
-    const fn = source.match(/function transformFileTags\(current: string\[\], source: string\[\], replacement: string\[\], mode: BulkTagMode\): string\[\] \{[\s\S]*?\n\}/)?.[0];
+    const fn = source.match(/function transformFileTags\(\s*current: string\[\],\s*source: string\[\],\s*replacement: string\[\],\s*mode: BulkTagMode,?\s*\): string\[\] \{[\s\S]*?\n\}/)?.[0];
     assert.ok(fn);
     const script = ts.transpileModule(fn + '\nthis.transformFileTags = transformFileTags;', {
         compilerOptions: { target: ts.ScriptTarget.ES2022 },
