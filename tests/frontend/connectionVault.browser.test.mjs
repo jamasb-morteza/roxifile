@@ -16,6 +16,7 @@ void test(
     async () => {
         const { createServer } = await import('vite');
         const { default: vue } = await import('@vitejs/plugin-vue');
+        const { default: tailwindcss } = await import('@tailwindcss/vite');
         const root = path.resolve(import.meta.dirname, '../..');
         const directory = await mkdtemp(
             path.join(tmpdir(), 'roxifile-vault-browser-'),
@@ -25,7 +26,7 @@ void test(
         const server = await createServer({
             configFile: false,
             root,
-            plugins: [vue()],
+            plugins: [vue(), tailwindcss()],
             optimizeDeps: {
                 noDiscovery: true,
                 include: [
@@ -77,13 +78,13 @@ void test(
                 }
                 if (req.url === '/__vault_test') {
                     res.setHeader('Content-Type', 'text/html');
-                    res.end(`<html><body><div id="app"></div><script type="module">
+                    res.end(`<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/resources/css/app.css"></head><body><div id="app" class="mx-auto w-full max-w-sm p-4"></div><script type="module">
                 import { createApp, h } from '/node_modules/.vite/deps/vue.js';
                 import ConnectionVault from '/resources/js/components/ConnectionVault.vue';
                 import * as cryptoLib from '/resources/js/lib/contentsEncryption.ts';
                 window.cryptoLib = cryptoLib;
-                window.mountVault = (envelope) => createApp({ render: () => h(ConnectionVault, {
-                    context: { userId: 7, connectionId: 19 }, mode: 'contents', envelope,
+                window.mountVault = (envelope, mode = 'contents') => createApp({ render: () => h(ConnectionVault, {
+                    context: { userId: 7, connectionId: 19 }, mode, envelope, canConfigure: mode === 'none',
                     onUnlocked: () => { window.wasUnlocked = true; },
                     onLocked: () => { window.wasUnlocked = false; },
                 }) }).mount('#app');
@@ -199,6 +200,38 @@ void test(
                 behavior: 'allow',
                 downloadPath: directory,
             });
+            await send(
+                'Emulation.setDeviceMetricsOverride',
+                {
+                    width: 360,
+                    height: 640,
+                    deviceScaleFactor: 1,
+                    mobile: false,
+                },
+                sessionId,
+            );
+            await open();
+            await evaluate("mountVault(null, 'none')");
+            await waitFor(
+                "document.querySelector('[aria-label=\"Connection encryption\"]') !== null && getComputedStyle(document.getElementById('app')).paddingLeft === '16px'",
+            );
+            async function assertVaultFits() {
+                assert.equal(
+                    await evaluate(`(() => {
+                    const panel = document.querySelector('[aria-label="Connection encryption"]');
+                    const bounds = panel.getBoundingClientRect();
+                    return panel.scrollWidth <= panel.clientWidth + 1
+                        && Array.from(panel.querySelectorAll('input, select, button')).every(element => {
+                            const rect = element.getBoundingClientRect();
+                            return rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1;
+                        })
+                        && document.documentElement.scrollWidth <= innerWidth + 1;
+                })()`),
+                    true,
+                    'vault controls fit within narrow container',
+                );
+            }
+            await assertVaultFits();
             await open();
             const fixture = await evaluate(`(async () => {
             const context = { userId: 7, connectionId: 19 };
@@ -208,6 +241,7 @@ void test(
         })()`);
             envelope = fixture.envelope;
             await evaluate(`mountVault(${JSON.stringify(envelope)})`);
+            await assertVaultFits();
             await fill('vault-unlock-19', 'wrong credential');
             await click('Unlock on this device');
             await waitFor(

@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import { useHttp } from '@inertiajs/vue3';
 import { LockKeyhole, LockKeyholeOpen } from '@lucide/vue';
-import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui';
+import {
+    PopoverContent,
+    PopoverPortal,
+    PopoverRoot,
+    PopoverTrigger,
+} from 'reka-ui';
 import { useLocalization } from '@/composables/useLocalization';
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Button } from '@/components/ui/button';
@@ -368,20 +373,48 @@ async function changePassword(): Promise<void> {
                 :aria-label="unlocked ? t('Vault unlocked') : t('Vault locked')"
                 class="bg-popover text-popover-foreground z-50 w-72 max-w-[calc(100vw-1rem)] rounded-lg border p-3 shadow-lg"
                 data-test="vault-toolbar-popover"
-                @escape-key-down="event => { if (busy) event.preventDefault(); }"
-                @interact-outside="event => { if (busy) event.preventDefault(); }"
+                @escape-key-down="
+                    (event) => {
+                        if (busy) event.preventDefault();
+                    }
+                "
+                @interact-outside="
+                    (event) => {
+                        if (busy) event.preventDefault();
+                    }
+                "
             >
                 <div class="space-y-2">
                     <div class="flex items-center gap-2 text-sm font-medium">
-                        <LockKeyholeOpen v-if="unlocked" class="size-4 text-emerald-500" />
+                        <LockKeyholeOpen
+                            v-if="unlocked"
+                            class="size-4 text-emerald-500"
+                        />
                         <LockKeyhole v-else class="size-4 text-amber-500" />
                         {{ unlocked ? t('Vault unlocked') : t('Vault locked') }}
                     </div>
-                    <Button v-if="unlocked" type="button" size="sm" variant="outline" class="w-full" :title="t('Lock vault and cancel local transfers')" data-test="vault-toolbar-lock" @click="reset">
+                    <Button
+                        v-if="unlocked"
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        class="w-full"
+                        :title="t('Lock vault and cancel local transfers')"
+                        data-test="vault-toolbar-lock"
+                        @click="reset"
+                    >
                         <LockKeyhole class="size-4" />{{ t('Lock') }}
                     </Button>
-                    <form v-else-if="activeEnvelope" class="space-y-2" @submit.prevent="unlock">
-                        <Label :for="`vault-unlock-${context.connectionId}`">{{ useRecovery ? t('Recovery key') : t('Vault password') }}</Label>
+                    <form
+                        v-else-if="activeEnvelope"
+                        class="space-y-2"
+                        @submit.prevent="unlock"
+                    >
+                        <Label :for="`vault-unlock-${context.connectionId}`">{{
+                            useRecovery
+                                ? t('Recovery key')
+                                : t('Vault password')
+                        }}</Label>
                         <Input
                             :id="`vault-unlock-${context.connectionId}`"
                             v-model="password"
@@ -390,26 +423,64 @@ async function changePassword(): Promise<void> {
                             :disabled="busy"
                             class="h-8"
                         />
-                        <Button type="submit" size="sm" class="w-full" :disabled="busy || !password" data-test="vault-toolbar-unlock">
+                        <Button
+                            type="submit"
+                            size="sm"
+                            class="w-full"
+                            :disabled="busy || !password"
+                            data-test="vault-toolbar-unlock"
+                        >
                             {{ busy ? t('Unlocking…') : t('Unlock') }}
                         </Button>
-                        <button type="button" class="text-muted-foreground hover:text-foreground text-xs underline-offset-2 hover:underline" :disabled="busy" @click="toggleCompactRecovery">
-                            {{ useRecovery ? t('Vault password') : t('Recovery key') }}
+                        <button
+                            type="button"
+                            class="text-muted-foreground hover:text-foreground text-xs underline-offset-2 hover:underline"
+                            :disabled="busy"
+                            @click="toggleCompactRecovery"
+                        >
+                            {{
+                                useRecovery
+                                    ? t('Vault password')
+                                    : t('Recovery key')
+                            }}
                         </button>
                         <template v-if="useRecovery">
-                            <Label :for="`vault-import-${context.connectionId}`" class="text-xs">{{ t('Import recovery file') }}</Label>
-                            <input :id="`vault-import-${context.connectionId}`" type="file" accept=".json,application/json" :disabled="busy" class="w-full min-w-0 text-xs" @change="importRecovery" />
+                            <Label
+                                :for="`vault-import-${context.connectionId}`"
+                                class="text-xs"
+                                >{{ t('Import recovery file') }}</Label
+                            >
+                            <input
+                                :id="`vault-import-${context.connectionId}`"
+                                type="file"
+                                accept=".json,application/json"
+                                :disabled="busy"
+                                class="w-full min-w-0 text-xs"
+                                @change="importRecovery"
+                            />
                         </template>
                     </form>
-                    <p v-else role="alert" class="text-destructive text-sm">{{ t('Vault material is unavailable. Reload this page.') }}</p>
-                    <p v-if="error" role="alert" class="text-destructive text-xs">{{ error }}</p>
+                    <p v-else role="alert" class="text-destructive text-sm">
+                        {{
+                            t(
+                                'Vault material is unavailable. Reload this page.',
+                            )
+                        }}
+                    </p>
+                    <p
+                        v-if="error"
+                        role="alert"
+                        class="text-destructive text-xs"
+                    >
+                        {{ error }}
+                    </p>
                 </div>
             </PopoverContent>
         </PopoverPortal>
     </PopoverRoot>
     <section
-        class="flex flex-col gap-3 rounded-lg border p-4"
         v-else-if="mode !== 'none' || canConfigure"
+        class="flex w-full max-w-full min-w-0 flex-col gap-3 rounded-lg border p-3 break-words sm:p-4 [&_button]:h-auto [&_button]:min-h-9 [&_button]:whitespace-normal"
         aria-label="Connection encryption"
     >
         <template v-if="mode === 'none'">
@@ -433,12 +504,12 @@ async function changePassword(): Promise<void> {
                 <select
                     :id="`vault-scope-${context.connectionId}`"
                     v-model="scope"
-                    class="bg-background rounded-md border p-2"
+                    class="bg-background w-full max-w-full min-w-0 rounded-md border p-2 text-sm"
                     :disabled="busy"
                 >
                     <option value="contents">Contents only</option>
                     <option value="contents_and_metadata">
-                        Contents and metadata (folder paths remain readable)
+                        Contents and metadata
                     </option>
                 </select>
                 <Label :for="`vault-password-${context.connectionId}`"
@@ -503,7 +574,7 @@ async function changePassword(): Promise<void> {
                     :id="`vault-credential-type-${context.connectionId}`"
                     v-model="useRecovery"
                     :disabled="busy || form.processing"
-                    class="bg-background rounded-md border p-2 text-sm"
+                    class="bg-background w-full max-w-full min-w-0 rounded-md border p-2 text-sm"
                     @change="password = ''"
                 >
                     <option :value="false">Vault password</option>
@@ -528,7 +599,7 @@ async function changePassword(): Promise<void> {
                     type="file"
                     accept=".json,application/json"
                     :disabled="busy || form.processing"
-                    class="text-sm"
+                    class="w-full max-w-full min-w-0 text-sm"
                     @change="importRecovery"
                 />
                 <Button
