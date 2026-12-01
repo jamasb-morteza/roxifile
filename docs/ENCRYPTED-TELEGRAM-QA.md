@@ -656,3 +656,22 @@ completed with matching SHA-256 and verified deletion of the exact QA
 document. No production database, real user files or release gate changed.
 Final isolated browser/crypto regression: 54 passed / 3559 assertions,
 2 explicit live-only skips, exit 0.
+
+Stable-launcher interrupted-upload rerun passed in full (1 test / 494
+assertions, exit 0, 185.067 seconds PHPUnit time). TCP cut after 73,746
+upload bytes; 78,083 recovered over a new connection. Same-operation retry
+after five seconds, independent copy, controlled integrity failure,
+subsequent download and remote cleanup all passed.
+
+Final personal interrupted-upload rerun with the corrected lookup passed
+(1 test / 46 assertions, exit 0, 129.844 seconds PHPUnit time). TCP cut
+after 73,746 upload bytes; 69,656 bytes recovered on a new connection.
+Same-operation retry after five seconds, upload/download SHA-256 match
+and exact remote document deletion all passed. Both stable-launcher
+reruns exited zero, with no pending QA journal. The four live directional
+fixtures (sharing upload/download and personal upload/download) now have
+passing exit-zero results. This verifies recovery on the tested route,
+not sustained upstream reliability or full production persistence and
+security release readiness. The idle local worker was restarted after
+the lookup change; queue and active transfers were zero before restart,
+and the new worker heartbeat, connection and session were healthy.
