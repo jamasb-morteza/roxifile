@@ -24,7 +24,9 @@ class RequireEncryptedGrantCandidate
         abort_unless($connection->getDriverName() === 'sqlite' && $connection->getDatabaseName() === ':memory:', 404);
         $pdo = $connection->getPdo();
         abort_unless($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite', 404);
-        $databases = $pdo->query('PRAGMA database_list')->fetchAll(PDO::FETCH_ASSOC);
+        $statement = $pdo->query('PRAGMA database_list');
+        abort_if($statement === false, 404);
+        $databases = $statement->fetchAll(PDO::FETCH_ASSOC);
         abort_unless(collect($databases)->contains(fn (array $database) => $database['name'] === 'main' && $database['file'] === '')
             && collect($databases)->every(fn (array $database) => in_array($database['name'], ['main', 'temp'], true) && $database['file'] === ''), 404);
     }
