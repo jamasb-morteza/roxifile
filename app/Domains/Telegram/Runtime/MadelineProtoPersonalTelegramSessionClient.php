@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Runtime;
 
 use Amp\Cancellation;
+use Amp\TimeoutCancellation;
 use App\Domains\Telegram\Contracts\PersonalTelegramSessionClient;
 use App\Domains\Telegram\Data\PersonalTelegramUploadData;
 use App\Domains\Telegram\Data\TelegramUploadResult;
@@ -104,6 +105,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
     public function upload(string $sessionName, PersonalTelegramUploadData $data, TelegramUploadContent $content, callable $onProgress): TelegramUploadResult
     {
         return $this->withAuthenticatedSession($sessionName, function (API $api) use ($data, $content, $onProgress): TelegramUploadResult {
+            $deadline = $this->transferDeadline();
             $lastReported = 0;
             $onProgressWrapped = function (float $percent) use ($onProgress, $data, &$lastReported): void {
                 $bytes = (int) floor(min(100, max(0, $percent)) / 100 * $data->fileSize);
@@ -116,7 +118,8 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
             };
 
             $uploaded = $api->uploadFromCallable(
-                static function (int $offset, int $size, ?Cancellation $cancellation = null) use ($content, $data): string {
+                static function (int $offset, int $size, ?Cancellation $cancellation = null) use ($content, $data, $deadline): string {
+                    $deadline->throwIfRequested();
                     $cancellation?->throwIfRequested();
                     app(OperationLease::class)->throwIfCancelled($data->operationId);
 
@@ -127,7 +130,10 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
                 $data->fileName,
                 cb: $onProgressWrapped,
                 seekable: false,
+                // The IPC reverse read callback cannot serialize its remote cancellation object.
+                cancellation: $api->isIpc() ? null : $deadline,
             );
+            $deadline->throwIfRequested();
 
             $lease = app(OperationLease::class);
             $lease->beginSend($data->operationId);
@@ -192,8 +198,16 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
                 throw new \RuntimeException('The Telegram message for this file is unavailable.');
             }
 
-            $api->downloadToFile($message['media'], $destinationPath);
+            // MadelineProto 8.7's IPC cancellation wrapper is incompatible
+            // with PHP 8.5 string-increment deprecations. Keep the existing
+            // RPC deadline for IPC and do not break personal downloads.
+            $api->downloadToFile($message['media'], $destinationPath, cancellation: $api->isIpc() ? null : $this->transferDeadline());
         });
+    }
+
+    private function transferDeadline(): Cancellation
+    {
+        return new TimeoutCancellation(max(30, (int) config('telegram.worker.transfer_attempt_timeout_seconds', 900)));
     }
 
     public function delete(string $sessionName, int $messageId): void

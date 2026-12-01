@@ -2,6 +2,8 @@
 
 namespace Tests\Feature\Telegram;
 
+use Amp\CancelledException;
+use Amp\TimeoutException;
 use App\Domains\Files\Actions\ManageFileOperation;
 use App\Domains\Files\Enums\FileOperationStatus;
 use App\Domains\Files\Enums\FileOperationType;
@@ -253,6 +255,71 @@ class PersonalTelegramStorageDriverTest extends TestCase
         $this->assertSame(FileOperationStatus::Completed, $operation->fresh()->status);
         $this->assertSame('retryable-ciphertext', $client->messages[45001]);
         Storage::disk('local')->assertMissing('telegram-upload/retryable.bin');
+    }
+
+    public function test_personal_upload_retries_a_transient_timeout_without_resubmitting_the_source(): void
+    {
+        $this->travelTo(now()->startOfSecond());
+        $owner = User::factory()->create();
+        [$account, $connection] = $this->connectedPersonalConnection($owner);
+        $bytes = 'retained ciphertext';
+        $file = $this->createFile($owner, $account, $connection, ['size' => strlen($bytes)]);
+        $path = 'telegram-upload/personal-timeout.bin';
+        Storage::disk('local')->put($path, $bytes);
+        $operation = $this->createOperation($file, FileOperationType::Upload, ['temp_path' => $path, 'random_id' => 7654321]);
+        $client = $this->fakeClient();
+        $client->throwOnNextStorageCall = new CancelledException(new TimeoutException('Transfer timed out'));
+        Queue::fake([TelegramOperationJob::class]);
+
+        $this->runWorker($operation);
+        $operation->refresh();
+        $this->assertSame(FileOperationStatus::Retrying, $operation->status);
+        $this->assertSame(1, $operation->attempts);
+        $this->assertSame(5, (int) now()->diffInSeconds($operation->available_at));
+        Storage::disk('local')->assertExists($path);
+        Queue::assertPushed(TelegramOperationJob::class, fn ($job) => $job->operationId === $operation->id);
+        $this->runWorker($operation);
+        $this->assertCount(1, $client->calls);
+
+        $this->travelTo($operation->available_at);
+        $this->runWorker($operation);
+
+        $this->assertSame(FileOperationStatus::Completed, $operation->fresh()->status);
+        $this->assertSame(2, $operation->fresh()->attempts);
+        $this->assertSame(7654321, $client->lastUploadData->randomId);
+        $this->assertSame([45001 => $bytes], $client->messages);
+        Storage::disk('local')->assertMissing($path);
+    }
+
+    public function test_personal_download_retries_a_transient_timeout_and_returns_confirmed_bytes(): void
+    {
+        $this->travelTo(now()->startOfSecond());
+        $owner = User::factory()->create();
+        [$account, $connection] = $this->connectedPersonalConnection($owner);
+        $file = $this->createFile($owner, $account, $connection, [
+            'status' => FileStatus::Uploaded,
+            'telegram_message_id' => 51001,
+        ]);
+        $operation = $this->createOperation($file, FileOperationType::Download);
+        $client = $this->fakeClient();
+        $client->messages[51001] = 'ROXIF001ciphertext';
+        $client->throwOnNextStorageCall = new CancelledException(new TimeoutException('Transfer timed out'));
+        Queue::fake([TelegramOperationJob::class]);
+
+        $this->runWorker($operation);
+        $operation->refresh();
+        $this->assertSame(FileOperationStatus::Retrying, $operation->status);
+        $this->assertEmpty($operation->metadata['downloaded_path'] ?? null);
+        Queue::assertPushed(TelegramOperationJob::class, fn ($job) => $job->operationId === $operation->id);
+
+        $this->travelTo($operation->available_at);
+        $this->runWorker($operation);
+
+        $operation->refresh();
+        $this->assertSame(FileOperationStatus::Completed, $operation->status);
+        $this->assertSame(2, $operation->attempts);
+        $this->assertSame('ROXIF001ciphertext', Storage::disk('local')->get($operation->metadata['downloaded_path']));
+        $this->assertCount(2, $client->calls);
     }
 
     public function test_duplicate_worker_delivery_does_not_upload_a_personal_file_twice(): void

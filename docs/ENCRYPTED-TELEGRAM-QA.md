@@ -483,3 +483,40 @@ original QA transport restoration encountered an IPC endpoint error.
 The remote pending journal remained absent. Automatic retry against
 a real transport failure was exercised, but successful live recovery
 and restoration are not yet verified.
+
+### F.3.5 — Redis scheduling and personal transfer deadlines (2026-12-01)
+
+A dedicated private Redis process (Unix socket, no TCP listener or
+persistence) and the actual TelegramQueueConsumer now verify upload and
+download retry scheduling. The test advances the application clock to
+check delayed eligibility, rather than waiting for wall-clock backoff.
+Telegram faults are synthetic. It checks retained bytes, the same
+operation/file/random_id, one successful message publication, exact
+download bytes, staging cleanup and empty queues. No deployed Redis or
+worker is contacted. The personal-driver fake-session tests also verify
+timeout retry, retained bytes, identity and cleanup. The configured
+transfer deadline is now passed to non-IPC personal payload calls and
+checked in personal upload read callbacks and before publication.
+Full hard cancellation of IPC calls is still an open compatibility issue.
+
+The isolated live QA adapter now experimentally passes native cancellation
+to upload/download calls rather than merely abandoning a local Future.
+MadelineProto 8.7's WrappedCancellation emits a PHP 8.5 deprecated
+string-increment diagnostic; the QA-only serial transfer helper filters
+only that diagnostic and restores the previous handler on exit. The
+initial native attempt failed on this diagnostic; the subsequent upload
+experiment exhausted all three deadlines before publication (1 test, 99
+assertions, 1 failure, exit 1, 250.05 seconds). Bidirectional relay traffic
+was observed but did not reach the 64 KiB deliberate-cut threshold. The
+pending journal was absent after the run. This does not demonstrate live
+TCP interruption/recovery or prove the upstream proxy is the sole cause.
+The interrupted-download run also exhausted three initial upload attempts
+(1 test, 99 assertions, 1 failure, exit 1, 248.63 seconds); it never
+reached the download fault. No vendor files, shared proxy, primary worker
+or production gate changed.
+
+Regression: isolated Redis integration 1 test / 39 assertions; personal
+storage-driver suite 11 tests / 72 assertions; targeted suite 46 tests /
+523 assertions; full PHP suite 794 passed / 7153 assertions, 9 skipped,
+exit 0; isolated browser/crypto regression 54 tests / 3559 assertions,
+exit 0. Real live recovery and full personal IPC deadline remain open.

@@ -350,8 +350,9 @@ final class QaMtprotoSession implements QaMtprotoClient
     public function upload(callable $read, int $size, string $mime, string $name, callable $progress): array
     {
         // The dedicated API may connect to an existing MadelineProto IPC
-        // process. Do not send non-serializable callbacks/cancellations across
-        // IPC. Stage only the already validated, bounded ciphertext.
+        // process. Use a LocalFile and the native cancellation argument (the
+        // IPC client wraps top-level cancellation objects). Do not abandon
+        // a still-running upload by only timing out the local Future.
         if ($size < 80 || $size > 2 * 1024 * 1024 || $mime !== 'application/octet-stream') {
             throw new RuntimeException('QA upload must contain bounded ciphertext.');
         }
@@ -376,8 +377,7 @@ final class QaMtprotoSession implements QaMtprotoClient
                     $this->faultRelay->arm();
                 }
             }
-            $result = async(fn () => $this->api->upload(new LocalFile($path), $name))
-                ->await(new TimeoutCancellation(75));
+            $result = $this->withTransferDeadline(fn (TimeoutCancellation $deadline): array => $this->api->upload(new LocalFile($path), $name, cancellation: $deadline));
             if ($interrupt) {
                 $this->faultRelay->assertRecovered();
                 $this->interruptionRecovered = true;
@@ -408,13 +408,40 @@ final class QaMtprotoSession implements QaMtprotoClient
             } else {
                 $this->faultRelay->arm();
             }
-            $this->api->downloadToFile($media, $path);
+            $this->withTransferDeadline(fn (TimeoutCancellation $deadline) => $this->api->downloadToFile($media, $path, cancellation: $deadline));
             $this->faultRelay->assertRecovered();
             $this->interruptionRecovered = true;
 
             return;
         }
-        $this->api->downloadToFile($media, $path);
+        $this->withTransferDeadline(fn (TimeoutCancellation $deadline) => $this->api->downloadToFile($media, $path, cancellation: $deadline));
+    }
+
+    /**
+     * Dedicated, serial QA transfers only. Preserve every other error and
+     * restore the original handler before returning to application tests.
+     *
+     * @template T
+     *
+     * @param  callable(TimeoutCancellation): T  $transfer
+     * @return T
+     */
+    private function withTransferDeadline(callable $transfer): mixed
+    {
+        $previousHandler = null;
+        $previousHandler = set_error_handler(static function (int $severity, string $message, string $file, int $line) use (&$previousHandler): bool {
+            if ($severity === E_DEPRECATED && str_ends_with($file, '/Ipc/Wrapper/WrappedCancellation.php')
+                && str_contains($message, 'Increment on non-numeric string is deprecated')) {
+                return true;
+            }
+
+            return $previousHandler !== null ? (bool) $previousHandler($severity, $message, $file, $line) : false;
+        });
+        try {
+            return $transfer(new TimeoutCancellation(75));
+        } finally {
+            restore_error_handler();
+        }
     }
 
     public function interruptionObserved(): bool
