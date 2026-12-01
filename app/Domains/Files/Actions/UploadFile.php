@@ -16,19 +16,24 @@ use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Actions\SendTelegramUploadStream;
 use App\Domains\Telegram\Data\SendTelegramUploadStreamData;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
+use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Services\TelegramTempStorage;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Throwable;
 
-/** Create upload records, then stream PHP's temporary upload file to the worker. */
+/** Reserve an upload, then queue a retained private source or stream it to the worker. */
 class UploadFile
 {
     public function __construct(
         private readonly EnsureStorageCapacity $capacity,
         private readonly EncryptedFileFormat $encryptedFormat,
         private readonly SendTelegramUploadStream $sendTelegramUploadStream,
+        private readonly TelegramTempStorage $tempStorage,
     ) {}
 
     public function handle(User $user, UploadFileData $data, ?\Closure $authorizeReservation = null, ?\Closure $onReserved = null): FileOperation
@@ -52,62 +57,108 @@ class UploadFile
             throw new \RuntimeException('The uploaded file could not be checked.');
         }
 
-        $operation = DB::transaction(function () use ($user, $data, $uploaded, $mimeType, $checksum, $directory, $header, $authorizeReservation, $onReserved): FileOperation {
-            $this->capacity->handle($user, (int) $uploaded->getSize(), 0);
-            $authorizeReservation?->__invoke();
-            if ($directory !== null && ! Directory::query()->where('user_id', $user->id)->whereKey($directory->id)->exists()) {
-                throw new \InvalidArgumentException('The destination folder is no longer available.');
-            }
-            $connection = TelegramConnection::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($data->connection->id);
-            if ($connection->status !== TelegramConnectionStatus::Connected) {
-                throw new \InvalidArgumentException('This connection is not accepting new uploads.');
-            }
-            if (($connection->encryption_mode !== 'none') !== $data->encrypted || ! in_array($connection->encryption_mode, ['none', 'contents', 'contents_and_metadata'], true)) {
-                throw ValidationException::withMessages(['file' => 'The upload encryption must match the connection. Unlock and encrypt protected files on your device.']);
-            }
-            $protected = $connection->encryption_mode === 'contents_and_metadata';
-            if ($protected && ($data->protectedMetadata === null || $data->plaintextMime !== null || ! preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $uploaded->getClientOriginalName()))) {
-                throw ValidationException::withMessages(['file' => 'Protected uploads require an opaque file identifier and encrypted metadata.']);
-            }
-            if ($connection->encryption_locked_at === null) {
-                $connection->update(['encryption_locked_at' => now()]);
-            }
-            $file = $user->files()->create([
-                'encryption_header' => $header,
-                'metadata' => $protected ? ['protected_metadata' => $data->protectedMetadata] : ($data->encrypted ? ['plaintext_mime' => $data->plaintextMime ?? 'application/octet-stream'] : null),
-                'directory_id' => $directory?->id,
-                'telegram_account_id' => $connection->telegram_account_id,
-                'telegram_connection_id' => $connection->id,
-                'telegram_chat_id' => $connection->chat_id,
-                'name' => $this->deriveName($uploaded->getClientOriginalName()),
-                'original_name' => (string) $uploaded->getClientOriginalName(),
-                'extension' => mb_substr($uploaded->getClientOriginalExtension(), 0, 16) ?: null,
-                'mime_type' => $mimeType,
-                'file_type' => FileType::fromMime($mimeType),
-                'size' => (int) $uploaded->getSize(),
-                'checksum' => $checksum,
-                'status' => FileStatus::Pending,
-            ]);
-
-            $operation = $user->fileOperations()->create([
-                'file_id' => $file->id,
-                'telegram_account_id' => $connection->telegram_account_id,
-                'telegram_connection_id' => $connection->id,
-                'operation' => FileOperationType::Upload,
-                'status' => FileOperationStatus::Pending,
-                'progress' => 0,
-                'reserved_temp_bytes' => 0,
-                'metadata' => [
-                    'file_name' => $file->name,
-                    'upload_source' => 'worker_bridge',
-                    'random_id' => random_int(1, PHP_INT_MAX),
+        $retainSource = match (config('telegram.storage.upload_retry_mode', 'encrypted')) {
+            'all' => true,
+            'stream' => false,
+            'encrypted' => $data->encrypted,
+            default => throw new \LogicException('Invalid Telegram upload retry mode.'),
+        };
+        $stagedPath = null;
+        try {
+            $operation = DB::transaction(function () use ($user, $data, $uploaded, $mimeType, $checksum, $directory, $header, $authorizeReservation, $onReserved, $retainSource, &$stagedPath): FileOperation {
+                $size = (int) $uploaded->getSize();
+                $this->capacity->handle($user, $size, $retainSource ? $size : 0);
+                $authorizeReservation?->__invoke();
+                if ($directory !== null && ! Directory::query()->where('user_id', $user->id)->whereKey($directory->id)->exists()) {
+                    throw new \InvalidArgumentException('The destination folder is no longer available.');
+                }
+                $connection = TelegramConnection::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($data->connection->id);
+                if ($connection->status !== TelegramConnectionStatus::Connected) {
+                    throw new \InvalidArgumentException('This connection is not accepting new uploads.');
+                }
+                if (($connection->encryption_mode !== 'none') !== $data->encrypted || ! in_array($connection->encryption_mode, ['none', 'contents', 'contents_and_metadata'], true)) {
+                    throw ValidationException::withMessages(['file' => 'The upload encryption must match the connection. Unlock and encrypt protected files on your device.']);
+                }
+                $protected = $connection->encryption_mode === 'contents_and_metadata';
+                if ($protected && ($data->protectedMetadata === null || $data->plaintextMime !== null || ! preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $uploaded->getClientOriginalName()))) {
+                    throw ValidationException::withMessages(['file' => 'Protected uploads require an opaque file identifier and encrypted metadata.']);
+                }
+                if ($connection->encryption_locked_at === null) {
+                    $connection->update(['encryption_locked_at' => now()]);
+                }
+                $file = $user->files()->create([
+                    'encryption_header' => $header,
+                    'metadata' => $protected ? ['protected_metadata' => $data->protectedMetadata] : ($data->encrypted ? ['plaintext_mime' => $data->plaintextMime ?? 'application/octet-stream'] : null),
+                    'directory_id' => $directory?->id,
+                    'telegram_account_id' => $connection->telegram_account_id,
+                    'telegram_connection_id' => $connection->id,
+                    'telegram_chat_id' => $connection->chat_id,
+                    'name' => $this->deriveName($uploaded->getClientOriginalName()),
                     'original_name' => (string) $uploaded->getClientOriginalName(),
-                ],
-            ]);
-            $onReserved?->__invoke($operation);
+                    'extension' => mb_substr($uploaded->getClientOriginalExtension(), 0, 16) ?: null,
+                    'mime_type' => $mimeType,
+                    'file_type' => FileType::fromMime($mimeType),
+                    'size' => (int) $uploaded->getSize(),
+                    'checksum' => $checksum,
+                    'status' => FileStatus::Pending,
+                ]);
 
-            return $operation;
-        });
+                // The account lock covers the temporary-space reservation.
+                // Persist only after the private copy is complete and verified.
+                if ($retainSource) {
+                    $stagedPath = $this->tempStorage->storeUpload($uploaded);
+                    if (Storage::disk('local')->size($stagedPath) !== $size
+                        || ! hash_equals($checksum, $this->tempStorage->checksum($stagedPath))) {
+                        throw new \RuntimeException('Staged upload integrity verification failed.');
+                    }
+                }
+
+                $operation = $user->fileOperations()->create([
+                    'file_id' => $file->id,
+                    'telegram_account_id' => $connection->telegram_account_id,
+                    'telegram_connection_id' => $connection->id,
+                    'operation' => FileOperationType::Upload,
+                    'status' => FileOperationStatus::Pending,
+                    'progress' => 0,
+                    'reserved_temp_bytes' => $retainSource ? $size : 0,
+                    'metadata' => [
+                        'file_name' => $file->name,
+                        'upload_source' => $retainSource ? 'staged' : 'worker_bridge',
+                        ...($retainSource ? ['temp_path' => $stagedPath] : []),
+                        'random_id' => random_int(1, PHP_INT_MAX),
+                        'original_name' => (string) $uploaded->getClientOriginalName(),
+                    ],
+                ]);
+                $onReserved?->__invoke($operation);
+
+                return $operation;
+            });
+        } catch (Throwable $error) {
+            if ($stagedPath !== null) {
+                // A failed commit can have an ambiguous outcome. Retain the
+                // source if the DB cannot prove that no operation owns it.
+                try {
+                    if (! FileOperation::query()->where('metadata->temp_path', $stagedPath)->exists()) {
+                        $this->tempStorage->delete($stagedPath);
+                    }
+                } catch (Throwable) {
+                    // The existing orphan sweeper handles unreferenced paths.
+                }
+            }
+            throw $error;
+        }
+
+        if ($retainSource) {
+            try {
+                TelegramOperationJob::dispatch($operation->id)->afterCommit();
+            } catch (Throwable) {
+                // The committed pending record and source remain recoverable
+                // by telegram:recover-operations if the queue is unavailable.
+                Log::warning('Telegram staged upload could not be queued.', ['operation_id' => $operation->id]);
+            }
+
+            return $operation->refresh();
+        }
 
         try {
             $this->sendTelegramUploadStream->handle(new SendTelegramUploadStreamData(

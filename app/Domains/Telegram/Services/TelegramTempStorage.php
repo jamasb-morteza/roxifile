@@ -40,10 +40,18 @@ class TelegramTempStorage
             throw new \RuntimeException('Uploaded file is not readable.');
         }
 
-        Storage::disk(self::UPLOAD_DISK)->put($path, $stream);
-        fclose($stream);
+        try {
+            if (! Storage::disk(self::UPLOAD_DISK)->put($path, $stream, ['visibility' => 'private'])) {
+                throw new \RuntimeException('Temporary upload storage is unavailable.');
+            }
 
-        return $path;
+            return $path;
+        } catch (\Throwable $error) {
+            Storage::disk(self::UPLOAD_DISK)->delete($path);
+            throw $error;
+        } finally {
+            fclose($stream);
+        }
     }
 
     public function exists(string $path): bool
@@ -89,7 +97,10 @@ class TelegramTempStorage
             while (! feof($stream)) {
                 $chunk = fread($stream, 1024 * 512);
 
-                if ($chunk !== false && $chunk !== '') {
+                if ($chunk === false) {
+                    throw new \RuntimeException('Temporary file could not be read.');
+                }
+                if ($chunk !== '') {
                     hash_update($context, $chunk);
                 }
             }

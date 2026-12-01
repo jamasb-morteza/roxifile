@@ -178,6 +178,14 @@ class TelegramOperationProcessor
 
         $savedResult = $operation->metadata['upload_result'] ?? null;
 
+        if (! is_array($savedResult) && ($operation->metadata['upload_source'] ?? null) === 'staged') {
+            $path = $tempPath === '' ? null : Storage::disk('local')->path($tempPath);
+            if ($path === null || ! is_file($path) || is_link($path) || filesize($path) !== $file->size
+                || ! is_string($file->checksum) || ! hash_equals($file->checksum, (string) hash_file('sha256', $path))) {
+                throw new \RuntimeException('Staged upload integrity verification failed.');
+            }
+        }
+
         $driver = $this->storageManager->for($operation->connection);
 
         if (is_array($savedResult)) {

@@ -114,9 +114,23 @@ Temporary Telegram faults never flag files. Unknown observations rotate the samp
 - Purge returns 202 while queued and 200 only when complete. Remote identifiers
   survive failures. Review/retry failures in Recent transfers; a failed physical
   deletion does not prove the content was removed.
-- Upload source copies are removed after committed completion. Failed uploads
-  retain their source for one hour for retry. An expired source requires a new
-  browser upload, unless a known remote result can already be completed.
+- Encrypted uploads retain a private, SHA-256-verified source by default
+  (`TELEGRAM_UPLOAD_RETRY_MODE=encrypted`). Set `all` explicitly to also
+  stage plaintext uploads, or `stream` for the legacy diskless bridge.
+  Retained sources count toward the per-user temporary quota
+  (`TELEGRAM_MAX_TEMP_USER_BYTES`, default 2 GiB). The web process and worker
+  need access to the same private storage. A failed transfer can be retried
+  without resubmitting its body. The job starts the upload again from the
+  retained source; it does not persist Telegram part offsets.
+- Transient failures use `TELEGRAM_MAX_ATTEMPTS=5` total attempts by default,
+  with exponential delays (5/10/20/40 seconds) and longer FloodWait delays
+  respected. `TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS=900` bounds Roxi
+  MTProto payload calls, not every personal-session IPC call. An uncertain
+  send is never blindly retried.
+- Retained upload source copies are removed after committed completion.
+  Failed uploads retain their source for the existing one-hour retry
+  grace period. An expired or non-retained source requires a new browser
+  upload, unless a known remote result can already be completed.
 - Download preparation is a background job. Authenticated GET then serves the
   prepared file, with ownership checked for every Range request. A ready copy
   expires after 15 idle minutes; successful reads renew that window. Cleanup

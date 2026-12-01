@@ -155,7 +155,7 @@ class TelegramOperationJob implements ShouldQueue
             $maxAttempts = max(1, (int) config('telegram.worker.max_attempts', 5));
 
             if ($decision->retryable && $operation->attempts < $maxAttempts) {
-                $delay = $decision->delaySeconds ?? $this->backoffSeconds($operation->attempts);
+                $delay = max($decision->delaySeconds ?? 0, $this->backoffSeconds($operation->attempts));
                 $operation = $processor->markRetrying($operation, $error, $delay);
 
                 self::dispatch($this->operationId)
@@ -172,6 +172,6 @@ class TelegramOperationJob implements ShouldQueue
 
     private function backoffSeconds(int $attempt): int
     {
-        return min(60, 5 * 2 ** max(0, $attempt - 1));
+        return min(60, 5 * 2 ** min(4, max(0, $attempt - 1)));
     }
 }

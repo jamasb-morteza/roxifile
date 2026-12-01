@@ -40,6 +40,7 @@ return [
         'lock' => env('TELEGRAM_WORKER_LOCK', 'roxi-runtime'),
         'lock_ttl_seconds' => (int) env('TELEGRAM_WORKER_LOCK_TTL', 90),
         'max_attempts' => (int) env('TELEGRAM_MAX_ATTEMPTS', 5),
+        'transfer_attempt_timeout_seconds' => (int) env('TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS', 900),
         'operation_lease_seconds' => (int) env('TELEGRAM_OPERATION_LEASE_SECONDS', 120),
         'drain_seconds' => (int) env('TELEGRAM_DRAIN_SECONDS', 60),
         'max_concurrent_operations' => (int) env('TELEGRAM_MAX_CONCURRENT_OPERATIONS', 4),
@@ -58,6 +59,9 @@ return [
         'max_upload_kib' => (int) env('TELEGRAM_MAX_UPLOAD_KIB', 204800),
         'max_user_bytes' => (int) env('TELEGRAM_MAX_USER_BYTES', 10 * 1024 ** 3),
         'max_temp_user_bytes' => (int) env('TELEGRAM_MAX_TEMP_USER_BYTES', 2 * 1024 ** 3),
+        // Retryable uploads retain a private, quota-accounted source. Do not
+        // retain plaintext by default; all/stream are explicit alternatives.
+        'upload_retry_mode' => env('TELEGRAM_UPLOAD_RETRY_MODE', 'encrypted'),
         'max_active_operations' => (int) env('TELEGRAM_MAX_ACTIVE_OPERATIONS', 10),
         'upload_dir' => 'telegram-upload',
         'download_dir' => 'telegram-download',

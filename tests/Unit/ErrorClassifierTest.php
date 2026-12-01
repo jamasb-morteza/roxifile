@@ -2,6 +2,8 @@
 
 namespace Tests\Unit;
 
+use Amp\CancelledException;
+use Amp\TimeoutException;
 use App\Domains\Telegram\Runtime\ErrorClassifier;
 use danog\MadelineProto\RPCErrorException;
 use PHPUnit\Framework\TestCase;
@@ -17,9 +19,17 @@ class ErrorClassifierTest extends TestCase
         $this->assertNotNull($decision->delaySeconds);
     }
 
+    public function test_only_timeout_cancellation_is_retryable(): void
+    {
+        $timeout = ErrorClassifier::classify(new CancelledException(new TimeoutException('Transfer attempt timed out')));
+        $this->assertTrue($timeout->retryable);
+        $this->assertSame('timeout', $timeout->kind);
+        $this->assertFalse(ErrorClassifier::classify(new CancelledException)->retryable);
+    }
+
     public function test_network_faults_are_retryable(): void
     {
-        foreach (['connection reset by peer', 'Could not connect to dc 2', 'curl error 7'] as $message) {
+        foreach (['connection reset by peer', 'Could not connect to dc 2', 'curl error 7', 'Timeout while waiting for upload.saveFilePart', 'The endpoint does not exist!'] as $message) {
             $decision = ErrorClassifier::classify(new \RuntimeException($message));
 
             $this->assertTrue($decision->retryable, $message.' must be retryable');

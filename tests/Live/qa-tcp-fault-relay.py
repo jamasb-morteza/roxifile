@@ -1,4 +1,4 @@
-"""QA-only loopback relay; intentionally drops one live download connection."""
+"""QA-only loopback relay; intentionally drops one live transfer connection."""
 import asyncio
 import os
 import pathlib
@@ -20,7 +20,8 @@ state = root / "tcp-fault"
 if state.is_symlink() or state.stat().st_mode & 0o777 != 0o700:
     raise SystemExit("Private relay state required")
 upstream = int(sys.argv[1])
-if not 1 <= upstream <= 65535:
+direction = sys.argv[2]
+if direction not in ("upload", "download") or not 1 <= upstream <= 65535:
     raise SystemExit("Invalid upstream port")
 os.umask(0o077)
 
@@ -29,6 +30,9 @@ BLACKOUT = 2.0
 writers = set()
 cut_at = None
 received_after = 0
+connections = 0
+forwarded_total = {"up": 0, "down": 0}
+armed_bytes = 0
 
 
 def record(name, value):
@@ -38,7 +42,7 @@ def record(name, value):
 
 
 async def bridge(reader, writer):
-    global cut_at, received_after
+    global cut_at, received_after, connections, armed_bytes
     if cut_at is not None and time.monotonic() - cut_at < BLACKOUT:
         writer.transport.abort()
         return
@@ -49,26 +53,31 @@ async def bridge(reader, writer):
             asyncio.open_connection("127.0.0.1", upstream), timeout=5
         )
         writers.add(remote)
+        connections += 1
+        record("connections", connections)
 
         async def pump(source, dest, downstream):
-            global cut_at, received_after
-            forwarded = 0
+            global cut_at, received_after, armed_bytes
+            key = "down" if downstream else "up"
+            selected = downstream == (direction == "download")
             while data := await source.read(16384):
-                if downstream and cut_at is None and (state / "armed").exists():
-                    forwarded += len(data)
-                    if forwarded >= THRESHOLD:
-                        # Some real downstream payload has already been forwarded.
-                        # Abort the active TCP sockets, not the shared proxy.
+                if cut_at is not None and time.monotonic() - cut_at < BLACKOUT:
+                    return
+                dest.write(data)
+                await dest.drain()
+                forwarded_total[key] += len(data)
+                record("forwarded-" + key, forwarded_total[key])
+                if selected and cut_at is None and (state / "armed").exists():
+                    armed_bytes += len(data)
+                    if armed_bytes >= THRESHOLD:
+                        # Count only bytes actually forwarded before aborting sockets.
                         cut_at = time.monotonic()
-                        record("cut", forwarded)
+                        record("cut", armed_bytes)
+                        record("cut-connections", connections)
                         for active in tuple(writers):
                             active.transport.abort()
                         return
-                elif downstream:
-                    forwarded = 0
-                dest.write(data)
-                await dest.drain()
-                if downstream and cut_at is not None and time.monotonic() - cut_at >= BLACKOUT:
+                elif selected and cut_at is not None and time.monotonic() - cut_at >= BLACKOUT:
                     received_after += len(data)
                     if received_after >= THRESHOLD and not (state / "recovered").exists():
                         record("recovered", received_after)

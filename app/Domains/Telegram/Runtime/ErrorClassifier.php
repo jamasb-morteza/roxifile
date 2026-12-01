@@ -2,6 +2,7 @@
 
 namespace App\Domains\Telegram\Runtime;
 
+use Amp\CancelledException;
 use Amp\TimeoutException;
 use App\Domains\Telegram\Data\RetryDecision;
 use danog\MadelineProto\RPCErrorException;
@@ -29,7 +30,7 @@ class ErrorClassifier
             return new RetryDecision($e->retryable, $e->retryAfter, $e->httpStatus === 429 ? 'rate_limit' : ($e->retryable ? 'network' : 'telegram_rejected'));
         }
 
-        if ($e instanceof TimeoutException) {
+        if ($e instanceof TimeoutException || ($e instanceof CancelledException && $e->getPrevious() instanceof TimeoutException)) {
             return new RetryDecision(retryable: true, delaySeconds: 5, kind: 'timeout');
         }
 
@@ -112,6 +113,8 @@ class ErrorClassifier
             || str_contains($message, 'network')
             || str_contains($message, 'dns')
             || str_contains($message, 'timed out')
+            || str_contains($message, 'timeout while waiting for')
+            || $message === 'the endpoint does not exist!'
             || str_contains($message, 'temporarily unavailable')
             || str_contains($message, 'worker runtime not available')
         ) {

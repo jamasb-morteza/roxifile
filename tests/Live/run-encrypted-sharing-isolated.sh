@@ -7,7 +7,7 @@ if [[ $(id -u) == 0 ]]; then echo "Run as an unprivileged user." >&2; exit 1; fi
 chrome=$(command -v "${CHROME_BIN:-chromium}")
 umask 077
 mode=synthetic
-interrupt_download=0
+interrupt_direction=
 qa_session=
 primary_hash=
 time_limit=240s
@@ -30,8 +30,9 @@ case "${1:-}" in
                 --fixture=empty) filter_args=(--filter 'with data set "empty"') ;;
                 --fixture=small) filter_args=(--filter 'with data set "small"') ;;
                 --fixture=multi-chunk) filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
-                --fixture=interrupted-download) interrupt_download=1; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
-                *) echo "Invalid fixture; choose empty, small, multi-chunk or interrupted-download." >&2; exit 2 ;;
+                --fixture=interrupted-download) interrupt_direction=download; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
+                --fixture=interrupted-upload) interrupt_direction=upload; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
+                *) echo "Invalid fixture; choose empty, small, multi-chunk interrupted-download or interrupted-upload." >&2; exit 2 ;;
             esac
         fi
         qa_session="$(php -r 'echo posix_getpwuid(posix_geteuid())["dir"];')/.local/share/roxifile-sharing-qa"
@@ -42,10 +43,10 @@ case "${1:-}" in
         fi
         primary_hash=$(php tests/Live/qa-primary-username-hash.php)
         time_limit=600s
-        if [[ ${#filter_args[@]} -gt 0 ]]; then time_limit=240s; fi
+        if [[ ${#filter_args[@]} -gt 0 && -z "$interrupt_direction" ]]; then time_limit=240s; fi
         tests=(tests/Live/EncryptedSharingIsolatedTest.php)
         ;;
-    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|interrupted-download]]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|interrupted-download|interrupted-upload]]" >&2; exit 2 ;;
 esac
 root=$(mktemp -d /tmp/roxifile-sharing-qa.XXXXXXXX)
 cleanup() {
@@ -69,7 +70,7 @@ env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root/tmp" \
     APP_BASE_PATH="$root" LARAVEL_STORAGE_PATH="$root/storage" \
     APP_ENV=testing APP_KEY="base64:$key" APP_DEBUG=false APP_URL=http://127.0.0.1 \
     ROXIFILE_OFFLINE_INSTANCE_ID="$instance" ROXI_SHARING_QA_ROOT="$root" \
-    ROXI_QA_TRANSPORT="$mode" ROXI_QA_INTERRUPT_DOWNLOAD="$interrupt_download" ROXI_QA_FRAMING="$framing" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
+    ROXI_QA_TRANSPORT="$mode" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
     APP_CONFIG_CACHE="$root/bootstrap/cache/config.testing.php" \
     APP_ROUTES_CACHE="$root/bootstrap/cache/routes.php" APP_EVENTS_CACHE="$root/bootstrap/cache/events.php" \
     APP_PACKAGES_CACHE="$root/bootstrap/cache/packages.php" APP_SERVICES_CACHE="$root/bootstrap/cache/services.php" \

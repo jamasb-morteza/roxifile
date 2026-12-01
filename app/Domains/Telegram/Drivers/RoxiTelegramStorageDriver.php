@@ -92,8 +92,14 @@ class RoxiTelegramStorageDriver implements TelegramDownloadStreamDriver, Telegra
             }
         }
 
+        $messageId = (int) ($message['id'] ?? 0);
+        if ($messageId < 1) {
+            // Keep the send marker. An unconfirmed publication is not safe to retry.
+            throw new \RuntimeException('Telegram did not confirm the uploaded message.');
+        }
+
         $result = new TelegramUploadResult(
-            telegramMessageId: (int) ($message['id'] ?? 0),
+            telegramMessageId: $messageId,
             telegramMediaId: isset($message['media']) ? (json_encode($message['media']) ?: null) : null,
         );
         app(OperationLease::class)->assertOwned($operation->id);

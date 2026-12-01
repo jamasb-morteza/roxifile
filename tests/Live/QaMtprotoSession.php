@@ -16,6 +16,7 @@ use danog\MadelineProto\Stream\Proxy\SocksProxy;
 use RuntimeException;
 
 use function Amp\async;
+use function Amp\delay;
 
 /** Test-only session: never reads Laravel's Telegram credentials or state. */
 final class QaMtprotoSession implements QaMtprotoClient
@@ -40,6 +41,8 @@ final class QaMtprotoSession implements QaMtprotoClient
     private ?Connection $originalConnection = null;
 
     private bool $interruptionRecovered = false;
+
+    private ?string $interruptDirection = null;
 
     public function __construct(public readonly string $root)
     {
@@ -85,7 +88,7 @@ final class QaMtprotoSession implements QaMtprotoClient
     }
 
     /** Only the interactive setup path can perform login. */
-    public function connect(bool $interactive = false, ?string $protectedUsernameHash = null, ?int $proxyOverride = null, bool $resumeOnly = false, bool $interruptDownload = false): void
+    public function connect(bool $interactive = false, ?string $protectedUsernameHash = null, ?int $proxyOverride = null, bool $resumeOnly = false, ?string $interruptDirection = null): void
     {
         $path = $this->root.'/'.self::CONFIG;
         if (! is_file($path) || is_link($path) || (fileperms($path) & 0777) !== 0600 || fileowner($path) !== posix_geteuid()) {
@@ -139,14 +142,10 @@ final class QaMtprotoSession implements QaMtprotoClient
         // Keep the dedicated QA proxy from being saturated by parallel parts.
         $settings->getFiles()->setUploadParallelChunks(1)->setDownloadParallelChunks(1);
         $framing = getenv('ROXI_QA_FRAMING') ?: 'abridged';
-        if ($interruptDownload) {
-            if ($interactive) {
-                throw new RuntimeException('Interruption testing requires a non-interactive QA run.');
-            }
-            $this->originalConnection = self::networkSettings($port, $framing);
-            $this->faultRelay = new QaTcpFaultRelay($port);
-            $port = $this->faultRelay->port;
+        if ($interruptDirection !== null && ($interactive || ! in_array($interruptDirection, ['download', 'upload'], true))) {
+            throw new RuntimeException('Interruption testing requires a non-interactive QA run.');
         }
+        $this->interruptDirection = $interruptDirection;
         $settings->setConnection(self::networkSettings($port, $framing));
         $this->api = new API($session, $settings);
         if ($interactive && ! $resumeOnly && $this->api->getAuthorization() !== API::LOGGED_IN) {
@@ -193,8 +192,37 @@ final class QaMtprotoSession implements QaMtprotoClient
             throw new RuntimeException('QA transport profile did not reach the IPC session.');
         }
         unset($effective);
+        if ($interruptDirection !== null) {
+            $this->originalConnection = self::networkSettings($port, $framing);
+            $this->faultRelay = new QaTcpFaultRelay($port, $interruptDirection);
+            $relayConnection = self::networkSettings($this->faultRelay->port, $framing);
+            $this->api->updateSettings($relayConnection);
+            $this->refreshQaTransport($relayConnection);
+            $this->faultRelay->assertTraffic();
+        }
         fwrite(STDERR, "QA MTProto framing=$framing, media_socket_limit=1, upload_parallel=1, download_parallel=1, direct_retry=off\n");
 
+    }
+
+    /** Reconnect only the pinned, dedicated QA IPC session, never an app worker. */
+    private function refreshQaTransport(Connection $connection): void
+    {
+        $self = $this->api->getSelf();
+        if ($this->api->getSessionName() !== $this->root.'/session' || ! $this->api->isIpc()
+            || ! is_array($self) || ($self['id'] ?? null) !== $this->configuration['account_id']
+            || ! empty($self['bot']) || empty($self['username'])
+            || hash_equals($this->configuration['protected_username_hash'], hash('sha256', strtolower($self['username'])))) {
+            throw new RuntimeException('Refusing to restart an unverified QA IPC session.');
+        }
+        $this->api->restart();
+        // The library reconnects the IPC client when the dedicated server exits.
+        delay(1);
+        $fresh = async(fn () => $this->api->fullGetSelf())->await(new TimeoutCancellation(45));
+        if (! is_array($fresh) || ($fresh['id'] ?? null) !== $this->configuration['account_id']
+            || $this->api->getSettings()->getConnection()->getProxies() !== $connection->getProxies()
+            || $this->api->getSettings()->getConnection()->getRetry()) {
+            throw new RuntimeException('Fresh QA transport verification failed.');
+        }
     }
 
     public static function networkSettings(int $port, string $framing = 'abridged'): Connection
@@ -340,8 +368,20 @@ final class QaMtprotoSession implements QaMtprotoClient
             if (file_put_contents($path, $bytes) !== $size) {
                 throw new RuntimeException('QA ciphertext staging failed.');
             }
+            $interrupt = $this->faultRelay !== null && $this->interruptDirection === 'upload' && ! $this->interruptionRecovered;
+            if ($interrupt) {
+                if ($this->faultRelay->wasCut()) {
+                    $this->faultRelay->awaitBlackoutEnd();
+                } else {
+                    $this->faultRelay->arm();
+                }
+            }
             $result = async(fn () => $this->api->upload(new LocalFile($path), $name))
                 ->await(new TimeoutCancellation(75));
+            if ($interrupt) {
+                $this->faultRelay->assertRecovered();
+                $this->interruptionRecovered = true;
+            }
             $progress(100.0);
 
             return $result;
@@ -362,8 +402,12 @@ final class QaMtprotoSession implements QaMtprotoClient
 
     public function download(array $media, string $path): void
     {
-        if ($this->faultRelay !== null && ! $this->interruptionRecovered) {
-            $this->faultRelay->arm();
+        if ($this->faultRelay !== null && $this->interruptDirection === 'download' && ! $this->interruptionRecovered) {
+            if ($this->faultRelay->wasCut()) {
+                $this->faultRelay->awaitBlackoutEnd();
+            } else {
+                $this->faultRelay->arm();
+            }
             $this->api->downloadToFile($media, $path);
             $this->faultRelay->assertRecovered();
             $this->interruptionRecovered = true;
@@ -371,6 +415,11 @@ final class QaMtprotoSession implements QaMtprotoClient
             return;
         }
         $this->api->downloadToFile($media, $path);
+    }
+
+    public function interruptionObserved(): bool
+    {
+        return $this->faultRelay?->wasCut() ?? false;
     }
 
     public function interruptionRecovered(): bool
@@ -386,9 +435,7 @@ final class QaMtprotoSession implements QaMtprotoClient
         try {
             if (isset($this->api) && $this->originalConnection !== null) {
                 $this->api->updateSettings($this->originalConnection);
-                if ($this->api->getSettings()->getConnection()->getProxies() !== $this->originalConnection->getProxies()) {
-                    throw new RuntimeException('QA proxy restoration not verified.');
-                }
+                $this->refreshQaTransport($this->originalConnection);
             }
         } finally {
             $this->faultRelay->close();

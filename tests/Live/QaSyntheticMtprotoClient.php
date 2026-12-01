@@ -11,6 +11,8 @@ final class QaSyntheticMtprotoClient implements QaMtprotoClient
 
     private int $nextId = 900;
 
+    public function __construct(private bool $failFirstUpload = false, private bool $failFirstDownload = false) {}
+
     public function upload(callable $read, int $size, string $mime, string $name, callable $progress): array
     {
         $bytes = '';
@@ -20,6 +22,10 @@ final class QaSyntheticMtprotoClient implements QaMtprotoClient
                 throw new \RuntimeException('Synthetic MTProto stream truncated.');
             }
             $bytes .= $chunk;
+        }
+        if ($this->failFirstUpload) {
+            $this->failFirstUpload = false;
+            throw new \RuntimeException('Network connection reset before message publication.');
         }
         $id = ++$this->nextId;
         $this->uploads[$id] = compact('bytes', 'mime', 'name');
@@ -53,7 +59,13 @@ final class QaSyntheticMtprotoClient implements QaMtprotoClient
 
     public function download(array $media, string $path): void
     {
-        file_put_contents($path, $this->uploads[$media['document']['id']]['bytes']);
+        $bytes = $this->uploads[$media['document']['id']]['bytes'];
+        if ($this->failFirstDownload) {
+            $this->failFirstDownload = false;
+            file_put_contents($path, substr($bytes, 0, 64));
+            throw new \RuntimeException('Network connection reset during download.');
+        }
+        file_put_contents($path, $bytes);
     }
 
     public function delete(int $chat, array $ids): void

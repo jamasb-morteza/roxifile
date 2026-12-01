@@ -354,3 +354,132 @@ evidence of real network interruption recovery.
 Before repeating it, establish a fresh dedicated QA transport through the
 relay and verify actual forwarded traffic. Do not restart the primary
 worker or shared proxy. The encrypted-sharing release gate stays closed.
+
+### F.3.5 — Dedicated IPC relay verification (2026-12-01)
+
+The QA adapter now verifies its pinned account and exact dedicated session
+path before restarting only that MadelineProto IPC daemon. It requires real
+bidirectional relay traffic before starting a fixture. The opt-in relay
+supports one-shot upload or download interruption after forwarding 64 KiB,
+a two-second blackout, and evidence of recovered traffic on a new connection.
+
+Local relay tests (no Telegram, no credentials) passed in both directions:
+
+```bash
+python3 tests/Live/qa-tcp-fault-relay-test.py
+```
+
+Live interrupted-download attempt: bidirectional relay traffic verified,
+but the initial source upload timed out before the planned interruption
+could be armed. PHPUnit reported 1 test / 70 assertions / 1 error in
+120.623 seconds. Restoration of the original QA connection profile was
+attempted, but the reconnect verification also timed out. No pending
+recovery journal remained. The shared proxy and main worker were not
+restarted. Do not treat this result as proof of live network recovery.
+
+Rerun the opt-in fixtures only after confirming the dedicated QA session
+can connect successfully:
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=interrupted-download
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=interrupted-upload
+```
+
+Live interruption/recovery, application-level retry after a genuine
+terminal network failure, and independent security review remain open.
+
+### F.3.5 — Stream upload recovery coverage (2026-12-01)
+
+A repeat of interrupted-download verified relay traffic but failed before
+arming the download fault: source upload timed out, followed by an IPC
+endpoint error on restoration (1 test / 70 assertions / 1 error,
+107.489 seconds). A separate interrupted-upload run cut TCP after 75,729
+forwarded bytes and recorded the operation as failed with a network error
+(1 test / 70 assertions / 1 failure, 14.484 seconds). Both recovery
+journals were absent after cleanup.
+
+Before the staged-upload retry implementation below, the production upload
+path used worker_bridge, not a retained upload staging file. Its generic operation retry endpoint correctly rejects a
+consumed stream (422). Recovery requires a fresh upload request with the
+original ciphertext from the browser. The isolated test now exercises
+this contract, verifies that the failed operation never began sendMedia,
+has no remote message ID or temporary reservation, then resubmits the
+same ciphertext once. It checks matching SHA-256, one successfully
+uploaded source, a separate failed history row, and the complete grant
+and independent-copy roundtrip. Unknown send outcomes remain nonretryable.
+No production upload retention, retry endpoint, worker or gate was changed.
+
+The synthetic transport regression passed 47 tests / 2875 assertions,
+including the new stream resubmission case. A one-shot TCP fault is not
+rearmed on a subsequent upload; a fresh connection with recovered traffic
+is required before message publication. Genuine live transfer recovery
+still requires a successful end-to-end run.
+
+Live stream resubmission retest: actual TCP cut after 73,746 forwarded bytes,
+with 74,956 bytes of renewed upstream traffic recorded by the relay. The
+first upload failed before message publication, and the original operation
+retry was rejected as expected. The browser resubmitted the encrypted
+source, but this upload also timed out. PHPUnit reported 1 test / 104
+assertions / 1 error, including an IPC restoration error. The launcher
+also reported a temporary-directory cleanup error. The private pending
+journal was absent; restoration and complete local cleanup are not
+verified. This proves network interruption and renewed relay traffic,
+not successful live transfer recovery.
+
+### F.3.5 — Production transfer retry policy (2026-12-01)
+
+Encrypted uploads now retain a quota-accounted, private ciphertext source
+before dispatching the existing Telegram operation job. The source is
+verified by size and SHA-256 at staging and before each new attempt; the
+same operation, file and random_id are reused. The browser does not need
+to retain or resubmit the body once accepted. This restarts the upload
+attempt from the retained bytes; durable resume at an individual Telegram
+part offset is not implemented. Prepared downloads retry the same
+operation, discard failed partial preparations and verify ciphertext
+before publication. Sharing grants still charge only authorized delivery.
+
+Configuration (defaults):
+
+```dotenv
+TELEGRAM_UPLOAD_RETRY_MODE=encrypted
+TELEGRAM_MAX_ATTEMPTS=5
+TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS=900
+TELEGRAM_MAX_TEMP_USER_BYTES=2147483648
+```
+
+The mode is encrypted (default), all (explicit opt-in to staging
+unencrypted uploads as well), or stream (legacy diskless bridge).
+For the worker-managed Roxi runtime the attempt timeout bounds the
+MTProto upload/download payload calls; it is not a guarantee of
+cancellation of all personal-session IPC calls or of publication RPCs.
+Retries use delays of 5, 10, 20 and 40 seconds with at most five total
+attempts by default, respecting longer Telegram FloodWait delays.
+Authorization/integrity errors are not retried. Uncertain message
+publication remains needs_review, never an automatic resend. Successful
+operations release temporary space; terminal failures retain a retryable
+source for the existing one-hour cleanup grace period. Uncertain outcomes
+require reconciliation. The shared private storage must be available to
+the web process and worker, with adequate capacity and protected backups.
+
+Regression: 55 targeted PHP tests / 493 assertions; full PHP suite
+791 passed / 7096 assertions, 9 skipped; isolated browser and encrypted
+sharing suite 53 tests / 3520 assertions. Tested repeated transient
+failures, attempt exhaustion, exact staged bytes, backoff, quota,
+tampering, unknown publication, and staged upload/download retries
+through the real driver with synthetic MTProto failures. The isolated
+sync harness delivers the same queued job at its eligible retry time;
+live QA uses at most three attempts to bound the experiment. No production
+Redis scheduling test or live staged recovery pass is implied by these
+results. The encrypted-sharing release gate remains closed.
+
+Live staged-upload retest: actual TCP cut after 65,554 forwarded bytes;
+74,858 bytes of renewed traffic were recorded. The same upload operation
+was delivered again after 5 seconds and 10 seconds, with its source,
+checksum, file identity, random_id and temporary reservation preserved.
+All three attempts exhausted the QA-specific retry budget with MTProto
+timeouts before message publication. PHPUnit reported 1 test / 99
+assertions / 1 error; the launcher exited 2 after 279.54 seconds. The
+original QA transport restoration encountered an IPC endpoint error.
+The remote pending journal remained absent. Automatic retry against
+a real transport failure was exercised, but successful live recovery
+and restoration are not yet verified.

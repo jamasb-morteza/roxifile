@@ -5,6 +5,7 @@ namespace App\Domains\Telegram\Runtime;
 use Amp\Cancellation;
 use Amp\Http\Server\Request;
 use Amp\Http\Server\Response;
+use Amp\TimeoutCancellation;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\MTProto;
 
@@ -38,13 +39,13 @@ class RoxiRuntime
     /** @return array<string, mixed> */
     public function uploadFromCallable(callable $read, int $size, string $mime, string $name, callable $cb, bool $seekable): array
     {
-        return $this->client()->uploadFromCallable($read, $size, $mime, $name, $cb, $seekable);
+        return $this->client()->uploadFromCallable($read, $size, $mime, $name, $cb, $seekable, cancellation: $this->transferDeadline());
     }
 
     /** @param array<string, mixed> $media */
     public function downloadToFile(array $media, string $path): void
     {
-        $this->client()->downloadToFile($media, $path);
+        $this->client()->downloadToFile($media, $path, cancellation: $this->transferDeadline());
     }
 
     /** @param array<string, mixed> $media */
@@ -97,6 +98,11 @@ class RoxiRuntime
     public function getInfo(int|string|array $peer): array
     {
         return $this->client()->getInfo($peer);
+    }
+
+    private function transferDeadline(): Cancellation
+    {
+        return new TimeoutCancellation(max(30, (int) config('telegram.worker.transfer_attempt_timeout_seconds', 900)));
     }
 
     public function unbind(): void

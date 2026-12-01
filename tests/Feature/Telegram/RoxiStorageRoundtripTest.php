@@ -2,14 +2,19 @@
 
 namespace Tests\Feature\Telegram;
 
+use Amp\CancelledException;
+use Amp\TimeoutException;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
+use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Mockery;
@@ -65,6 +70,162 @@ class RoxiStorageRoundtripTest extends TestCase
         $this->postJson('/files/'.$file->id.'/prepare-download')->assertAccepted();
         $download = $this->get('/files/'.$file->id.'/download')->assertOk();
         $this->assertSame($bytes, $download->streamedContent());
+    }
+
+    #[TestWith([3])]
+    #[TestWith([5])]
+    public function test_staged_ciphertext_survives_transient_proxy_failures_with_bounded_queue_retries(int $failures): void
+    {
+        $this->travelTo(now()->startOfSecond());
+        config(['telegram.worker.max_attempts' => 5, 'telegram.storage.upload_retry_mode' => 'encrypted']);
+        Queue::fake([TelegramOperationJob::class]);
+        [$user, $connection, $bytes] = $this->retryFixture();
+        $runtime = $this->partialMock(RoxiRuntime::class);
+        $attempt = 0;
+        $runtime->shouldReceive('uploadFromCallable')->times(min(5, $failures + 1))->andReturnUsing(
+            function (callable $read, int $size, string $mime, string $name, callable $cb) use (&$attempt, $bytes, $failures): array {
+                $attempt++;
+                // Every retry gets a fresh source, including bytes consumed before a failed RPC.
+                $this->assertSame(substr($bytes, 0, 64), $read(0, 64));
+                $this->assertSame(substr($bytes, 64), $read(64, $size - 64));
+                if ($attempt <= $failures) {
+                    throw $attempt % 2 === 0
+                        ? new CancelledException(new TimeoutException('Telegram transfer timed out'))
+                        : new \RuntimeException('Could not connect to DC -4.0!');
+                }
+                $cb(100);
+
+                return ['_' => 'inputFile', 'id' => 10, 'parts' => 1, 'name' => $name];
+            },
+        );
+        if ($failures === 5) {
+            $runtime->shouldNotReceive('methodCallAsyncRead');
+        } else {
+            $runtime->shouldReceive('methodCallAsyncRead')->with('messages.sendMedia', Mockery::on(
+                fn (array $arguments): bool => $arguments['random_id'] === FileOperation::query()->sole()->metadata['random_id'],
+            ))->once()->andReturn(['_' => 'updateShortSentMessage', 'id' => 901]);
+        }
+
+        $response = $this->actingAs($user)->post('/files/upload', [
+            'file' => UploadedFile::fake()->createWithContent('retry-source.bin', $bytes),
+            'connection_id' => $connection->id, 'encrypted' => '1',
+        ])->assertAccepted()->assertJsonPath('status', 'pending');
+        $operation = FileOperation::query()->findOrFail($response->json('operation_id'));
+        $path = $operation->metadata['temp_path'];
+        $this->assertSame('staged', $operation->metadata['upload_source']);
+        $this->assertSame(strlen($bytes), $operation->reserved_temp_bytes);
+        $this->assertSame($bytes, Storage::disk('local')->get($path));
+        $this->assertSame('private', Storage::disk('local')->getVisibility($path));
+        $randomId = $operation->metadata['random_id'];
+        Queue::assertPushed(TelegramOperationJob::class, fn ($job) => $job->operationId === $operation->id);
+
+        for ($i = 1; $i <= min(5, $failures + 1); $i++) {
+            (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+            $operation->refresh();
+            $this->assertSame($i, $operation->attempts);
+            $this->assertSame($randomId, $operation->metadata['random_id']);
+            if ($i < 5 && $i <= $failures) {
+                $this->assertSame('retrying', $operation->status->value);
+                $this->assertSame(5 * 2 ** ($i - 1), (int) now()->diffInSeconds($operation->available_at));
+                $this->assertSame(strlen($bytes), $operation->reserved_temp_bytes);
+                $this->assertNull($operation->file->telegram_message_id);
+                Storage::disk('local')->assertExists($path);
+                // Immediate duplicate delivery must not bypass the delay.
+                (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+                $this->assertSame($i, $attempt);
+                $this->travelTo($operation->available_at);
+            }
+        }
+
+        $this->assertDatabaseCount('files', 1);
+        $this->assertDatabaseCount('file_operations', 1);
+        Queue::assertPushed(TelegramOperationJob::class, $failures === 5 ? 5 : $failures + 1);
+        if ($failures === 5) {
+            $this->assertSame('failed', $operation->status->value);
+            $this->assertSame('failed', $operation->file->status->value);
+            $this->assertNull($operation->file->telegram_message_id);
+            $this->assertSame(strlen($bytes), $operation->reserved_temp_bytes);
+            Storage::disk('local')->assertExists($path);
+            $this->travel(61)->minutes();
+            $this->artisan('telegram:cleanup-uploads')->assertSuccessful();
+            $this->assertSame(0, $operation->fresh()->reserved_temp_bytes);
+        } else {
+            $this->assertSame('completed', $operation->status->value);
+            $this->assertSame(901, $operation->file->telegram_message_id);
+            $this->assertSame(0, $operation->reserved_temp_bytes);
+        }
+        Storage::disk('local')->assertMissing($path);
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+        $this->assertSame(min(5, $failures + 1), $attempt);
+    }
+
+    public function test_staged_upload_rejects_tampered_source_without_contacting_telegram(): void
+    {
+        Queue::fake([TelegramOperationJob::class]);
+        [$user, $connection, $bytes] = $this->retryFixture();
+        $runtime = $this->partialMock(RoxiRuntime::class);
+        $runtime->shouldNotReceive('uploadFromCallable');
+        $runtime->shouldNotReceive('methodCallAsyncRead');
+        $response = $this->actingAs($user)->post('/files/upload', [
+            'file' => UploadedFile::fake()->createWithContent('retry-source.bin', $bytes),
+            'connection_id' => $connection->id, 'encrypted' => '1',
+        ])->assertAccepted();
+        $operation = FileOperation::findOrFail($response->json('operation_id'));
+        Storage::disk('local')->put($operation->metadata['temp_path'], substr_replace($bytes, chr(ord($bytes[64]) ^ 1), 64, 1));
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+        $this->assertSame('failed', $operation->fresh()->status->value);
+        Queue::assertPushed(TelegramOperationJob::class, 1);
+    }
+
+    public function test_unconfirmed_publication_is_never_retried_even_with_retained_ciphertext(): void
+    {
+        Queue::fake([TelegramOperationJob::class]);
+        [$user, $connection, $bytes] = $this->retryFixture();
+        $runtime = $this->partialMock(RoxiRuntime::class);
+        $runtime->shouldReceive('uploadFromCallable')->once()->andReturn(['_' => 'inputFile', 'id' => 10, 'parts' => 1, 'name' => 'retry-source.bin']);
+        $runtime->shouldReceive('methodCallAsyncRead')->with('messages.sendMedia', Mockery::type('array'))->once()->andReturn(['_' => 'updates', 'updates' => []]);
+        $response = $this->actingAs($user)->post('/files/upload', [
+            'file' => UploadedFile::fake()->createWithContent('retry-source.bin', $bytes),
+            'connection_id' => $connection->id, 'encrypted' => '1',
+        ])->assertAccepted();
+        $operation = FileOperation::findOrFail($response->json('operation_id'));
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+        $operation->refresh();
+        $this->assertSame('needs_review', $operation->status->value);
+        $this->assertNotEmpty($operation->metadata['send_started_at']);
+        $this->assertEmpty($operation->metadata['upload_result'] ?? null);
+        $this->assertNull($operation->file->telegram_message_id);
+        $this->postJson('/file-operations/'.$operation->id.'/retry')->assertUnprocessable();
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+        Queue::assertPushed(TelegramOperationJob::class, 1);
+    }
+
+    public function test_staged_upload_reserves_quota_before_writing_ciphertext(): void
+    {
+        [$user, $connection, $bytes] = $this->retryFixture();
+        config(['telegram.storage.max_temp_user_bytes' => strlen($bytes) - 1]);
+        Queue::fake([TelegramOperationJob::class]);
+        $this->actingAs($user)->post('/files/upload', [
+            'file' => UploadedFile::fake()->createWithContent('retry-source.bin', $bytes),
+            'connection_id' => $connection->id, 'encrypted' => '1',
+        ], ['Accept' => 'application/json'])->assertUnprocessable();
+        $this->assertDatabaseCount('files', 0);
+        $this->assertDatabaseCount('file_operations', 0);
+        $this->assertSame([], Storage::disk('local')->allFiles('telegram-upload'));
+        Queue::assertNothingPushed();
+    }
+
+    private function retryFixture(): array
+    {
+        $user = User::factory()->create();
+        $connection = TelegramConnection::factory()->connected()->create([
+            'user_id' => $user->id, 'method' => 'invite', 'chat_id' => 123456,
+            'chat_type' => 'private', 'encryption_mode' => 'contents',
+        ]);
+        // Valid public envelope, synthetic opaque bytes; this tests transport, not AEAD.
+        $bytes = 'ROXIF001'.random_bytes(32).pack('JJNN', 73, $connection->id, 1048576, 0).random_bytes(89);
+
+        return [$user, $connection, $bytes];
     }
 
     #[TestWith(['valid', 0])]

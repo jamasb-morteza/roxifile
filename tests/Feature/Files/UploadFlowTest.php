@@ -147,6 +147,22 @@ class UploadFlowTest extends TestCase
         $this->assertSame($contents, array_values($this->driver->contents)[0]);
     }
 
+    public function test_plaintext_retention_is_opt_in_for_retryable_uploads(): void
+    {
+        config(['telegram.storage.upload_retry_mode' => 'all']);
+        Queue::fake([TelegramOperationJob::class]);
+        $bytes = 'explicitly retained plaintext';
+        $response = $this->upload(UploadedFile::fake()->createWithContent('retry.txt', $bytes))->assertAccepted();
+        $operation = FileOperation::findOrFail($response->json('operation_id'));
+        $path = $operation->metadata['temp_path'];
+        $this->assertSame('staged', $operation->metadata['upload_source']);
+        $this->assertSame(strlen($bytes), $operation->reserved_temp_bytes);
+        $this->assertSame($bytes, Storage::disk('local')->get($path));
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+        $this->assertSame('completed', $operation->fresh()->status->value);
+        Storage::disk('local')->assertMissing($path);
+    }
+
     public function test_client_disconnect_fails_upload_and_releases_bridge_session(): void
     {
         $transport = $this->telegramUploadStreamTransport;

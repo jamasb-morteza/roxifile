@@ -20,8 +20,14 @@ import {
 const assert = (condition, message) => {
     if (!condition) throw new Error(message);
 };
-const { identities, token, live, plaintextSize, exerciseFaults } =
-    window.qaConfig;
+const {
+    identities,
+    token,
+    live,
+    plaintextSize,
+    exerciseFaults,
+    allowReupload,
+} = window.qaConfig;
 let role = 'sender';
 let stage = 'initialization';
 const originalFetch = window.fetch.bind(window);
@@ -208,7 +214,34 @@ async function run() {
         form.append('encrypted', '1');
         for (const [key, value] of Object.entries(metadata))
             form.append('protected_metadata[' + key + ']', String(value));
-        const source = await (await api('/files/upload', 'POST', form)).json();
+        let source = await (await api('/files/upload', 'POST', form)).json();
+        if (allowReupload && source.status === 'failed') {
+            stage = 'verify consumed stream cannot be retried';
+            const refused = await fetch(
+                '/file-operations/' + source.operation_id + '/retry',
+                {
+                    method: 'POST',
+                    signal,
+                    headers: {
+                        'X-Roxifile-Sharing-Scope': a.identity.account,
+                        Accept: 'application/json',
+                    },
+                },
+            );
+            assert(
+                refused.status === 422,
+                'Missing upload stream was incorrectly retryable',
+            );
+            stage = 'resubmit same encrypted source once';
+            const failed = source;
+            source = await (await api('/files/upload', 'POST', form)).json();
+            assert(
+                source.status === 'completed' &&
+                    source.operation_id !== failed.operation_id &&
+                    source.file_id !== failed.file_id,
+                'Stream resubmission failed',
+            );
+        }
         const senderClient = encryptedGrantClient(
             a.identity,
             () => identities[role],
@@ -332,9 +365,22 @@ async function run() {
                 copyMetadata.tags.length === 0,
             'Copy metadata mismatch',
         );
-        const preparation = await (
+        let preparation = await (
             await api('/files/' + copied.file_id + '/prepare-download', 'POST')
         ).json();
+        if (preparation.status === 'retrying') {
+            const previousOperation = preparation.operation_id;
+            preparation = await (
+                await api(
+                    '/files/' + copied.file_id + '/prepare-download',
+                    'POST',
+                )
+            ).json();
+            assert(
+                preparation.operation_id === previousOperation,
+                'Prepared copy lost its retry operation',
+            );
+        }
         assert(
             preparation.status === 'completed',
             'Copy download preparation incomplete',
