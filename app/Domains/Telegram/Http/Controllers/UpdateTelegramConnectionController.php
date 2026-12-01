@@ -13,6 +13,6 @@ class UpdateTelegramConnectionController
     {
         $connection = $action->update($connection, $request->toDto());
 
-        return response()->json(['connection' => ['id' => $connection->id, 'name' => $connection->name, 'status' => $connection->status->value, 'sync_caption_tags' => $connection->syncsCaptionTags()]]);
+        return response()->json(['connection' => ['id' => $connection->id, 'name' => $connection->name, 'description' => $connection->description, 'status' => $connection->status->value, 'sync_caption_tags' => $connection->syncsCaptionTags()]]);
     }
 }

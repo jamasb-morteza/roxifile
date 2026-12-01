@@ -26,6 +26,8 @@ class TelegramSettingsController
         return Inertia::render('settings/Telegram', [
             'proxy_options' => $request->user()->isSuperAdmin() ? TelegramProxy::query()->orderBy('name')->get(['id', 'name', 'type']) : [],
             'connection_limit' => $request->user()->effectiveConnectionLimit(),
+            'personal_account_limit' => $request->user()->effectivePersonalTelegramAccountLimit(),
+            'personal_account_count' => $request->user()->personalTelegramAccounts()->count(),
             'connections' => TelegramConnection::query()
                 ->where('user_id', $request->user()->id)
                 ->orderBy('name')
@@ -38,13 +40,12 @@ class TelegramSettingsController
             'personal_accounts' => TelegramConnection::query()
                 ->where('user_id', $request->user()->id)
                 ->where('method', TelegramMethod::Personal)
-                ->with('account:id,name,description,status')
                 ->orderBy('name')
                 ->get()
                 ->map(fn (TelegramConnection $connection): array => [
                     'id' => $connection->id,
-                    'name' => $connection->account->name,
-                    'description' => $connection->account->description,
+                    'name' => $connection->name,
+                    'description' => $connection->description,
                     'status' => $connection->status->value,
                     'step' => $connection->metadata['personal_login_step'] ?? null,
                 ]),

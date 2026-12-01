@@ -94,7 +94,7 @@ class MadelineProtoFactory
     public function buildPersonal(array $config, string $session): Settings
     {
         if (($config['database']['encryption_at_rest_confirmed'] ?? false) !== true) {
-            throw new LogicException('Personal Telegram sessions require encrypted PostgreSQL storage and backups.');
+            throw new PersonalTelegramStorageUnavailable('Personal Telegram sessions require encrypted PostgreSQL storage and backups.');
         }
 
         $settings = $this->build($config, $session);

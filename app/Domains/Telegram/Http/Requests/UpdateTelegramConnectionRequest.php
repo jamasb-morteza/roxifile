@@ -15,11 +15,11 @@ class UpdateTelegramConnectionRequest extends FormRequest
     /** @return array<string, mixed> */
     public function rules(): array
     {
-        return ['proxy_bypass' => ['missing'], 'telegram_proxy_id' => ['missing'], 'name' => ['sometimes', 'required', 'string', 'max:64'], 'enabled' => ['sometimes', 'required', 'boolean'], 'sync_caption_tags' => ['sometimes', 'required', 'boolean']];
+        return ['proxy_bypass' => ['missing'], 'telegram_proxy_id' => ['missing'], 'name' => ['sometimes', 'required', 'string', 'max:64'], 'description' => ['sometimes', 'nullable', 'string', 'max:2000'], 'enabled' => ['sometimes', 'required', 'boolean'], 'sync_caption_tags' => ['sometimes', 'required', 'boolean']];
     }
 
     public function toDto(): UpdateTelegramConnectionData
     {
-        return new UpdateTelegramConnectionData($this->validated('name'), $this->has('enabled') ? $this->boolean('enabled') : null, $this->has('sync_caption_tags') ? $this->boolean('sync_caption_tags') : null);
+        return new UpdateTelegramConnectionData($this->validated('name'), $this->has('enabled') ? $this->boolean('enabled') : null, $this->has('sync_caption_tags') ? $this->boolean('sync_caption_tags') : null, description: $this->validated('description'), updateDescription: $this->has('description'));
     }
 }

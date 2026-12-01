@@ -185,6 +185,15 @@ class UserManagementTest extends TestCase
             'role' => 'user',
         ])->assertUnprocessable()->assertJsonValidationErrors('role');
         $this->assertTrue($admin->fresh()->isSuperAdmin());
+        $this->patchJson(route('settings.users.update', $admin), [
+            'name' => $admin->name,
+            'email' => $admin->email,
+            'role' => 'user',
+            'personal_telegram_account_limit' => 2,
+        ])->assertRedirect();
+        $this->assertFalse($admin->fresh()->isSuperAdmin());
+        $this->assertSame(2, $admin->fresh()->effectivePersonalTelegramAccountLimit());
+        $this->assertSame(2, $admin->personalTelegramAccounts()->count());
     }
 
     public function test_administrator_cannot_remove_own_account_from_profile(): void

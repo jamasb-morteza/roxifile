@@ -253,7 +253,7 @@ Route::middleware(['auth'])->group(function (): void {
     Route::post('telegram/connections/roxi', StartRoxiProvisioningController::class)->middleware('throttle:6,1')->name('telegram.roxi.start');
     Route::post('telegram/connections/invite', StartInviteConnectionController::class)->middleware('throttle:6,1')->name('telegram.invite.start');
     Route::post('telegram/connections/bot', CreateBotConnectionController::class)->middleware('throttle:6,1')->name('telegram.bot.start');
-    Route::post('telegram/connections/personal', CreatePersonalTelegramConnectionController::class)->middleware('throttle:6,1')->name('telegram.personal.start');
+    Route::post('telegram/connections/personal', CreatePersonalTelegramConnectionController::class)->middleware('throttle:6,1,telegram-personal-login:')->name('telegram.personal.start');
     Route::patch('telegram/connections/{connection}', UpdateTelegramConnectionController::class)->name('telegram.connections.update');
     Route::post('telegram/connections/{connection}/encryption', ConfigureConnectionEncryptionController::class)
         ->middleware('throttle:6,1')->name('telegram.connections.encryption');
@@ -269,11 +269,11 @@ Route::middleware(['auth'])->group(function (): void {
     Route::patch('telegram/connections/{connection}/credentials', UpdateBotCredentialsController::class)
         ->name('telegram.connections.credentials');
     Route::post('telegram/connections/{connection}/personal-login/code', SubmitPersonalTelegramLoginCodeController::class)
-        ->middleware('throttle:6,1')->name('telegram.personal.login-code');
+        ->middleware('throttle:6,1,telegram-personal-login:')->name('telegram.personal.login-code');
     Route::post('telegram/connections/{connection}/personal-login/password', SubmitPersonalTelegramLoginPasswordController::class)
-        ->middleware('throttle:6,1')->name('telegram.personal.login-password');
+        ->middleware('throttle:6,1,telegram-personal-login:')->name('telegram.personal.login-password');
     Route::post('telegram/connections/{connection}/personal-reconnect', ReconnectPersonalTelegramConnectionController::class)
-        ->middleware('throttle:6,1')->name('telegram.personal.reconnect');
+        ->middleware('throttle:6,1,telegram-personal-login:')->name('telegram.personal.reconnect');
 
     Route::get('telegram/worker-status', TelegramWorkerStatusController::class)->name('telegram.worker-status');
     Route::post('telegram/worker/start', StartTelegramWorkerController::class)

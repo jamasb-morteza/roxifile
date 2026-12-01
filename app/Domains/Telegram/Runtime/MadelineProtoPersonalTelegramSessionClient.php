@@ -333,6 +333,10 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
             return $exception;
         }
 
+        if ($exception instanceof PersonalTelegramStorageUnavailable) {
+            return new PersonalTelegramLoginException('storage_not_confirmed');
+        }
+
         $reason = strtoupper($exception instanceof RPCErrorException ? $exception->rpc : $exception->getMessage());
 
         if (str_contains($reason, 'PHONE_CODE_INVALID')) {

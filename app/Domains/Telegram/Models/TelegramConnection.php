@@ -29,6 +29,7 @@ use Illuminate\Support\Carbon;
  * @property bool $proxy_bypass
  * @property TelegramMethod $method
  * @property string $name
+ * @property string|null $description
  * @property TelegramConnectionStatus $status
  * @property int|null $chat_id
  * @property ChatType|null $chat_type
@@ -52,7 +53,7 @@ use Illuminate\Support\Carbon;
  * @property-read Collection<int, TelegramConnectionAttempt> $attempts
  */
 #[UseFactory(TelegramConnectionFactory::class)]
-#[Fillable(['user_id', 'telegram_account_id', 'telegram_proxy_id', 'proxy_bypass', 'method', 'name', 'status', 'chat_id', 'chat_type', 'chat_title', 'chat_username', 'last_verified_at', 'provision_code_hash', 'provision_code_expires_at', 'provision_code_encrypted', 'target_user_id', 'target_identifier', 'last_error', 'last_error_at', 'metadata', 'encryption_mode', 'vault_envelope', 'encryption_locked_at'])]
+#[Fillable(['user_id', 'telegram_account_id', 'telegram_proxy_id', 'proxy_bypass', 'method', 'name', 'description', 'status', 'chat_id', 'chat_type', 'chat_title', 'chat_username', 'last_verified_at', 'provision_code_hash', 'provision_code_expires_at', 'provision_code_encrypted', 'target_user_id', 'target_identifier', 'last_error', 'last_error_at', 'metadata', 'encryption_mode', 'vault_envelope', 'encryption_locked_at'])]
 class TelegramConnection extends Model
 {
     protected $hidden = ['provision_code_hash', 'provision_code_encrypted', 'vault_envelope'];

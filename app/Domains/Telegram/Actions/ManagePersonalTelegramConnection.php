@@ -31,9 +31,9 @@ class ManagePersonalTelegramConnection
                 TelegramProxy::query()->lockForUpdate()->findOrFail($data->proxyId);
             }
 
-            if (! $owner->isSuperAdmin() && TelegramAccount::query()->where('user_id', $user->id)->where('method', TelegramMethod::Personal)->exists()) {
-                abort(409, 'A personal Telegram connection already exists. Reconnect or remove it first.');
-            }
+            $limit = $owner->effectivePersonalTelegramAccountLimit();
+            abort_if($limit !== null && $owner->personalTelegramAccounts()->count() >= $limit, 409,
+                'Your personal Telegram account limit has been reached. Remove an account or contact your administrator.');
 
             $account = TelegramAccount::query()->create([
                 'user_id' => $user->id,
@@ -52,6 +52,7 @@ class ManagePersonalTelegramConnection
                 'proxy_bypass' => $data->proxyBypass,
                 'method' => TelegramMethod::Personal,
                 'name' => trim($data->name),
+                'description' => $data->description,
                 'status' => TelegramConnectionStatus::Connecting,
                 'metadata' => ['personal_login_step' => $data->loginMethod === 'qr' ? 'requesting_qr' : 'requesting_code'],
             ]);

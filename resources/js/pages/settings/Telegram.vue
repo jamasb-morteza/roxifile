@@ -40,8 +40,16 @@ type RoxiLoginStep =
 const props = defineProps<{
     connections: Connection[];
     connection_limit: number | null;
+    personal_account_limit: number | null;
+    personal_account_count: number;
     proxy_options: { id: number; name: string; type: string }[];
-    personal_accounts: { id: number; name: string; description: string | null; status: string; step: string | null }[];
+    personal_accounts: {
+        id: number;
+        name: string;
+        description: string | null;
+        status: string;
+        step: string | null;
+    }[];
     roxi_username: string | null;
     roxi_login_step: RoxiLoginStep | null;
     roxi_login_open: boolean;
@@ -158,15 +166,37 @@ const { t } = useLocalization();
 
         <h1 class="sr-only">{{ t('Telegram settings') }}</h1>
 
-        <TelegramAccounts :accounts="props.personal_accounts" :allow-multiple="isSuperAdmin" :connection-limit="props.connection_limit" :connection-count="props.connections.length" :proxy-options="props.proxy_options" />
+        <TelegramAccounts
+            :accounts="props.personal_accounts"
+            :can-select-proxy="isSuperAdmin"
+            :personal-account-limit="props.personal_account_limit"
+            :personal-account-count="props.personal_account_count"
+            :connection-limit="props.connection_limit"
+            :connection-count="props.connections.length"
+            :proxy-options="props.proxy_options"
+        />
 
-        <div class="grid min-w-0 items-start gap-4 @min-[60rem]/settings:grid-cols-2">
+        <div
+            class="grid min-w-0 items-start gap-4 @min-[60rem]/settings:grid-cols-2"
+        >
             <Card v-if="isSuperAdmin">
                 <CardHeader>
-                    <CardTitle class="text-base">Telegram worker proxies</CardTitle>
-                    <CardDescription>Manage proxy profiles and select the worker default. Restart the worker after changing MTProto settings.</CardDescription>
+                    <CardTitle class="text-base"
+                        >Telegram worker proxies</CardTitle
+                    >
+                    <CardDescription
+                        >Manage proxy profiles and select the worker default.
+                        Restart the worker after changing MTProto
+                        settings.</CardDescription
+                    >
                 </CardHeader>
-                <CardContent><Button variant="outline" as-child><Link :href="proxiesIndex()">Manage proxies</Link></Button></CardContent>
+                <CardContent
+                    ><Button variant="outline" as-child
+                        ><Link :href="proxiesIndex()"
+                            >Manage proxies</Link
+                        ></Button
+                    ></CardContent
+                >
             </Card>
 
             <RoxiSystemConnection
@@ -176,7 +206,11 @@ const { t } = useLocalization();
                 :roxi_login_open="props.roxi_login_open"
                 :roxi_signed_in="props.roxi_signed_in"
                 :worker-running="workerHealth?.running"
-                @connected="router.reload({ only: ['roxi_signed_in', 'roxi_login_step'] })"
+                @connected="
+                    router.reload({
+                        only: ['roxi_signed_in', 'roxi_login_step'],
+                    })
+                "
             />
 
             <Card v-if="connections.length">
@@ -211,8 +245,9 @@ const { t } = useLocalization();
                         Telegram worker
                     </CardTitle>
                     <CardDescription>
-                        The worker stores and retrieves files inside Telegram and
-                        verifies connections. Uploads wait while it is offline.
+                        The worker stores and retrieves files inside Telegram
+                        and verifies connections. Uploads wait while it is
+                        offline.
                     </CardDescription>
                 </CardHeader>
                 <CardContent class="space-y-5">
@@ -222,7 +257,9 @@ const { t } = useLocalization();
                     >
                         <Badge
                             :variant="
-                                workerHealth?.running ? 'default' : 'destructive'
+                                workerHealth?.running
+                                    ? 'default'
+                                    : 'destructive'
                             "
                         >
                             <component
@@ -234,11 +271,12 @@ const { t } = useLocalization();
                                     ? 'Checking worker…'
                                     : workerHealth.login_in_progress
                                       ? 'Roxi sign-in in progress'
-                                      : !workerHealth.running && workerHealth.runtime_locked
+                                      : !workerHealth.running &&
+                                          workerHealth.runtime_locked
                                         ? 'Runtime locked — no heartbeat'
                                         : workerHealth.running
-                                      ? 'Worker running'
-                                      : 'Worker offline'
+                                          ? 'Worker running'
+                                          : 'Worker offline'
                             }}
                         </Badge>
                         <Badge v-if="workerHealth?.running" variant="secondary">
@@ -282,18 +320,22 @@ const { t } = useLocalization();
                             data-test="worker-start"
                             :disabled="
                                 startForm.processing ||
-                                (workerHealth?.running ?? false) || workerHealth?.runtime_locked || workerHealth?.login_in_progress
+                                (workerHealth?.running ?? false) ||
+                                workerHealth?.runtime_locked ||
+                                workerHealth?.login_in_progress
                             "
                             @click="startWorker"
                         >
                             <Play class="size-4" />
                             {{
-                                startForm.processing ? 'Starting…' : 'Start worker'
+                                startForm.processing
+                                    ? 'Starting…'
+                                    : 'Start worker'
                             }}
                         </Button>
                         <p v-else class="text-muted-foreground text-sm">
-                            Only a super admin can start the worker. Bootstrap one
-                            with
+                            Only a super admin can start the worker. Bootstrap
+                            one with
                             <code>php artisan user:make-super-admin</code>.
                         </p>
                     </div>

@@ -4,6 +4,8 @@ return [
     // Maximum total storage connections for a regular user without an override.
     'default_connection_limit' => max(0, (int) env('TELEGRAM_DEFAULT_CONNECTION_LIMIT', 5)),
 
+    'default_personal_account_limit' => max(0, (int) env('TELEGRAM_DEFAULT_PERSONAL_ACCOUNT_LIMIT', 1)),
+
     'contents_encryption_enabled' => (bool) env('TELEGRAM_CONTENTS_ENCRYPTION_ENABLED', false),
 
     /*

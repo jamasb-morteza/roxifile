@@ -17,11 +17,12 @@ use Illuminate\Auth\Middleware\RequirePassword;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware(['auth'])->group(function () {
-    Route::redirect('settings', '/settings/profile');
+    Route::get('settings', fn () => redirect()->route('profile.edit'));
 
     Route::prefix('settings/users')->name('settings.users.')->middleware(['can:manage-users', RequirePassword::class])->group(function () {
         Route::get('/', [UserManagementController::class, 'index'])->name('index');
         Route::post('/', [UserManagementController::class, 'store'])->name('store');
+        Route::put('personal-account-quota', [UserManagementController::class, 'updatePersonalQuota'])->name('personal-quota');
         Route::patch('{user}', [UserManagementController::class, 'update'])->name('update');
         Route::post('{user}/verify-email', [UserManagementController::class, 'verifyEmail'])->name('verify-email');
         Route::delete('{user}', [UserManagementController::class, 'destroy'])->name('destroy');
@@ -56,7 +57,7 @@ Route::middleware(['auth'])->group(function () {
 
     Route::get('settings/telegram', TelegramSettingsController::class)->name('telegram.settings');
     Route::post('settings/telegram/accounts/{connection}/login-status', PollPersonalTelegramLoginController::class)
-        ->middleware('throttle:30,1')->name('telegram.personal.login-status');
+        ->middleware('throttle:30,1,telegram-personal-status:')->name('telegram.personal.login-status');
     Route::put('settings/telegram/proxy', UpdateTelegramWorkerSettingsController::class)
         ->middleware(['can:start-telegram-worker', RequirePassword::class])
         ->name('telegram.proxy.update');

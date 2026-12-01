@@ -44,6 +44,9 @@ class ManageTelegramConnection
                 }
                 $connection->name = $name;
             }
+            if ($data->updateDescription) {
+                $connection->description = $data->description === null || trim($data->description) === '' ? null : trim($data->description);
+            }
             if ($data->enabled === false && $connection->status !== TelegramConnectionStatus::Disabled) {
                 $connection->metadata = array_merge($connection->metadata ?? [], ['status_before_disable' => $connection->status->value]);
                 $connection->status = TelegramConnectionStatus::Disabled;
@@ -60,7 +63,7 @@ class ManageTelegramConnection
             $connection->save();
         });
         $connection->refresh();
-        if ($connection->status === TelegramConnectionStatus::Reconnecting) {
+        if ($connection->status === TelegramConnectionStatus::Reconnecting && ($data->enabled === true || $data->updateProxy)) {
             VerifyTelegramConnectionJob::dispatch($connection->id);
         }
 

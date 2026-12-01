@@ -139,6 +139,7 @@ class ProcessPersonalTelegramLogin
             'expired_code' => ['awaiting_phone', 'That Telegram code expired. Request a new code.', TelegramConnectionStatus::Error],
             'invalid_password' => ['awaiting_password', 'That two-step verification password is incorrect. Try again.', TelegramConnectionStatus::Pending],
             'invalid_phone' => ['awaiting_phone', 'Telegram rejected that phone number. Check it and try again.', TelegramConnectionStatus::Error],
+            'storage_not_confirmed' => ['error', 'Personal Telegram sign-in requires an administrator to confirm encrypted database storage and backups.', TelegramConnectionStatus::Error],
             default => ['error', 'Telegram sign-in failed. Start again.', TelegramConnectionStatus::Error],
         };
 

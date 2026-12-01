@@ -57,6 +57,7 @@ import { workerStatus as workerStatusRoute } from '@/routes/telegram';
 type Connection = {
     id: number;
     name: string;
+    description: string | null;
     method: string;
     status: string;
     personal_login_step: string | null;
@@ -104,13 +105,26 @@ type Props = {
     roxi_sharing_available: boolean;
     contents_encryption_enabled: boolean;
     connection_limit: number | null;
+    personal_account_limit: number | null;
+    personal_account_count: number;
     proxy_options: { id: number; name: string; type: string }[];
 };
 
 const props = defineProps<Props>();
-const quotaReached = computed(() => props.connection_limit !== null && props.connections.length >= props.connection_limit);
+const quotaReached = computed(
+    () =>
+        props.connection_limit !== null &&
+        props.connections.length >= props.connection_limit,
+);
+const personalQuotaReached = computed(
+    () =>
+        props.personal_account_limit !== null &&
+        props.personal_account_count >= props.personal_account_limit,
+);
 const vaultUserId = Number(usePage().props.auth.user.id);
-const canSelectProxy = computed(() => usePage().props.auth.user.is_super_admin === true);
+const canSelectProxy = computed(
+    () => usePage().props.auth.user.is_super_admin === true,
+);
 
 // ── Worker health strip (spec §41) ──────────────────────────────────
 
@@ -202,7 +216,12 @@ const activeRoxiConnection = computed(
 
 // JSON endpoint — standalone HTTP, not an Inertia visit.
 const wizardProxyId = ref<number | 'none' | null>(null);
-const botForm = useHttp({ name: '', token: '', telegram_proxy_id: null as number | null, proxy_bypass: false });
+const botForm = useHttp({
+    name: '',
+    token: '',
+    telegram_proxy_id: null as number | null,
+    proxy_bypass: false,
+});
 
 const wizardTitle = computed((): string => {
     if (wizardStep.value === 1) {
@@ -265,7 +284,11 @@ const canStartProvisioning = computed((): boolean => {
     }
 
     if (wizardMethod.value === 'personal') {
-        return /^\+[1-9][0-9]{5,14}$/.test(personalPhone.value.trim());
+        return (
+            (personalConnectionId.value !== null ||
+                !personalQuotaReached.value) &&
+            /^\+[1-9][0-9]{5,14}$/.test(personalPhone.value.trim())
+        );
     }
 
     return false;
@@ -319,9 +342,16 @@ function startProvisioning(): void {
     if (wizardMethod.value === 'bot') {
         botForm.name = wizardName.value.trim();
         botForm.token = botToken.value.trim();
-        botForm.telegram_proxy_id = typeof wizardProxyId.value === 'number' ? wizardProxyId.value : null;
+        botForm.telegram_proxy_id =
+            typeof wizardProxyId.value === 'number'
+                ? wizardProxyId.value
+                : null;
         botForm.proxy_bypass = wizardProxyId.value === 'none';
-        botForm.transform(data => canSelectProxy.value ? data : { name: data.name, token: data.token });
+        botForm.transform((data) =>
+            canSelectProxy.value
+                ? data
+                : { name: data.name, token: data.token },
+        );
         botForm.post(startBot.url(), {
             onSuccess: () => {
                 provState.value = 'done';
@@ -341,7 +371,9 @@ function startProvisioning(): void {
             },
             onHttpException: (response) => {
                 provState.value = 'failed';
-                provError.value = (response.data as { message?: string } | null)?.message ?? 'Could not create the bot connection.';
+                provError.value =
+                    (response.data as { message?: string } | null)?.message ??
+                    'Could not create the bot connection.';
                 return false;
             },
         });
@@ -369,7 +401,11 @@ function startProvisioning(): void {
                     : {
                           name: wizardName.value.trim(),
                           phone: personalPhone.value.trim(),
-                          ...(wizardProxyId.value === 'none' ? { proxy_bypass: true } : typeof wizardProxyId.value === 'number' ? { telegram_proxy_id: wizardProxyId.value } : {}),
+                          ...(wizardProxyId.value === 'none'
+                              ? { proxy_bypass: true }
+                              : typeof wizardProxyId.value === 'number'
+                                ? { telegram_proxy_id: wizardProxyId.value }
+                                : {}),
                       },
             ),
         })
@@ -623,7 +659,15 @@ function openPersonalReconnect(connection: Connection): void {
     provError.value = connection.last_error;
 }
 
-usePoll(10_000, { only: ['connections'] });
+usePoll(10_000, {
+    only: [
+        'connections',
+        'storageChats',
+        'connection_limit',
+        'personal_account_limit',
+        'personal_account_count',
+    ],
+});
 
 async function submitPersonalCode(): Promise<void> {
     const connectionId = personalConnectionId.value;
@@ -884,27 +928,41 @@ watch(
 );
 const connectionEditOpen = ref(false);
 const connectionEditTarget = ref<Connection | null>(null);
-const connectionEditForm = shallowRef(useHttp({ name: '', enabled: true }));
+const connectionEditForm = shallowRef(
+    useHttp({ name: '', description: '', enabled: true }),
+);
 
 function editConnection(connection: Connection): void {
     connectionEditTarget.value = connection;
+    connectionEditForm.value.clearErrors();
     connectionEditForm.value.name = connection.name;
+    connectionEditForm.value.description = connection.description ?? '';
     connectionEditForm.value.enabled = connection.status !== 'disabled';
     connectionEditOpen.value = true;
 }
 
 function saveConnection(): void {
     if (!connectionEditTarget.value) return;
-    connectionEditForm.value.patch(
-        connectionsRoutes.update({ connection: connectionEditTarget.value.id })
-            .url,
-        {
-            onSuccess: () => {
-                connectionEditOpen.value = false;
-                reloadConnections();
+    const target = connectionEditTarget.value;
+    connectionEditForm.value
+        .transform((data) => ({
+            name: data.name,
+            description: data.description,
+            ...(data.enabled !== (target.status !== 'disabled')
+                ? { enabled: data.enabled }
+                : {}),
+        }))
+        .patch(
+            connectionsRoutes.update({
+                connection: connectionEditTarget.value.id,
+            }).url,
+            {
+                onSuccess: () => {
+                    connectionEditOpen.value = false;
+                    reloadConnections();
+                },
             },
-        },
-    );
+        );
 }
 
 const deleteConnectionOpen = ref(false);
@@ -919,33 +977,54 @@ function openDeleteConnection(): void {
     deleteConnectionOpen.value = true;
 }
 
-function deleteConnection(): void {
+async function deleteConnection(): Promise<void> {
     const connection = connectionEditTarget.value;
-    if (!connection) return;
+    if (!connection || deleteConnectionForm.value.processing) return;
 
-    deleteConnectionForm.value.delete(
-        connectionsRoutes.destroy({ connection: connection.id }).url,
-        {
-            onSuccess: () => {
-                deleteConnectionOpen.value = false;
-                connectionEditTarget.value = null;
-                toast.success('Connection removal requested.');
-                reloadConnections();
+    deleteConnectionError.value = null;
+    const finish = (): void => {
+        deleteConnectionOpen.value = false;
+        connectionEditTarget.value = null;
+        reloadConnections();
+    };
+
+    try {
+        await deleteConnectionForm.value.delete(
+            connectionsRoutes.destroy({ connection: connection.id }).url,
+            {
+                onSuccess: () => {
+                    finish();
+                    toast.success('Connection removal requested.');
+                },
+                onError: (errors) => {
+                    deleteConnectionError.value =
+                        errors.message ??
+                        errors.delete_files ??
+                        'Connection could not be deleted.';
+                },
+                onHttpException: (response) => {
+                    if (response.status === 404) {
+                        // An asynchronous removal or another tab may have
+                        // already removed the connection. Refresh the owned list.
+                        finish();
+                        return;
+                    }
+                    deleteConnectionError.value =
+                        'Connection could not be deleted.';
+                },
+                onNetworkError: () => {
+                    deleteConnectionError.value =
+                        'Could not reach the server. Refresh and check the connection status before retrying.';
+                },
             },
-            onError: (errors) => {
-                deleteConnectionError.value =
-                    errors.message ??
-                    errors.delete_files ??
-                    'Connection could not be deleted.';
-            },
-            onHttpException: (response) => {
-                deleteConnectionError.value =
-                    (response.data as { message?: string }).message ??
-                    'Connection could not be deleted.';
-                return false;
-            },
-        },
-    );
+        );
+    } catch {
+        // useHttp rethrows non-validation HTTP/network errors after callbacks.
+        // Never allow an unhandled rejection to escape the dialog.
+        if (deleteConnectionOpen.value && !deleteConnectionError.value) {
+            deleteConnectionError.value = 'Connection could not be deleted.';
+        }
+    }
 }
 
 // ── Credentials / verify ────────────────────────────────────────────
@@ -1057,7 +1136,16 @@ useTelegramEvents({
 // ── Helpers ─────────────────────────────────────────────────────────
 
 function reloadConnections(): void {
-    router.reload({ only: ['connections', 'connection_limit', 'proxy_options'] });
+    router.reload({
+        only: [
+            'connections',
+            'storageChats',
+            'connection_limit',
+            'proxy_options',
+            'personal_account_limit',
+            'personal_account_count',
+        ],
+    });
 }
 
 function methodLabel(method: string): string {
@@ -1159,7 +1247,11 @@ const { t } = useLocalization();
             <Heading
                 variant="small"
                 :title="t('Storage Chats')"
-                :description="t('Connect Telegram groups or channels to store and access your files.')"
+                :description="
+                    t(
+                        'Connect Telegram groups or channels to store and access your files.',
+                    )
+                "
             />
             <Button
                 size="sm"
@@ -1179,9 +1271,16 @@ const { t } = useLocalization();
             access storage.
         </p>
 
-        <p v-if="connection_limit !== null" class="text-muted-foreground text-sm" data-test="connection-quota">
+        <p
+            v-if="connection_limit !== null"
+            class="text-muted-foreground text-sm"
+            data-test="connection-quota"
+        >
             {{ connections.length }} / {{ connection_limit }} connections used.
-            <span v-if="quotaReached">Connection limit reached. Remove a connection or contact your administrator.</span>
+            <span v-if="quotaReached"
+                >Connection limit reached. Remove a connection or contact your
+                administrator.</span
+            >
         </p>
 
         <!-- Worker health strip (spec §41) -->
@@ -1260,6 +1359,15 @@ const { t } = useLocalization();
                     No storage chats yet. Connect a chat to choose where your
                     files will be stored.
                 </p>
+                <Button
+                    class="mt-4"
+                    size="sm"
+                    :disabled="quotaReached"
+                    @click="openWizard"
+                >
+                    <Plus class="size-4" />
+                    {{ t('Connect Chat') }}
+                </Button>
             </div>
 
             <Table v-else>
@@ -1268,13 +1376,15 @@ const { t } = useLocalization();
                         <TableHead>{{ t('Storage name') }}</TableHead>
                         <TableHead>{{ t('Method') }}</TableHead>
                         <TableHead>{{ t('Status') }}</TableHead>
-                        <TableHead class="hidden md:table-cell">{{ t('Telegram chat') }}</TableHead>
-                        <TableHead class="hidden lg:table-cell"
-                            >{{ t('Files') }}</TableHead
-                        >
-                        <TableHead class="hidden lg:table-cell"
-                            >{{ t('Last verified') }}</TableHead
-                        >
+                        <TableHead class="hidden md:table-cell">{{
+                            t('Telegram chat')
+                        }}</TableHead>
+                        <TableHead class="hidden lg:table-cell">{{
+                            t('Files')
+                        }}</TableHead>
+                        <TableHead class="hidden lg:table-cell">{{
+                            t('Last verified')
+                        }}</TableHead>
                         <TableHead class="w-10" />
                     </TableRow>
                 </TableHeader>
@@ -1284,9 +1394,18 @@ const { t } = useLocalization();
                         :key="connection.id"
                         data-test="connection-row"
                     >
-                        <TableCell class="font-medium">{{
-                            connection.name
-                        }}</TableCell>
+                        <TableCell class="max-w-56">
+                            <div class="font-medium break-words">
+                                {{ connection.name }}
+                            </div>
+                            <p
+                                v-if="connection.description"
+                                class="text-muted-foreground line-clamp-2 text-xs break-words whitespace-pre-wrap"
+                                :title="connection.description"
+                            >
+                                {{ connection.description }}
+                            </p>
+                        </TableCell>
                         <TableCell>{{
                             methodLabel(connection.method)
                         }}</TableCell>
@@ -1320,6 +1439,10 @@ const { t } = useLocalization();
                                     size="icon"
                                     class="size-8"
                                     title="Manage storage chat"
+                                    :disabled="
+                                        connection.personal_login_step ===
+                                        'revoking'
+                                    "
                                     @click="editConnection(connection)"
                                     ><Pencil class="size-4"
                                 /></Button>
@@ -1468,9 +1591,9 @@ const { t } = useLocalization();
                     </div>
                     <DialogFooter>
                         <DialogClose as-child>
-                            <Button type="button" variant="ghost"
-                                >{{ t('Cancel') }}</Button
-                            >
+                            <Button type="button" variant="ghost">{{
+                                t('Cancel')
+                            }}</Button>
                         </DialogClose>
                         <Button
                             type="submit"
@@ -1547,11 +1670,18 @@ const { t } = useLocalization();
                             type="button"
                             class="border-border flex items-start gap-3 rounded-xl border p-3 text-left transition-colors"
                             :class="
-                                wizardMethod === 'personal'
-                                    ? 'border-primary bg-primary/5'
-                                    : 'hover:bg-muted/40'
+                                personalConnectionId === null &&
+                                personalQuotaReached
+                                    ? 'cursor-not-allowed opacity-50'
+                                    : wizardMethod === 'personal'
+                                      ? 'border-primary bg-primary/5'
+                                      : 'hover:bg-muted/40'
                             "
                             data-test="wizard-method-personal"
+                            :disabled="
+                                personalConnectionId === null &&
+                                personalQuotaReached
+                            "
                             @click="wizardMethod = 'personal'"
                         >
                             <span
@@ -1570,16 +1700,56 @@ const { t } = useLocalization();
                                     account to access its storage chat. This
                                     does not sign you in as Roxi.
                                 </span>
+                                <span
+                                    class="text-muted-foreground block text-xs"
+                                >
+                                    {{ props.personal_account_count }} /
+                                    {{
+                                        props.personal_account_limit ??
+                                        t('Unlimited')
+                                    }}
+                                    {{ t('Personal Telegram accounts') }}
+                                </span>
+                                <span
+                                    v-if="
+                                        personalConnectionId === null &&
+                                        personalQuotaReached
+                                    "
+                                    class="text-destructive block text-xs"
+                                    >{{
+                                        t(
+                                            'Personal Telegram account limit reached.',
+                                        )
+                                    }}</span
+                                >
                             </span>
                         </button>
                     </div>
 
-                    <div v-if="canSelectProxy && (wizardMethod === 'bot' || (wizardMethod === 'personal' && personalConnectionId === null))" class="grid gap-2">
+                    <div
+                        v-if="
+                            canSelectProxy &&
+                            (wizardMethod === 'bot' ||
+                                (wizardMethod === 'personal' &&
+                                    personalConnectionId === null))
+                        "
+                        class="grid gap-2"
+                    >
                         <Label for="wizard-proxy">Proxy</Label>
-                        <select id="wizard-proxy" v-model="wizardProxyId" class="border-input bg-background h-10 rounded-md border px-3 text-sm">
+                        <select
+                            id="wizard-proxy"
+                            v-model="wizardProxyId"
+                            class="border-input bg-background h-10 rounded-md border px-3 text-sm"
+                        >
                             <option :value="null">Worker default</option>
                             <option value="none">No Proxy (direct)</option>
-                            <option v-for="proxy in proxy_options" :key="proxy.id" :value="proxy.id">{{ proxy.name }} ({{ proxy.type }})</option>
+                            <option
+                                v-for="proxy in proxy_options"
+                                :key="proxy.id"
+                                :value="proxy.id"
+                            >
+                                {{ proxy.name }} ({{ proxy.type }})
+                            </option>
                         </select>
                     </div>
                     <div v-if="wizardMethod === 'bot'" class="space-y-2">
@@ -2351,10 +2521,15 @@ const { t } = useLocalization();
             </DialogContent>
         </Dialog>
 
-        <!-- Bot credentials dialog -->
+        <!-- Manage storage chat -->
         <Dialog v-model:open="connectionEditOpen">
-            <DialogContent class="sm:max-w-sm">
-                <form @submit.prevent="saveConnection">
+            <DialogContent
+                class="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-xl"
+            >
+                <form
+                    class="min-w-0 space-y-4"
+                    @submit.prevent="saveConnection"
+                >
                     <DialogHeader
                         ><DialogTitle>Manage storage chat</DialogTitle
                         ><DialogDescription
@@ -2362,12 +2537,27 @@ const { t } = useLocalization();
                             available.</DialogDescription
                         ></DialogHeader
                     >
-                    <div class="my-4 space-y-3">
-                        <Label for="connection-edit-name">{{ t('Name') }}</Label>
+                    <div class="min-w-0 space-y-3">
+                        <Label for="connection-edit-name">{{
+                            t('Name')
+                        }}</Label>
                         <Input
                             id="connection-edit-name"
                             v-model="connectionEditForm.name"
                             maxlength="64"
+                            required
+                            :disabled="connectionEditForm.processing"
+                        />
+                        <Label for="connection-edit-description">{{
+                            t('Description')
+                        }}</Label>
+                        <textarea
+                            id="connection-edit-description"
+                            v-model="connectionEditForm.description"
+                            maxlength="2000"
+                            rows="3"
+                            :disabled="connectionEditForm.processing"
+                            class="border-input bg-background w-full min-w-0 resize-y rounded-md border p-3 text-sm"
                         />
                         <label class="flex items-center gap-2 text-sm"
                             ><input
@@ -2519,9 +2709,9 @@ const { t } = useLocalization();
                     </div>
                     <DialogFooter class="mt-4">
                         <DialogClose as-child>
-                            <Button type="button" variant="ghost"
-                                >{{ t('Cancel') }}</Button
-                            >
+                            <Button type="button" variant="ghost">{{
+                                t('Cancel')
+                            }}</Button>
                         </DialogClose>
                         <Button
                             type="submit"

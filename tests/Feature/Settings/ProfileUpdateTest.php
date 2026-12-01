@@ -10,6 +10,20 @@ class ProfileUpdateTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_settings_entry_redirects_authenticated_users_to_profile(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $this->get('/settings')->assertRedirect(route('profile.edit'));
+        $this->head('/settings')->assertRedirect(route('profile.edit'));
+        $this->post('/settings')->assertStatus(405);
+    }
+
+    public function test_settings_entry_requires_authentication(): void
+    {
+        $this->get('/settings')->assertRedirect(route('login'));
+    }
+
     public function test_profile_page_is_displayed()
     {
         $user = User::factory()->create();

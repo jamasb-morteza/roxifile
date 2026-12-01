@@ -22,6 +22,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 use Laravel\Fortify\Contracts\PasskeyUser;
@@ -40,6 +41,7 @@ use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
  * @property string $password
  * @property bool $is_super_admin
  * @property int|null $connection_limit
+ * @property int|null $personal_telegram_account_limit
  * @property string|null $two_factor_secret
  * @property string|null $two_factor_recovery_codes
  * @property Carbon|null $two_factor_confirmed_at
@@ -74,6 +76,7 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
             'password' => 'hashed',
             'is_super_admin' => 'boolean',
             'connection_limit' => 'integer',
+            'personal_telegram_account_limit' => 'integer',
             'two_factor_confirmed_at' => 'datetime',
         ];
     }
@@ -125,6 +128,23 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
     public function effectiveConnectionLimit(): ?int
     {
         return $this->isSuperAdmin() ? null : ($this->connection_limit ?? self::defaultConnectionLimit());
+    }
+
+    public static function defaultPersonalTelegramAccountLimit(): int
+    {
+        return (int) (DB::table('telegram_quota_settings')->where('id', 1)->value('default_personal_account_limit')
+            ?? max(0, (int) config('telegram.default_personal_account_limit', 1)));
+    }
+
+    public function effectivePersonalTelegramAccountLimit(?int $default = null): ?int
+    {
+        return $this->isSuperAdmin() ? null : ($this->personal_telegram_account_limit ?? $default ?? self::defaultPersonalTelegramAccountLimit());
+    }
+
+    /** @return HasMany<TelegramAccount, $this> */
+    public function personalTelegramAccounts(): HasMany
+    {
+        return $this->telegramAccounts()->where('method', 'personal')->where('is_system', false);
     }
 
     /**

@@ -27,6 +27,8 @@ class TelegramConnectionsPageController
             'roxi_sharing_available' => $request->user()->isSuperAdmin() || $roxi->allowsSharedConnections(),
             'proxy_options' => $request->user()->isSuperAdmin() ? TelegramProxy::query()->orderBy('name')->get(['id', 'name', 'type']) : [],
             'connection_limit' => $request->user()->effectiveConnectionLimit(),
+            'personal_account_limit' => $request->user()->effectivePersonalTelegramAccountLimit(),
+            'personal_account_count' => $request->user()->personalTelegramAccounts()->count(),
             'contents_encryption_enabled' => (bool) config('telegram.contents_encryption_enabled'),
             'connections' => $connections->map(fn (TelegramConnection $c): array => [
                 'id' => $c->id,
@@ -34,6 +36,7 @@ class TelegramConnectionsPageController
                 'vault_envelope' => $c->vault_envelope,
                 'encryption_locked' => $c->encryption_locked_at !== null,
                 'name' => $c->name,
+                'description' => $c->description,
                 'method' => $c->method->value,
                 'status' => $c->status->value,
                 'chat_title' => $c->chat_title,

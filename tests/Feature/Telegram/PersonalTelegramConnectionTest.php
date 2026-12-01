@@ -76,6 +76,7 @@ class PersonalTelegramConnectionTest extends TestCase
         $connection = TelegramConnection::query()->findOrFail($response->json('connection.id'));
         $account = $connection->account()->firstOrFail();
         $this->assertSame('Private archive', $account->description);
+        $this->assertSame('Private archive', $connection->description);
 
         config()->set('inertia.ssr.enabled', false);
         $this->withoutVite()->get('/settings/telegram')->assertOk()->assertInertia(fn ($page) => $page
@@ -83,6 +84,20 @@ class PersonalTelegramConnectionTest extends TestCase
             ->where('personal_accounts.0.name', 'QR account')
             ->where('personal_accounts.0.description', 'Private archive')
             ->missing('personal_accounts.0.credentials'));
+    }
+
+    public function test_personal_connection_settings_show_edited_connection_details(): void
+    {
+        $owner = User::factory()->create();
+        $connection = $this->personalConnection($owner, ['personal_login_step' => 'connected'], status: TelegramConnectionStatus::Connected);
+        $account = $connection->account()->firstOrFail();
+        $account->update(['description' => 'Old account notes']);
+
+        $this->actingAs($owner)->patchJson('/telegram/connections/'.$connection->id, ['name' => 'Updated connection', 'description' => 'Updated notes'])->assertOk();
+        $this->withoutVite()->get('/settings/telegram')->assertInertia(fn ($page) => $page
+            ->where('personal_accounts.0.name', 'Updated connection')
+            ->where('personal_accounts.0.description', 'Updated notes'));
+        $this->assertSame('Old account notes', $account->fresh()->description);
     }
 
     public function test_qr_login_refresh_is_owner_scoped_and_transitions_to_password(): void
@@ -116,6 +131,25 @@ class PersonalTelegramConnectionTest extends TestCase
         $this->assertNull($account->fresh()->credentials);
     }
 
+    public function test_qr_login_explains_unconfirmed_storage_encryption_without_creating_a_telegram_session(): void
+    {
+        config(['telegram.database.encryption_at_rest_confirmed' => false]);
+        $owner = User::factory()->create();
+        $connection = $this->personalConnection($owner, ['personal_login_step' => 'requesting_qr'], credentials: ['qr' => 'start']);
+        $account = $connection->account()->firstOrFail();
+
+        app(ProcessPersonalTelegramLogin::class)->handle($account->id);
+
+        $this->assertSame(TelegramAccountStatus::Error, $account->fresh()->status);
+        $this->assertNull($account->fresh()->credentials);
+        $this->actingAs($owner)->postJson('/settings/telegram/accounts/'.$connection->id.'/login-status')
+            ->assertOk()
+            ->assertJsonPath('step', 'error')
+            ->assertJsonPath('status', 'error')
+            ->assertJsonPath('error', 'Personal Telegram sign-in requires an administrator to confirm encrypted database storage and backups.')
+            ->assertJsonPath('qr', null);
+    }
+
     public function test_qr_login_can_connect_without_password(): void
     {
         $owner = User::factory()->create();
@@ -147,6 +181,46 @@ class PersonalTelegramConnectionTest extends TestCase
         ])->assertConflict();
 
         $this->assertSame(1, TelegramConnection::query()->where('user_id', $owner->id)->where('method', 'personal')->count());
+    }
+
+    public function test_personal_login_status_polling_does_not_consume_sign_in_attempts(): void
+    {
+        $owner = User::factory()->create();
+        $connection = $this->personalConnection($owner, ['personal_login_step' => 'awaiting_code']);
+        Queue::fake([ProcessPersonalTelegramLoginJob::class]);
+        $this->actingAs($owner);
+        $url = '/settings/telegram/accounts/'.$connection->id.'/login-status';
+
+        for ($i = 0; $i < 30; $i++) {
+            $this->postJson($url)->assertOk();
+        }
+        $this->postJson($url)->assertTooManyRequests()->assertHeader('Retry-After');
+
+        $this->postJson('/telegram/connections/'.$connection->id.'/personal-login/code', ['code' => '12345'])
+            ->assertAccepted();
+
+        Queue::assertPushed(ProcessPersonalTelegramLoginJob::class, 1);
+    }
+
+    public function test_personal_login_mutations_share_a_limit_independent_of_status_polling(): void
+    {
+        $owner = User::factory()->create();
+        $connection = $this->personalConnection($owner, ['personal_login_step' => 'awaiting_code']);
+        Queue::fake([ProcessPersonalTelegramLoginJob::class]);
+        $this->actingAs($owner);
+
+        for ($i = 0; $i < 6; $i++) {
+            $this->postJson('/telegram/connections/'.$connection->id.'/personal-login/code', [])
+                ->assertUnprocessable();
+        }
+
+        $this->postJson('/telegram/connections/'.$connection->id.'/personal-login/code', ['code' => '12345'])
+            ->assertTooManyRequests();
+        $this->postJson('/telegram/connections/'.$connection->id.'/personal-login/password', ['password' => 'fixture-password'])
+            ->assertTooManyRequests();
+        $this->postJson('/settings/telegram/accounts/'.$connection->id.'/login-status')->assertOk();
+
+        Queue::assertNothingPushed();
     }
 
     public function test_only_the_owner_can_submit_a_personal_login_code(): void

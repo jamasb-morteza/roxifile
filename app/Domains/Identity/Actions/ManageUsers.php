@@ -3,6 +3,7 @@
 namespace App\Domains\Identity\Actions;
 
 use App\Domains\Identity\Data\ManageUserData;
+use App\Domains\Identity\Data\PersonalTelegramQuotaData;
 use App\Domains\Identity\Models\User;
 use Illuminate\Auth\Events\Verified;
 use Illuminate\Support\Facades\DB;
@@ -24,6 +25,7 @@ class ManageUsers
                 'is_super_admin' => $data->isSuperAdmin,
             ]);
             $user->connection_limit = $data->connectionLimit;
+            $user->personal_telegram_account_limit = $data->personalTelegramAccountLimit;
             $user->save();
 
             return $user;
@@ -41,18 +43,34 @@ class ManageUsers
                 throw ValidationException::withMessages(['role' => 'You cannot remove your own administrator role.']);
             }
 
-            if ($user->isSuperAdmin() && ! $data->isSuperAdmin && $user->telegramAccounts()->where('method', 'personal')->count() > 1) {
-                throw ValidationException::withMessages(['role' => 'Remove extra personal Telegram accounts before changing this user to a regular user.']);
+            if ($user->isSuperAdmin() && ! $data->isSuperAdmin) {
+                $limit = ($data->updatePersonalTelegramAccountLimit ? $data->personalTelegramAccountLimit : $user->personal_telegram_account_limit)
+                    ?? User::defaultPersonalTelegramAccountLimit();
+                if ($user->personalTelegramAccounts()->count() > $limit) {
+                    throw ValidationException::withMessages(['role' => 'Increase the personal Telegram account limit or remove extra accounts before changing this user to a regular user.']);
+                }
             }
 
             $user->fill(['name' => $data->name, 'email' => $data->email, 'is_super_admin' => $data->isSuperAdmin]);
             if ($data->updateConnectionLimit) {
                 $user->connection_limit = $data->connectionLimit;
             }
+            if ($data->updatePersonalTelegramAccountLimit) {
+                $user->personal_telegram_account_limit = $data->personalTelegramAccountLimit;
+            }
             if ($user->isDirty('email')) {
                 $user->email_verified_at = null;
             }
             $user->save();
+        });
+    }
+
+    public function updateDefaultPersonalTelegramAccountLimit(User $actor, PersonalTelegramQuotaData $data): void
+    {
+        DB::transaction(function () use ($actor, $data): void {
+            $admin = User::query()->lockForUpdate()->findOrFail($actor->id);
+            $this->assertAdmin($admin);
+            DB::table('telegram_quota_settings')->where('id', 1)->update(['default_personal_account_limit' => $data->limit]);
         });
     }
 

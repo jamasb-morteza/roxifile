@@ -26,6 +26,7 @@ class AdminUpdateTelegramConnectionRequest extends UpdateTelegramConnectionReque
             $this->validated('telegram_proxy_id') === null ? null : (int) $this->validated('telegram_proxy_id'),
             $this->hasAny(['telegram_proxy_id', 'proxy_bypass']),
             $this->boolean('proxy_bypass'),
+            $data->description, $data->updateDescription,
         );
     }
 
