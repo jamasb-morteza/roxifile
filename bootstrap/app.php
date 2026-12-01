@@ -2,6 +2,7 @@
 
 use App\Http\Middleware\HandleAppearance;
 use App\Http\Middleware\HandleInertiaRequests;
+use App\Http\Middleware\ProtectSharingResponse;
 use App\Http\Middleware\RejectDeletingAccount;
 use App\Http\Middleware\SetLocale;
 use App\Http\Middleware\VerifyOfflineScope;
@@ -22,9 +23,8 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        // openresty terminates TLS; respect X-Forwarded-* so generated
-        // asset/URLs come out https instead of mixed-content http.
-        $middleware->trustProxies(at: '*');
+        // Laravel TrustProxies reads the explicit allowlist from
+        // config/trustedproxy.php; never trust arbitrary direct clients.
 
         $middleware->encryptCookies(except: ['appearance', 'sidebar_state', 'locale']);
 
@@ -38,10 +38,12 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        $sharingApi = static fn (Request $request): bool => $request->is(
+        $sharingSurface = static fn (Request $request): bool => $request->is(
             'encrypted-grants', 'encrypted-grants/*', 'encrypted-collections', 'encrypted-collections/*',
-            'settings/sharing-devices/*', 'settings/trusted-recipients/*',
-        ) && ! ($request->isMethod('GET') && $request->is('encrypted-grants/manage', 'encrypted-collections/manage'));
+            'settings/sharing-devices', 'settings/sharing-devices/*', 'settings/trusted-recipients', 'settings/trusted-recipients/*',
+        );
+        $sharingApi = static fn (Request $request): bool => $sharingSurface($request)
+            && ! ($request->isMethod('GET') && $request->is('encrypted-grants/manage', 'encrypted-collections/manage', 'settings/sharing-devices', 'settings/trusted-recipients'));
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $sharingApi($request) || $request->is('api/*') || $request->expectsJson(),
         );
@@ -60,18 +62,15 @@ return Application::configure(basePath: dirname(__DIR__))
 
             return false;
         });
-        $exceptions->respond(function (Response $response, Throwable $exception, Request $request) use ($sharingApi): Response {
-            if (! $sharingApi($request)) {
+        $exceptions->respond(function (Response $response, Throwable $exception, Request $request) use ($sharingApi, $sharingSurface): Response {
+            if (! $sharingSurface($request)) {
                 return $response;
             }
-            if ($response->getStatusCode() >= 500) {
+            if ($response->getStatusCode() >= 500 && $sharingApi($request)) {
                 $response = response()->json(['message' => 'Sharing operation failed.'], $response->getStatusCode());
             }
-            $response->headers->set('Cache-Control', 'private, no-store');
-            $response->headers->set('Referrer-Policy', 'no-referrer');
-            $response->headers->set('X-Content-Type-Options', 'nosniff');
 
-            return $response;
+            return ProtectSharingResponse::apply($response);
         });
 
         // Domain-level validation failures (duplicate sibling names, moving a

@@ -13,6 +13,7 @@ use App\Domains\Telegram\Http\Controllers\TelegramProxyController;
 use App\Domains\Telegram\Http\Controllers\TelegramSettingsController;
 use App\Domains\Telegram\Http\Controllers\UpdateRoxiSharingController;
 use App\Domains\Telegram\Http\Controllers\UpdateTelegramWorkerSettingsController;
+use App\Http\Middleware\ProtectSharingResponse;
 use Illuminate\Auth\Middleware\RequirePassword;
 use Illuminate\Support\Facades\Route;
 
@@ -81,7 +82,7 @@ Route::middleware(['auth'])->group(function () {
 Route::middleware(['auth'])->group(function () {
     Route::delete('settings/profile', [ProfileController::class, 'destroy'])->name('profile.destroy');
 
-    Route::prefix('settings/sharing-devices')->name('settings.sharing-devices.')->middleware(['verified', RequirePassword::using('password.confirm', 300)])->group(function () {
+    Route::prefix('settings/sharing-devices')->name('settings.sharing-devices.')->middleware([ProtectSharingResponse::class, 'verified', RequirePassword::using('password.confirm', 300)])->group(function () {
         Route::get('/', [SharingDeviceController::class, 'index'])->name('index');
         Route::get('devices', [SharingDeviceController::class, 'listing'])->middleware('throttle:60,1')->name('listing');
         Route::post('challenge', [SharingDeviceController::class, 'begin'])->middleware('throttle:10,1')->name('begin');
@@ -89,7 +90,7 @@ Route::middleware(['auth'])->group(function () {
         Route::delete('{fingerprint}', [SharingDeviceController::class, 'destroy'])->where('fingerprint', '[a-f0-9]{64}')->middleware('throttle:10,1')->name('destroy');
     });
 
-    Route::prefix('settings/trusted-recipients')->name('settings.trusted-recipients.')->middleware(['verified', RequirePassword::using('password.confirm', 300)])->group(function () {
+    Route::prefix('settings/trusted-recipients')->name('settings.trusted-recipients.')->middleware([ProtectSharingResponse::class, 'verified', RequirePassword::using('password.confirm', 300)])->group(function () {
         Route::get('/', [SharingContactController::class, 'index'])->name('index');
         Route::get('inventory', [SharingContactController::class, 'inventory'])->middleware('throttle:60,1,sharing-contact-inventory')->name('inventory');
         Route::put('card', [SharingContactController::class, 'change'])->middleware('throttle:10,1,sharing-contact-change')->name('change');

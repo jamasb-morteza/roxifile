@@ -30,13 +30,14 @@ case "${1:-}" in
             case "$2" in
                 --fixture=empty) filter_args=(--filter 'with data set "empty"') ;;
                 --fixture=small) filter_args=(--filter 'with data set "small"') ;;
+                --fixture=large) filter_args=(--filter 'large-four-chunk') ;;
                 --fixture=multi-chunk) filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
                 --fixture=interrupted-download) interrupt_direction=download; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
                 --fixture=personal-cleanup) personal=cleanup; filter_args=(--filter 'test_personal_qa_cleanup') ;;
                 --fixture=personal-interrupted-upload) personal=1; interrupt_direction=upload; filter_args=(--filter 'test_personal_ipc_roundtrip') ;;
                 --fixture=personal-interrupted-download) personal=1; interrupt_direction=download; filter_args=(--filter 'test_personal_ipc_roundtrip') ;;
                 --fixture=interrupted-upload) interrupt_direction=upload; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
-                *) echo "Invalid fixture; choose empty, small, multi-chunk, interrupted-download, interrupted-upload, personal-interrupted-upload, personal-interrupted-download or personal-cleanup." >&2; exit 2 ;;
+                *) echo "Invalid fixture; choose empty, small, multi-chunk, large, interrupted-download, interrupted-upload, personal-interrupted-upload, personal-interrupted-download or personal-cleanup." >&2; exit 2 ;;
             esac
         fi
         qa_session="$(php -r 'echo posix_getpwuid(posix_geteuid())["dir"];')/.local/share/roxifile-sharing-qa"
@@ -47,11 +48,11 @@ case "${1:-}" in
         fi
         primary_hash=$(php tests/Live/qa-primary-username-hash.php)
         # Each live fixture has its own browser budget; reserve cleanup time.
-        time_limit=3600s
+        time_limit=4800s
         if [[ ${#filter_args[@]} -gt 0 ]]; then time_limit=1200s; fi
         tests=(tests/Live/EncryptedSharingIsolatedTest.php)
         ;;
-    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup]]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|large|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup]]" >&2; exit 2 ;;
 esac
 root=$(mktemp -d /tmp/roxifile-sharing-qa.XXXXXXXX)
 cleanup() {

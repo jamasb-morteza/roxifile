@@ -56,7 +56,7 @@ class SharingDeviceTest extends TestCase
     {
         $this->withoutVite();
         $url = route('settings.sharing-devices.listing');
-        $this->getJson($url)->assertUnauthorized();
+        $this->getJson($url)->assertUnauthorized()->assertHeader('X-Frame-Options', 'DENY')->assertHeader('Cache-Control', 'no-store, private');
         $unverified = User::factory()->unverified()->create();
         $this->authenticate($unverified);
         $this->getJson($url)->assertForbidden();
@@ -70,6 +70,7 @@ class SharingDeviceTest extends TestCase
         $this->withHeader('X-Roxifile-Sharing-Scope', str_repeat('a', 64))->getJson($url)->assertConflict();
         $this->authenticate($user);
         $this->get(route('settings.sharing-devices.index'))->assertOk()
+            ->assertHeader('X-Frame-Options', 'DENY')->assertHeader('Content-Security-Policy', "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")
             ->assertInertia(fn (Assert $page) => $page->component('settings/SharingDevices')->where('scope', $this->scope($user)));
         $this->getJson($url)->assertOk()->assertExactJson(['devices' => []]);
     }

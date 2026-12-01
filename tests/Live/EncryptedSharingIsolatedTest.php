@@ -69,6 +69,7 @@ class EncryptedSharingIsolatedTest extends TestCase
             'empty' => [0, false],
             'small' => [73, true],
             'multi-chunk-with-failure-retry-and-expiry' => [1048593, true],
+            'large-four-chunk' => [3145745, false],
             'small-with-stream-reupload' => [73, true, true],
             'small-with-staged-retries' => [73, true, false, true],
         ];
@@ -433,7 +434,7 @@ class EncryptedSharingIsolatedTest extends TestCase
         try {
             $this->send($pipes[0], ['identities' => $identities, 'live' => $session !== null, 'plaintextSize' => $plaintextSize, 'exerciseFaults' => $exerciseFaults, 'allowReupload' => $allowReupload]);
             for ($step = 0; $step < 200; $step++) {
-                $line = fgets($pipes[1], 5 * 1024 * 1024);
+                $line = fgets($pipes[1], 8 * 1024 * 1024);
                 $this->assertNotFalse($line, 'Browser harness exited or timed out.');
                 $message = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
                 if (($message['type'] ?? null) === 'done') {
@@ -472,7 +473,7 @@ class EncryptedSharingIsolatedTest extends TestCase
                 if (isset($body['file'])) {
                     $bytes = base64_decode($body['file']['bytes'], true);
                     $this->assertIsString($bytes);
-                    $this->assertLessThanOrEqual(2 * 1024 * 1024, strlen($bytes));
+                    $this->assertLessThanOrEqual(QaMtprotoRuntime::MAX_FIXTURE_BYTES, strlen($bytes));
                     $body['file'] = UploadedFile::fake()->createWithContent($body['file']['name'], $bytes);
                     $response = $this->post($path, $body, ['Accept' => 'application/json']);
                 } else {

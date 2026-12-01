@@ -675,3 +675,38 @@ not sustained upstream reliability or full production persistence and
 security release readiness. The idle local worker was restarted after
 the lookup change; queue and active transfers were zero before restart,
 and the new worker heartbeat, connection and session were healthy.
+
+
+## Additional release validation (2026-12-02)
+
+The explicit `--fixture=large` case uses 3,145,745 plaintext bytes (four
+encryption chunks). QA-only ciphertext and bridge limits are bounded;
+production size and attempt limits are unchanged. The real upload over
+the existing SOCKS route exhausted all three 75-second QA attempts before
+publication (1 test / 99 assertions / 1 failure, exit 1). No pending
+publication journal remained. This is a failed live large-file case, not
+evidence that the longer production attempt deadline must also fail.
+The isolated synthetic suite, including this larger case, passed 55
+tests / 3854 assertions with two explicit live-only skips (exit 0).
+
+Firefox grant integration and local 34,603,009-byte streaming checksum
+passed. WebKitGTK grant integration passed with an isolated D-Bus session
+and browser profile; it uses synthetic HTTP responses, not Telegram.
+Run `WEBKIT_BIN=/usr/lib/webkit2gtk-4.1/MiniBrowser node --test tests/frontend/encryptedSharingWebKit.browser.test.mjs`
+on a suitable Linux desktop. Actual Safari/macOS/iOS and deployed
+authenticated end-to-end testing remain separate gates.
+
+Read-only proxy metadata shows only the existing authorized loopback
+SOCKS5 route at port 2080. Upstream privileged logs and an independently
+authorized alternate route remain unavailable. No public/random proxy
+or direct fallback was used.
+
+Deployment hardening: explicit trusted reverse proxy IP/CIDR allowlist
+(default loopback, configure TRUSTED_PROXIES for remote ingress) replaces
+wildcard trust; sensitive sharing pages/APIs/errors receive no-store,
+no-referrer, nosniff, anti-framing headers and a limited CSP preserving
+existing sandbox policies. This is not a full script-source CSP or
+independent penetration test. Composer locked and npm production audit
+reported no known vulnerability advisories. PHP regression before final
+response-header changes: 810 passed / 7202 assertions, 9 skipped; final
+targeted grant/device/contact/proxy tests: 31 passed / 898 assertions.

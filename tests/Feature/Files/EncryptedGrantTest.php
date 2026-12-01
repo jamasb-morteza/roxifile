@@ -402,7 +402,7 @@ class EncryptedGrantTest extends TestCase
             'vault_envelope' => ['fixture' => 'recipient-only'],
         ]);
         $this->authenticate($f['owner']);
-        $this->get('/encrypted-grants/manage')->assertOk()->assertInertia(fn ($page) => $page->component('settings/EncryptedGrantCandidate'));
+        $this->get('/encrypted-grants/manage')->assertOk()->assertHeader('X-Frame-Options', 'DENY')->assertHeader('Content-Security-Policy', "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")->assertInertia(fn ($page) => $page->component('settings/EncryptedGrantCandidate'));
         $this->getJson('/encrypted-grants/source/'.$f['file']->id)->assertOk()->assertJsonPath('vault_envelope.fixture', 'owner-only')->assertJsonPath('name', null);
         $this->authenticate($f['recipient']);
         $this->getJson('/encrypted-grants/source/'.$f['file']->id)->assertNotFound();
@@ -424,7 +424,7 @@ class EncryptedGrantTest extends TestCase
         $this->assertSame($meta, $copy->metadata['protected_metadata']);
         $this->assertSame(hash('sha256', $bytes), $copy->checksum);
         config(['encrypted-sharing.test_candidate' => false]);
-        $this->get('/encrypted-grants/manage')->assertNotFound();
+        $this->get('/encrypted-grants/manage')->assertNotFound()->assertHeader('X-Frame-Options', 'DENY')->assertHeader('Cache-Control', 'no-store, private');
         $this->getJson('/encrypted-grants/received')->assertNotFound();
         $this->getJson('/encrypted-grants/destinations')->assertNotFound();
         $upload($destination->id, $bytes)->assertNotFound();

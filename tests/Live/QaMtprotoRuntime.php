@@ -8,6 +8,8 @@ use RuntimeException;
 /** Allowlisted, run-scoped adapter used by the real RoxiTelegramStorageDriver. */
 final class QaMtprotoRuntime extends RoxiRuntime
 {
+    public const MAX_FIXTURE_BYTES = 4 * 1024 * 1024;
+
     private array $messages = [];
 
     private ?array $upload = null;
@@ -40,7 +42,7 @@ final class QaMtprotoRuntime extends RoxiRuntime
     public function uploadFromCallable(callable $read, int $size, string $mime, string $name, callable $cb, bool $seekable): array
     {
         if ($this->upload !== null || $this->pending !== null || count($this->messages) >= 2
-            || $size < 80 || $size > 2 * 1024 * 1024 || $mime !== 'application/octet-stream'
+            || $size < 80 || $size > self::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream'
             || ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $name) || $seekable) {
             throw new RuntimeException('QA permits only bounded encrypted fixture uploads.');
         }

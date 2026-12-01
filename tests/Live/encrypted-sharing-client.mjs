@@ -180,7 +180,7 @@ async function run() {
     const a = local.sender,
         b = local.recipient;
     assert(
-        [0, 73, 1048593].includes(plaintextSize),
+        [0, 73, 1048593, 3145745].includes(plaintextSize),
         'Unexpected QA fixture size',
     );
     const bytes = new Uint8Array(plaintextSize);

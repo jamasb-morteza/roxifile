@@ -353,7 +353,7 @@ final class QaMtprotoSession implements QaMtprotoClient
     public function upload(callable $read, int $size, string $mime, string $name, callable $progress): array
     {
         // Exercise the same cancellable IPC payload transport as personal uploads.
-        if ($size < 80 || $size > 2 * 1024 * 1024 || $mime !== 'application/octet-stream') {
+        if ($size < 80 || $size > QaMtprotoRuntime::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream') {
             throw new RuntimeException('QA upload must contain bounded ciphertext.');
         }
         $bytes = $read(0, $size);

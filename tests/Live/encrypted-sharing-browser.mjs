@@ -58,7 +58,7 @@ server.middlewares.stack.unshift({
             let body = '';
             for await (const chunk of req) {
                 body += chunk;
-                if (body.length > 4 * 1024 * 1024)
+                if (body.length > 6 * 1024 * 1024)
                     throw new Error('Oversized fixture');
             }
             send(JSON.parse(body));

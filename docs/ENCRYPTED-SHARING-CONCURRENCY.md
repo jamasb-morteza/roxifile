@@ -46,7 +46,7 @@ also takes the collection lock before source locks, as access does.
 PostgreSQL 18.7, separate PHP processes and database connections.
 A parent transaction holds conflicting locks; pg_blocking_pids confirms
 actual blocking before release. Lock and statement timeouts bound tests.
-Unexpected SQL errors fail the suite. All 14 checks passed:
+Unexpected SQL errors fail the suite. All 19 checks passed:
 
 | Check | Result |
 | --- | --- |
@@ -64,14 +64,40 @@ Unexpected SQL errors fail the suite. All 14 checks passed:
 | Source retirement between proof and delivery | Denied, no charge, one source audit |
 | Expiry before final charge | Denied |
 | 105-row retirement across batch boundary | Complete erasure, idempotent audit |
+| Concurrent real device enrollment proof (6 processes) | One success, five denied |
+| Invalid device proof followed by replay | Proof consumed; replay denied |
+| Four device enrollments competing for final slot | One accepted |
+| Six concurrent contact-card rotations | One successful compare-and-swap |
+| Device revocation while contact rotation is blocked | Rotation denied |
 
 These tests exercise shared SQL transaction primitives, representative
 transaction compositions and the source retirement action, not the entire
-concurrent domain/HTTP stack. Synthetic fixtures do not perform real
-cryptographic exchange, full membership authorization or Telegram delivery.
+concurrent domain/HTTP stack. The device enrollment cases use real RSA-OAEP SHA-256 proof generation;
+other primitive fixtures do not represent full membership authorization
+or Telegram delivery.
 Full PostgreSQL action/HTTP concurrency and stress tests, including device
 rotation, membership lifecycle, source moves, account deletion and worker
 cleanup, still require an approved integration design. The production Gate
 must remain closed. No new dependency, production configuration or migration
 is required. Independent protocol review and live browser/Telegram worker
 QA remain release blockers.
+
+
+## Isolated PostgreSQL HTTP feature validation (2026-12-02)
+
+Run `bash tests/Concurrency/run-postgres.sh --http`. The runner creates a
+private PostgreSQL cluster on a Unix socket and a disposable source copy.
+Only that copy substitutes the SQLite-specific candidate/test guards after
+checking the actual PostgreSQL server, database, socket and data directory.
+Composer autoload mappings resolve application/test code from that copy.
+The checked-out production gate remains unchanged; the primitive suite
+independently confirms it denies PostgreSQL. No production data, .env,
+sessions, Telegram credentials or Redis are reused.
+
+The grant, device and contact feature suites passed 28 tests / 874
+assertions (exit 0). One SQLite-specific attached-database test is excluded
+from this PostgreSQL mode and remains in the normal test suite. These are
+HTTP feature-kernel tests, not concurrent HTTP traffic to the deployed
+server. The new process-level enrollment and contact races are covered
+separately by the 19-check primitive/action runner. Full grant/collection,
+account and worker lifecycle HTTP races and load tests remain open.

@@ -5,6 +5,11 @@ declare(strict_types=1);
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Services\EncryptedGrantTransactions;
+use App\Domains\Identity\Actions\ManageSharingContacts;
+use App\Domains\Identity\Actions\ManageSharingDevices;
+use App\Domains\Identity\Data\SharingContactCardData;
+use App\Domains\Identity\Data\SharingDeviceEnrollmentData;
+use App\Domains\Identity\Data\SharingDeviceProofData;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
@@ -77,6 +82,25 @@ function runOperation(array $job): array
 {
     $tx = app(EncryptedGrantTransactions::class);
     try {
+        // Device proof rejection must commit challenge consumption, not be
+        // rolled back by an extra transaction in this test harness.
+        if ($job['kind'] === 'device-finish') {
+            app(ManageSharingDevices::class)->finish(
+                User::findOrFail($job['user']), $job['scope'], $job['session'],
+                new SharingDeviceProofData($job['challenge'], $job['proof']),
+            );
+
+            return ['status' => 200];
+        }
+        if ($job['kind'] === 'contact-change') {
+            app(ManageSharingContacts::class)->change(
+                User::findOrFail($job['user']), $job['scope'],
+                new SharingContactCardData($job['fingerprint'], $job['expected'], $job['digest']),
+            );
+
+            return ['status' => 200];
+        }
+
         $result = DB::transaction(function () use ($tx, $job) {
             $tx->lockAccounts(...$job['accounts']);
             if (isset($job['collection'])) {
@@ -335,5 +359,74 @@ check((clone $selection)->whereNotNull('revoked_at')->whereNull('presentation_ma
 check(DB::table('encrypted_grant_challenges')->whereIn('grant_id', $ids)->count() === 0, 'Batch retirement left proofs.');
 check(DB::table('encrypted_grant_events')->whereIn('grant_id', $ids)->count() === 105, 'Batch retirement audit is not idempotent.');
 pass('105-row retirement crosses batch boundary and is idempotent');
+
+// Use real RSA-OAEP enrollment, not synthetic proof rows, for the
+// application-action concurrency cases.
+function enrollment(User $user, string $session): array
+{
+    $devices = app(ManageSharingDevices::class);
+    $key = openssl_pkey_new(['config' => '/dev/null', 'private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 3072]);
+    check($key !== false, 'Fixture key generation failed.');
+    $public = preg_replace('/-----[^-]+-----|\s+/', '', openssl_pkey_get_details($key)['key']);
+    $fingerprint = hash('sha256', base64_decode($public, true));
+    $scope = $devices->scope($user);
+    $challenge = $devices->begin($user, $scope, $session, new SharingDeviceEnrollmentData('Concurrency QA', $public, $fingerprint));
+    check(openssl_private_decrypt(base64_decode($challenge['ciphertext'], true), $secret, $key, OPENSSL_PKCS1_OAEP_PADDING, 'sha256'), 'Fixture OAEP proof failed.');
+
+    return ['kind' => 'device-finish', 'user' => $user->id, 'scope' => $scope, 'session' => $session,
+        'challenge' => $challenge['challenge_id'], 'fingerprint' => $fingerprint,
+        'proof' => hash_hmac('sha256', 'roxifile:device-enrollment:v1:'.$challenge['challenge_id'].':'.$scope.':'.$fingerprint, $secret)];
+}
+
+$deviceOwner = User::factory()->create();
+$session = Str::random(40);
+$deviceJob = enrollment($deviceOwner, $session);
+$deviceLock = fn () => User::query()->whereKey($deviceOwner->id)->lockForUpdate()->firstOrFail();
+check(race(array_fill(0, 6, $deviceJob), $deviceLock) === [200, 404, 404, 404, 404, 404], 'Actual device finish replay accepted more than once.');
+check(DB::table('sharing_devices')->where('user_id', $deviceOwner->id)->count() === 1, 'Device replay inserted duplicate.');
+check(! DB::table('sharing_device_challenges')->where('id', $deviceJob['challenge'])->exists(), 'Enrollment proof was not consumed.');
+pass('real device enrollment action: six-process valid proof replay');
+
+$bad = enrollment($deviceOwner, $session);
+$bad['proof'] = str_repeat('0', 64);
+check(race([$bad, $bad], $deviceLock) === [404, 422], 'Actual invalid device proof was not consumed.');
+check(! DB::table('sharing_device_challenges')->where('id', $bad['challenge'])->exists(), 'Invalid enrollment proof remained.');
+pass('real device enrollment action: invalid proof consumed despite rejection');
+
+$capacityOwner = User::factory()->create();
+$capacityLock = fn () => User::query()->whereKey($capacityOwner->id)->lockForUpdate()->firstOrFail();
+$capacityJobs = [];
+for ($i = 0; $i < 9; $i++) {
+    $job = enrollment($capacityOwner, $session);
+    check(runOperation($job)['status'] === 200, 'Could not establish nine devices.');
+}
+for ($i = 0; $i < 4; $i++) {
+    $capacityJobs[] = enrollment($capacityOwner, $session);
+}
+check(race($capacityJobs, $capacityLock) === [200, 422, 422, 422], 'Concurrent real enrollment exceeded active capacity.');
+check(DB::table('sharing_devices')->where('user_id', $capacityOwner->id)->whereNull('revoked_at')->count() === 10, 'Device capacity mismatch.');
+check(DB::table('sharing_device_challenges')->where('user_id', $capacityOwner->id)->count() === 0, 'Capacity losers retained proofs.');
+pass('real enrollment capacity: four contenders for one final slot');
+
+$contact = app(ManageSharingContacts::class);
+$digest = hash('sha256', 'contact-original');
+$contact->change($deviceOwner, $deviceJob['scope'], new SharingContactCardData($deviceJob['fingerprint'], null, $digest));
+$rotations = [];
+for ($i = 0; $i < 6; $i++) {
+    $rotations[] = ['kind' => 'contact-change', 'user' => $deviceOwner->id, 'scope' => $deviceJob['scope'],
+        'fingerprint' => $deviceJob['fingerprint'], 'expected' => $digest, 'digest' => hash('sha256', 'rotation-'.$i)];
+}
+check(race($rotations, $deviceLock) === [200, 409, 409, 409, 409, 409], 'Concurrent contact rotation failed compare-and-swap.');
+$cards = DB::table('sharing_contact_cards')->where('fingerprint', $deviceJob['fingerprint']);
+check((clone $cards)->count() === 2 && (clone $cards)->whereNull('revoked_at')->count() === 1, 'Contact rotation history is inconsistent.');
+pass('real contact rotation: six competing updates leave one active card');
+
+$active = (clone $cards)->whereNull('revoked_at')->value('digest');
+$rotation = [...$rotations[0], 'expected' => $active, 'digest' => hash('sha256', 'after-revocation')];
+check(race([$rotation], function () use ($deviceOwner, $deviceJob) {
+    app(ManageSharingDevices::class)->revoke($deviceOwner, $deviceJob['scope'], $deviceJob['fingerprint']);
+}) === [409], 'Revoked device rotated its contact card.');
+check(! DB::table('sharing_contact_cards')->where('digest', $rotation['digest'])->exists(), 'Revoked device published a card.');
+pass('real device revocation blocks waiting contact rotation');
 
 echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;
