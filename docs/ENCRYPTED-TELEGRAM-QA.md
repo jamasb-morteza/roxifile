@@ -764,3 +764,41 @@ passed. Full PHP regression was not rerun because these changes are
 confined to the QA harness. Local Octane and the main Telegram worker
 remained active and were not restarted. Production encrypted-sharing
 release gate remains closed.
+
+
+### Authenticated remote SOCKS5 endpoint comparison (2026-12-02)
+
+The separately authorized second SOCKS5 endpoint accepted RFC 1929
+authentication and Telegram DC4 CONNECT (0.14 seconds). A temporary
+loopback relay forwarded SOCKS CONNECT through that authenticated remote
+endpoint, without direct fallback. Credentials were read from a private
+0600 temporary file and immediately unlinked; no credentials, address or
+password were added to the repository or application database.
+
+The same live large fixture (3,145,745 plaintext bytes, 3,145,873
+ciphertext bytes) passed 299 assertions with exit 0 on both endpoints:
+
+| Measurement | Original configured endpoint | Alternate authenticated endpoint |
+| --- | ---: | ---: |
+| Source upload, seven confirmed parts | 87.0 s | 165.2 s |
+| Independent copy, seven confirmed parts | 95.1 s | 156.2 s |
+| Full PHPUnit roundtrip | 220.964 s | 408.180 s |
+
+Both alternate uploads completed on the first attempt within the same
+180-second payload deadline. Final asynchronous progress callbacks
+reported 100% just after the attempt-end log; the complete fixture
+verified the actual published documents, exact downloads and cleanup.
+The relay counted 21 successful CONNECT tunnels, 8,467,890 upstream bytes,
+6,325,950 downstream bytes and 110 connection-handler exceptions. The
+last counter includes EOF/timeouts and handshake termination; it is not
+a count of failed application file operations. Provider-side causes were
+not established. The comparison is one observation across different
+SOCKS endpoints, not verification of physical upstream independence or
+long-term reliability.
+
+The dedicated QA IPC restarted onto the original configured port, with
+restoration verified; a restart-related daemon exception was logged as
+in earlier runs. Journal absent, temporary relay closed and script
+removed. Main worker and Octane remained active. No production proxy
+configuration or release-gate changes were made. The independent
+security review, production E2E and stress testing remain open.
