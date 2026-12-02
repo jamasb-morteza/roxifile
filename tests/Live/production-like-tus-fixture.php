@@ -26,6 +26,8 @@ if (($argv[1] ?? '') === 'seed') {
         $qa = new \Tests\Live\QaMtprotoSession($state);
         $qa->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
         $self = (int) $qa->personalApi()->getSelf()['id'];
+        // First adoption must prove the old daemon stopped before acquiring the fence.
+        $qa->stopDedicatedPipelineDaemon();
     }
     $systemAccount = ! $live && getenv('ROXI_QA_TUS_RECOVERY') === '1' ? TelegramAccount::factory()->system()->create() : null;
     foreach (['contents_and_metadata', 'none'] as $mode) {
@@ -37,6 +39,23 @@ if (($argv[1] ?? '') === 'seed') {
             'identity' => ['connectionId' => $connection->id, 'userId' => $user->id]];
     }
     echo json_encode($rows, JSON_THROW_ON_ERROR);
+} elseif (($argv[1] ?? '') === 'stop-dirty-daemon' && $live && getenv('ROXI_QA_TUS_DIRTY_RECOVERY') === '1') {
+    // Explicit, isolated operator intervention after observing fail-closed deferral.
+    $row = ResumableUpload::query()->sole();
+    if ($row->telegram_state !== 'retrying' || $row->telegram_error !== 'session_busy'
+        || ! is_file(ProductionLikeIsolation::root().'/dirty-worker-paused')) {
+        throw new RuntimeException('Dirty recovery barrier not satisfied.');
+    }
+    $qa = new \Tests\Live\QaMtprotoSession(getenv('ROXI_QA_SESSION_ROOT'));
+    $qa->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
+    $name = $qa->personalApi()->getSessionName();
+    if ((int) $qa->personalApi()->getSelf()['id'] !== (int) $row->telegram_chat_id
+        || file_get_contents($name.'.roxi-activity') !== "active\n") {
+        throw new RuntimeException('Unexpected dirty QA session.');
+    }
+    $qa->stopDedicatedPipelineDaemon();
+    // Never edit the activity marker or database lease.
+    echo json_encode(['daemon_stopped' => true], JSON_THROW_ON_ERROR);
 } elseif (($argv[1] ?? '') === 'published-file' && getenv('ROXI_QA_TUS_CLEANUP') === '1') {
     $file = File::query()->sole();
     $operation = FileOperation::query()->sole();

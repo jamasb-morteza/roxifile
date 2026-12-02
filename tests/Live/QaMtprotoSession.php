@@ -497,6 +497,31 @@ final class QaMtprotoSession implements QaMtprotoClient
         $this->refreshQaTransport($connection);
     }
 
+    /** QA operator action: stop only the authenticated, dedicated IPC daemon. */
+    public function stopDedicatedPipelineDaemon(): void
+    {
+        if (getenv('ROXI_QA_TUS_LIVE_RECOVERY') !== '1' || getenv('ROXI_QA_REAL_SERVICES') !== '1') {
+            throw new RuntimeException('Explicit real-service recovery fixture required.');
+        }
+        ProductionLikeIsolation::verify();
+        $api = $this->personalApi();
+        $name = $api->getSessionName();
+        $client = \danog\MadelineProto\Ipc\Client::giveInstanceBySession($name);
+        if (! $client instanceof \danog\MadelineProto\Ipc\Client
+            || \App\Domains\Telegram\Runtime\PersonalSessionFence::daemonStopped($name)) {
+            throw new RuntimeException('Expected the dedicated running IPC daemon.');
+        }
+        async($client->stopIpcServer(...))->await(new TimeoutCancellation(30));
+        $until = hrtime(true) + 60_000_000_000;
+        while (! \App\Domains\Telegram\Runtime\PersonalSessionFence::daemonStopped($name)) {
+            if (hrtime(true) >= $until) {
+                throw new RuntimeException('Could not prove dedicated IPC shutdown.');
+            }
+            delay(0.25);
+        }
+        fwrite(STDERR, "QA dedicated IPC shutdown verified by the actual vendor lock.\n");
+    }
+
     public function armPersonalFault(): void
     {
         $this->personalApi();

@@ -17,6 +17,7 @@ PART = 512 * 1024
 
 def recover_tus(root, env, origin, run, start, wait_for):
     live = env.get("ROXI_QA_TUS_LIVE_RECOVERY") == "1"
+    dirty = live and env.get("ROXI_QA_TUS_DIRTY_RECOVERY") == "1"
     check(env.get("ROXI_QA_TUS_RECOVERY") == "1"
           and env.get("ROXI_QA_TRANSPORT") == ("live" if live else "synthetic")
           and env.get("DB_HOST") == str(root/"pg-socket"), "Private synthetic recovery required")
@@ -24,7 +25,17 @@ def recover_tus(root, env, origin, run, start, wait_for):
     def invoke(cmd, data=None):
         result = run(cmd, input=json.dumps(data) if data is not None else None,
                      capture_output=True, text=True, timeout=180 if live else 30)
-        return json.loads(result.stdout)
+        try:
+            if live and cmd[:2] == ["php", "tests/Live/production-like-tus-fixture.php"] and cmd[-1] in ("seed", "stop-dirty-daemon"):
+                # MadelineProto shutdown emits IPC diagnostics to stdout before
+                # the fixture's single terminal JSON record. Do not log credentials.
+                lines = result.stdout.strip().splitlines()
+                return json.loads(lines[-1]) if lines else json.loads("")
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            # Keep raw output private: seed output may include disposable credentials.
+            (root/"storage/logs/tus-fixture-error.log").write_text(result.stderr+"\n"+result.stdout)
+            raise RuntimeError("Invalid fixture JSON; private diagnostics retained") from error
 
     accounts = invoke(["php","tests/Live/production-like-tus-fixture.php","seed"])
     owner, foreign = [Client(origin,row["identity"],row["credentials"],HttpMetrics()) for row in accounts]
@@ -261,6 +272,21 @@ def recover_tus(root, env, origin, run, start, wait_for):
             wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,180 if live else 15,"Replacement worker")
             check(head()==(len(ciphertext),PART,"forwarding"),"Replacement did not respect live DB lease")
             check((root/"remote-calls.jsonl").read_text().splitlines()==calls_before,"Replay began before lease expiration")
+            if dirty:
+                wait_for(lambda:(root/"dirty-worker-paused").is_file(),replacement,240,"Dirty session blocked by live vendor lock")
+                deferred=inspect()
+                check(deferred["telegram_state"]=="retrying" and deferred["error"]=="session_busy"
+                      and deferred["attempts"]==crashed["attempts"] and deferred["acked"]==PART
+                      and deferred["file_id"]==first["file_id"] and deferred["pending"]==crashed["pending"]
+                      and deferred["lease"] is None, "Dirty session deferral consumed attempt or changed checkpoint")
+                check((root/"remote-calls.jsonl").read_text().splitlines()==calls_before,
+                      "Replacement sent a part while dirty daemon was active")
+                # The paused worker owns Redis but has not acquired the session
+                # or opened an IPC client. Only the verified QA operator stops it.
+                check(invoke(["php","tests/Live/production-like-tus-fixture.php","stop-dirty-daemon"])=={"daemon_stopped":True},
+                      "Dedicated IPC shutdown not proven")
+                (root/"dirty-daemon-stopped").touch()
+                print("Dirty handoff: no RPC replay before verified daemon shutdown; retry budget preserved",flush=True)
             def complete():
                 # Stay comfortably below the real authenticated HEAD throttle.
                 time.sleep(5 if live else 1)
@@ -300,7 +326,8 @@ def recover_tus(root, env, origin, run, start, wait_for):
                   "ciphertext_bytes":len(ciphertext),"remote_calls":[c["part"] for c in calls],
                   "unique_parts":len(remote),"worker_sigkill":True,"cache_lock_fenced":True,
                   "db_lease_fenced":True,"new_worker":True,"sha256":True,"client_decrypt":True,
-                  "cleanup":True,"transport":"live" if live else "synthetic"}),flush=True)
+                  "cleanup":True,"transport":"live" if live else "synthetic",
+                  "dirty_handoff":dirty,"operator_shutdown":dirty}),flush=True)
         finally:
             (root/"stop").touch()
     finally:

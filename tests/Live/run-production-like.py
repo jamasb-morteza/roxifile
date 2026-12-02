@@ -22,6 +22,7 @@ parser.add_argument("--stress", action="store_true")
 parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--tus-live-recovery", action="store_true")
+parser.add_argument("--tus-dirty-recovery", action="store_true")
 parser.add_argument("--tus-generation", action="store_true")
 parser.add_argument("--tus-publication", action="store_true")
 parser.add_argument("--tus-cleanup", action="store_true")
@@ -29,6 +30,8 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_dirty_recovery:
+    args.tus_live_recovery = True
 if args.tus_live_recovery:
     if args.tus_generation or args.tus_publication or args.tus_cleanup:
         parser.error("Choose one recovery fixture")
@@ -115,6 +118,18 @@ try:
     replace("bootstrap/app.php", "return Application::configure", "require_once __DIR__.'/../tests/Live/production-like-autoload.php';\n\nreturn Application::configure")
     replace("app/Http/Middleware/RequireEncryptedGrantCandidate.php", "        abort_unless(app()->environment('testing')", "        abort_unless(app()->environment('testing') && config('encrypted-sharing.test_candidate') === true, 404);\n        \\Tests\\Live\\ProductionLikeIsolation::verify();\n        return;\n        abort_unless(app()->environment('testing')")
     replace("config/encrypted-sharing.php", "'test_candidate' => false", "'test_candidate' => true")
+    if args.tus_live_recovery:
+        # The disposable QA account uses a fixed directory named "session",
+        # not an app-generated HMAC basename. Bind the real fence to that
+        # exact physical path; preserve every ownership/marker/vendor-lock check.
+        # This exception exists ONLY in the copied test source.
+        replace("app/Domains/Telegram/Runtime/PersonalSessionFence.php",
+                "! preg_match('/^[a-f0-9]{64}$/D', basename($this->session))",
+                "(! preg_match('/^[a-f0-9]{64}$/D', basename($this->session))"
+                " && ! (getenv('ROXI_QA_TUS_LIVE_RECOVERY') === '1'"
+                " && getenv('ROXI_QA_REAL_SERVICES') === '1'"
+                " && getenv('APP_ENV') === 'testing'"
+                " && $this->session === getenv('ROXI_QA_SESSION_ROOT').'/session'))")
     if args.grant_race:
         # Only the disposable Blade copy receives parser-inserted probes.
         # DevTools Runtime.evaluate is privileged and is not an XSS test.
@@ -173,6 +188,8 @@ try:
                    ROXI_TUS_PART_TIMEOUT_SECONDS="10", ROXI_TUS_MAX_PART_ATTEMPTS="5")
         if args.tus_live_recovery:
             env.update(ROXI_QA_TUS_LIVE_RECOVERY="1", ROXI_QA_PERSONAL="1", ROXI_QA_PIPELINE="7", ROXI_TUS_PART_TIMEOUT_SECONDS="90", ROXI_TUS_AUTO_RECONNECT_ENABLED="true")
+        if args.tus_dirty_recovery:
+            env.update(ROXI_QA_TUS_DIRTY_RECOVERY="1")
         if args.tus_generation:
             env.update(ROXI_QA_TUS_GENERATION="1")
         if args.tus_publication:

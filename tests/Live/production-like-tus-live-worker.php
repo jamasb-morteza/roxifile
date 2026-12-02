@@ -2,11 +2,14 @@
 
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Telegram\Contracts\PersonalTelegramSessionClient;
+use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\MadelineProtoFactory;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
+use App\Domains\Telegram\Runtime\PersonalSessionActivity;
+use App\Domains\Telegram\Runtime\PersonalSessionFence;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
@@ -38,44 +41,103 @@ $heartbeat = EventLoop::repeat(1, static function () use ($lock): void {
     }
 });
 $resume = in_array('--resume', $argv, true);
+$dirty = getenv('ROXI_QA_TUS_DIRTY_RECOVERY') === '1';
 try {
-    $qa = new QaMtprotoSession(getenv('ROXI_QA_SESSION_ROOT'));
-    $qa->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
-    $api = $qa->personalApi();
+    $state = getenv('ROXI_QA_SESSION_ROOT');
+    QaMtprotoSession::assertPrivateDirectory($state);
+    if (file_exists($state.'/pending.json')) {
+        throw new RuntimeException('Prior QA cleanup unresolved.');
+    }
+    $name = $state.'/session';
     $upload = ResumableUpload::query()->sole();
     $connection = TelegramConnection::query()->findOrFail($upload->telegram_connection_id);
-    if ((int) $connection->chat_id !== (int) $api->getSelf()['id']) {
-        throw new RuntimeException('QA destination mismatch.');
-    }
-    $name = app(PersonalTelegramRuntimeManager::class)->sessionNameFor($connection->account);
-    $factory = new class($api, $name) extends MadelineProtoFactory
+    $factory = new class($name, (int) $connection->chat_id) extends MadelineProtoFactory
     {
-        public function __construct(private readonly API $api, private readonly string $allowed) {}
+        private ?QaMtprotoSession $qa = null;
+
+        public function __construct(private readonly string $allowed, private readonly int $self) {}
+
         public function makePersonal(array $config, string $session): API
         {
-            if ($session !== $this->allowed) {
-                throw new RuntimeException('Unexpected QA session.');
+            if ($session !== $this->allowed || file_get_contents($session.'.roxi-activity') !== "active\n") {
+                throw new RuntimeException('Expected fenced QA session.');
             }
-            return $this->api;
+            // No connection or RPC before the real fence has acquired ownership.
+            $qa = new QaMtprotoSession(dirname($session));
+            $qa->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
+            $api = $qa->personalApi();
+            if ($api->getSessionName() !== $session || (int) $api->getSelf()['id'] !== $this->self) {
+                throw new RuntimeException('QA identity or physical session mismatch.');
+            }
+            $this->qa = $qa;
+
+            return $api;
+        }
+
+        public function qa(): QaMtprotoSession
+        {
+            return $this->qa ?? throw new RuntimeException('QA session has not been opened.');
         }
     };
-    $app->instance(PersonalTelegramSessionClient::class, new MadelineProtoPersonalTelegramSessionClient($factory));
-    $app->forgetInstance(PersonalTelegramRuntimeManager::class);
-    $transport = new class(app(RoxiRuntime::class), app(PersonalTelegramRuntimeManager::class), $root, $resume) extends MadelineProtoPartTransport
+    $client = new MadelineProtoPersonalTelegramSessionClient($factory);
+    $manager = new class($client, $connection->account, $name) extends PersonalTelegramRuntimeManager
     {
-        public function __construct(RoxiRuntime $runtime, PersonalTelegramRuntimeManager $personal, private readonly string $root, private readonly bool $resume)
+        public function __construct(PersonalTelegramSessionClient $client, private readonly TelegramAccount $allowed, private readonly string $name)
+        {
+            parent::__construct($client);
+        }
+
+        public function sessionNameFor(TelegramAccount $account): string
+        {
+            if ($account->getKey() !== $this->allowed->getKey() || $account->user_id !== $this->allowed->user_id
+                || $account->is_system || $account->user_id === null) {
+                throw new RuntimeException('Unexpected QA account.');
+            }
+
+            return $this->name;
+        }
+    };
+    $app->instance(PersonalTelegramSessionClient::class, $client);
+    $app->instance(PersonalTelegramRuntimeManager::class, $manager);
+    $transport = new class(app(RoxiRuntime::class), $manager, $root, $name, $resume, $dirty) extends MadelineProtoPartTransport
+    {
+        private ?array $lastAck = null;
+
+        public function __construct(RoxiRuntime $runtime, PersonalTelegramRuntimeManager $personal, private readonly string $root,
+            private readonly string $name, private readonly bool $resume, private readonly bool $dirty)
         {
             parent::__construct($runtime, $personal);
         }
+
         public function send(TelegramConnection $connection, callable $prepare, MadelineProtoTransferDeadline $deadline): bool
         {
+            $this->lastAck = null;
+            $ok = parent::send($connection, $prepare, $deadline);
+            if ($ok && ! $this->dirty && $this->lastAck !== null) {
+                // In clean mode the session activity has already returned.
+                $this->crashBarrier($this->lastAck, $deadline, "clean\n");
+            }
+
+            return $ok;
+        }
+
+        public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf,
+            bool $publication = false, ?PersonalSessionActivity $activity = null): bool
+        {
+            if ($api->getSessionName() !== $this->name || $activity === null || ! $activity->isFenced()) {
+                throw new RuntimeException('Expected real fenced IPC session.');
+            }
+            if ($publication) {
+                return parent::sendViaApi($api, $prepare, $deadline, $expectedSelf, true, $activity);
+            }
             $record = null;
-            $ok = parent::send($connection, function (...$args) use ($prepare, &$record) {
+            $ok = parent::sendViaApi($api, function (...$args) use ($prepare, &$record) {
                 $request = $prepare(...$args);
                 $part = $request['args'];
                 $record = ['id' => (string) $part['file_id'], 'part' => $part['file_part'], 'digest' => hash('sha256', $part['bytes']), 'pid' => getmypid()];
+
                 return $request;
-            }, $deadline);
+            }, $deadline, $expectedSelf, false, $activity);
             if (! $ok || $record === null) {
                 return false;
             }
@@ -84,34 +146,69 @@ try {
                 throw new RuntimeException('QA ACK journal failed.');
             }
             fclose($file);
-            if ($record['part'] === 1 && ! $this->resume) {
-                touch($this->root.'/remote-accepted-before-ack');
-                \Amp\delay(9, cancellation: $deadline);
-                throw new RuntimeException('Crash injection missed.');
+            $this->lastAck = $record;
+            if ($this->dirty) {
+                // Kill before the outer activity release; the durable marker
+                // remains active even though the fixture observed a remote ACK.
+                $this->crashBarrier($record, $deadline, "active\n");
             }
+
             return true;
+        }
+
+        private function crashBarrier(array $record, MadelineProtoTransferDeadline $deadline, string $expected): void
+        {
+            if ($record['part'] !== 1 || $this->resume) {
+                return;
+            }
+            if (file_get_contents($this->name.'.roxi-activity') !== $expected
+                || PersonalSessionFence::daemonStopped($this->name)) {
+                throw new RuntimeException('Expected active vendor lock and matching session marker.');
+            }
+            touch($this->root.'/remote-accepted-before-ack');
+            \Amp\delay(9, cancellation: $deadline);
+            throw new RuntimeException('Crash injection missed.');
         }
     };
     $app->instance(MadelineProtoPartTransport::class, $transport);
     $app->forgetInstance(TelegramQueueConsumer::class);
     $consumer = app(TelegramQueueConsumer::class);
-    $tick = EventLoop::repeat(0.05, $consumer->tick(...));
+    $tick = EventLoop::repeat(0.05, static function () use ($consumer, $root, $dirty, $resume): void {
+        if ($dirty && $resume && is_file($root.'/dirty-worker-paused') && ! is_file($root.'/dirty-daemon-stopped')) {
+            return;
+        }
+        $consumer->tick();
+    });
     touch($root.($resume ? '/recovery-worker-ready' : '/initial-worker-ready'));
     while (! is_file($root.'/stop')) {
+        if ($dirty && $resume && ! is_file($root.'/dirty-worker-paused') && $consumer->isDrained()) {
+            $row = ResumableUpload::query()->sole();
+            if ($row->telegram_error === 'session_busy') {
+                if ($row->telegram_state !== 'retrying' || file_get_contents($name.'.roxi-activity') !== "active\n"
+                    || PersonalSessionFence::daemonStopped($name)) {
+                    throw new RuntimeException('Dirty session was not fenced by the real vendor lock.');
+                }
+                touch($root.'/dirty-worker-paused');
+            }
+        }
         if (is_file($root.'/verify-remote') && ! is_file($root.'/verified-remote') && $consumer->isDrained()) {
             $row = ResumableUpload::query()->sole();
             if ($row->telegram_state !== 'parts_ready' || file_get_contents($name.'.roxi-activity') !== "clean\n") {
                 throw new RuntimeException('Missing completed checkpoint or clean session handoff.');
             }
             $bytes = file_get_contents($root.'/storage/app/private/tus-spool/'.$row->id.'/payload');
-            $transport->sendViaApi($api, function ($self, $dc, $route, $rpc) use ($row, $bytes, $qa, $root): bool {
-                $media = $rpc('messages.uploadMedia', ['peer' => ['_' => 'inputPeerSelf'], 'media' => [
-                    '_' => 'inputMediaUploadedDocument', 'file' => ['_' => 'inputFile', 'id' => $row->telegram_file_id, 'parts' => count($row->telegram_part_digests), 'name' => 'qa-recovered.bin', 'md5_checksum' => md5($bytes)],
-                    'mime_type' => 'application/octet-stream', 'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => 'qa-recovered.bin']],
-                ]], abs($dc));
-                $qa->download($media, $root.'/remote-result');
-                return true;
-            }, new MadelineProtoTransferDeadline(180), (int) $connection->chat_id, true);
+            $qa = $factory->qa();
+            $manager->partOperation($connection->account, function (API $api, PersonalSessionActivity $activity) use ($transport, $row, $bytes, $qa, $root, $connection): bool {
+                return $transport->sendViaApi($api, function ($self, $dc, $route, $rpc) use ($row, $bytes, $qa, $root): bool {
+                    $media = $rpc('messages.uploadMedia', ['peer' => ['_' => 'inputPeerSelf'], 'media' => [
+                        '_' => 'inputMediaUploadedDocument', 'file' => ['_' => 'inputFile', 'id' => $row->telegram_file_id, 'parts' => count($row->telegram_part_digests), 'name' => 'qa-recovered.bin', 'md5_checksum' => md5($bytes)],
+                        'mime_type' => 'application/octet-stream', 'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => 'qa-recovered.bin']],
+                    ]], abs($dc));
+                    $qa->download($media, $root.'/remote-result');
+
+                    return true;
+                }, new MadelineProtoTransferDeadline(180), (int) $connection->chat_id, true, $activity);
+            });
             touch($root.'/verified-remote');
         }
         \Amp\delay(0.1);
