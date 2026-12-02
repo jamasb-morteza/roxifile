@@ -45,6 +45,7 @@ class ManageEncryptedGrants
         ]);
     }
 
+    /** @return array{User, User} */
     private function accounts(int $ownerId, int $recipientId): array
     {
         abort_if($ownerId === $recipientId, 404);
@@ -99,6 +100,7 @@ class ManageEncryptedGrants
         ], JSON_THROW_ON_ERROR));
     }
 
+    /** @return array<string, mixed> */
     public function create(User $actor, string $scope, EncryptedGrantData $data): array
     {
         RequireEncryptedGrantCandidate::enforce();
@@ -154,6 +156,7 @@ class ManageEncryptedGrants
     }
 
     /** Owner-only source descriptor; never included in recipient grant delivery. */
+    /** @return array<string, mixed> */
     public function sourceDetails(User $actor, string $scope, int $fileId): array
     {
         RequireEncryptedGrantCandidate::enforce();
@@ -178,6 +181,7 @@ class ManageEncryptedGrants
         });
     }
 
+    /** @return array<int, array<string, mixed>> */
     public function destinations(User $actor, string $scope): array
     {
         RequireEncryptedGrantCandidate::enforce();
@@ -189,6 +193,7 @@ class ManageEncryptedGrants
             ->map(fn ($connection) => ['id' => $connection->id, 'name' => $connection->name, 'vault_envelope' => $connection->vault_envelope])->all();
     }
 
+    /** @return array<string, mixed> */
     public function listing(User $actor, string $scope): array
     {
         RequireEncryptedGrantCandidate::enforce();
@@ -202,6 +207,7 @@ class ManageEncryptedGrants
     }
 
     /** Account-only discovery. No ciphertext, envelope, metadata or contact card is exposed. */
+    /** @return array<string, mixed> */
     public function received(User $actor, string $scope, ?string $collectionId = null, ?string $entryId = null): array
     {
         RequireEncryptedGrantCandidate::enforce();
@@ -209,6 +215,26 @@ class ManageEncryptedGrants
 
         return DB::table('encrypted_file_grants as grants')
             ->join('files', 'files.id', '=', 'grants.file_id')
+            ->join('users as sender', 'sender.id', '=', 'grants.owner_id')
+            ->whereNotNull('sender.email_verified_at')->whereNull('sender.deletion_requested_at')
+            ->whereExists(function ($query): void {
+                $query->selectRaw('1')->from('sharing_devices as device')
+                    ->join('sharing_contact_cards as card', 'card.fingerprint', '=', 'device.fingerprint')
+                    ->whereColumn('device.user_id', 'grants.owner_id')
+                    ->whereColumn('device.fingerprint', 'grants.sender_fingerprint')
+                    ->whereColumn('device.scope', 'grants.owner_scope')
+                    ->whereColumn('card.digest', 'grants.sender_digest')
+                    ->whereNull('device.revoked_at')->whereNull('card.revoked_at');
+            })
+            ->whereExists(function ($query): void {
+                $query->selectRaw('1')->from('sharing_devices as device')
+                    ->join('sharing_contact_cards as card', 'card.fingerprint', '=', 'device.fingerprint')
+                    ->whereColumn('device.user_id', 'grants.recipient_id')
+                    ->whereColumn('device.fingerprint', 'grants.recipient_fingerprint')
+                    ->whereColumn('device.scope', 'grants.recipient_scope')
+                    ->whereColumn('card.digest', 'grants.recipient_digest')
+                    ->whereNull('device.revoked_at')->whereNull('card.revoked_at');
+            })
             ->leftJoin('encrypted_collection_entries as entry', 'entry.id', '=', 'grants.collection_entry_id')
             ->when($collectionId !== null, fn ($q) => $q->where('grants.collection_id', $collectionId))
             ->when($entryId !== null, fn ($q) => $q->where('grants.collection_entry_id', $entryId))
@@ -234,7 +260,8 @@ class ManageEncryptedGrants
             ])->through(fn ($row) => [...(array) $row, 'expires_at' => Carbon::parse($row->expires_at)->utc()->format('Y-m-d\TH:i:s\Z'), 'collection_context' => $this->collectionContext($row)])->toArray();
     }
 
-    private function collectionContext(object $row): ?array
+    /** @return list<string>|null */
+    private function collectionContext(\stdClass $row): ?array
     {
         return $row->collection_id === null ? null : [$row->collection_id, $row->collection_entry_id, $row->collection_sender_id, $row->collection_recipient_id];
     }
@@ -246,7 +273,7 @@ class ManageEncryptedGrants
             $owner = User::query()->whereKey($actor->id)->lockForUpdate()->firstOrFail();
             $this->devices->assertScope($owner, $scope);
             $grant = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('id', $id)->lockForUpdate()->first();
-            abort_unless($grant, 404);
+            abort_unless($grant !== null, 404);
             if ($grant->revoked_at === null) {
                 $this->transactions->retire([$id], $owner->id, 'revoked');
             }
@@ -260,7 +287,7 @@ class ManageEncryptedGrants
 
         return DB::transaction(function () use ($actor, $scope, $id, $operation): mixed {
             $initial = DB::table('encrypted_file_grants')->where('id', $id)->where('recipient_id', $actor->id)->first(['owner_id', 'recipient_id', 'collection_id']);
-            abort_unless($initial, 404);
+            abort_unless($initial !== null, 404);
             [$owner, $recipient] = $this->accounts((int) $initial->owner_id, (int) $initial->recipient_id);
             $this->devices->assertScope($recipient, $scope);
             if ($initial->collection_id !== null) {
@@ -289,6 +316,7 @@ class ManageEncryptedGrants
         return hash_hmac('sha256', 'roxifile:encrypted-grant-session:1:'.$sessionId.':'.$recipient->getAuthPassword(), (string) config('app.key'));
     }
 
+    /** @return array<string, mixed> */
     public function challenge(User $actor, string $scope, string $sessionId, string $id, string $operation): array
     {
         abort_unless(in_array($operation, ['prepare', 'status', 'key', 'download'], true), 404);
@@ -319,6 +347,7 @@ class ManageEncryptedGrants
         });
     }
 
+    /** @return array<string, mixed>|StreamedResponse */
     public function access(User $actor, string $scope, string $sessionId, string $id, string $operation, EncryptedGrantData $data): array|StreamedResponse
     {
         abort_unless(in_array($operation, ['prepare', 'status', 'key', 'download'], true), 404);

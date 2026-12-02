@@ -311,6 +311,46 @@ class EncryptedConnectionTest extends TestCase
         return [['both-wraps'], ['invalid-ciphertext'], ['missing-recovery'], ['missing-material']];
     }
 
+    public function test_vault_compare_and_swap_rejects_coerced_and_numeric_looking_previous_material(): void
+    {
+        $owner = User::factory()->create();
+        $previous = $this->envelope();
+        $previous['password']['ciphertext'] = '0e'.str_repeat('1', 62);
+        $connection = TelegramConnection::factory()->connected()->create([
+            'user_id' => $owner->id, 'encryption_mode' => 'contents', 'vault_envelope' => $previous,
+        ]);
+        $url = '/telegram/connections/'.$connection->id.'/encryption';
+        $replacement = $previous;
+        $replacement['password']['ciphertext'] = base64_encode(str_repeat('n', 48));
+        $this->actingAs($owner);
+        $this->postJson($url, ['envelope' => $replacement, 'previous_envelope' => array_fill_keys(array_keys($previous), true)])
+            ->assertUnprocessable();
+        $stale = $previous;
+        $stale['password']['ciphertext'] = '0e'.str_repeat('2', 62);
+        $this->postJson($url, ['envelope' => $replacement, 'previous_envelope' => $stale])
+            ->assertUnprocessable()->assertJsonValidationErrors('envelope');
+        $this->assertSame($previous, $connection->refresh()->vault_envelope);
+        $reordered = array_reverse($previous, true);
+        $reordered['password'] = array_reverse($reordered['password'], true);
+        $reordered['version'] = '1';
+        $reordered['iterations'] = '600000';
+        $this->postJson($url, ['envelope' => $replacement, 'previous_envelope' => $reordered])->assertOk();
+        $this->assertSame($replacement, $connection->refresh()->vault_envelope);
+    }
+
+    public function test_invalid_vault_form_never_flashes_wrapped_material_into_session(): void
+    {
+        $owner = User::factory()->create();
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $owner->id]);
+        $this->actingAs($owner)->from('/telegram/connections')->post('/telegram/connections/'.$connection->id.'/encryption', [
+            'envelope' => ['raw_key' => 'synthetic-secret'],
+            'previous_envelope' => $this->envelope(),
+        ])->assertRedirect('/telegram/connections')->assertSessionHasErrors('envelope');
+        $this->assertNull(session()->getOldInput('envelope'));
+        $this->assertNull(session()->getOldInput('previous_envelope'));
+        $this->assertNull($connection->refresh()->vault_envelope);
+    }
+
     public function test_resetting_the_account_password_does_not_replace_or_unlock_the_vault(): void
     {
         $user = User::factory()->create();
@@ -388,6 +428,25 @@ class EncryptedConnectionTest extends TestCase
         $this->patchJson($url, $payload)->assertConflict();
         $this->assertSame(['protected_metadata' => $after], $file->refresh()->metadata);
         $this->assertDatabaseCount('tags', 0);
+    }
+
+    public function test_metadata_compare_and_swap_uses_exact_ciphertext_not_php_numeric_comparison(): void
+    {
+        Queue::fake([TelegramOperationJob::class]);
+        $owner = User::factory()->create();
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $owner->id, 'encryption_mode' => 'contents_and_metadata']);
+        $before = ['version' => 1, 'salt' => base64_encode(str_repeat('s', 32)), 'iv' => base64_encode(str_repeat('i', 12)), 'ciphertext' => '0e'.str_repeat('1', 62)];
+        $after = array_replace($before, ['ciphertext' => base64_encode(str_repeat('d', 48))]);
+        $file = File::factory()->uploaded()->create([
+            'user_id' => $owner->id, 'telegram_connection_id' => $connection->id, 'encryption_header' => base64_encode(str_repeat('h', 64)),
+            'metadata' => ['protected_metadata' => $before],
+        ]);
+        $url = '/files/'.$file->id.'/protected-metadata';
+        $stale = array_replace($before, ['ciphertext' => '0e'.str_repeat('2', 62)]);
+        $this->actingAs($owner)->patchJson($url, ['protected_metadata' => $after, 'previous_metadata' => $stale])->assertConflict();
+        $this->assertSame($before, $file->refresh()->metadata['protected_metadata']);
+        $this->patchJson($url, ['protected_metadata' => $after, 'previous_metadata' => array_reverse($before, true)])->assertOk();
+        $this->assertSame($after, $file->refresh()->metadata['protected_metadata']);
     }
 
     public function test_owner_catalog_returns_encrypted_metadata_and_readable_folder_paths_without_cross_account_files(): void

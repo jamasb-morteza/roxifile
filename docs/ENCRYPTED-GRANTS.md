@@ -133,3 +133,84 @@ not flash request payloads, unexpected errors are redacted and error responses
 carry no-store. This does not audit external telemetry, worker logs or deployed
 reverse-proxy logs. See Phase F in ROADMAP.md for the release NO-GO decision
 and outstanding independent review, dependency and live integration gates.
+
+
+### F.3.8 — P0 internal security review (2026-12-02)
+
+**Decision: NO-GO for public release.** This is an internal source review with
+regression testing, not an independent penetration test or cryptographic audit.
+The review covers account authorization, device/contact lifecycle, vault and
+metadata compare-and-swap, signed delivery, proof consumption, quota, private
+staging, exception disclosure and worker diagnostics. No verified cross-account
+plaintext disclosure was found in the covered cases; absence of findings is not
+proof of absence of vulnerabilities.
+
+| Finding | Assessed risk | Remediation |
+| --- | --- | --- |
+| Device revocation left dependent delivery material and proofs in storage | Medium, defense in depth | Retire exact sender/recipient grants under the affected account lock, clear envelopes/manifests/sidecars and challenges; revoke contact cards and clear matching enrollment challenges |
+| Contact rotation/disable left dependent grants | Medium, defense in depth | Retire the exact old digest atomically with card change; rollback on conflicts; never resurrect a retired grant |
+| Received inventory could include legacy inactive contacts/devices or unverified/deleting sender | Medium | Require active exact device/card bindings on both sides and verified, non-deleting sender; access still reauthorizes independently |
+| Loose PHP comparisons and incomplete prior-envelope validation | Medium, authenticated integrity | Canonical typed shape, strict byte/string comparisons independent of object ordering, exact previous wrap validation, preserve one-wrap-at-a-time updates |
+| Loose protected metadata comparison | Medium, authenticated integrity | Strict canonical compare-and-swap, including numeric-looking base64 regression |
+| Sharing management page exception disclosure / sensitive form flash | Medium | Generic unexpected errors on sharing surfaces, exception-class-only logging, no sensitive old input, no-store responses |
+| Worker diagnostic credential disclosure | Conditional high if logs contain credentials | Redact URL userinfo, proxy credentials, authorization headers, quoted secrets and private paths; strip control characters; best-effort sanitization, not comprehensive telemetry protection |
+| Local .env permissions (664) | Conditional high on shared hosts | Changed this workstation's file mode to 600; no contents changed |
+
+Retirement works even while the encrypted-sharing candidate gate is closed.
+Its internal action only removes access material; it cannot authorize delivery.
+Account and grant locks serialize retirement with concurrent proof/charge
+operations, and repeated retirement does not duplicate audit events.
+Retirement does not revoke a key or plaintext already received, cached outside
+the service, or present in backups.
+
+#### Threat boundaries reviewed
+
+- The public encrypted grant candidate remains disabled. The actual SQLite
+  in-memory PDO gate, verified account, recent-password confirmation, session,
+  CSRF, scope, and throttle checks are unchanged. Real PostgreSQL candidate
+  exercise is confined to the isolated harness; the production gate rejects it.
+- Delivery verifies exact ciphertext size, header and SHA-256, with a signed
+  manifest and atomic transfer quota. Proof consumption is committed before
+  reauthorization. The grant's key is a per-file key, not the vault master.
+- Browser AES-GCM/HKDF and RSA-OAEP/SHA-256 proof/wrap flows, non-extractable
+  device keys and strict ES256 parsing were reviewed. The experimental protocol,
+  empty-label challenge versus context-bound key wrap separation, and possible
+  cross-protocol/oracle behavior require independent cryptographic review.
+- A malicious same-origin script/server, compromised device, previously obtained
+  key/plaintext, or privileged storage writer is not defeated by these checks.
+  There is no forward-secrecy or remote-erasure guarantee. Prepared ciphertext
+  is assumed immutable during delivery.
+- Stream capabilities are internal and owner-scoped; the download token has
+  a bounded TTL. The upload capability is deterministic for operation/size and
+  constrained by pending state/bridge mode. Additional domain separation,
+  freshness and replay review are needed before production certification.
+
+#### Verification
+
+Full PHP regression: 827 tests, 818 passed, 9 skipped, 7367 assertions
+after final canonical-shape refinements; targeted final regression: 72 tests,
+1334 assertions. PostgreSQL: 20 primitive/action concurrency checks (including
+real device retirement with waiting charge and rotation), and 32 isolated
+HTTP feature tests / 1009 assertions. Production-like Chromium/HTTP grant
+races passed: one final download accepted across seven requests with two
+independent sessions/proofs. External transport for this race is synthetic.
+Frontend cryptography: 28 tests passed. Targeted PHPStan (8 changed action,
+request and runtime files), Pint and diff checks passed.
+Composer and npm dependency audits returned no known advisories on this run;
+no dependency was changed. That result is limited to registry advisory
+coverage at audit time.
+
+#### Remaining release blockers
+
+Independent cryptographic review and penetration test remain mandatory.
+Require step-up authentication for vault rewrap and review its UX; the server
+cannot prove that replacement wraps decrypt to the same master key. Review
+ordinary owner vault-bearing pages for explicit no-store and exception
+redaction, full script-source CSP and same-origin trust, ingress/TLS/secure
+cookies, backup and expired-grant retention, external logging, abuse limits
+(including incoming-grant fanout during revocation), immutable staging and
+sustained/real-transport load. Review full collection/account lifecycle races.
+The workstation is a local development environment (APP_DEBUG=true);
+this was deliberately not changed, and must be disabled in production.
+The primary services were not restarted. No production authorization gate,
+deployment secrets, dependencies or schema were changed.

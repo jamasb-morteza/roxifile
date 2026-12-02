@@ -20,8 +20,9 @@ class UpdateProtectedMetadata
                 throw ValidationException::withMessages(['protected_metadata' => 'This file does not use protected metadata.']);
             }
             $metadata = $file->metadata ?? [];
-            abort_unless(($metadata['protected_metadata'] ?? null) == $data->previousMetadata, 409, 'Metadata changed. Reload and unlock this file before editing again.');
-            $metadata['protected_metadata'] = $data->metadata;
+            $previous = $metadata['protected_metadata'] ?? null;
+            abort_unless(is_array($previous) && $this->normalize($previous) === $this->normalize($data->previousMetadata), 409, 'Metadata changed. Reload and unlock this file before editing again.');
+            $metadata['protected_metadata'] = $this->normalize($data->metadata);
             $file->update(['metadata' => $metadata]);
             $this->projection->handle(new QueueTelegramMetadataData(
                 $file->id,
@@ -31,5 +32,20 @@ class UpdateProtectedMetadata
 
             return $file;
         });
+    }
+
+    /**
+     * @param  array<string, mixed>  $metadata
+     * @return array{version: 1, salt: string, iv: string, ciphertext: string}
+     */
+    private function normalize(array $metadata): array
+    {
+        if (count($metadata) !== 4 || ! in_array($metadata['version'] ?? null, [1, '1'], true)
+            || ! is_string($metadata['salt'] ?? null) || ! is_string($metadata['iv'] ?? null)
+            || ! is_string($metadata['ciphertext'] ?? null)) {
+            throw ValidationException::withMessages(['protected_metadata' => 'Invalid protected metadata.']);
+        }
+
+        return ['version' => 1, 'salt' => $metadata['salt'], 'iv' => $metadata['iv'], 'ciphertext' => $metadata['ciphertext']];
     }
 }

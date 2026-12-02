@@ -2,10 +2,12 @@
 
 namespace Tests\Feature\Settings;
 
+use App\Domains\Identity\Actions\ManageSharingDevices;
 use App\Domains\Identity\Models\User;
 use App\Domains\Identity\Services\OfflineScope;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Inertia\Testing\AssertableInertia as Assert;
 use OpenSSLAsymmetricKey;
 use Tests\TestCase;
@@ -176,5 +178,24 @@ class SharingDeviceTest extends TestCase
         $this->assertDatabaseCount('sharing_device_challenges', 0);
         DB::table('sharing_devices')->where('fingerprint', hash('sha256', 'fixture-0'))->update(['revoked_at' => now()]);
         $this->postJson(route('settings.sharing-devices.finish'), $proof)->assertNotFound();
+    }
+
+    public function test_management_page_failure_is_redacted_even_in_debug_mode(): void
+    {
+        $this->withoutVite();
+        config(['app.debug' => true]);
+        $user = User::factory()->create();
+        $this->authenticate($user);
+        $secret = 'synthetic-sensitive-device-exception';
+        Log::shouldReceive('error')->once()->with(
+            'Sharing operation failed.', ['exception_type' => \RuntimeException::class],
+        );
+        $this->mock(ManageSharingDevices::class, function ($mock) use ($secret): void {
+            $mock->shouldReceive('scope')->once()->andThrow(new \RuntimeException($secret));
+        });
+        $this->get('/settings/sharing-devices')->assertStatus(500)
+            ->assertHeader('Content-Type', 'text/plain; charset=UTF-8')
+            ->assertHeader('Cache-Control', 'no-store, private')
+            ->assertSeeText('Sharing operation failed.')->assertDontSee($secret);
     }
 }

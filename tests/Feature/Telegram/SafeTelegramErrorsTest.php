@@ -41,6 +41,32 @@ class SafeTelegramErrorsTest extends TestCase
         $this->assertStringNotContainsString('/var/www/', $response->json('last_error'));
     }
 
+    public function test_proxy_credentials_and_quoted_secrets_are_redacted_before_persistence_and_logging(): void
+    {
+        $user = User::factory()->create();
+        $secrets = ['fixture-user', 'fixture-pass', 'fixture-bearer', 'fixture-quoted', 'fixture-private', 'quoted-tail', 'fixture-spaced', 'spaced-tail', '/home/fixture'];
+        Log::shouldReceive('channel')->andReturnSelf();
+        Log::shouldReceive('error')->once()->with('Telegram worker error', Mockery::on(
+            function (array $context) use ($secrets): bool {
+                foreach ($secrets as $secret) {
+                    if (str_contains($context['error'], $secret)) {
+                        return false;
+                    }
+                }
+
+                return str_contains($context['error'], 'network');
+            },
+        ));
+        $health = app(WorkerHealth::class);
+        $health->heartbeat(false, false);
+        $health->recordError(new \RuntimeException('network socks5://fixture-user:fixture-pass@127.0.0.1:2080 Authorization: Bearer fixture-bearer {"proxy_password":"fixture-quoted\'quoted-tail","private_key":"fixture-private"} password="fixture-spaced spaced-tail" /home/fixture/session'));
+        $message = $this->actingAs($user)->getJson('/telegram/worker-status')->assertOk()->json('last_error');
+        foreach ($secrets as $secret) {
+            $this->assertStringNotContainsString($secret, $message);
+        }
+        $this->assertStringContainsString('network', $message);
+    }
+
     public function test_network_failure_during_bot_creation_has_a_safe_response(): void
     {
         $token = '123456:secret-token';

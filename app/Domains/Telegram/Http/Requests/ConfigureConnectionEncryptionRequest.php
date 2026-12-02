@@ -23,20 +23,24 @@ class ConfigureConnectionEncryptionRequest extends FormRequest
      */
     public function rules(): array
     {
-        return [
+        $rules = [
             'scope' => ['sometimes', 'required', 'in:contents,contents_and_metadata'],
             'previous_envelope' => ['sometimes', 'required', 'array:version,salt,iterations,password,recovery'],
             'envelope' => ['required', 'array:version,salt,iterations,password,recovery'],
-            'envelope.version' => ['required', 'integer', 'in:1'],
-            'envelope.iterations' => ['required', 'integer', 'in:600000'],
-            'envelope.salt' => ['required', 'string', 'regex:/^[A-Za-z0-9+\/]{22}==$/D'],
-            'envelope.password' => ['required', 'array:iv,ciphertext'],
-            'envelope.recovery' => ['required', 'array:iv,ciphertext'],
-            'envelope.password.iv' => ['required', 'string', 'regex:/^[A-Za-z0-9+\/]{16}$/D'],
-            'envelope.recovery.iv' => ['required', 'string', 'regex:/^[A-Za-z0-9+\/]{16}$/D'],
-            'envelope.password.ciphertext' => ['required', 'string', 'regex:/^[A-Za-z0-9+\/]{64}$/D'],
-            'envelope.recovery.ciphertext' => ['required', 'string', 'regex:/^[A-Za-z0-9+\/]{64}$/D'],
         ];
+        foreach (['envelope', 'previous_envelope'] as $prefix) {
+            $required = $prefix === 'envelope' ? 'required' : 'required_with:previous_envelope';
+            $rules[$prefix.'.version'] = [$required, 'integer', 'in:1'];
+            $rules[$prefix.'.iterations'] = [$required, 'integer', 'in:600000'];
+            $rules[$prefix.'.salt'] = [$required, 'string', 'regex:/^[A-Za-z0-9+\/]{22}==$/D'];
+            foreach (['password', 'recovery'] as $wrap) {
+                $rules[$prefix.'.'.$wrap] = [$required, 'array:iv,ciphertext'];
+                $rules[$prefix.'.'.$wrap.'.iv'] = [$required, 'string', 'regex:/^[A-Za-z0-9+\/]{16}$/D'];
+                $rules[$prefix.'.'.$wrap.'.ciphertext'] = [$required, 'string', 'regex:/^[A-Za-z0-9+\/]{64}$/D'];
+            }
+        }
+
+        return $rules;
     }
 
     public function toDto(): ConfigureConnectionEncryptionData

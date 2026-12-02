@@ -2,6 +2,7 @@
 
 namespace App\Domains\Identity\Actions;
 
+use App\Domains\Files\Actions\RevokeEncryptedGrantsForDevice;
 use App\Domains\Identity\Data\SharingContactCardData;
 use App\Domains\Identity\Data\SharingContactStatusData;
 use App\Domains\Identity\Models\User;
@@ -11,8 +12,9 @@ class ManageSharingContacts
 {
     private const MAX_CARDS_PER_DEVICE = 20;
 
-    public function __construct(private readonly ManageSharingDevices $devices) {}
+    public function __construct(private readonly ManageSharingDevices $devices, private readonly RevokeEncryptedGrantsForDevice $grants) {}
 
+    /** @return array<int, array<string, mixed>> */
     public function inventory(User $user): array
     {
         $devices = $this->devices->listing($user);
@@ -40,7 +42,7 @@ class ManageSharingContacts
             $owner = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
             $this->devices->assertScope($owner, $scope);
             $device = DB::table('sharing_devices')->where('user_id', $owner->id)->where('fingerprint', $data->fingerprint)->lockForUpdate()->first();
-            abort_unless($device, 404);
+            abort_unless($device !== null, 404);
             abort_if($device->revoked_at !== null || ! hash_equals($scope, $device->scope), 409);
             $cards = DB::table('sharing_contact_cards')->where('fingerprint', $data->fingerprint);
             $current = (clone $cards)->whereNull('revoked_at')->value('digest');
@@ -53,6 +55,9 @@ class ManageSharingContacts
                 abort_if(DB::table('sharing_contact_cards')->where('digest', $data->digest)->exists(), 409, 'Contact card cannot be reused.');
             }
             (clone $cards)->whereNull('revoked_at')->update(['revoked_at' => now()]);
+            if ($current !== null) {
+                $this->grants->handle($owner->id, $data->fingerprint, $current);
+            }
             if ($data->digest !== null) {
                 // Roll back revocation if a concurrent cross-account duplicate wins.
                 abort_unless(DB::table('sharing_contact_cards')->insertOrIgnore([

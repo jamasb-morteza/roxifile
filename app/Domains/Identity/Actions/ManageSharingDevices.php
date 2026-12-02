@@ -2,6 +2,7 @@
 
 namespace App\Domains\Identity\Actions;
 
+use App\Domains\Files\Actions\RevokeEncryptedGrantsForDevice;
 use App\Domains\Identity\Data\SharingDeviceEnrollmentData;
 use App\Domains\Identity\Data\SharingDeviceProofData;
 use App\Domains\Identity\Models\User;
@@ -18,7 +19,7 @@ class ManageSharingDevices
 
     private const MAX_HISTORY = 100;
 
-    public function __construct(private readonly OfflineScope $scopes) {}
+    public function __construct(private readonly OfflineScope $scopes, private readonly RevokeEncryptedGrantsForDevice $grants) {}
 
     public function scope(User $user): string
     {
@@ -41,6 +42,7 @@ class ManageSharingDevices
         return PHP_VERSION_ID >= 80500 && function_exists('openssl_public_encrypt');
     }
 
+    /** @return array<int, array<string, mixed>> */
     public function listing(User $user): array
     {
         $scope = $this->scope($user);
@@ -92,6 +94,7 @@ class ManageSharingDevices
         return (clone $devices)->whereNull('revoked_at')->count() < self::MAX_ACTIVE && $devices->count() < self::MAX_HISTORY;
     }
 
+    /** @return array{challenge_id: string, ciphertext: string} */
     public function begin(User $user, string $scope, string $sessionId, SharingDeviceEnrollmentData $data): array
     {
         abort_unless($this->available(), 503, 'Sharing device enrollment is unavailable.');
@@ -159,6 +162,9 @@ class ManageSharingDevices
             $query = DB::table('sharing_devices')->where('user_id', $user->id)->where('fingerprint', $fingerprint);
             abort_unless((clone $query)->exists(), 404);
             $query->whereNull('revoked_at')->update(['revoked_at' => now()]);
+            DB::table('sharing_contact_cards')->where('fingerprint', $fingerprint)->whereNull('revoked_at')->update(['revoked_at' => now()]);
+            DB::table('sharing_device_challenges')->where('user_id', $user->id)->where('fingerprint', $fingerprint)->delete();
+            $this->grants->handle($user->id, $fingerprint);
         });
     }
 }

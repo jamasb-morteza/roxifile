@@ -353,6 +353,79 @@ class EncryptedGrantTest extends TestCase
         $this->postJson('/encrypted-grants', $f['payload'])->assertNotFound();
     }
 
+    public function test_device_revocation_erases_delivery_material_and_proofs_even_when_candidate_is_disabled(): void
+    {
+        $f = $this->fixture();
+        $this->createGrant($f);
+        $unrelated = $this->fixture();
+        $this->createGrant($unrelated);
+        $this->authenticate($f['recipient']);
+        $proof = $this->proof($f, 'key');
+        $this->getJson('/encrypted-grants/received')->assertJsonPath('data.0.id', $f['id']);
+        $url = '/settings/sharing-devices/'.$f['receiver']['fingerprint'];
+        $this->authenticate($f['other']);
+        $this->deleteJson($url)->assertNotFound();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'revoked_at' => null]);
+        config(['encrypted-sharing.test_candidate' => false]);
+        $this->authenticate($f['recipient']);
+        $this->deleteJson($url)->assertOk();
+        $this->deleteJson($url)->assertOk();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'signed_envelope' => '', 'presentation_manifest' => null, 'metadata_sidecar' => null]);
+        $this->assertNotNull(DB::table('encrypted_file_grants')->where('id', $f['id'])->value('revoked_at'));
+        $this->assertDatabaseMissing('encrypted_grant_challenges', ['id' => $proof['challenge_id']]);
+        $this->assertNotNull(DB::table('sharing_contact_cards')->where('digest', $f['receiver']['digest'])->value('revoked_at'));
+        $this->assertSame(1, DB::table('encrypted_grant_events')->where('grant_id', $f['id'])->where('event', 'device_revoked')->count());
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $unrelated['id'], 'revoked_at' => null, 'signed_envelope' => $unrelated['envelope']]);
+        config(['encrypted-sharing.test_candidate' => true]);
+        $this->getJson('/encrypted-grants/received')->assertJsonPath('data', []);
+        $this->postJson($this->path($f, 'access', 'key'), $proof)->assertNotFound();
+    }
+
+    public function test_contact_rotation_retires_old_grant_atomically_and_failed_rotation_preserves_delivery(): void
+    {
+        $f = $this->fixture();
+        $this->createGrant($f);
+        $this->authenticate($f['recipient']);
+        $proof = $this->proof($f, 'key');
+        $this->authenticate($f['owner']);
+        $url = '/settings/trusted-recipients/card';
+        $replacement = str_repeat('e', 64);
+        $payload = ['fingerprint' => $f['sender']['fingerprint'], 'expected' => $f['sender']['digest'], 'digest' => $replacement];
+        // An existing digest belongs to the recipient, so rotation must fail
+        // without retiring the sender's active card or grant.
+        $this->putJson($url, [...$payload, 'digest' => $f['receiver']['digest']])->assertConflict();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'revoked_at' => null, 'signed_envelope' => $f['envelope']]);
+        $this->assertDatabaseHas('encrypted_grant_challenges', ['id' => $proof['challenge_id']]);
+        $this->putJson($url, $payload)->assertOk();
+        $this->putJson($url, $payload)->assertOk();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'signed_envelope' => '', 'presentation_manifest' => null, 'metadata_sidecar' => null]);
+        $this->assertNotNull(DB::table('encrypted_file_grants')->where('id', $f['id'])->value('revoked_at'));
+        $this->assertDatabaseMissing('encrypted_grant_challenges', ['id' => $proof['challenge_id']]);
+        $this->assertSame(1, DB::table('encrypted_grant_events')->where('grant_id', $f['id'])->where('event', 'contact_retired')->count());
+        $this->authenticate($f['recipient']);
+        $this->getJson('/encrypted-grants/received')->assertJsonPath('data', []);
+        $this->postJson($this->path($f, 'access', 'key'), $proof)->assertNotFound();
+    }
+
+    public function test_received_inventory_hides_legacy_inactive_cards_devices_and_unverified_owners(): void
+    {
+        $f = $this->fixture();
+        $this->createGrant($f);
+        $this->authenticate($f['recipient']);
+        $this->getJson('/encrypted-grants/received')->assertJsonPath('data.0.id', $f['id']);
+        foreach ([['sharing_contact_cards', 'digest', $f['sender']['digest']],
+            ['sharing_contact_cards', 'digest', $f['receiver']['digest']],
+            ['sharing_devices', 'fingerprint', $f['sender']['fingerprint']],
+            ['sharing_devices', 'fingerprint', $f['receiver']['fingerprint']]] as [$table, $column, $value]) {
+            $row = DB::table($table)->where($column, $value);
+            $row->update(['revoked_at' => now()]);
+            $this->getJson('/encrypted-grants/received')->assertJsonPath('data', []);
+            $row->update(['revoked_at' => null]);
+        }
+        $f['owner']->forceFill(['email_verified_at' => null])->save();
+        $this->getJson('/encrypted-grants/received')->assertJsonPath('data', []);
+    }
+
     public function test_signed_manifest_binds_policy_and_metadata_and_received_inventory_is_scoped(): void
     {
         $f = $this->fixture();

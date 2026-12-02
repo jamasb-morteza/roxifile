@@ -219,3 +219,16 @@ account lifecycle races, Redis/PostgreSQL outages, deployment TLS and
 independent security review remain open. No production release gate
 was relaxed. Do not extrapolate local HTTP latencies to internet or
 Telegram transfer speeds.
+
+
+### F.3.8 security regression
+
+20 PostgreSQL primitive/action concurrency checks passed after adding a
+real device-revocation race. A waiting quota charge and contact rotation
+are blocked by the retirement transaction; both fail after commit (404
+and 409), delivery material and challenges are erased, quota remains
+zero and the retirement audit event is recorded once. This test uses
+synthetic grant records but the actual device retirement action and
+PostgreSQL locking. It does not open the production candidate gate.
+32 isolated PostgreSQL HTTP feature tests (1009 assertions) and the
+production-like HTTP grant race also passed.

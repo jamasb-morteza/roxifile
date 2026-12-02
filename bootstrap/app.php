@@ -47,18 +47,21 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $sharingApi($request) || $request->is('api/*') || $request->expectsJson(),
         );
-        $exceptions->dontFlash(['proof', 'sender_card', 'recipient_card', 'signed_envelope', 'presentation_manifest', 'metadata_sidecar', 'protected_metadata', 'vault_envelope', 'credential', 'private_key', 'recovery_secret']);
+        $neverFlash = ['current_password', 'password', 'password_confirmation', 'proof', 'sender_card', 'recipient_card',
+            'signed_envelope', 'presentation_manifest', 'metadata_sidecar', 'protected_metadata', 'previous_metadata', 'vault_envelope',
+            'envelope', 'previous_envelope', 'credential', 'private_key', 'recovery_secret'];
+        $exceptions->dontFlash($neverFlash);
         // Query/worker exceptions can contain SQL bindings, ciphertext envelopes,
         // operation paths and credentials. Preserve a minimal diagnostic, not raw
         // exception messages or request bodies, for these sensitive endpoints.
-        $exceptions->report(function (Throwable $exception) use ($sharingApi): ?bool {
+        $exceptions->report(function (Throwable $exception) use ($sharingSurface): ?bool {
             if (app()->runningInConsole() && ! app()->bound('request')) {
                 return null;
             }
-            if (! $sharingApi(request())) {
+            if (! $sharingSurface(request())) {
                 return null;
             }
-            Log::error('Sharing API operation failed.', ['exception_type' => $exception::class]);
+            Log::error('Sharing operation failed.', ['exception_type' => $exception::class]);
 
             return false;
         });
@@ -66,8 +69,10 @@ return Application::configure(basePath: dirname(__DIR__))
             if (! $sharingSurface($request)) {
                 return $response;
             }
-            if ($response->getStatusCode() >= 500 && $sharingApi($request)) {
-                $response = response()->json(['message' => 'Sharing operation failed.'], $response->getStatusCode());
+            if ($response->getStatusCode() >= 500) {
+                $response = $sharingApi($request) || $request->expectsJson()
+                    ? response()->json(['message' => 'Sharing operation failed.'], $response->getStatusCode())
+                    : response('Sharing operation failed.', $response->getStatusCode(), ['Content-Type' => 'text/plain; charset=UTF-8']);
             }
 
             return ProtectSharingResponse::apply($response);
@@ -76,7 +81,7 @@ return Application::configure(basePath: dirname(__DIR__))
         // Domain-level validation failures (duplicate sibling names, moving a
         // directory into its own subtree, invalid provisioning codes, ...)
         // surface as validation errors, not server faults.
-        $exceptions->render(function (InvalidArgumentException $e, Request $request) use ($sharingApi) {
+        $exceptions->render(function (InvalidArgumentException $e, Request $request) use ($sharingApi, $neverFlash) {
             if ($sharingApi($request)) {
                 return response()->json(['message' => 'Invalid sharing operation.'], 422);
             }
@@ -84,6 +89,6 @@ return Application::configure(basePath: dirname(__DIR__))
                 return response()->json(['message' => $e->getMessage()], 422);
             }
 
-            return back()->withInput()->withErrors(['message' => $e->getMessage()]);
+            return back()->withInput($request->except($neverFlash))->withErrors(['message' => $e->getMessage()]);
         });
     })->create();

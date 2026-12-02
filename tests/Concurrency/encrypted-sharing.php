@@ -423,9 +423,24 @@ pass('real contact rotation: six competing updates leave one active card');
 
 $active = (clone $cards)->whereNull('revoked_at')->value('digest');
 $rotation = [...$rotations[0], 'expected' => $active, 'digest' => hash('sha256', 'after-revocation')];
-check(race([$rotation], function () use ($deviceOwner, $deviceJob) {
+// Exercise actual device retirement against a waiting quota charge and a
+// contact rotation. The charge primitive is intentionally used with the
+// unmodified, closed production candidate gate.
+$deviceGrant = grant($a, $deviceOwner->id, $file->id);
+DB::table('encrypted_file_grants')->where('id', $deviceGrant)->update([
+    'recipient_scope' => $deviceJob['scope'], 'recipient_fingerprint' => $deviceJob['fingerprint'], 'recipient_digest' => $active,
+]);
+$deviceProof = challenge($deviceGrant);
+$charge = ['kind' => 'charge', 'accounts' => [$a, $deviceOwner->id], 'grant' => $deviceGrant, 'recipient' => $deviceOwner->id];
+check(race([$rotation, $charge], function () use ($deviceOwner, $deviceJob) {
     app(ManageSharingDevices::class)->revoke($deviceOwner, $deviceJob['scope'], $deviceJob['fingerprint']);
-}) === [409], 'Revoked device rotated its contact card.');
+}) === [404, 409], 'Revoked device rotated its contact card or allowed delivery.');
+$retired = DB::table('encrypted_file_grants')->where('id', $deviceGrant)->first();
+check($retired->revoked_at !== null && $retired->signed_envelope === '' && $retired->presentation_manifest === null
+    && (int) $retired->download_count === 0, 'Device retirement did not erase grant before the waiting charge.');
+check(! DB::table('encrypted_grant_challenges')->where('id', $deviceProof)->exists(), 'Device retirement left a live proof.');
+check(DB::table('encrypted_grant_events')->where('grant_id', $deviceGrant)->where('event', 'device_revoked')->count() === 1, 'Device retirement audit missing.');
+pass('real device retirement erases delivery material before waiting PostgreSQL charge');
 check(! DB::table('sharing_contact_cards')->where('digest', $rotation['digest'])->exists(), 'Revoked device published a card.');
 pass('real device revocation blocks waiting contact rotation');
 
