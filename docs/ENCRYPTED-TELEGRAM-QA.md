@@ -2037,3 +2037,71 @@ classifying another retry or adding automatic IPC restart. D.6
 remains open; real IPC restart success above does not establish
 real process-crash or network recovery. No main-account traffic
 or proxy configuration changes were made by either fixture.
+
+
+### Actual TCP interruption — controlled reconnect verified
+
+MadelineProto 8.7.0 Ipc/ExitFailure reconstructs a remote
+Amp CancelledException with the original previous exception
+replaced by the synthetic Client backtrace. Reproduced using the
+installed vendor serializer and confirmed against the earlier
+QA daemon log, which showed a remote transfer timeout despite
+the local coordinator recording unknown. The native IPC RPC
+boundary now rechecks its original absolute monotonic deadline
+when catching CancelledException. Locally proven expiry is
+normalized to CancelledException with TimeoutException, so the
+existing bounded retry classifier persists retrying. An unexpired
+ordinary cancellation remains non-retryable, and non-cancellation
+errors are not replaced by a late timeout. Successful responses
+are also rejected after the deadline. No vendor patch, broader
+error-text matching or dependency change. Application diagnostics
+contain only upload UUID, publication flag, classified kind,
+bounded exception class chain and deadline-expiry boolean;
+no raw exception message, trace, RPC arguments or session paths.
+A logging failure must not prevent persistence of retry state.
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-publication-interrupted
+```
+
+Dedicated verified personal QA account, existing one-shot
+loopback SOCKS5 relay, 90-second per-part deadline for this
+fixture. Actual TCP interruption at 65,716 forwarded upstream
+bytes. Application recorded timeout with CancelledException ->
+TimeoutException, deadline_expired=true, ACK cursor zero,
+committed ingress 512 KiB, pending SHA-256 and file ID intact,
+lease released. Only after durable retry state and worker drain
+did the QA harness explicitly restart the verified dedicated IPC
+daemon, keeping the same proxy relay and authenticated identity.
+Six total relay connections, recovered threshold observed at
+79,597 forwarded bytes. First complete part acknowledged at
+153.41s before final ingress, using the original file ID, digest
+and generation 1. No browser retransmission or generation
+rotation. Final 17 bytes acknowledged; actual uploadMedia and
+sendMedia succeeded. Discarded the real response at the
+application boundary, restarted dedicated IPC and reconciled
+by real search, never issuing a second application sendMedia.
+One matching message, one local file and completed operation,
+exact 524,305-byte ciphertext, matching decrypted plaintext,
+successful spool/receipt retirement and verified remote message
+deletion. Original QA transport restored, pending journal absent
+and private application/relay root removed. PHPUnit 1/67
+assertions, 180.919s; launcher 181.62s exit 0.
+
+The controlled restart is an explicit QA-only operation after
+the single disposable session's work drains. Production native
+coordinator now correctly retries timeout failures with the
+existing backoff and stable checkpoints. It does NOT automatically
+restart shared personal IPC daemons: music Response bodies can
+continue streaming asynchronously after the initiating operation
+returns, and other queued operations may also own outstanding RPCs.
+Implement exclusive session activity tracking through actual
+stream completion and worker ownership before autonomous
+restart; keep uncertain publication reconciliation read-only.
+No guarantee of autonomous recovery from a wedged daemon yet.
+Actual real-service worker process crash plus Telegram publication,
+remote part expiry, proxy route changes and larger live
+finalization remain D.6 gates. Candidate flags remain false.
+
+Targeted PHP 70 tests/787 assertions; full PHPUnit 903 total
+(894 passed, 9 skipped), 8,202 assertions. PHPStan and Pint passed.

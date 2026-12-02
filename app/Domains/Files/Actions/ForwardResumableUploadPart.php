@@ -24,6 +24,7 @@ use danog\DialogId\DialogId;
 use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\RPCErrorException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Throwable;
@@ -185,6 +186,7 @@ final class ForwardResumableUploadPart
                 : ($error instanceof RuntimeException && $error->getMessage() === 'Telegram generation restart budget exhausted.'
                     ? new RetryDecision(retryable: false, delaySeconds: null, kind: 'generation_exhausted')
                     : ErrorClassifier::classify($error));
+            $this->recordTransportFailure($claim, $error, $decision->kind);
             DB::transaction(function () use ($claim, $decision, $recovery, $redirect): void {
                 $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                     ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
@@ -494,6 +496,7 @@ final class ForwardResumableUploadPart
     /** @param array{id: string, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool} $claim */
     private function handlePublicationFailure(array $claim, Throwable $error): void
     {
+        $this->recordTransportFailure($claim, $error, ErrorClassifier::classify($error)->kind);
         DB::transaction(function () use ($claim, $error): void {
             $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                 ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
@@ -527,6 +530,24 @@ final class ForwardResumableUploadPart
                 'telegram_available_at' => $retry ? now()->addSeconds($delay) : null,
                 'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
         });
+    }
+
+    /** @param array{id: string, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool} $claim */
+    private function recordTransportFailure(array $claim, Throwable $error, string $kind): void
+    {
+        $chain = [];
+        for ($cause = $error; $cause !== null && count($chain) < 6; $cause = $cause->getPrevious()) {
+            $chain[] = $cause::class;
+        }
+        // Never log exception messages, traces, RPC arguments or session paths.
+        try {
+            Log::warning('Native Telegram transfer attempt failed', [
+                'upload_id' => $claim['id'], 'publication' => $claim['publication'] ?? false,
+                'kind' => $kind, 'exception_chain' => $chain, 'deadline_expired' => $claim['deadline']->isRequested(),
+            ]);
+        } catch (Throwable) {
+            // Diagnostics must not prevent committing a retry checkpoint.
+        }
     }
 
     /**

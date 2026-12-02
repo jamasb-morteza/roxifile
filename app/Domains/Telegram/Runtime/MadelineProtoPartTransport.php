@@ -2,6 +2,7 @@
 
 namespace App\Domains\Telegram\Runtime;
 
+use Amp\CancelledException;
 use Amp\TimeoutCancellation;
 use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
@@ -68,12 +69,9 @@ class MadelineProtoPartTransport
         if (! $client instanceof Client) {
             throw new RuntimeNotAvailable('Personal IPC temporarily unavailable.');
         }
-        $call = static function (string $method, array $args) use ($client, $deadline): mixed {
-            $deadline->throwIfRequested();
-
-            return async(fn () => $client->__call($method, $args))->ignore()
-                ->await(new TimeoutCancellation(max(0.001, $deadline->remainingSeconds() + 5)));
-        };
+        $call = static fn (string $method, array $args): mixed => self::awaitIpcCall(
+            fn () => $client->__call($method, $args), $deadline,
+        );
         $self = $call('getSelf', []);
         if (! is_array($self) || ! is_int($self['id'] ?? null)
             || $self['id'] <= 0 || $self['id'] !== $expectedSelf) {
@@ -125,6 +123,28 @@ class MadelineProtoPartTransport
         $deadline->throwIfRequested();
 
         return $result === true;
+    }
+
+    /**
+     * MadelineProto ExitFailure can replace the remote cancellation cause
+     * with Client backtrace. Only a locally proven deadline expiry makes
+     * an otherwise ambiguous cancellation retryable; preserve all other
+     * failures (including authorization and integrity errors).
+     */
+    public static function awaitIpcCall(callable $call, MadelineProtoTransferDeadline $deadline): mixed
+    {
+        $deadline->throwIfRequested();
+        try {
+            $result = async(fn () => $call())->ignore()
+                ->await(new TimeoutCancellation(max(0.001, $deadline->remainingSeconds() + 5)));
+        } catch (CancelledException $error) {
+            $deadline->throwIfRequested();
+
+            throw $error;
+        }
+        $deadline->throwIfRequested();
+
+        return $result;
     }
 
     /**

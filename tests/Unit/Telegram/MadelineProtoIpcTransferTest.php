@@ -7,11 +7,13 @@ use Amp\CancelledException;
 use Amp\Ipc\IpcServer;
 use Amp\TimeoutCancellation;
 use Amp\TimeoutException;
+use App\Domains\Telegram\Runtime\ErrorClassifier;
 use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\TelegramUploadContent;
 use danog\MadelineProto\Ipc\Client;
+use danog\MadelineProto\Ipc\ExitFailure;
 use danog\MadelineProto\Ipc\Wrapper;
 use danog\MadelineProto\Logger;
 use danog\MadelineProto\MTProto\SpecialMethodType;
@@ -172,5 +174,53 @@ final class MadelineProtoIpcTransferTest extends TestCase
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('Authorized Telegram DC could not be verified.');
         MadelineProtoPartTransport::resolveIpcMediaDc(fn () => ['nearest_dc' => 2], new MadelineProtoTransferDeadline(30));
+    }
+
+    public function test_native_ipc_recovers_lost_timeout_cause_using_local_deadline(): void
+    {
+        $deadline = new MadelineProtoTransferDeadline(0.02);
+        $wire = new ExitFailure(new CancelledException(new TimeoutException('Remote deadline')));
+        $error = unserialize(serialize($wire))->getException();
+        $this->assertInstanceOf(CancelledException::class, $error);
+        $this->assertNotInstanceOf(TimeoutException::class, $error->getPrevious());
+        try {
+            MadelineProtoPartTransport::awaitIpcCall(static function () use ($error): never {
+                delay(0.05);
+                throw $error;
+            }, $deadline);
+            $this->fail('Expired RPC was accepted.');
+        } catch (CancelledException $normalized) {
+            $this->assertInstanceOf(TimeoutException::class, $normalized->getPrevious());
+            $this->assertTrue(ErrorClassifier::classify($normalized)->retryable);
+        }
+    }
+
+    public function test_native_ipc_does_not_retry_unproven_cancellation(): void
+    {
+        $deadline = new MadelineProtoTransferDeadline(30);
+        $error = new CancelledException;
+        try {
+            MadelineProtoPartTransport::awaitIpcCall(static fn () => throw $error, $deadline);
+            $this->fail('Cancellation was swallowed.');
+        } catch (CancelledException $actual) {
+            $this->assertSame($error, $actual);
+            $this->assertFalse(ErrorClassifier::classify($actual)->retryable);
+        }
+    }
+
+    public function test_native_ipc_preserves_permanent_error_after_deadline(): void
+    {
+        $deadline = new MadelineProtoTransferDeadline(0.02);
+        $error = new \RuntimeException('Telegram account identity changed.');
+        try {
+            MadelineProtoPartTransport::awaitIpcCall(static function () use ($error): never {
+                delay(0.05);
+                throw $error;
+            }, $deadline);
+            $this->fail('Permanent error was swallowed.');
+        } catch (\RuntimeException $actual) {
+            $this->assertSame($error, $actual);
+            $this->assertFalse(ErrorClassifier::classify($actual)->retryable);
+        }
     }
 }

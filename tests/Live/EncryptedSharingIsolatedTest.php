@@ -573,6 +573,9 @@ class EncryptedSharingIsolatedTest extends TestCase
         $journal = $state.'/pending.json';
         try {
             $interrupt = getenv('ROXI_QA_INTERRUPT_DIRECTION') === 'upload';
+            if ($interrupt) {
+                config(['resumable-upload.part_timeout_seconds' => 90]);
+            }
             $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null,
                 interruptDirection: $interrupt ? 'upload' : null, fixtureBytes: 3145745);
             $api = $session->personalApi();
@@ -620,7 +623,10 @@ class EncryptedSharingIsolatedTest extends TestCase
             if ($interrupt) {
                 $session->armPersonalFault();
             }
-            $deadline = new TimeoutCancellation(330);
+            $deadline = new TimeoutCancellation(480);
+            $restarted = false;
+            $pendingId = null;
+            $pendingDigest = null;
             do {
                 $worker->tick();
                 while (! $worker->isDrained()) {
@@ -630,6 +636,20 @@ class EncryptedSharingIsolatedTest extends TestCase
                 if ($upload->telegram_acked_bytes === $part || $upload->telegram_state === 'failed' || ! $interrupt) {
                     break;
                 }
+                if ($upload->telegram_state === 'retrying' && ! $restarted) {
+                    $this->assertContains($upload->telegram_error, ['timeout', 'network']);
+                    $this->assertTrue($session->interruptionObserved());
+                    $pendingId = $upload->telegram_file_id;
+                    $pendingDigest = $upload->telegram_pending_digest;
+                    $this->assertIsInt($pendingId);
+                    $this->assertSame(hash('sha256', substr($bytes, 0, $part)), $pendingDigest);
+                    $this->assertSame(0, $upload->telegram_acked_bytes);
+                    $this->assertSame($part, $upload->offset);
+                    $this->assertNull($upload->telegram_lease_token);
+                    $session->restartPipelineIpc();
+                    $restarted = true;
+                    fwrite(STDERR, "QA controlled reconnect after durable retry checkpoint.\n");
+                }
                 \Amp\delay(1, cancellation: $deadline);
             } while (true);
             $this->assertSame($part, $upload->telegram_acked_bytes, $upload->telegram_error ?? 'Part not acknowledged.');
@@ -637,6 +657,11 @@ class EncryptedSharingIsolatedTest extends TestCase
                 $session->confirmPersonalRecovery();
                 $this->assertTrue($session->interruptionObserved());
                 $this->assertTrue($session->interruptionRecovered());
+                if ($restarted) {
+                    $this->assertSame($pendingId, $upload->telegram_file_id);
+                    $this->assertSame([$pendingDigest], $upload->telegram_part_digests);
+                    $this->assertSame(1, $upload->telegram_generation);
+                }
             }
             $this->assertSame('receiving', $upload->state);
             $this->assertSame($part, $upload->offset);
