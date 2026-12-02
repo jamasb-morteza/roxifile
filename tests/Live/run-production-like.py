@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import threading
+import tempfile
 import urllib.request
 
 sys.dont_write_bytecode = True
@@ -24,6 +25,8 @@ parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--tus-live-recovery", action="store_true")
 parser.add_argument("--tus-dirty-recovery", action="store_true")
 parser.add_argument("--tus-auto-dirty-recovery", action="store_true")
+parser.add_argument("--tus-concurrent-music", action="store_true")
+parser.add_argument("--tus-browser-music", action="store_true")
 parser.add_argument("--tus-generation", action="store_true")
 parser.add_argument("--tus-publication", action="store_true")
 parser.add_argument("--tus-cleanup", action="store_true")
@@ -31,6 +34,10 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_browser_music:
+    args.tus_concurrent_music = True
+if args.tus_concurrent_music:
+    args.tus_auto_dirty_recovery = True
 if args.tus_auto_dirty_recovery:
     args.tus_dirty_recovery = True
 if args.tus_dirty_recovery:
@@ -195,6 +202,13 @@ try:
             env.update(ROXI_QA_TUS_DIRTY_RECOVERY="1")
         if args.tus_auto_dirty_recovery:
             env.update(ROXI_TUS_AUTO_DIRTY_RECOVERY_ENABLED="true", ROXI_QA_TUS_AUTO_DIRTY_RECOVERY="1")
+        if args.tus_concurrent_music:
+            env.update(ROXI_QA_TUS_CONCURRENT_MUSIC="1")
+        if args.tus_browser_music:
+            initial_music_port, replacement_music_port = port(), port()
+            while replacement_music_port == initial_music_port:
+                replacement_music_port = port()
+            env.update(ROXI_QA_TUS_BROWSER_MUSIC="1", ROXI_QA_MUSIC_PORT=str(initial_music_port), ROXI_QA_MUSIC_REPLACEMENT_PORT=str(replacement_music_port), ROXI_QA_MUSIC_TOKEN=secrets.token_hex(24))
         if args.tus_generation:
             env.update(ROXI_QA_TUS_GENERATION="1")
         if args.tus_publication:
@@ -346,6 +360,12 @@ finally:
     if success:
         if (root/"storage/logs/worker.log").is_file():
             print((root/"storage/logs/worker.log").read_text()[-2500:],flush=True)
+        if args.tus_browser_music:
+            # Retain only the three screenshots, never the isolated DB or secrets.
+            evidence = Path(tempfile.mkdtemp(prefix="roxifile-browser-evidence-"))
+            for name in ("browser-before-crash.png", "browser-after-crash.png", "browser-recovered.png"):
+                shutil.copyfile(root/name, evidence/name)
+            print("Private browser screenshots:", evidence, flush=True)
         shutil.rmtree(root)
     else:
         print("QA failed; private diagnostics retained at",root,flush=True)

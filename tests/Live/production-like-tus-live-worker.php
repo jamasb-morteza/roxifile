@@ -20,6 +20,7 @@ use Illuminate\Contracts\Console\Kernel;
 use Revolt\EventLoop;
 use Tests\Live\ProductionLikeIsolation;
 use Tests\Live\QaMtprotoSession;
+use Tests\Live\QaConcurrentMusicRange;
 
 require __DIR__.'/production-like-autoload.php';
 $app = require __DIR__.'/../../bootstrap/app.php';
@@ -42,6 +43,7 @@ $heartbeat = EventLoop::repeat(1, static function () use ($lock): void {
 });
 $resume = in_array('--resume', $argv, true);
 $dirty = getenv('ROXI_QA_TUS_DIRTY_RECOVERY') === '1';
+$music = getenv('ROXI_QA_TUS_CONCURRENT_MUSIC') === '1';
 $automatic = getenv('ROXI_QA_TUS_AUTO_DIRTY_RECOVERY') === '1';
 try {
     $state = getenv('ROXI_QA_SESSION_ROOT');
@@ -199,8 +201,79 @@ try {
         }
         $consumer->tick();
     });
+    $browserServer = null;
+    if (getenv('ROXI_QA_TUS_BROWSER_MUSIC') === '1') {
+        $port = filter_var(getenv($resume ? 'ROXI_QA_MUSIC_REPLACEMENT_PORT' : 'ROXI_QA_MUSIC_PORT'), FILTER_VALIDATE_INT);
+        $token = getenv('ROXI_QA_MUSIC_TOKEN');
+        if (! $port || ! is_string($token) || strlen($token) !== 48) {
+            throw new RuntimeException('Invalid isolated browser bridge.');
+        }
+        $browserServer = \Amp\Http\Server\SocketHttpServer::createForDirectAccess(new \Psr\Log\NullLogger, enableCompression: false);
+        $browserServer->expose('127.0.0.1:'.$port);
+        $browserServer->start(new \Amp\Http\Server\RequestHandler\ClosureRequestHandler(
+            static function (\Amp\Http\Server\Request $request) use ($manager, $connection, $root, $token): \Amp\Http\Server\Response {
+                if ($request->getUri()->getPath() !== '/'.$token || ! in_array($request->getMethod(), ['GET', 'HEAD'], true)) {
+                    return new \Amp\Http\Server\Response(404);
+                }
+                if (! is_file($root.'/qa-audio-media.serialized')) {
+                    return new \Amp\Http\Server\Response(503);
+                }
+                try {
+                    $media = unserialize(file_get_contents($root.'/qa-audio-media.serialized'), ['allowed_classes' => false]);
+                    $size = filesize($root.'/qa-audio.wav');
+                    $response = $manager->musicOperation($connection->account, static fn (API $api, PersonalSessionActivity $activity) => \App\Domains\Telegram\Runtime\TrackedPersonalMusicStream::response($api, $media, $request, $size, 'audio/wav', 'qa-audio.wav', $activity));
+                    $response->setHeader('cache-control', 'no-store');
+                    file_put_contents($root.'/browser-range.jsonl', json_encode(['status' => $response->getStatus(), 'range' => $request->getHeader('range'), 'pid' => getmypid()], JSON_THROW_ON_ERROR).PHP_EOL, FILE_APPEND | LOCK_EX);
+
+                    return $response;
+                } catch (\Throwable) {
+                    return new \Amp\Http\Server\Response(503);
+                }
+            }
+        ), new \Amp\Http\Server\DefaultErrorHandler);
+    }
+    $musicFuture = null;
+    $musicResponse = null;
+    $musicActivity = null;
     touch($root.($resume ? '/recovery-worker-ready' : '/initial-worker-ready'));
     while (! is_file($root.'/stop')) {
+        if ($music && ! $resume && is_file($root.'/start-music') && $musicFuture === null && $consumer->isDrained()) {
+            $musicFuture = \Amp\async(function () use ($manager, $connection, $root, &$musicResponse, &$musicActivity): void {
+                $media = $manager->musicOperation($connection->account, fn (API $api) => QaConcurrentMusicRange::prepare($api, $root));
+                $size = filesize($root.'/qa-audio.wav');
+                $musicResponse = QaConcurrentMusicRange::open($manager, $connection->account, $media, $size, 44, $size - 1, $musicActivity);
+                $first = $musicResponse->getBody()->read(new MadelineProtoTransferDeadline(90));
+                if ($first === null || $first === '' || $first !== substr(file_get_contents($root.'/qa-audio.wav'), 44, strlen($first))) {
+                    throw new RuntimeException('Invalid initial audio bytes.');
+                }
+                // Do not drain the >1MiB range yet: the real producer retains activity.
+                touch($root.'/music-active');
+                while (! is_file($root.'/drain-music')) {
+                    \Amp\delay(0.1);
+                }
+                $rest = QaConcurrentMusicRange::read($musicResponse, $size - 44 - strlen($first));
+                if (! hash_equals(hash('sha256', substr(file_get_contents($root.'/qa-audio.wav'), 44)), hash('sha256', $first.$rest))) {
+                    throw new RuntimeException('Concurrent audio SHA-256 mismatch.');
+                }
+                touch($root.'/music-drained');
+            });
+        }
+        if ($musicFuture !== null && $musicFuture->isComplete()) {
+            $musicFuture->await();
+        }
+        if ($music && ! $resume && is_file($root.'/check-music-defer') && ! is_file($root.'/music-deferred')) {
+            if ($musicActivity === null) {
+                throw new RuntimeException('No active music session.');
+            }
+            $musicActivity->requestReconnect();
+            if (! $musicActivity->awaitingDrain() || $musicActivity->reconnectIfIdle(static fn () => throw new RuntimeException('Restart during stream.'))) {
+                throw new RuntimeException('Music did not defer restart.');
+            }
+            // Clear synthetic reconnect request so actual upload can run concurrently.
+            $musicActivity->recovered();
+            touch($root.'/music-deferred');
+        }
+
         if ($dirty && ! $automatic && $resume && ! is_file($root.'/dirty-worker-paused') && $consumer->isDrained()) {
             $row = ResumableUpload::query()->sole();
             if ($row->telegram_error === 'session_busy') {
@@ -229,10 +302,22 @@ try {
                     return true;
                 }, new MadelineProtoTransferDeadline(180), (int) $connection->chat_id, true, $activity);
             });
+            if ($music) {
+                $media = unserialize(file_get_contents($root.'/qa-audio-media.serialized'), ['allowed_classes' => false]);
+                $size = filesize($root.'/qa-audio.wav');
+                $activity = null;
+                $response = QaConcurrentMusicRange::open($manager, $connection->account, $media, $size, 44, 65579, $activity);
+                $range = QaConcurrentMusicRange::read($response, 65536);
+                if (! hash_equals(hash('sha256', substr(file_get_contents($root.'/qa-audio.wav'), 44, 65536)), hash('sha256', $range))) {
+                    throw new RuntimeException('Recovered audio range differs.');
+                }
+                touch($root.'/music-recovered');
+            }
             touch($root.'/verified-remote');
         }
         \Amp\delay(0.1);
     }
+    $browserServer?->stop();
     $consumer->stop();
     EventLoop::cancel($tick);
     if (! $consumer->isDrained()) {

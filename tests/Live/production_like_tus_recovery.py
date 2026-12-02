@@ -18,6 +18,9 @@ PART = 512 * 1024
 def recover_tus(root, env, origin, run, start, wait_for):
     live = env.get("ROXI_QA_TUS_LIVE_RECOVERY") == "1"
     dirty = live and env.get("ROXI_QA_TUS_DIRTY_RECOVERY") == "1"
+    browser_music = env.get("ROXI_QA_TUS_BROWSER_MUSIC") == "1"
+    browser = None
+    music = live and env.get("ROXI_QA_TUS_CONCURRENT_MUSIC") == "1"
     automatic = dirty and env.get("ROXI_QA_TUS_AUTO_DIRTY_RECOVERY") == "1"
     check(env.get("ROXI_QA_TUS_RECOVERY") == "1"
           and env.get("ROXI_QA_TRANSPORT") == ("live" if live else "synthetic")
@@ -93,6 +96,14 @@ def recover_tus(root, env, origin, run, start, wait_for):
         wait_for(lambda:head()==(PART,PART,"waiting"),worker,100 if live else 15,"First committed ACK")
         first=inspect()
         check(first["file_id"] and first["digests"]==[hashlib.sha256(ciphertext[:PART]).hexdigest()],"First ACK checkpoint differs")
+        if music:
+            (root/"start-music").touch()
+            wait_for(lambda:(root/"music-active").is_file(),worker,240,"Live audio range started")
+            (root/"check-music-defer").touch()
+            wait_for(lambda:(root/"music-deferred").is_file(),worker,10,"Restart deferred during music")
+        if browser_music:
+            browser = start("browser-music", ["node", "--test", "tests/Live/production-like-tus-browser-music.mjs"])
+            wait_for(lambda:(root/"browser-playing").is_file(),browser,180,"Chromium playing live audio")
         check(patch(path,PART,ciphertext[PART:2*PART])[0]==204,"Second PATCH failed")
         if env.get("ROXI_QA_TUS_PUBLICATION") == "1":
             check(patch(path,2*PART,ciphertext[2*PART:])[0]==204,"Final ingress failed")
@@ -247,10 +258,18 @@ def recover_tus(root, env, origin, run, start, wait_for):
                   "cleanup":True,"transport":"synthetic"}),flush=True)
             return
         wait_for(lambda:(root/"remote-accepted-before-ack").is_file(),worker,100 if live else 15,"Remote accepted second part before local ACK")
+        if music:
+            check(not (root/"music-drained").exists(),"Audio drained before real part ACK")
+            # The audio producer was active during part acceptance; crash
+            # while the range remains open to exercise cross-process recovery.
+            print("Real concurrent audio range and Telegram part ACK verified",flush=True)
         # Only the child spawned in this disposable root, never the main worker.
         check(worker.poll() is None,"Worker exited before crash injection")
         os.kill(worker.pid,signal.SIGKILL)
         check(worker.wait(timeout=5)==-signal.SIGKILL,"Expected real SIGKILL")
+        if browser_music:
+            (root/"browser-worker-crashed").touch()
+            wait_for(lambda:(root/"browser-observed-crash").is_file(),browser,20,"Chromium crash observation")
         crashed=inspect()
         check(crashed["acked"]==PART and crashed["offset"]==2*PART and crashed["telegram_state"]=="forwarding"
               and crashed["pending"]==hashlib.sha256(ciphertext[PART:2*PART]).hexdigest()
@@ -307,6 +326,15 @@ def recover_tus(root, env, origin, run, start, wait_for):
             if live:
                 (root/"verify-remote").touch()
                 wait_for(lambda:(root/"verified-remote").is_file(),replacement,240,"Real Telegram media downloaded")
+                if music:
+                    check((root/"music-recovered").is_file(),"Recovered audio range missing")
+                if browser_music:
+                    (root/"browser-recovery-ready").touch()
+                    wait_for(lambda:(root/"browser-music-passed").is_file(),browser,120,"Chromium recovered playback")
+                    check(browser.wait(timeout=20)==0,"Chromium test failed")
+                    ranges=[json.loads(line) for line in (root/"browser-range.jsonl").read_text().splitlines()]
+                    check(any(r["status"]==206 and r["pid"]==worker.pid for r in ranges) and any(r["status"]==206 and r["pid"]==replacement.pid for r in ranges),"Browser did not stream real ranges from both workers")
+                    print("Browser media replay and seek verified on same page; screenshots captured",flush=True)
                 reconstructed=(root/"remote-result").read_bytes()
                 remote=done["digests"]
             else:
@@ -330,7 +358,7 @@ def recover_tus(root, env, origin, run, start, wait_for):
                   "unique_parts":len(remote),"worker_sigkill":True,"cache_lock_fenced":True,
                   "db_lease_fenced":True,"new_worker":True,"sha256":True,"client_decrypt":True,
                   "cleanup":True,"transport":"live" if live else "synthetic",
-                  "dirty_handoff":dirty,"operator_shutdown":dirty and not automatic,"automatic_shutdown":automatic}),flush=True)
+                  "dirty_handoff":dirty,"operator_shutdown":dirty and not automatic,"automatic_shutdown":automatic,"concurrent_music":music}),flush=True)
         finally:
             (root/"stop").touch()
     finally:
