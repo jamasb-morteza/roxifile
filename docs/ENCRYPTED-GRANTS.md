@@ -324,3 +324,74 @@ Independent cryptographic review, external penetration test, deployment TLS
 and reverse-proxy review, CSP enforcement across every user flow, backup/log
 policy, stale-grant retention and remaining lifecycle/load tests are still
 release gates. No production authorization gate was relaxed.
+
+
+### F.3.10 — P0 browser compatibility and bounded built-UI validation (2026-12-02)
+
+**Release gate remains closed.** All 257 existing frontend tests passed,
+zero failures or skips, with Chromium, Firefox and WebKitGTK enabled.
+Coverage includes Vault setup/recovery UI and account step-up fallback,
+protected metadata, authenticated media streaming, preview layout at
+desktop/mobile sizes, playback resume, offline download integrity,
+independent protected copies and grant proofs. Firefox verified a
+34,603,009-byte OPFS snapshot with SHA-256. These existing tests mostly
+mount components or synthetic fixtures; they are not all full production
+UI/CSP tests.
+
+The static offline entry document was outside Laravel middleware. It
+now carries its own built-document CSP meta policy (self-only scripts,
+no inline event handlers, no default external resources; explicit
+same-origin, blob media/frame/worker and compatible inline styles).
+The Service Worker shell revision was bumped to offline-security-v3
+without changing the existing account storage or cache namespace.
+Meta CSP cannot enforce frame-ancestors; this is a script/resource
+hardening step, not a complete static-host header policy.
+
+Run the new built-shell regression after building:
+
+```bash
+npm run build
+CHROME_BIN=/usr/bin/chromium FIREFOX_BIN=/usr/bin/firefox \
+  WEBKIT_BIN=/usr/lib/webkit2gtk-4.1/MiniBrowser \
+  node --test tests/frontend/offlineShellCsp.browser.test.mjs
+python3 tests/Live/run-production-like.py --grant-race
+```
+
+All three engine-specific built offline shell tests passed. Each served
+only compiled public assets from a private loopback HTTP server, mounted
+the actual offline entry document with a fresh browser profile, and
+verified that parser-inserted inline script and handler probes did not
+execute. No live accounts or keys were used. Four targeted offline
+regression tests also passed after the shell change.
+
+The extended grant-race launcher additionally exercised the real
+authenticated built Chromium UI under enforced CSP: file listing,
+advanced filters, 390px file manager layout, media library, storage
+connection management/Vault dialog, offline settings and passkey
+management page. It installed the actual Service Worker and verified
+the cached offline entry carried CSP. The first per-tab offline
+emulation did not disconnect the Service Worker's own network request;
+the final fixture stops only its disposable Octane process and verifies
+the Media route really mounts the cached offline shell without the web
+server. The isolated browser/HTTP/PostgreSQL/Redis/Reverb fixture passed
+in 15.46 seconds, two completed uploads and downloads each, two private
+upload completion events, one accepted final download across seven
+requests/two independent sessions, persisted invariants and cleanup.
+The MTProto boundary is synthetic in this race. No main service was
+stopped or restarted.
+
+The built shell reuses the successful main checkout's compiled assets;
+a private rebuild stalled, so the existing CSP allowlist restricts
+socket access and the dedicated QA client tests real private Reverb
+separately. This does not certify the compiled application's Reverb
+configuration for deployment. No dependencies or production .env
+contents changed; SSR is disabled only in the disposable QA copy.
+
+Remaining: actual WebAuthn registration/confirmation with an
+authenticator (only passkey UI and previous Fortify password-confirmation
+tests are verified here); full authenticated built UI and active
+media/preview under CSP in Firefox/WebKitGTK, actual Safari/iOS, wider
+visual/accessibility coverage, deployment TLS and CSP/Realtime
+configuration. CSP enforcement on the main installation and the
+public encrypted-sharing gate remain unchanged. The independent
+cryptographic review and penetration test remain required.

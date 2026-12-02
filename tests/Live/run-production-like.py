@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import time
+import threading
 import urllib.request
 
 sys.dont_write_bytecode = True
@@ -127,6 +128,10 @@ try:
         "CHROME_BIN":shutil.which("chromium"),"BCRYPT_ROUNDS":"4",
     })
     if args.grant_race:
+        # Reuse the already-built assets. CSP restricts connections to the
+        # isolated app and Reverb origin, not the compiled production endpoint.
+        shutil.copy2(source/"public/browser-downloads-sw.js", root/"public/browser-downloads-sw.js")
+        replace("config/inertia.php", "'enabled' => true", "'enabled' => false")
         env.update(ROXI_CSP_MODE="enforce", ROXI_CSP_CONNECT_ORIGINS=f"ws://127.0.0.1:{reverb}",
                    REVERB_ALLOWED_ORIGINS="127.0.0.1")
     if args.stress:
@@ -166,7 +171,22 @@ try:
     browser = subprocess.Popen(["node","tests/Live/encrypted-sharing-browser.mjs"],cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=browser_log,text=True,start_new_session=True)
     browser_log.close()
     processes.append(("browser",browser))
-    stdout,_ = browser.communicate(json.dumps(config)+"\n",timeout=1000)
+    offline_stop = threading.Event()
+    def stop_private_web_for_offline():
+        while not offline_stop.wait(.1):
+            if (root/"browser-offline").is_file():
+                if octane.poll() is None:
+                    os.killpg(octane.pid, signal.SIGTERM)
+                return
+    outage = threading.Thread(target=stop_private_web_for_offline, daemon=True) if args.grant_race else None
+    if outage:
+        outage.start()
+    try:
+        stdout,_ = browser.communicate(json.dumps(config)+"\n",timeout=1000)
+    finally:
+        offline_stop.set()
+        if outage:
+            outage.join(timeout=5)
     result = json.loads(stdout.strip().splitlines()[-1])
     print("Browser result:",json.dumps(result),flush=True)
     if browser.returncode != 0 or result.get("passed") is not True:
