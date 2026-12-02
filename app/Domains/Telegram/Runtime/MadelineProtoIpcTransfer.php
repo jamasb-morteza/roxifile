@@ -20,9 +20,9 @@ use function Amp\async;
  */
 final class MadelineProtoIpcTransfer
 {
-    public function __construct(private readonly Client $client) {}
+    public function __construct(private readonly Client $client, private readonly ?PersonalSessionActivity $activity = null) {}
 
-    public static function forApi(API $api): self
+    public static function forApi(API $api, ?PersonalSessionActivity $activity = null): self
     {
         if (! $api->isIpc()) {
             throw new LogicException('Expected an active MadelineProto IPC session.');
@@ -33,7 +33,7 @@ final class MadelineProtoIpcTransfer
             throw new LogicException('Expected an active MadelineProto IPC client.');
         }
 
-        return new self($client);
+        return new self($client, $activity);
     }
 
     /** @return array<string, mixed> */
@@ -68,7 +68,15 @@ final class MadelineProtoIpcTransfer
             // The remote process has the same absolute deadline. Allow five
             // seconds for the IPC acknowledgement, but never block the worker
             // indefinitely if the daemon disappears or the response is lost.
-            return async(fn () => $this->client->__call($method, $wrapper))
+            $release = $this->activity?->retain();
+
+            return async(function () use ($method, $wrapper, $release): mixed {
+                try {
+                    return $this->client->__call($method, $wrapper);
+                } finally {
+                    $release?->__invoke();
+                }
+            })
                 ->ignore()->await(new TimeoutCancellation($deadline->remainingSeconds() + 5));
         } catch (Throwable $exception) {
             // IPC exception serialization can lose the original TimeoutException.

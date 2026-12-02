@@ -28,11 +28,14 @@ use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
+use App\Domains\Telegram\Runtime\PersonalSessionActivity;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
+use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\WorkerHealth;
+use App\Domains\Telegram\Runtime\WorkerLock;
 use App\Domains\Telegram\StorageManager;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use danog\MadelineProto\API;
@@ -568,13 +571,18 @@ class EncryptedSharingIsolatedTest extends TestCase
             'resumable-upload.allow_plaintext' => false, 'resumable-upload.forward_enabled' => true,
             'resumable-upload.part_timeout_seconds' => 300, 'resumable-upload.publication_enabled' => false]);
         $session = new QaMtprotoSession($state);
+        $lock = null;
+        $previousLock = RoxiEventHandler::$lock;
         $record = null;
         $upload = null;
         $journal = $state.'/pending.json';
         try {
             $interrupt = getenv('ROXI_QA_INTERRUPT_DIRECTION') === 'upload';
             if ($interrupt) {
-                config(['resumable-upload.part_timeout_seconds' => 90]);
+                config(['resumable-upload.part_timeout_seconds' => 90, 'resumable-upload.auto_reconnect_enabled' => true]);
+                $lock = new WorkerLock('native-pipeline-reconnect-qa', 600);
+                $this->assertTrue($lock->acquire());
+                RoxiEventHandler::$lock = $lock;
             }
             $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null,
                 interruptDirection: $interrupt ? 'upload' : null, fixtureBytes: 3145745);
@@ -587,9 +595,21 @@ class EncryptedSharingIsolatedTest extends TestCase
                 'method' => TelegramMethod::Personal, 'chat_id' => $self, 'encryption_mode' => 'contents',
             ]);
             $sessionName = app(PersonalTelegramRuntimeManager::class)->sessionNameFor($account);
-            $factory = new class($api, $sessionName) extends MadelineProtoFactory
+            $factory = new class($api, $sessionName, $session) extends MadelineProtoFactory
             {
-                public function __construct(private readonly API $api, private readonly string $allowed) {}
+                public int $restarts = 0;
+
+                public function __construct(private readonly API $api, private readonly string $allowed, private readonly QaMtprotoSession $qa) {}
+
+                public function restartPersonal(API $api, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity, callable $assertOwnership): void
+                {
+                    if ($session !== $this->allowed || $api !== $this->qa->personalApi()) {
+                        throw new \RuntimeException('Unexpected QA reconnect session.');
+                    }
+                    parent::restartPersonal($api, $api->getSessionName(), $expectedSelf, $deadline, $activity, $assertOwnership);
+                    $this->restarts++;
+                    fwrite(STDERR, "QA automatic exclusive reconnect verified fresh IPC startup and identity.\n");
+                }
 
                 public function makePersonal(array $config, string $session): API
                 {
@@ -646,9 +666,8 @@ class EncryptedSharingIsolatedTest extends TestCase
                     $this->assertSame(0, $upload->telegram_acked_bytes);
                     $this->assertSame($part, $upload->offset);
                     $this->assertNull($upload->telegram_lease_token);
-                    $session->restartPipelineIpc();
                     $restarted = true;
-                    fwrite(STDERR, "QA controlled reconnect after durable retry checkpoint.\n");
+                    fwrite(STDERR, "QA durable retry checkpoint; awaiting automatic reconnect.\n");
                 }
                 \Amp\delay(1, cancellation: $deadline);
             } while (true);
@@ -661,6 +680,7 @@ class EncryptedSharingIsolatedTest extends TestCase
                     $this->assertSame($pendingId, $upload->telegram_file_id);
                     $this->assertSame([$pendingDigest], $upload->telegram_part_digests);
                     $this->assertSame(1, $upload->telegram_generation);
+                    $this->assertSame(1, $factory->restarts);
                 }
             }
             $this->assertSame('receiving', $upload->state);
@@ -856,7 +876,12 @@ class EncryptedSharingIsolatedTest extends TestCase
                     }
                 }
             } finally {
-                $session->restoreTransport();
+                try {
+                    $session->restoreTransport();
+                } finally {
+                    RoxiEventHandler::$lock = $previousLock;
+                    $lock?->release();
+                }
             }
         }
     }

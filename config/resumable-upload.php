@@ -4,6 +4,7 @@ return [
     // Candidate ingress, temporary-part forwarding and fenced publication; frontend not enabled.
     'enabled' => (bool) env('ROXI_TUS_ENABLED', false),
     'publication_enabled' => (bool) env('ROXI_TUS_PUBLICATION_ENABLED', false),
+    'auto_reconnect_enabled' => (bool) env('ROXI_TUS_AUTO_RECONNECT_ENABLED', false),
     'forward_enabled' => (bool) env('ROXI_TUS_FORWARD_ENABLED', false),
     'part_timeout_seconds' => (int) env('ROXI_TUS_PART_TIMEOUT_SECONDS', 90),
     'max_part_attempts' => (int) env('ROXI_TUS_MAX_PART_ATTEMPTS', 5),

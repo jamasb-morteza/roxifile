@@ -31,6 +31,10 @@ class ErrorClassifier
             return self::classify($e->getPrevious());
         }
 
+        if ($e instanceof PersonalSessionBusy) {
+            return new RetryDecision(retryable: true, delaySeconds: 5, kind: 'session_busy');
+        }
+
         if ($e instanceof ChannelException || $e instanceof ConnectException || $e instanceof NothingInTheSocketException) {
             return new RetryDecision(retryable: true, delaySeconds: 5, kind: 'network');
         }

@@ -70,7 +70,7 @@ class MusicDiscoveryRequestHandler
             return $operation($this->roxi->getDialogIds(...), $this->roxi->methodCallAsyncRead(...), $this->roxi->client()->getId(...), $this->roxi->downloadToResponse(...));
         }
 
-        return $this->personal->musicOperation($account, function (API $api) use ($operation): Response {
+        return $this->personal->musicOperation($account, function (API $api, PersonalSessionActivity $activity) use ($operation): Response {
             return $operation(
                 $api->getDialogIds(...),
                 static function (string $method, array $args) use ($api): array {
@@ -79,7 +79,9 @@ class MusicDiscoveryRequestHandler
                     return $api->{$namespace}->{$name}(...$args);
                 },
                 $api->getId(...),
-                static fn ($media, $request, $size, $mime, $name) => $api->downloadToResponse($media, $request, null, $size, $mime, $name),
+                static fn ($media, $request, $size, $mime, $name) => config('resumable-upload.auto_reconnect_enabled')
+                    ? TrackedPersonalMusicStream::response($api, $media, $request, $size, $mime, $name, $activity)
+                    : $api->downloadToResponse($media, $request, null, $size, $mime, $name),
             );
         });
     }

@@ -2105,3 +2105,93 @@ finalization remain D.6 gates. Candidate flags remain false.
 
 Targeted PHP 70 tests/787 assertions; full PHPUnit 903 total
 (894 passed, 9 skipped), 8,202 assertions. PHPStan and Pint passed.
+
+
+### Automatic exclusive personal-session reconnect
+
+The independently disabled candidate flag is
+ROXI_TUS_AUTO_RECONNECT_ENABLED=false. All existing native ingress,
+forwarding, encryption and publication gates stay false. When enabled
+in a worker process, each owner-scoped personal session has independent
+activity state. Login, revoke, verification, upload/download/delete,
+music discovery/copy and part/publication calls enter/leave the same
+state. Native and legacy bounded IPC adapters retain activity until the
+actual asynchronous call finishes, even when their caller times out.
+When enabled, personal music range responses use the existing vendor
+range/header calculation with a tracked pipe producer; HTTP response
+disposal closes the source but does not release activity until the
+download producer returns. With the new flag off the existing
+downloadToResponse path remains unchanged. This assumes config is
+fixed for a worker's lifetime.
+
+Only temporary-part transport failures classified as network/timeout
+request automatic restart. On the next eligible part attempt, acquire
+exclusive process-local activity when no same-session operation or
+detached future remains and refresh the current Roxi worker lock.
+While draining, the coordinator records session_busy, releases the
+part lease and retries after five seconds, refunding only that fenced
+claim's attempt increment. The upload TTL and quota still apply.
+New same-session operations cannot start during the exclusive restart.
+Other sessions are independent. Require matching session path,
+authorized non-bot self identity and existing IPC startup state;
+request restart and wait for a different vendor startup ID. Verify
+the live self via users.getUsers, authorization state and unchanged
+proxy/framing/transport fingerprint before releasing exclusivity.
+Use the remaining monotonic attempt deadline and track any outstanding
+verification future. No automatic proxy change, direct fallback,
+logout, new login, or session-file deletion. Thirty-second cooldown
+between restarts; any failed restart/verification quarantines that
+session in the current worker, until a controlled worker restart.
+A legacy/publication network failure with uncertain completion inhibits
+future automatic restarts for that session for the worker lifetime.
+Publication/reconciliation does not request automatic restart or
+retry sendMedia; previous write-ahead send safeguards are unchanged.
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-publication-interrupted
+```
+
+Actual dedicated QA account and real loopback TCP fault relay,
+application worker consumer and in-memory isolated database.
+The fixture maps only the verified disposable QA session to the
+production factory restart method and acquires an isolated WorkerLock.
+TCP cut after 65,716 bytes, original timeout classification preserved,
+durable pending digest/file ID, released lease and zero ACK cursor.
+The new application reconnect path, not the QA manual restart,
+restarted the IPC daemon, verified a fresh startup ID/live account
+and original route. One automatic restart, 8 relay connections,
+80,391 recovered bytes at threshold; first part ACK at 130.83s
+before remaining ingress. Original file ID, pending SHA-256 and
+generation 1 retained. Completed both parts, real uploadMedia and
+sendMedia. Deliberately discarded publication response and separately
+used the existing explicit QA IPC restart for read-only reconciliation.
+Exactly one real matching message, one local File and FileOperation;
+524,305 bytes exact ciphertext and authenticated plaintext recovered,
+spool/receipt retirement and verified remote message deletion passed.
+Original QA route restored, no pending journal, private sandbox
+removed. PHPUnit 1/69 assertions, 151.943s; launcher (including
+preceding unit tests) 158.32s exit 0.
+
+Unit coverage: same/different session concurrency, cooldown, exclusive
+activity through detached futures, quarantine, uncertain legacy
+inhibition, actual pipe producer completion after body disposal,
+range headers/bytes and timeout-detached native RPC. Feature coverage:
+four consecutive busy deferrals preserve a two-attempt budget and
+durable file ID/digest/offset; second actual network attempt succeeds.
+Targeted final 119/1,362 assertions; full PHPUnit 911 total
+(902 passed, 9 skipped), 8,272 assertions before the final
+default-off legacy music path selection; targeted regression
+rerun after that selection. Isolated PostgreSQL HTTP 83/1,751 and
+24 independent concurrency checks; PHPStan/Pint passed.
+
+Limitations: activity state is process-local, not an inventory of
+remote IPC calls left by a crashed prior worker or external clients.
+A never-settling detached RPC intentionally blocks automatic restart
+rather than guessing it is safe; it may require operator intervention.
+No forced interruption of streams to make progress. This run proves
+autonomous reconnect of a drained dedicated personal session; the
+concurrent producer tests are synthetic and not a real browser
+playing a song during the fault. Cross-process IPC ownership/fencing,
+live concurrent music/transfer QA, actual expired parts, route change,
+native system account and larger live finalization remain release
+gates. D.6 is not complete.

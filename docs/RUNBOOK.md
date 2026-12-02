@@ -274,6 +274,22 @@ preserve downloadability. Telegram documents a larger sendDocument limit, a
 20 MB getFile limit, and deleteMessage age/permission restrictions; verification
 cannot promise future deletion. See the [official Bot API](https://core.telegram.org/bots/api#deleteMessage).
 
+### Native tus personal IPC reconnect candidate
+
+`ROXI_TUS_AUTO_RECONNECT_ENABLED=false` is the default.
+Do not enable it outside isolated QA until the remaining live and
+cross-process ownership checks pass. Automatic restart applies only to
+temporary-part retries with current worker ownership and an idle
+personal session; it does not restart the system Roxi daemon or replay
+a publication. `session_busy` is a five-second deferral that does not
+consume the network attempt budget; it can persist while another
+download/stream or detached IPC future remains active. A failed
+verification quarantines the session in the current worker. Review
+sanitized failure diagnostics, preserve transfer checkpoints, and
+drain active requests before a controlled worker restart. Never kill
+a shared daemon or bypass the configured proxy to clear the state.
+A worker restart is required for a config change.
+
 ### Native tus publication retirement
 
 Keep the documented Laravel scheduler running. The

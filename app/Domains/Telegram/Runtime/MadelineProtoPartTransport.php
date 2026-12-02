@@ -30,7 +30,7 @@ class MadelineProtoPartTransport
         }
         if ($connection->method === TelegramMethod::Personal && $account->method === TelegramMethod::Personal
             && ! $account->is_system && $account->user_id === $connection->user_id) {
-            return $this->personal->partOperation($account, fn (API $api): bool => $this->sendViaApi($api, $prepare, $deadline, $connection->chat_id));
+            return $this->personal->partOperation($account, fn (API $api, PersonalSessionActivity $activity): bool => $this->sendViaApi($api, $prepare, $deadline, $connection->chat_id, activity: $activity), $connection->chat_id, $deadline);
         }
         if (in_array($connection->method, [TelegramMethod::Roxi, TelegramMethod::Invite], true)
             && $account->method === TelegramMethod::Roxi && $account->is_system) {
@@ -49,7 +49,7 @@ class MadelineProtoPartTransport
         }
         if ($connection->method === TelegramMethod::Personal && $account->method === TelegramMethod::Personal
             && ! $account->is_system && $account->user_id === $connection->user_id) {
-            return $this->personal->partOperation($account, fn (API $api): bool => $this->sendViaApi($api, $operation, $deadline, $connection->chat_id, true));
+            return $this->personal->partOperation($account, fn (API $api, PersonalSessionActivity $activity): bool => $this->sendViaApi($api, $operation, $deadline, $connection->chat_id, true, $activity), deadline: $deadline);
         }
         if (in_array($connection->method, [TelegramMethod::Roxi, TelegramMethod::Invite], true)
             && $account->method === TelegramMethod::Roxi && $account->is_system) {
@@ -60,7 +60,7 @@ class MadelineProtoPartTransport
     }
 
     /** @param callable(int, int, string, callable): mixed $prepare */
-    public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf, bool $publication = false): bool
+    public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf, bool $publication = false, ?PersonalSessionActivity $activity = null): bool
     {
         if (! $api->isIpc()) {
             throw new RuntimeException('Expected an existing personal IPC session.');
@@ -70,7 +70,7 @@ class MadelineProtoPartTransport
             throw new RuntimeNotAvailable('Personal IPC temporarily unavailable.');
         }
         $call = static fn (string $method, array $args): mixed => self::awaitIpcCall(
-            fn () => $client->__call($method, $args), $deadline,
+            fn () => $client->__call($method, $args), $deadline, $activity,
         );
         $self = $call('getSelf', []);
         if (! is_array($self) || ! is_int($self['id'] ?? null)
@@ -131,11 +131,18 @@ class MadelineProtoPartTransport
      * an otherwise ambiguous cancellation retryable; preserve all other
      * failures (including authorization and integrity errors).
      */
-    public static function awaitIpcCall(callable $call, MadelineProtoTransferDeadline $deadline): mixed
+    public static function awaitIpcCall(callable $call, MadelineProtoTransferDeadline $deadline, ?PersonalSessionActivity $activity = null): mixed
     {
         $deadline->throwIfRequested();
         try {
-            $result = async(fn () => $call())->ignore()
+            $release = $activity?->retain();
+            $result = async(static function () use ($call, $release): mixed {
+                try {
+                    return $call();
+                } finally {
+                    $release?->__invoke();
+                }
+            })->ignore()
                 ->await(new TimeoutCancellation(max(0.001, $deadline->remainingSeconds() + 5)));
         } catch (CancelledException $error) {
             $deadline->throwIfRequested();

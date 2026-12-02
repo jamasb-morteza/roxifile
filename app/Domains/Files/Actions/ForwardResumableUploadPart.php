@@ -20,6 +20,7 @@ use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\ErrorClassifier;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
+use App\Domains\Telegram\Runtime\PersonalSessionBusy;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\RPCErrorException;
@@ -187,7 +188,7 @@ final class ForwardResumableUploadPart
                     ? new RetryDecision(retryable: false, delaySeconds: null, kind: 'generation_exhausted')
                     : ErrorClassifier::classify($error));
             $this->recordTransportFailure($claim, $error, $decision->kind);
-            DB::transaction(function () use ($claim, $decision, $recovery, $redirect): void {
+            DB::transaction(function () use ($claim, $decision, $recovery, $redirect, $error): void {
                 $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                     ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
                 if ($upload === null) {
@@ -195,6 +196,12 @@ final class ForwardResumableUploadPart
                 }
                 if ($this->invalidated) {
                     return;
+                }
+                // Waiting for same-session activity is not a network attempt.
+                // The claim is fenced, so refund only the increment made by it.
+                $deferred = $error instanceof PersonalSessionBusy;
+                if ($deferred) {
+                    $upload->telegram_attempts = max(0, $upload->telegram_attempts - 1);
                 }
                 $retry = $upload->state !== 'retiring' && $decision->retryable && $upload->telegram_attempts < $this->maxAttempts();
                 $kind = $decision->kind;
@@ -206,7 +213,7 @@ final class ForwardResumableUploadPart
                         $upload->forceFill(['telegram_recovery_reason' => $recovery, 'telegram_redirect_dc' => $redirect]);
                     }
                 }
-                $delay = max(5 * 2 ** min(6, max(0, $upload->telegram_attempts - 1)), $decision->delaySeconds ?? 0);
+                $delay = $deferred ? 5 : max(5 * 2 ** min(6, max(0, $upload->telegram_attempts - 1)), $decision->delaySeconds ?? 0);
                 $upload->forceFill(['telegram_state' => $retry ? 'retrying' : 'failed', 'telegram_error' => $kind,
                     'telegram_available_at' => $retry ? now()->addSeconds($delay) : null,
                     'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();

@@ -4,13 +4,19 @@ namespace App\Domains\Telegram\Runtime;
 
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use danog\MadelineProto\API;
+use danog\MadelineProto\Ipc\Client;
 use danog\MadelineProto\Logger;
+use danog\MadelineProto\MTProto\SpecialMethodType;
 use danog\MadelineProto\Settings;
 use danog\MadelineProto\Settings\AppInfo;
+use danog\MadelineProto\Settings\Connection;
 use danog\MadelineProto\Settings\Database\Postgres;
 use danog\MadelineProto\Stream\Proxy\HttpProxy;
 use danog\MadelineProto\Stream\Proxy\SocksProxy;
 use LogicException;
+use RuntimeException;
+
+use function Amp\delay;
 
 /**
  * Builds MadelineProto settings from config/telegram.php.
@@ -119,5 +125,70 @@ class MadelineProtoFactory
     public function makePersonal(array $config, string $session): API
     {
         return new API($session, $this->buildPersonal($config, $session));
+    }
+
+    /**
+     * Restart only an already authenticated, owner-scoped IPC daemon.
+     * Caller holds exclusive activity and verifies worker ownership.
+     *
+     * @param  callable(): void  $assertOwnership
+     */
+    public function restartPersonal(API $api, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity, callable $assertOwnership): void
+    {
+        $call = static fn (callable $rpc): mixed => MadelineProtoPartTransport::awaitIpcCall($rpc, $deadline, $activity);
+        $assertOwnership();
+        if (! $api->isIpc() || $call($api->getSessionName(...)) !== $session) {
+            throw new RuntimeException('Unexpected personal IPC session.');
+        }
+        $client = Client::giveInstanceBySession($session);
+        if (! $client instanceof Client) {
+            throw new RuntimeNotAvailable('Personal IPC temporarily unavailable.');
+        }
+        $rpc = static fn (string $method, array $args = []): mixed => $call(fn () => $client->__call($method, $args));
+        $self = $rpc('getSelf');
+        if ($rpc('getAuthorization') !== API::LOGGED_IN || ! is_array($self) || ($self['id'] ?? null) !== $expectedSelf
+            || ($self['bot'] ?? false)) {
+            throw new RuntimeException('Personal reconnect identity mismatch.');
+        }
+        $settings = $rpc('getSettings');
+        if (! $settings instanceof Settings) {
+            throw new RuntimeException('Personal reconnect settings unavailable.');
+        }
+        $route = $this->reconnectRoute($settings->getConnection());
+        $paths = $client->getSession();
+        $previous = $call($paths->getIpcState(...));
+        if ($previous === null || $previous->getException() !== null) {
+            throw new RuntimeNotAvailable('Personal IPC startup state temporarily unavailable.');
+        }
+        $assertOwnership();
+        $rpc('restart');
+        // Wait for a different daemon startup ID, not merely a delay or a
+        // cached getSelf reply from the process being restarted.
+        do {
+            delay(0.25, cancellation: $deadline);
+            $fresh = $call($paths->getIpcState(...));
+        } while ($fresh === null || $fresh->getStartupId() === $previous->getStartupId());
+        if ($fresh->getException() !== null) {
+            throw new RuntimeNotAvailable('Personal IPC restart temporarily unavailable.');
+        }
+        $assertOwnership();
+        $users = $rpc('methodCallAsyncRead', ['users.getUsers', [
+            'id' => [['_' => 'inputUserSelf']],
+            'specialMethodType' => SpecialMethodType::USER_RELATED,
+            'cancellation' => $deadline, 'timeout' => max(0.001, $deadline->remainingSeconds()), 'floodWaitLimit' => 0,
+        ], null]);
+        $settings = $rpc('getSettings');
+        if ($call(fn () => $api->getAuthorization()) !== API::LOGGED_IN || ($users[0]['id'] ?? null) !== $expectedSelf
+            || ($users[0]['bot'] ?? false) || ! $settings instanceof Settings || ! hash_equals($route, $this->reconnectRoute($settings->getConnection()))) {
+            throw new RuntimeException('Personal reconnect route or identity changed.');
+        }
+        $assertOwnership();
+        $deadline->throwIfRequested();
+    }
+
+    private function reconnectRoute(Connection $settings): string
+    {
+        return hash('sha256', serialize([$settings->getProxies(), $settings->getRetry(), $settings->getProtocol(),
+            $settings->getTransport(), $settings->getIpv6(), $settings->getTestMode(), $settings->getObfuscated()]));
     }
 }

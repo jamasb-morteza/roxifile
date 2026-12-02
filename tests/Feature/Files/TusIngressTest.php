@@ -17,6 +17,7 @@ use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
+use App\Domains\Telegram\Runtime\PersonalSessionBusy;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\RPCErrorException;
@@ -1362,5 +1363,50 @@ class TusIngressTest extends TestCase
         $action->forward($action->claim());
         $this->assertSame('published', $upload->fresh()->telegram_state);
         $this->assertSame(97, File::query()->sole()->telegram_message_id);
+    }
+
+    public function test_session_busy_deferral_preserves_part_attempt_budget_and_source(): void
+    {
+        $this->freezeTime();
+        $this->enableForwarding();
+        config(['resumable-upload.max_part_attempts' => 2]);
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $upload = ResumableUpload::query()->sole();
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->once()->andReturnUsing(function ($connection, $prepare) {
+            $prepare(123456, -4, str_repeat('a', 64));
+            throw new TimeoutException('QA first network attempt.');
+        });
+        $transport->shouldReceive('send')->times(4)->andThrow(new PersonalSessionBusy);
+        $transport->shouldReceive('send')->once()->andReturnUsing(function ($connection, $prepare) {
+            $prepare(123456, -4, str_repeat('a', 64));
+
+            return true;
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $action->forward($action->claim());
+        $upload->refresh();
+        $id = $upload->telegram_file_id;
+        $digest = $upload->telegram_pending_digest;
+        $this->assertSame(1, $upload->telegram_attempts);
+        for ($i = 0; $i < 4; $i++) {
+            $this->travel(6)->seconds();
+            $action->forward($action->claim());
+            $upload->refresh();
+            $this->assertSame('retrying', $upload->telegram_state);
+            $this->assertSame('session_busy', $upload->telegram_error);
+            $this->assertSame(1, $upload->telegram_attempts);
+            $this->assertSame($id, $upload->telegram_file_id);
+            $this->assertSame($digest, $upload->telegram_pending_digest);
+            $this->assertSame(8, $upload->offset);
+            $this->assertSame(0, $upload->telegram_acked_bytes);
+            $this->assertNull($upload->telegram_lease_token);
+        }
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame('parts_ready', $upload->fresh()->telegram_state);
+        $this->assertSame($id, $upload->fresh()->telegram_file_id);
+        $this->assertSame([$digest], $upload->fresh()->telegram_part_digests);
     }
 }
