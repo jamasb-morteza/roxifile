@@ -45,6 +45,7 @@ final class PipelinedUploadSpool
                 }
             }
             $spool->commit(['length' => $length, 'offset' => 0]);
+            $spool->syncDirectory(dirname($directory));
 
             return $spool;
         } catch (\Throwable $error) {
@@ -96,6 +97,21 @@ final class PipelinedUploadSpool
      */
     public function append(int $offset, string $bytes): int
     {
+        return $this->appendLocked($offset, $bytes, false);
+    }
+
+    /**
+     * Caller MUST hold the durable upload row lock. Database offset is
+     * authoritative; a checkpoint ahead of it is an uncommitted DB tail.
+     * Never expose that tail to a consumer before the DB commits.
+     */
+    public function appendAtDatabaseOffset(int $offset, string $bytes): int
+    {
+        return $this->appendLocked($offset, $bytes, true);
+    }
+
+    private function appendLocked(int $offset, string $bytes, bool $databaseOffset): int
+    {
         $count = strlen($bytes);
         if ($count === 0 || $count > self::MAX_CHUNK_BYTES) {
             throw new InvalidArgumentException('Invalid spool chunk size.');
@@ -109,7 +125,7 @@ final class PipelinedUploadSpool
                 throw new RuntimeException('Spool writer is busy.');
             }
             $state = $this->checkpoint();
-            if ($offset < 0 || $offset !== $state['offset']) {
+            if ($offset < 0 || $offset > $state['offset'] || (! $databaseOffset && $offset !== $state['offset'])) {
                 throw new RuntimeException('Spool offset conflict.');
             }
             if ($count > $state['length'] - $offset) {
@@ -139,7 +155,7 @@ final class PipelinedUploadSpool
             } finally {
                 fclose($payload);
             }
-            $state['offset'] += $count;
+            $state['offset'] = $offset + $count;
             $this->commit($state);
 
             return $state['offset'];
@@ -199,6 +215,7 @@ final class PipelinedUploadSpool
             if (! rename($temporary, $this->directory.'/checkpoint')) {
                 throw new RuntimeException('Cannot publish checkpoint.');
             }
+            $this->syncDirectory($this->directory);
         } finally {
             if (is_resource($file)) {
                 fclose($file);
@@ -206,6 +223,21 @@ final class PipelinedUploadSpool
             if (is_file($temporary)) {
                 unlink($temporary);
             }
+        }
+    }
+
+    private function syncDirectory(string $path): void
+    {
+        $directory = fopen($path, 'r');
+        if ($directory === false) {
+            throw new RuntimeException('Cannot open spool directory for sync.');
+        }
+        try {
+            if (! fsync($directory)) {
+                throw new RuntimeException('Cannot sync spool directory.');
+            }
+        } finally {
+            fclose($directory);
         }
     }
 

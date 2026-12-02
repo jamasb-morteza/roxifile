@@ -39,6 +39,7 @@ use App\Domains\Files\Http\Controllers\RetryFileOperationController;
 use App\Domains\Files\Http\Controllers\SavedFileSearchController;
 use App\Domains\Files\Http\Controllers\SetDirectoryTagsController;
 use App\Domains\Files\Http\Controllers\StreamDownloadFileController;
+use App\Domains\Files\Http\Controllers\TusUploadController;
 use App\Domains\Files\Http\Controllers\UpdateFileDescriptionController;
 use App\Domains\Files\Http\Controllers\UpdateProtectedMetadataController;
 use App\Domains\Files\Http\Controllers\UpdateTagController;
@@ -220,6 +221,14 @@ Route::middleware(['auth'])->group(function (): void {
     Route::delete('directories/{directory}/purge', PurgeDirectoryController::class)->name('directories.purge')->withTrashed();
 
     // ── Files ────────────────────────────────────────────────────────
+    Route::prefix('files/tus')->name('files.tus.')->group(function (): void {
+        Route::options('/', [TusUploadController::class, 'options'])->name('options');
+        Route::options('{upload}', [TusUploadController::class, 'options'])->whereUuid('upload')->name('resource-options');
+        Route::post('/', [TusUploadController::class, 'store'])->middleware('throttle:20,1,tus-create')->name('store');
+        Route::match(['HEAD'], '{upload}', [TusUploadController::class, 'head'])->whereUuid('upload')->middleware('throttle:120,1,tus-head')->name('head');
+        Route::patch('{upload}', [TusUploadController::class, 'patch'])->whereUuid('upload')->middleware('throttle:1200,1,tus-patch')->name('patch');
+        Route::delete('{upload}', [TusUploadController::class, 'destroy'])->whereUuid('upload')->middleware('throttle:60,1,tus-delete')->name('destroy');
+    });
     Route::post('files/upload', UploadFileController::class)->middleware('throttle:20,1')->name('files.upload');
     Route::post('files/{file}/prepare-download', PrepareDownloadController::class)->middleware('throttle:30,1')->name('files.prepare-download');
     Route::get('files/{file}/stream-download', StreamDownloadFileController::class)->middleware('throttle:30,1')->name('files.stream-download');

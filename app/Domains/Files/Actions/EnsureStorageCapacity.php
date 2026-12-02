@@ -4,6 +4,7 @@ namespace App\Domains\Files\Actions;
 
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramImportRequest;
 
@@ -18,17 +19,20 @@ class EnsureStorageCapacity
         $used = (int) File::withTrashed()->where('user_id', $user->id)->where('status', '!=', 'failed')->sum('size');
         $imports = TelegramImportRequest::query()->where('user_id', $user->id)->whereIn('state', ['copying', 'uncertain', 'conflict', 'cancelling']);
         $used += (int) (clone $imports)->sum('size');
+        $uploads = ResumableUpload::query()->where('user_id', $user->id);
+        $ingressBytes = (int) (clone $uploads)->sum('length');
+        $used += $ingressBytes;
         if ($used + $additionalBytes > (int) config('telegram.storage.max_user_bytes', 10 * 1024 ** 3)) {
             throw new \InvalidArgumentException('Your storage limit has been reached. Permanently delete files to free space.');
         }
         $active = FileOperation::query()->where('user_id', $user->id)
             ->whereIn('status', ['pending', 'processing', 'uploading', 'downloading', 'retrying', 'needs_review'])->count();
-        $active += $imports->count();
+        $active += $imports->count() + $uploads->count();
         if ($active >= (int) config('telegram.storage.max_active_operations', 10)) {
             throw new \InvalidArgumentException('Too many transfers are active. Wait for them to finish before starting another.');
         }
         $reserved = (int) FileOperation::query()->where('user_id', $user->id)->sum('reserved_temp_bytes');
-        if ($reserved + $temporaryBytes > (int) config('telegram.storage.max_temp_user_bytes', 2 * 1024 ** 3)) {
+        if ($reserved + $ingressBytes + $temporaryBytes > (int) config('telegram.storage.max_temp_user_bytes', 2 * 1024 ** 3)) {
             throw new \InvalidArgumentException('Your temporary transfer space is full. Wait for active transfers to finish.');
         }
     }

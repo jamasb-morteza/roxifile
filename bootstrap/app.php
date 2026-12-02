@@ -47,11 +47,12 @@ return Application::configure(basePath: dirname(__DIR__))
         $vaultSurface = static fn (Request $request): bool => $request->is(
             'files', 'files/*/protected-metadata', 'telegram/connections', 'telegram/connections/*/encryption',
         );
-        $sensitiveSurface = static fn (Request $request): bool => $sharingSurface($request) || $vaultSurface($request);
+        $tusSurface = static fn (Request $request): bool => $request->is('files/tus', 'files/tus/*');
+        $sensitiveSurface = static fn (Request $request): bool => $sharingSurface($request) || $vaultSurface($request) || $tusSurface($request);
         $sharingApi = static fn (Request $request): bool => $sharingSurface($request)
             && ! ($request->isMethod('GET') && $request->is('encrypted-grants/manage', 'encrypted-collections/manage', 'settings/sharing-devices', 'settings/trusted-recipients'));
         $exceptions->shouldRenderJsonWhen(
-            fn (Request $request) => $sharingApi($request) || $request->is('api/*') || $request->expectsJson(),
+            fn (Request $request) => $tusSurface($request) || $sharingApi($request) || $request->is('api/*') || $request->expectsJson(),
         );
         $neverFlash = ['current_password', 'password', 'password_confirmation', 'proof', 'sender_card', 'recipient_card',
             'signed_envelope', 'presentation_manifest', 'metadata_sidecar', 'protected_metadata', 'previous_metadata', 'vault_envelope',
@@ -71,9 +72,18 @@ return Application::configure(basePath: dirname(__DIR__))
 
             return false;
         });
-        $exceptions->respond(function (Response $response, Throwable $exception, Request $request) use ($sharingApi, $sharingSurface, $sensitiveSurface): Response {
+        $exceptions->respond(function (Response $response, Throwable $exception, Request $request) use ($sharingApi, $sharingSurface, $sensitiveSurface, $tusSurface): Response {
             if (! $sensitiveSurface($request)) {
                 return $response;
+            }
+            if ($tusSurface($request)) {
+                $response = response('', $response->getStatusCode(), array_filter([
+                    'Retry-After' => $response->headers->get('Retry-After'),
+                ]));
+                $response->headers->set('Tus-Resumable', '1.0.0');
+                $response->headers->set('Tus-Version', '1.0.0');
+
+                return ProtectSharingResponse::apply($response);
             }
             if ($response->getStatusCode() >= 500) {
                 $message = $sharingSurface($request) ? 'Sharing operation failed.' : 'Vault operation failed.';

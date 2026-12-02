@@ -1129,3 +1129,129 @@ exercises the eventual HTTP ingress stack, multi-user production load,
 full big-file finalization, Telegram temporary part expiry, storage
 power loss or real encrypted-browser resume. No new dependency,
 production route or release flag has been enabled.
+
+
+## FILE-10B — Native tus ingress candidate
+
+The first native Laravel ingress implementation is available as an
+inactive candidate. No tusd, PHP package, frontend dependency or
+Telegram publication is introduced. Existing multipart upload remains
+the working default. The workstation migration was applied after
+regressions passed and no active/queued operations were observed;
+both flags remain false. Local services were restarted, TLS health
+returned 200 with explicit certificate verification, Horizon reported
+running and all four services active.
+
+### API and configuration
+
+Same-origin authenticated web routes retain the existing session
+authentication and CSRF middleware. A future client must supply
+its XSRF header on state-changing requests. OPTIONS at the collection
+and resource returns supported version/extension/maximum. POST
+creates a reservation using Tus-Resumable: 1.0.0, Upload-Length
+(positive known byte length) and Upload-Metadata (canonical
+base64 values for connection_id, filename and optional directory_id).
+POST body must be empty; unsupported deferred length/concatenation
+are rejected. Location is relative to the application. HEAD returns
+Upload-Offset, Upload-Length, Upload-Metadata and Upload-Expires.
+PATCH takes Upload-Offset and application/offset+octet-stream,
+limits the request to 4 MiB and responds 204 with the committed
+offset. A stale offset returns 409. DELETE retires the reservation
+and deletes only the associated private spool. Successful responses
+are private/no-store; exceptions on this surface are reduced to
+empty protocol error responses. Unsupported version is 412,
+oversize 413, wrong PATCH media type 415, exhausted global
+capacity 507. Expired/retiring resources are 410 until removed,
+then 404. Absolute expiration is set at creation.
+
+```dotenv
+ROXI_TUS_ENABLED=false
+ROXI_TUS_ALLOW_PLAINTEXT=false
+ROXI_TUS_MAX_GLOBAL_BYTES=4294967296
+ROXI_TUS_MIN_FREE_BYTES=67108864
+ROXI_TUS_TTL_HOURS=24
+```
+
+These settings are intentionally not a production launch configuration.
+The candidate only admits unencrypted non-Bot connected destinations
+and rejects protected connections even if enabled. No server
+decryption is introduced. Protected metadata can exceed normal
+HTTP header limits, so the protected-upload registration contract
+must be designed separately before enabling it. Full-file hashing,
+zero-length uploads, optional checksum/concatenation/deferred-length
+extensions, and tus-js-client UI integration are not implemented
+in this step.
+
+### Durable state and reservation design
+
+Migration creates resumable_uploads and a singleton capacity-lock
+table. Creation serializes the native global cap and uses the
+existing user lock and capacity action; full declared length counts
+against the existing user storage, active-operation and temporary
+space budgets, including legacy uploads. Global cap covers native
+reservations only; the free-space check is conservative and not
+a physical OS reservation or a guarantee against concurrent external
+disk consumption. User/connection ownership and connected state,
+non-Bot method, destination account/chat identity and optional folder
+ownership are checked before each HEAD/PATCH. Reservation preserves
+the existing permanent connection encryption lock. Connection deletion
+is blocked while a native reservation exists. Account/destination
+records are not cascading FKs: the reservation must remain to
+account for private bytes until cleanup. Expired/deleted-owner/deleted-
+connection reservations are retired by files:cleanup-resumable-uploads
+(scheduled every five minutes); explicit termination remains possible
+after destination changes. Mark retiring in a committed transaction
+before deletion; keep reservation on cleanup failure, release only
+after safe deletion. Scheduler deployment and filesystem monitoring
+remain operator responsibilities.
+
+Storage uses a server-generated UUID directory under the private
+local disk, 0700 directories, 0600 payload and checkpoint. The app
+reads a bounded PATCH body before taking DB locks. A DB transaction
+locks the user, reservation and destination, then the spool writer
+uses an exclusive file lock. Payload/checkpoint files and directory
+entries are fsynced before offset publication in PostgreSQL.
+PostgreSQL is the authoritative client-visible offset. If a DB
+transaction fails after spool checkpoint publication, the next
+writer at the DB offset truncates the uncommitted tail and replaces
+it; missing committed bytes fail closed rather than returning a
+smaller offset. A process crash while creating the initial spool
+may leave an incomplete private directory; it fails closed and is
+eligible for explicit termination/expiry, not silently rebuilt.
+No power-loss certification or distributed filesystem support.
+The PoC read() trusts its local checkpoint; FILE-10C must introduce
+a DB-committed range reader and durable worker fencing before use
+with this ingress, since an ahead-of-DB local checkpoint is not
+safe to forward.
+
+Caddy templates bound tus request bodies to 4 MiB and remove
+Upload-Metadata and response Location from access logs in addition
+to existing sensitive fields. The installed Caddy/FrankenPHP binary
+adapted the configuration successfully. Application limit is
+verified by feature tests; real wire buffering, edge responses,
+timeouts, external reverse-proxy and Caddy logging of these exact
+new requests still require integration validation.
+
+### Verification
+
+```bash
+vendor/bin/phpunit tests/Feature/Files/TusIngressTest.php \
+  tests/Unit/PipelinedUploadSpoolTest.php tests/Feature/Files/UploadFlowTest.php
+tests/Concurrency/run-postgres.sh --http
+tests/Concurrency/run-postgres.sh
+```
+
+Targeted 37 tests/226 assertions, full suite 860 total (851 passed,
+9 skipped)/7613 assertions, exit 0. Targeted PHPStan and Pint passed.
+Isolated PostgreSQL HTTP kernel: 44 tests/1136 assertions, exit 0.
+This is application HTTP kernel, not real HTTP over sockets.
+Independent PostgreSQL processes contended on actual DB locks
+(pg_blocking_pids checked): global admission gave one 201 and one
+507; same-offset append one 204 and one 409, exact resumed SHA-256
+and reservation retirement. All 22 concurrency checks passed.
+The real HTTP Octane harness addition was blocked by the remote
+execution tool and the incomplete launcher edits were removed.
+No unverified harness is checked in. Real tus wire/client and
+browser retry validation, protected source admission, worker
+pipeline/finalization, and full release QA are still open. Neither
+candidate flag nor encrypted-sharing release gate was opened.

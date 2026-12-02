@@ -38,7 +38,7 @@ if [[ "$mode" == --http ]]; then
         TELEGRAM_APP_ID= TELEGRAM_API_HASH= TELEGRAM_DB_HOST=test-database-disabled TELEGRAM_DB_DATABASE=qa-disabled TELEGRAM_DB_USERNAME= TELEGRAM_DB_PASSWORD= TELEGRAM_UPLOAD_BRIDGE_URL=http://127.0.0.1:1 \
         ROXI_PG_TEST_ROOT="$root" php -d variables_order=EGPCS vendor/bin/phpunit --configuration "$root/http/phpunit.xml" --do-not-cache-result \
         --filter '^(?!.*test_gate_rejects_a_database_url_and_an_attached_database_even_with_test_configuration)' \
-        tests/Feature/Files/EncryptedGrantTest.php tests/Feature/Settings/SharingDeviceTest.php tests/Feature/Settings/SharingContactTest.php
+        tests/Feature/Files/EncryptedGrantTest.php tests/Feature/Settings/SharingDeviceTest.php tests/Feature/Settings/SharingContactTest.php tests/Feature/Files/TusIngressTest.php
     exit
 fi
 env -i PATH="$PATH" HOME="$HOME" APP_ENV=testing APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')" APP_DEBUG=false APP_CONFIG_CACHE="$root/config.php" APP_ROUTES_CACHE="$root/routes.php" APP_EVENTS_CACHE="$root/events.php" APP_PACKAGES_CACHE="$root/packages.php" APP_SERVICES_CACHE="$root/services.php" DB_CONNECTION=pgsql DB_DATABASE=roxi_concurrency DB_URL= DB_HOST="$root/socket" DB_PORT=55432 DB_USERNAME=roxi_test DB_PASSWORD= CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync BROADCAST_CONNECTION=null MAIL_MAILER=array LOG_CHANNEL=stderr BCRYPT_ROUNDS=4 ROXI_PG_TEST_ROOT="$root" php tests/Concurrency/encrypted-sharing.php

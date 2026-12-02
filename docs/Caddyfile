@@ -27,6 +27,9 @@
 				request>headers>Referer delete
 				request>headers>Authorization delete
 				request>headers>Cookie delete
+				request>headers>Upload-Metadata delete
+				resp_headers>Upload-Metadata delete
+				resp_headers>Location delete
 				resp_headers>Set-Cookie delete
 			}
 		}
@@ -42,6 +45,10 @@
 			X-Frame-Options DENY
 			X-Content-Type-Options nosniff
 			Referrer-Policy no-referrer
+		}
+		@tus path /files/tus /files/tus/*
+		request_body @tus {
+			max_size 4194304
 		}
 		root * "{$APP_PUBLIC_PATH}"
 		encode zstd br gzip

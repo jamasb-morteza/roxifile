@@ -4,6 +4,7 @@ namespace App\Domains\Telegram\Actions;
 
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Data\UpdateTelegramConnectionData;
 use App\Domains\Telegram\Enums\TelegramAccountStatus;
@@ -75,6 +76,9 @@ class ManageTelegramConnection
         $deleted = DB::transaction(function () use ($connection, $deleteFiles): bool {
             User::query()->whereKey($connection->user_id)->lockForUpdate()->firstOrFail();
             $connection = TelegramConnection::query()->lockForUpdate()->findOrFail($connection->id);
+            if (ResumableUpload::query()->where('telegram_connection_id', $connection->id)->exists()) {
+                throw new \InvalidArgumentException('Cancel resumable uploads before deleting this connection.');
+            }
             if (FileOperation::query()->where('telegram_connection_id', $connection->id)->whereNotIn('status', ['completed', 'cancelled', 'failed'])->exists()) {
                 throw new \InvalidArgumentException('Finish or cancel active transfers before deleting this connection.');
             }

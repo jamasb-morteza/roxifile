@@ -2,8 +2,11 @@
 
 declare(strict_types=1);
 
+use App\Domains\Files\Actions\ManageResumableUpload;
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
+use App\Domains\Files\Data\CreateResumableUploadData;
 use App\Domains\Files\Models\File;
+use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\EncryptedGrantTransactions;
 use App\Domains\Identity\Actions\ManageSharingContacts;
 use App\Domains\Identity\Actions\ManageSharingDevices;
@@ -84,6 +87,19 @@ function runOperation(array $job): array
     try {
         // Device proof rejection must commit challenge consumption, not be
         // rolled back by an extra transaction in this test harness.
+        if (in_array($job['kind'], ['tus-create', 'tus-patch'], true)) {
+            config(['resumable-upload.allow_plaintext' => true, 'resumable-upload.max_global_bytes' => 10]);
+            $action = app(ManageResumableUpload::class);
+            $user = User::findOrFail($job['user']);
+            if ($job['kind'] === 'tus-create') {
+                $action->create($user, new CreateResumableUploadData(8, $job['connection'], null, 'fixture.bin', ''));
+
+                return ['status' => 201];
+            }
+            $action->append($user, $job['upload'], 0, 'abcd');
+
+            return ['status' => 204];
+        }
         if ($job['kind'] === 'device-finish') {
             app(ManageSharingDevices::class)->finish(
                 User::findOrFail($job['user']), $job['scope'], $job['session'],
@@ -443,5 +459,31 @@ check(DB::table('encrypted_grant_events')->where('grant_id', $deviceGrant)->wher
 pass('real device retirement erases delivery material before waiting PostgreSQL charge');
 check(! DB::table('sharing_contact_cards')->where('digest', $rotation['digest'])->exists(), 'Revoked device published a card.');
 pass('real device revocation blocks waiting contact rotation');
+
+// Real action races with independent PostgreSQL sessions; no HTTP or Telegram.
+config(['resumable-upload.allow_plaintext' => true, 'resumable-upload.max_global_bytes' => 10]);
+$private = $root.'/storage/app/private';
+check(mkdir($private, 0700, true), 'Cannot create private fixture spool root.');
+check(config('filesystems.disks.local.root') === $private, 'Unexpected local storage path.');
+$tusJobs = [];
+for ($i = 0; $i < 2; $i++) {
+    $user = User::factory()->create();
+    $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
+    $tusJobs[] = ['kind' => 'tus-create', 'user' => $user->id, 'connection' => $connection->id];
+}
+check(race($tusJobs, fn () => DB::table('resumable_upload_capacity')->where('id', 1)->lockForUpdate()->first()) === [201, 507], 'Global tus reservation oversubscribed.');
+$upload = ResumableUpload::query()->sole();
+check($upload->length === 8 && $upload->offset === 0, 'Unexpected reserved length.');
+pass('real native tus admission: two users contend for global spool quota');
+$patch = ['kind' => 'tus-patch', 'user' => $upload->user_id, 'upload' => $upload->id];
+check(race([$patch, $patch], fn () => User::query()->whereKey($upload->user_id)->lockForUpdate()->firstOrFail()) === [204, 409], 'Concurrent tus PATCH accepted duplicate offset.');
+check($upload->fresh()->offset === 4, 'Duplicate writer advanced offset.');
+$action = app(ManageResumableUpload::class);
+$user = User::findOrFail($upload->user_id);
+$action->append($user, $upload->id, 4, 'efgh');
+check(hash_file('sha256', $private.'/tus-spool/'.$upload->id.'/payload') === hash('sha256', 'abcdefgh'), 'Resumed payload differs.');
+$action->terminate($user, $upload->id);
+check(ResumableUpload::query()->count() === 0 && ! file_exists($private.'/tus-spool/'.$upload->id), 'Retired spool not removed.');
+pass('real native tus PATCH: two competing writers, exact resume and retirement');
 
 echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;

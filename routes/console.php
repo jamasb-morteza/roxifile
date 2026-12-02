@@ -34,3 +34,5 @@ Schedule::command('telegram:recover-operations')->everyMinute()->onOneServer()->
 Schedule::command('telegram:cleanup-accounts')->everyMinute()->onOneServer()->withoutOverlapping();
 
 Schedule::command('horizon:snapshot')->everyFiveMinutes()->onOneServer()->withoutOverlapping();
+
+Schedule::command('files:cleanup-resumable-uploads')->everyFiveMinutes()->onOneServer()->withoutOverlapping();
