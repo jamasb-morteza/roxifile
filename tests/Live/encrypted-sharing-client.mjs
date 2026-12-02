@@ -1,3 +1,4 @@
+import { realServiceFetch } from './production-like-browser.mjs';
 import { qaBrowserBudget } from './qa-browser-budget.mjs';
 import {
     createVault,
@@ -50,6 +51,8 @@ const digest = async (blob) =>
         (b) => b.toString(16).padStart(2, '0'),
     ).join('');
 
+const signal = AbortSignal.timeout(qaBrowserBudget(live, plaintextSize).clientMs);
+const real = window.qaConfig.realServices ? realServiceFetch(originalFetch, window.qaConfig, () => role, signal) : null;
 window.fetch = async (path, options = {}) => {
     assert(
         typeof path === 'string' &&
@@ -57,6 +60,7 @@ window.fetch = async (path, options = {}) => {
             !path.startsWith('//'),
         'Unexpected browser request',
     );
+    if (real) return real.fetch(path, options);
     const headers = new Headers(options.headers);
     let body;
     if (options.body instanceof FormData) {
@@ -84,7 +88,6 @@ window.fetch = async (path, options = {}) => {
     });
     return response;
 };
-const signal = AbortSignal.timeout(qaBrowserBudget(live, plaintextSize).clientMs);
 async function api(path, method = 'GET', body) {
     const response = await fetch(path, {
         method,
@@ -243,6 +246,7 @@ async function run() {
                 'Stream resubmission failed',
             );
         }
+        if (real) source = await real.completed(source);
         const senderClient = encryptedGrantClient(
             a.identity,
             () => identities[role],
@@ -342,11 +346,12 @@ async function run() {
             'Metadata disclosure mismatch',
         );
         stage = 'independent recipient copy';
-        const copied = await recipientClient.saveCopy(
+        let copied = await recipientClient.saveCopy(
             opened,
             b.context.connectionId,
             b.credential,
         );
+        if (real) copied = await real.completed(copied);
         const copySource = await (
             await api('/encrypted-grants/source/' + copied.file_id)
         ).json();
@@ -369,6 +374,7 @@ async function run() {
         let preparation = await (
             await api('/files/' + copied.file_id + '/prepare-download', 'POST')
         ).json();
+        if (real) preparation = await real.completed(preparation);
         if (preparation.status === 'retrying') {
             const previousOperation = preparation.operation_id;
             preparation = await (
@@ -449,9 +455,11 @@ async function run() {
 
 run().then(
     () => {
-        window.qaResult = { passed: true };
+        window.qaResult = { passed: true, ...(real?.summary() ?? {}) };
+        real?.close();
     },
     (error) => {
+        real?.close();
         window.qaResult = {
             passed: false,
             error:

@@ -20,6 +20,7 @@ const send = (value) => process.stdout.write(JSON.stringify(value) + '\n');
 const initial = JSON.parse((await lines.next()).value);
 const token = randomBytes(32).toString('hex');
 const config = { ...initial, token };
+const page = initial.realServices ? '/__qa/' + token : '/__qa';
 const server = await createServer({
     root,
     configFile: false,
@@ -27,13 +28,20 @@ const server = await createServer({
     cacheDir: path.join(root, 'tmp/vite'),
     optimizeDeps: { noDiscovery: true },
     resolve: { alias: { '@': path.join(root, 'resources/js') } },
-    server: { host: '127.0.0.1', port: 0, watch: null },
+    server: {
+        host: '127.0.0.1', port: 0, watch: null,
+        ...(initial.realServices ? { fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/pg-data/**', '**/pg-socket/**', '**/storage/**', root + '/home/**', root + '/tmp/**', '**/ready.*', '**/redis.sock', '**/pending.json'] } } : {}),
+        proxy: initial.realServices ? Object.fromEntries(
+            ['/login','/logout','/user/confirm-password','/telegram','/settings','/files','/encrypted-grants','/file-operations','/broadcasting','/build','/dashboard','/up']
+                .map(prefix => [prefix, {target: initial.httpOrigin, changeOrigin: false}]),
+        ) : {},
+    },
 });
 let busy = false;
 server.middlewares.stack.unshift({
     route: '',
     handle: async (req, res, next) => {
-        if (req.url === '/__qa') {
+        if (req.url === page) {
             res.setHeader('Content-Type', 'text/html');
             res.setHeader('Cache-Control', 'no-store');
             res.end(
@@ -44,6 +52,7 @@ server.middlewares.stack.unshift({
             return;
         }
         if (req.url !== '/__qa_rpc') return next();
+        if (initial.realServices) { res.statusCode = 404; res.end(); return; }
         if (
             busy ||
             req.method !== 'POST' ||
@@ -140,7 +149,7 @@ try {
         targetId,
         flatten: true,
     });
-    await cdp('Page.navigate', { url: origin + '/__qa' }, sessionId);
+    await cdp('Page.navigate', { url: origin + page }, sessionId);
     let result;
     const deadline = performance.now() + qaBrowserBudget(initial.live, initial.plaintextSize).browserMs;
     while (performance.now() < deadline) {

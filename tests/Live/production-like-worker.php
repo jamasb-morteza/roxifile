@@ -1,0 +1,118 @@
+<?php
+
+use App\Domains\Files\Models\File;
+use App\Domains\Files\Models\FileOperation;
+use App\Domains\Identity\Models\User;
+use App\Domains\Identity\Services\OfflineScope;
+use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\OperationLease;
+use App\Domains\Telegram\Runtime\RoxiRuntime;
+use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use App\Domains\Telegram\Runtime\WorkerHealth;
+use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Storage;
+use Revolt\EventLoop;
+use Tests\Live\ProductionLikeIsolation;
+use Tests\Live\QaMtprotoRuntime;
+use Tests\Live\QaMtprotoSession;
+use Tests\Live\QaSyntheticMtprotoClient;
+
+require __DIR__.'/production-like-autoload.php';
+$app = require __DIR__.'/../../bootstrap/app.php';
+$app->make(Kernel::class)->bootstrap();
+ProductionLikeIsolation::verify();
+$root = ProductionLikeIsolation::root();
+$live = getenv('ROXI_QA_TRANSPORT') === 'live';
+$direction = getenv('ROXI_QA_INTERRUPT_DIRECTION') ?: null;
+$session = null;
+$runtime = null;
+$consumer = null;
+$health = app(WorkerHealth::class);
+try {
+    if ($live) {
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || file_exists($state.'/pending.json')) {
+            throw new RuntimeException('Live QA session or cleanup required.');
+        }
+        $session = new QaMtprotoSession($state);
+        $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, interruptDirection: $direction, fixtureBytes: $direction ? 1048593 : 73);
+        $chats = $session->destinations();
+        $journal = $state.'/pending.json';
+    } else {
+        $chats = ['sender' => -1000000000101, 'recipient' => -1000000000102];
+        $journal = $root.'/pending.json';
+    }
+    $runtime = new QaMtprotoRuntime($session ?? new QaSyntheticMtprotoClient, $chats, $journal, realpath(Storage::disk('local')->path('telegram-download')));
+    $app->instance(RoxiRuntime::class, $runtime);
+    $identities = [];
+    $credentials = [];
+    foreach ($chats as $role => $chat) {
+        $password = bin2hex(random_bytes(24));
+        $user = User::factory()->create(['email' => $role.'@qa.invalid', 'password' => Hash::make($password)]);
+        $connection = TelegramConnection::factory()->group()->create(['user_id' => $user->id, 'method' => 'invite', 'chat_username' => null, 'chat_id' => $chat, 'chat_type' => 'channel']);
+        $identities[$role] = [...app(OfflineScope::class)->forUser($user), 'userId' => $user->id, 'connectionId' => $connection->id];
+        $credentials[$role] = ['email' => $user->email, 'password' => $password];
+    }
+    $health->register(true);
+    $health->heartbeat(true, true);
+    $consumer = app(TelegramQueueConsumer::class);
+    $lease = app(OperationLease::class);
+    $tick = EventLoop::repeat(0.15, static fn () => $consumer->tick());
+    $heartbeat = EventLoop::repeat(5, static function () use ($health, $lease): void {
+        if (! $lease->refresh()) {
+            throw new RuntimeException('QA worker lost operation lease.');
+        }
+        $health->heartbeat(true, true);
+    });
+    file_put_contents($root.'/ready.tmp', json_encode(compact('identities', 'credentials'), JSON_THROW_ON_ERROR));
+    rename($root.'/ready.tmp', $root.'/ready.json');
+    fwrite(STDERR, "QA worker ready; real Redis consumer and PostgreSQL heartbeat active.\n");
+    while (! is_file($root.'/stop')) {
+        \Amp\delay(0.2);
+    }
+    // Stop taking new jobs only after queued operation/broadcast jobs drain.
+    $deadline = microtime(true) + 120;
+    while ((! $consumer->isDrained() || Queue::connection('redis')->size('telegram') !== 0) && microtime(true) < $deadline) {
+        \Amp\delay(0.2);
+    }
+    $consumer->stop();
+    EventLoop::cancel($tick);
+    EventLoop::cancel($heartbeat);
+    if (! $consumer->isDrained() || Queue::connection('redis')->size('telegram') !== 0) {
+        throw new RuntimeException('QA queue did not drain.');
+    }
+    if (is_file($root.'/browser-passed')) {
+        $files = File::query()->where('status', 'uploaded')->get();
+        $operations = FileOperation::query()->get();
+        $grant = DB::table('encrypted_file_grants')->sole();
+        $valid = $files->count() === 2 && $files->pluck('checksum')->unique()->count() === 2
+            && $operations->count() === 4 && $operations->every(fn ($op) => $op->status->value === 'completed')
+            && DB::table('sharing_devices')->count() === 2 && DB::table('sharing_contact_cards')->count() === 2
+            && (int) $grant->download_count === 1 && $grant->signed_envelope === ''
+            && DB::table('encrypted_grant_challenges')->count() === 0;
+        foreach ($files as $file) {
+            $valid = $valid && $file->checksum === $runtime->downloadedDigest($file->telegram_chat_id);
+        }
+        if (! $valid || ($direction !== null && ! $session?->interruptionRecovered())) {
+            throw new RuntimeException('PostgreSQL/Telegram final invariants failed.');
+        }
+        fwrite(STDERR, 'QA persisted invariants passed; operations='.json_encode($operations->map(fn ($op) => ['type' => $op->operation->value, 'attempts' => $op->attempts, 'status' => $op->status->value])->all(), JSON_THROW_ON_ERROR)."\n");
+    }
+} finally {
+    try {
+        // Never delete confirmed remote documents while a transfer fiber is
+        // still running; retain the private publication journal for review.
+        if ($consumer !== null && ! $consumer->isDrained()) {
+            throw new RuntimeException('QA worker is still active; remote cleanup requires review.');
+        }
+        $runtime?->cleanup();
+    } finally {
+        if ($consumer === null || $consumer->isDrained()) {
+            $session?->restoreTransport();
+        }
+        $health->markStopped();
+    }
+}

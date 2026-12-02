@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Real-service QA in a disposable copy. No main service is contacted or stopped."""
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import time
+import urllib.request
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--live", action="store_true")
+parser.add_argument("--interrupt-upload", action="store_true")
+args = parser.parse_args()
+if os.getuid() == 0 or (args.interrupt_upload and not args.live):
+    parser.error("Unprivileged isolated launcher; interruption requires --live")
+source = Path(__file__).resolve().parents[2]
+os.umask(0o077)
+primary_hash = ""
+state = Path.home() / ".local/share/roxifile-sharing-qa"
+if args.live:
+    if not (state / "config.json").is_file() or (state / "pending.json").exists():
+        raise SystemExit("Dedicated live QA account or cleanup required")
+    primary_hash = subprocess.check_output(["php", "tests/Live/qa-primary-username-hash.php"], cwd=source, text=True).strip()
+
+root = Path(subprocess.check_output(["mktemp", "-d", "/tmp/roxifile-sharing-qa.XXXXXXXX"], text=True).strip())
+print("Private real-service QA root:", root, flush=True)
+processes = []
+success = False
+pg_started = False
+worker = None
+base_env = {"PATH": os.environ["PATH"], "HOME": str(root/"home"), "TMPDIR": str(root/"tmp")}
+env = dict(base_env)
+def port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+def run(cmd, **kwargs):
+    return subprocess.run(cmd, cwd=root, env=env, check=True, **kwargs)
+def start(name, cmd):
+    log = (root/"storage/logs"/(name+".log")).open("wb")
+    proc = subprocess.Popen(cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    log.close()
+    processes.append((name, proc))
+    return proc
+def wait_for(predicate, proc, seconds, label):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if proc and proc.poll() is not None:
+            raise RuntimeError(label+" process exited: "+str(proc.returncode))
+        if predicate():
+            print(label+" ready", flush=True)
+            return
+        time.sleep(.25)
+    raise RuntimeError(label+" readiness timeout")
+def listening(p):
+    try:
+        with socket.create_connection(("127.0.0.1", p), timeout=.5):
+            return True
+    except OSError:
+        return False
+
+def replace(relative, old, new):
+    file = root/relative
+    s = file.read_text()
+    if s.count(old) != 1:
+        raise RuntimeError("Unexpected source: "+relative)
+    file.write_text(s.replace(old, new))
+try:
+    for folder in ["app","config","routes","resources","lang","tests"]:
+        shutil.copytree(source/folder, root/folder)
+    for folder in ["bootstrap/cache","database","storage/app/private/telegram-download","storage/framework/cache","storage/framework/sessions","storage/framework/views","storage/logs","public","home","tmp","pg-socket"]:
+        (root/folder).mkdir(parents=True, exist_ok=True)
+    for folder in ["migrations","factories","seeders"]:
+        shutil.copytree(source/"database"/folder, root/"database"/folder)
+    for file in ["artisan","composer.json","package.json","bootstrap/app.php","bootstrap/providers.php","public/frankenphp-worker.php"]:
+        shutil.copy2(source/file, root/file)
+    for name in ["vendor","node_modules","frankenphp"]:
+        (root/name).symlink_to(source/name)
+    # Copy built assets, not any public storage link or production data.
+    shutil.copytree(source/"public/build", root/"public/build")
+    (root/".env.testing").touch()
+    replace("bootstrap/app.php", "return Application::configure", "require_once __DIR__.'/../tests/Live/production-like-autoload.php';\n\nreturn Application::configure")
+    replace("app/Http/Middleware/RequireEncryptedGrantCandidate.php", "        abort_unless(app()->environment('testing')", "        abort_unless(app()->environment('testing') && config('encrypted-sharing.test_candidate') === true, 404);\n        \\Tests\\Live\\ProductionLikeIsolation::verify();\n        return;\n        abort_unless(app()->environment('testing')")
+    replace("config/encrypted-sharing.php", "'test_candidate' => false", "'test_candidate' => true")
+    # Use a loopback-only plaintext Octane listener for this private test.
+    caddy = (source/"config/octane-frankenphp.Caddyfile").read_text()
+    caddy = caddy.replace("\ttls .frankenphp/localhost.crt .frankenphp/localhost.key\n", "")
+    (root/"config/qa.Caddyfile").write_text(caddy)
+    run(["initdb","-D",str(root/"pg-data"),"-U","roxi_test","--auth-local=trust","--auth-host=reject","--no-locale","--encoding=UTF8"],stdout=subprocess.DEVNULL)
+    run(["pg_ctl","-D",str(root/"pg-data"),"-l",str(root/"storage/logs/postgres.log"),"-o",f"-c listen_addresses='' -c unix_socket_directories='{root}/pg-socket' -c unix_socket_permissions=0700 -c port=55432","-w","start"],stdout=subprocess.DEVNULL)
+    pg_started = True
+    run(["createdb","-h",str(root/"pg-socket"),"-p","55432","-U","roxi_test","roxi_e2e"])
+    redis = start("redis",["redis-server","--port","0","--unixsocket",str(root/"redis.sock"),"--unixsocketperm","700","--save","","--appendonly","no","--dir",str(root)])
+    wait_for(lambda:(root/"redis.sock").exists(),redis,10,"Redis")
+    ports = set()
+    while len(ports) < 3:
+        ports.add(port())
+    http, admin, reverb = sorted(ports)
+    key = secrets.token_hex(16)
+    env.update({
+        "APP_BASE_PATH":str(root),"LARAVEL_STORAGE_PATH":str(root/"storage"),"APP_ENV":"testing",
+        "APP_KEY":"base64:"+__import__("base64").b64encode(secrets.token_bytes(32)).decode(),
+        "APP_DEBUG":"false","APP_URL":f"http://127.0.0.1:{http}","ROXI_SHARING_QA_ROOT":str(root),"ROXI_QA_REAL_SERVICES":"1",
+        "ROXIFILE_OFFLINE_INSTANCE_ID":secrets.token_hex(32),"ROXI_QA_TRANSPORT":"live" if args.live else "synthetic",
+        "ROXI_QA_SESSION_ROOT":str(state),"ROXI_QA_PROTECTED_USERNAME_HASH":primary_hash,"ROXI_QA_INTERRUPT_DIRECTION":"upload" if args.interrupt_upload else "",
+        "DB_CONNECTION":"pgsql","DB_DATABASE":"roxi_e2e","DB_HOST":str(root/"pg-socket"),"DB_PORT":"55432","DB_USERNAME":"roxi_test","DB_PASSWORD":"","DB_URL":"",
+        "REDIS_HOST":str(root/"redis.sock"),"REDIS_PORT":"0","REDIS_PREFIX":"qa-"+key+"-","CACHE_STORE":"redis","SESSION_DRIVER":"redis","SESSION_COOKIE":"roxi_qa_"+key,"SESSION_SECURE_COOKIE":"false","QUEUE_CONNECTION":"redis","REDIS_QUEUE_RETRY_AFTER":"240",
+        "BROADCAST_CONNECTION":"reverb","REVERB_HOST":"127.0.0.1","REVERB_PORT":str(reverb),"REVERB_SCHEME":"http","REVERB_APP_ID":key,"REVERB_APP_KEY":key,"REVERB_APP_SECRET":secrets.token_hex(32),
+        "REVERB_SERVER_HOST":"127.0.0.1","REVERB_SERVER_PORT":str(reverb),"MAIL_MAILER":"array","LOG_CHANNEL":"stderr",
+        "TELEGRAM_APP_ID":"","TELEGRAM_API_HASH":"","TELEGRAM_DB_HOST":"test-database-disabled","TELEGRAM_DB_DATABASE":"qa-disabled","TELEGRAM_DB_USERNAME":"","TELEGRAM_DB_PASSWORD":"",
+        "TELEGRAM_CONTENTS_ENCRYPTION_ENABLED":"true","TELEGRAM_MAX_CONCURRENT_OPERATIONS":"1","TELEGRAM_MAX_ATTEMPTS":"3","TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS":"75","TELEGRAM_UPLOAD_BRIDGE_URL":"http://127.0.0.1:1",
+        "CHROME_BIN":shutil.which("chromium"),"BCRYPT_ROUNDS":"4",
+    })
+    run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify();'])
+    run(["php","artisan","migrate","--force","--no-interaction"],stdout=subprocess.DEVNULL)
+    print("Private PostgreSQL migrated",flush=True)
+    rev = start("reverb",["php","artisan","reverb:start","--host=127.0.0.1",f"--port={reverb}","--no-interaction"])
+    wait_for(lambda:listening(reverb),rev,20,"Reverb")
+    octane = start("octane",["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"])
+    def http_ready():
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{http}/up",timeout=1) as r:
+                return r.status == 200
+        except OSError:
+            return False
+    wait_for(http_ready,octane,45,"Octane HTTP")
+    worker = start("worker",["php","tests/Live/production-like-worker.php"])
+    wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")
+    config = json.loads((root/"ready.json").read_text())
+    (root/"ready.json").unlink()
+    config.update(realServices=True,httpOrigin=f"http://127.0.0.1:{http}",reverbUrl=f"ws://127.0.0.1:{reverb}/app/{key}?protocol=7&client=js&version=8.4.0",live=args.live,plaintextSize=1048593 if args.interrupt_upload else 73,exerciseFaults=False,allowReupload=False)
+    browser_log = (root/"storage/logs/browser.log").open("wb")
+    browser = subprocess.Popen(["node","tests/Live/encrypted-sharing-browser.mjs"],cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=browser_log,text=True,start_new_session=True)
+    browser_log.close()
+    processes.append(("browser",browser))
+    stdout,_ = browser.communicate(json.dumps(config)+"\n",timeout=1000)
+    result = json.loads(stdout.strip().splitlines()[-1])
+    print("Browser result:",json.dumps(result),flush=True)
+    if browser.returncode != 0 or result.get("passed") is not True:
+        raise RuntimeError("Browser real-service roundtrip failed")
+    (root/"browser-passed").touch()
+    (root/"stop").touch()
+    if worker.wait(timeout=150) != 0:
+        raise RuntimeError("Worker integrity or cleanup failed")
+    success=True
+    print("Real-service QA PASSED; persistent invariants and remote cleanup verified",flush=True)
+finally:
+    if worker and worker.poll() is None:
+        (root/"stop").touch()
+        try: worker.wait(timeout=240)
+        except subprocess.TimeoutExpired: pass
+    for name,proc in reversed(processes):
+        if proc.poll() is None:
+            try: os.killpg(proc.pid,signal.SIGTERM)
+            except ProcessLookupError: pass
+            try: proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid,signal.SIGKILL)
+                proc.wait()
+    if pg_started:
+        subprocess.run(["pg_ctl","-D",str(root/"pg-data"),"-m","fast","-w","stop"],cwd=root,env=base_env,stdout=subprocess.DEVNULL)
+    if success:
+        print((root/"storage/logs/worker.log").read_text()[-2500:],flush=True)
+        shutil.rmtree(root)
+    else:
+        print("QA failed; private diagnostics retained at",root,flush=True)
+        for name in ["octane","worker","browser","reverb"]:
+            log=root/"storage/logs"/(name+".log")
+            if log.is_file():
+                print(name+" (tail):",log.read_text(errors="replace")[-1800:],flush=True)

@@ -802,3 +802,77 @@ in earlier runs. Journal absent, temporary relay closed and script
 removed. Main worker and Octane remained active. No production proxy
 configuration or release-gate changes were made. The independent
 security review, production E2E and stress testing remain open.
+
+
+## Production-like real-service QA (2026-12-02)
+
+Run from the checkout as an unprivileged user, with the installed
+FrankenPHP binary, built assets, Chromium, PostgreSQL tools and Redis:
+
+```bash
+python3 tests/Live/run-production-like.py
+python3 tests/Live/run-production-like.py --live
+python3 tests/Live/run-production-like.py --live --interrupt-upload
+```
+
+The default uses synthetic MTProto responses; both live options require
+the already pinned, dedicated private QA identity and two destinations.
+The launcher copies source and built assets into a private disposable root;
+it does not copy the deployment .env or storage. PostgreSQL and Redis
+use separate private Unix sockets (no TCP); Octane and Reverb bind
+loopback on distinct ephemeral ports. The disposable copy alone enables
+the review candidate after validating the exact PostgreSQL database,
+role, data directory and socket, Redis socket and disabled public port,
+runtime paths and application config. The main gate is unchanged.
+
+Chromium runs the existing real browser crypto scenario using native
+HTTP via a local Vite proxy to Octane, not a feature-test HTTP kernel.
+Fortify authenticates two fresh synthetic users with separate credentials
+and password confirmation; actual cookies/CSRF headers are used. Redis
+holds sessions, cache and queued jobs; a separate QA worker invokes the
+real TelegramQueueConsumer and heartbeats/refreshes leases. Private
+Reverb subscriptions use actual authenticated broadcast authorization
+and reject the other user's private channel. Upload completion events
+are required; prepared downloads follow the product polling contract.
+No production worker is repurposed. The bounded QA runtime still allows
+only the two pinned destination channels and exact run-created messages.
+
+Initial synthetic attempt exposed a missing copy completion event in
+the harness; the WebSocket parser was corrected for empty event payloads,
+and subsequent synthetic passes received all required events. A separate
+launcher attempt failed closed due to Python's temporary directory
+suffix containing underscores; switched to mktemp matching the existing
+QA root guard. Final guard hardening initially rejected FrankenPHP's
+public-directory working directory; restricted it to the private root
+or its public directory and reran successfully.
+
+Live multi-chunk interrupted upload: real TCP cut after 73,746 bytes,
+70,213 bytes recovered on a new connection. First payload attempt timed
+out at 75 seconds before publication; same operation was retried by the
+actual delayed Redis job and completed all three parts in 46.8 seconds.
+All four PostgreSQL operations completed (source upload attempts 2,
+recipient download 1, independent copy upload 1, copy download 1).
+Browser passed selective disclosure, original/copy plaintext digests,
+independent ciphertext, download limit and revocation. It received 13
+private file-operation events including both upload completions. Final
+database checks verified two devices/cards/files, distinct ciphertext
+checksums, four completed operations, exhausted and retired grant,
+no remaining challenges, and matching downloaded ciphertext digests.
+Remote cleanup and original route restoration verified. Launcher exit 0
+(190.35 seconds). A deliberate IPC restart generated the known
+restart-related exception, followed by successful reconnection.
+Final synthetic real-service run after isolation hardening passed in
+16.03 seconds (6 private events, 2 completions, 4 completed operations).
+The legacy isolated suite passed 57 tests / 3884 assertions, 2 skipped.
+
+Successful runs stop disposable services and remove their private root.
+Failures retain private diagnostics; known remote messages are cleaned
+only after the worker drains; ambiguous publications remain journaled.
+This is isolated production-like HTTP integration with a real
+Telegram transport, not a deployed production instance: it uses the
+QA-only gate substitution, a restricted runtime and queue-consumer loop,
+synthetic users, loopback HTTP, and a scripted browser crypto scenario
+rather than the finished Vue pages. Full deployed lifecycle, TLS/ingress,
+larger real-service files, concurrency/load, visual UI QA, Safari and
+independent security testing are still required. Do not enable the
+production sharing gate based on this result.
