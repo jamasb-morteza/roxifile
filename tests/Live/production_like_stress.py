@@ -175,7 +175,7 @@ class Sampler:
                 "queuePeaks": self.queue}
 
 
-def run_stress(root, origin, config, worker, start, wait_for, run, processes, env):
+def run_stress(root, origin, config, worker, start, wait_for, run, processes, env, outage=None):
     metrics = HttpMetrics()
     clients = [Client(origin, identity, credential, metrics) for identity, credential in
                zip(config["identities"],config["credentials"])]
@@ -228,6 +228,9 @@ def run_stress(root, origin, config, worker, start, wait_for, run, processes, en
             time.sleep(.5)
         raise RuntimeError("Operation polling timed out")
     try:
+        if outage:
+            from production_like_resilience import before_crash
+            before_crash(root, env, clients, config, run, sql, fixtures, tasks[0])
         # Kill only the dedicated synthetic worker while an upload is leased.
         crash = upload(crash_task)
         check(crash[3] is not None,"Crash fixture rejected")
@@ -235,6 +238,8 @@ def run_stress(root, origin, config, worker, start, wait_for, run, processes, en
         op_id = int(crash[3]["operation_id"])
         before = json.loads(sql(f"select row_to_json(t) from (select status,attempts,lease_token,metadata->>'random_id' as random_id,metadata->>'send_started_at' as send_started,reserved_temp_bytes from file_operations where id={op_id}) t"))
         check(before["status"]=="uploading" and before["attempts"]==1 and before["lease_token"] and before["send_started"] is None and before["reserved_temp_bytes"]==SIZE,"Crash checkpoint not safe")
+        if outage:
+            os.killpg(outage[0].pid, signal.SIGKILL)
         os.killpg(worker.pid,signal.SIGKILL)
         worker.wait(timeout=10)
         check(worker.returncode == -signal.SIGKILL,"Worker not killed")
@@ -243,6 +248,9 @@ def run_stress(root, origin, config, worker, start, wait_for, run, processes, en
         print("Dedicated worker killed before publication; retained source and lease verified",flush=True)
         run(["php","artisan","telegram:recover-operations","--no-interaction"])
         check(sql(f"select status from file_operations where id={op_id}")=="uploading","Recovery bypassed a fresh lease")
+        if outage:
+            from production_like_resilience import restart_services
+            clients[:] = restart_services(root, env, origin, config, metrics, outage, start, wait_for, run, sql, op_id)
         # Submit all remaining uploads while worker is down. Last user has a
         # six-file storage quota and eight racing reservations.
         submitted = parallel(upload,tasks)
@@ -255,6 +263,16 @@ def run_stress(root, origin, config, worker, start, wait_for, run, processes, en
         # redelivery is 45 seconds in this test, so no artificial DB aging.
         while time.monotonic()-killed_at<31:
             time.sleep(.5)
+        if outage:
+            # Redis had no persistence. The original reservation disappeared.
+            # Age the abandoned row only, after the actual lease has expired,
+            # to exercise the production two-minute recovery cutoff without
+            # making every QA run wait another 90 seconds.
+            check(sql(f"select count(*) from file_operations where id={op_id} and lease_expires_at<=timezone('UTC',now())")=="1","Lease did not expire")
+            sql(f"update file_operations set updated_at=timezone('UTC',now())-interval '3 minutes' where id={op_id}")
+            run(["php","artisan","telegram:recover-operations","--no-interaction"])
+            check(sql(f"select status from file_operations where id={op_id}")=="pending","Lost Redis job not reconstructed")
+            print("Lost Redis reservation reconstructed from PostgreSQL; original random_id retained",flush=True)
         resumed = start("worker-resumed",["php","tests/Live/production-like-stress-worker.php","--resume"])
         wait_for(lambda:(root/"worker-resumed").exists(),resumed,15,"Restarted worker")
         records = [crash]+accepted
@@ -319,7 +337,7 @@ def run_stress(root, origin, config, worker, start, wait_for, run, processes, en
         check(len(summary["publications"])==43 and sum(summary["publications"].values())==43,"Synthetic publications missing or duplicated")
         check(summary["duplicateDeliveries"]>0,"Duplicate jobs not delivered")
         check(len(summary["uploads"])==43 and len(summary["downloads"])==42,"Transport attempts missing")
-        result={"users":USERS,"acceptedUploads":43,"quotaDenied":2,"completedUploads":42,"completedDownloads":42,
+        result={"resilience":bool(outage),"users":USERS,"acceptedUploads":43,"quotaDenied":2,"completedUploads":42,"completedDownloads":42,
                 "needsReview":1,"authenticatedDecryptions":42,"prepareRequests":126,"duplicateDeliveries":summary["duplicateDeliveries"],
                 "peakConcurrentPayloads":summary["peakConcurrentPayloads"],"syntheticPublications":43,
                 "seconds":round(time.monotonic()-began,2),"http":metrics.summary(),**sampler.summary()}

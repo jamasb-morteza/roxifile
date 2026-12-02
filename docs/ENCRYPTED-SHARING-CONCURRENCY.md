@@ -232,3 +232,84 @@ synthetic grant records but the actual device retirement action and
 PostgreSQL locking. It does not open the production candidate gate.
 32 isolated PostgreSQL HTTP feature tests (1009 assertions) and the
 production-like HTTP grant race also passed.
+
+
+### F.3.12 — Bounded failure injection and disaster resilience (2026-12-02)
+
+Run:
+
+```bash
+python3 tests/Live/run-production-like.py --resilience
+```
+
+This opt-in variant of the real-service synthetic stress fixture refuses
+live Telegram. It retains the private socket-only PostgreSQL/Redis
+configuration, four HTTP workers, actual queue consumer, storage drivers,
+operation leases, eight authenticated users and client-generated ROXIF001
+ciphertext. Only the external Telegram payload boundary is synthetic.
+No primary process, database, proxy or account is used.
+
+The fixture obstructs the otherwise empty private upload staging path with
+a regular file. The actual HTTP upload returns 500, with no committed file,
+operation or quota reservation. After the path is repaired, upload succeeds.
+An initial long-lived Octane run continued to fail after repair; refreshing
+PHP's stat/realpath cache before storing a new upload resolved the observed
+failure. This is a real filesystem path/write error, **not ENOSPC**. The
+remote tool blocks mount operations needed for an independently sized
+filesystem. No shared disk was filled.
+
+At the pre-publication checkpoint, the worker and web process groups are
+SIGKILLed. The database row, reserved bytes, original staged ciphertext and
+random_id survive. Fresh leases are not bypassed. The disposable Redis
+server is also SIGKILLed; with persistence intentionally disabled, its
+replacement starts empty. HTTP is restarted and the synthetic users
+reauthenticate. PostgreSQL is then stopped in fast mode while HTTP remains
+up and the worker is down. The authenticated request fails with HTTP 500.
+After PostgreSQL restarts, the same running web server reads the original
+operation successfully.
+
+The worker remains down while additional uploads are queued. After the
+actual 30-second QA operation lease has elapsed, only the abandoned
+fixture row's updated_at is aged by three minutes in UTC to exercise the
+existing two-minute recovery cutoff without an extra wait. The recovery
+command reconstructs its lost queue reservation, and the replacement worker
+completes the same operation on attempt two without changing random_id.
+An initial QA SQL age calculation used the database's local timezone;
+the final fixture explicitly uses UTC to match Laravel timestamps.
+Production lease and recovery timing is not changed.
+
+Recovery command now continues processing later operations when one queue
+dispatch throws, reports a failed command exit if any enqueue failed, and
+logs only operation ID and exception class. Pending records remain eligible
+for a subsequent recovery sweep after the existing age threshold. A
+regression verifies that an earlier enqueue failure cannot prevent a later
+ambiguous send from being marked needs_review. Another regression verifies
+rollback of a failed staged upload and successful admission after repairing
+the storage path.
+
+Final run (exit 0, launcher 58.96s, measured stress 51.63s):
+
+| Check | Result |
+| --- | ---: |
+| Users/vaults | 8 |
+| HTTP staging failure | 1, rolled back |
+| Accepted uploads / quota denials | 43 / 2 |
+| Completed uploads / downloads | 42 / 42 |
+| Ambiguous publication held for review | 1 |
+| Duplicate queue deliveries injected | 170 |
+| Distinct synthetic publications / duplicates | 43 / 0 |
+| Peak simultaneous payloads | 4 |
+| Prepare requests / unique operations | 126 / 42 |
+| Ciphertext SHA-256 and authenticated plaintext matched | 42 |
+| Cross-user download attempts denied | 42 |
+| Prepared temporary files removed | 42 |
+
+All completed operations and the uncertain operation reach their intended
+terminal states; the queue drains and leases clear. The uncertain send's
+reservation/source survives until the isolated sandbox is removed.
+Targeted UploadFlowTest and OperationRecoveryTest: 20 tests, 94 assertions,
+exit 0. No production service restarted. This is not a test of concurrent
+real Telegram publication during a database outage, actual disk exhaustion,
+power loss, or production systemd restart sequencing. The ambiguous send
+fault is synthetic, not a second actual process crash after publication.
+Production release remains blocked.

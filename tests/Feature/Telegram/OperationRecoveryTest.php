@@ -32,4 +32,22 @@ class OperationRecoveryTest extends TestCase
         $this->artisan('telegram:recover-operations')->assertSuccessful();
         Queue::assertPushed(TelegramOperationJob::class, 1);
     }
+
+    public function test_queue_outage_does_not_prevent_retirement_of_later_uncertain_operations(): void
+    {
+        $this->freezeTime();
+        $pending = FileOperation::factory()->create(['status' => 'pending', 'updated_at' => now()->subMinutes(5)]);
+        $unknown = FileOperation::factory()->create([
+            'operation' => 'upload', 'status' => 'uploading', 'updated_at' => now()->subMinutes(5),
+            'metadata' => ['send_started_at' => now()->subMinutes(5)->toIso8601String()],
+        ]);
+        $last = FileOperation::factory()->create(['status' => 'pending', 'updated_at' => now()->subMinutes(5)]);
+        $queue = \Mockery::mock(\Illuminate\Contracts\Queue\Queue::class);
+        $queue->shouldReceive('push')->twice()->andThrow(new \RuntimeException('Synthetic queue unavailable'));
+        Queue::shouldReceive('connection')->with('redis')->twice()->andReturn($queue);
+        $this->artisan('telegram:recover-operations')->assertFailed();
+        $this->assertSame('needs_review', $unknown->fresh()->status->value);
+        $this->assertSame('pending', $pending->fresh()->status->value);
+        $this->assertSame('pending', $last->fresh()->status->value);
+    }
 }

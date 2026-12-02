@@ -8,6 +8,8 @@ use App\Domains\Files\Models\FileOperation;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class TelegramRecoverOperationsCommand extends Command
 {
@@ -17,10 +19,11 @@ class TelegramRecoverOperationsCommand extends Command
 
     public function handle(): int
     {
+        $enqueueFailures = 0;
         FileOperation::query()->whereIn('status', ['pending', 'retrying', 'processing', 'uploading', 'downloading'])
             ->where('updated_at', '<=', now()->subMinutes(2))
             ->where(fn ($query) => $query->whereNull('lease_expires_at')->orWhere('lease_expires_at', '<=', now()))
-            ->eachById(function (FileOperation $candidate): void {
+            ->eachById(function (FileOperation $candidate) use (&$enqueueFailures): void {
                 $dispatch = DB::transaction(function () use ($candidate): bool {
                     $operation = FileOperation::query()->lockForUpdate()->findOrFail($candidate->id);
 
@@ -48,11 +51,27 @@ class TelegramRecoverOperationsCommand extends Command
                 });
 
                 if ($dispatch) {
-                    TelegramOperationJob::dispatch($candidate->id);
+                    try {
+                        TelegramOperationJob::dispatch($candidate->id);
+                    } catch (Throwable $error) {
+                        // The committed operation remains the source of truth.
+                        // Continue retiring uncertain sends even if Redis is down.
+                        $enqueueFailures++;
+                        Log::warning('Abandoned Telegram operation could not be queued.', [
+                            'operation_id' => $candidate->id,
+                            'exception_type' => $error::class,
+                        ]);
+                    }
                 }
             });
 
         $this->info('Abandoned operations inspected.');
+
+        if ($enqueueFailures > 0) {
+            $this->warn('Some operations could not be queued; the next recovery sweep will retry them.');
+
+            return self::FAILURE;
+        }
 
         return self::SUCCESS;
     }

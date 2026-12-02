@@ -41,6 +41,9 @@ class TelegramTempStorage
         }
 
         try {
+            // A long-lived Octane worker can retain a realpath/stat cache
+            // entry after an operator repairs the private staging directory.
+            clearstatcache(true);
             if (! Storage::disk(self::UPLOAD_DISK)->put($path, $stream, ['visibility' => 'private'])) {
                 throw new \RuntimeException('Temporary upload storage is unavailable.');
             }

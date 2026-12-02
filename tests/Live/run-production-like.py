@@ -19,9 +19,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
+parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.resilience:
+    args.stress = True
 if args.backup_recovery:
     args.grant_race = True
 if os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
@@ -142,12 +145,15 @@ try:
     if args.stress:
         env.update(ROXI_QA_STRESS="1", TELEGRAM_MAX_CONCURRENT_OPERATIONS="4", TELEGRAM_UPLOAD_RETRY_MODE="encrypted",
                    TELEGRAM_MAX_USER_BYTES=str(6*131072), TELEGRAM_OPERATION_LEASE_SECONDS="30", REDIS_QUEUE_RETRY_AFTER="45")
+    if args.resilience:
+        env.update(ROXI_QA_RESILIENCE="1")
     run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify();'])
     run(["php","artisan","migrate","--force","--no-interaction"],stdout=subprocess.DEVNULL)
     print("Private PostgreSQL migrated",flush=True)
     rev = start("reverb",["php","artisan","reverb:start","--host=127.0.0.1",f"--port={reverb}","--no-interaction"])
     wait_for(lambda:listening(reverb),rev,20,"Reverb")
-    octane = start("octane",["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"] + (["--log-level=INFO"] if args.backup_recovery else []))
+    octane_command = ["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"] + (["--log-level=INFO"] if args.backup_recovery else [])
+    octane = start("octane", octane_command)
     def http_ready():
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{http}/up",timeout=1) as r:
@@ -200,7 +206,8 @@ try:
     (root/"ready.json").unlink()
     if args.stress:
         from production_like_stress import run_stress
-        worker = run_stress(root, f"http://127.0.0.1:{http}", config, worker, start, wait_for, run, processes, env)
+        worker = run_stress(root, f"http://127.0.0.1:{http}", config, worker, start, wait_for, run, processes, env,
+                            outage=(octane, octane_command, http_ready, redis) if args.resilience else None)
         success = True
         print("Real-service synthetic stress PASSED", flush=True)
         raise SystemExit(0)

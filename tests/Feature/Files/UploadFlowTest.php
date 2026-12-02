@@ -163,6 +163,26 @@ class UploadFlowTest extends TestCase
         Storage::disk('local')->assertMissing($path);
     }
 
+    public function test_staging_write_failure_rolls_back_and_upload_recovers_after_path_repair(): void
+    {
+        config(['telegram.storage.upload_retry_mode' => 'all']);
+        Queue::fake([TelegramOperationJob::class]);
+        $disk = Storage::disk('local');
+        $disk->put('telegram-upload', 'fixture obstruction');
+        $this->upload(UploadedFile::fake()->createWithContent('first.txt', 'first fixture'))->assertServerError();
+        $this->assertDatabaseCount('files', 0);
+        $this->assertDatabaseCount('file_operations', 0);
+        Queue::assertNothingPushed();
+        $this->assertSame('fixture obstruction', $disk->get('telegram-upload'));
+        $disk->delete('telegram-upload');
+        $disk->makeDirectory('telegram-upload');
+
+        $response = $this->upload(UploadedFile::fake()->createWithContent('second.txt', 'second fixture'))->assertAccepted();
+        $operation = FileOperation::findOrFail($response->json('operation_id'));
+        $this->assertSame('second fixture', $disk->get($operation->metadata['temp_path']));
+        Queue::assertPushed(TelegramOperationJob::class, 1);
+    }
+
     public function test_client_disconnect_fails_upload_and_releases_bridge_session(): void
     {
         $transport = $this->telegramUploadStreamTransport;
