@@ -1387,3 +1387,180 @@ validated full protected header, maintain durable Telegram part
 checkpoints and prevent retirement/cleanup racing active workers.
 FILE-10D must finalize and convert reservations atomically without
 duplicate publication. All three native tus flags remain disabled.
+
+
+### Data-center and IPC diagnostic (2026-12-02)
+
+The previous FILE-10C live attempt timed out in the QA setup
+`fullGetSelf()` before any pipeline part was sent. Local IPC calls
+were responding in milliseconds; the SOCKS5 handshake and TCP CONNECT
+were successful. This is a remote MTProto response failure, not a
+demonstrated local IPC connection failure.
+
+The three legacy environment entries MTPROTO_SERVER_ADDRESS,
+MTPROTO_SERVER_DC and MTPROTO_PUBLIC_KEY had no runtime consumers in
+the repository. Removed their placeholder assignments from .env.example;
+existing local .env values are preserved for reference/external tools.
+MadelineProto initializes a fresh production connection at DC2 but
+negotiates account/DC migration and uses persisted session state.
+Do not override the DC or Telegram public keys with app-registration
+metadata. The production Roxi and isolated QA sessions are independent.
+
+Read-only IPC diagnostics on the existing main session (no API
+constructor, settings update or restart) and the dedicated pinned QA
+session used the same SOCKS5 127.0.0.1:2080, no direct fallback.
+Both reported current DC4. Explicit help.getNearestDc calls returned:
+
+| Session | Requested DC | Responding DC | Seconds |
+| --- | ---: | ---: | ---: |
+| Main | 2 | 2 | 8.088 |
+| Main | 4 | 4 | 0.513 |
+| QA | 2 | 2 | 2.812 |
+| QA | 4 | 4 | 0.771 |
+
+Main returned nearest_dc=4 from both explicit requests. A separate
+USER_RELATED call (the vendor routes via its stored authorizedDc)
+returned this_dc=4 for main (1.526s) and QA (0.667s). This verifies
+the responding authorized route, not a direct read of the IPC
+server's internal loginState object. Main current DC remained 4.
+
+A disposable QA-only 4 KiB random part sent to media DC -2 returned
+FileRedirect after 5.851s; a repeat explicitly confirmed redirect
+target -4. An independent temporary part to -4 received Bool true
+after 1.976s. No document/message was created and no main-account
+upload was attempted. These observations are single samples, not
+a network benchmark or proof of a permanent fix to the earlier outage.
+The previous timeout's exact proxy/network cause remains unproven.
+
+For native worker part forwarding, distinguish the vendor's current
+DC from the authorized DC; the high-level upload implementation
+starts from loginState.authorizedDc and prefers the corresponding
+media DC when available. Do not silently force DC2 or reuse a
+checkpoint across a redirected route. Future route resolution and
+generation recovery must retain this distinction. Telegram documents
+DC migrations and DC-local temporary parts at
+https://core.telegram.org/api/datacenter .
+
+The guarded FILE-10C fixture was repeated after these diagnostics:
+`tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-worker`.
+QA preflight passed. The actual candidate worker acknowledged the
+first committed 512 KiB before the final ingress bytes were supplied
+(52.5s), preserved its file ID/checkpoint across coordinator recreation,
+acknowledged both parts and verified remote reassembly SHA-256.
+PHPUnit 1 test / 18 assertions, 66.580s; launcher 67.45s, exit 0.
+The fixture uses isolated DB state and a dedicated real personal IPC
+session, not the deployed primary worker. No sendMedia publication.
+This establishes recovery of connectivity in the observed run, not the
+permanent stability of the proxy. The candidate migration, local
+deployment and commit remain separate from this diagnostic.
+
+
+## FILE-10C — Temporary part coordinator
+
+Native tus ingress and Telegram forwarding are now connected behind
+independently disabled gates. The coordinator is part of the existing
+TelegramQueueConsumer, not a second owner or a job per PATCH. The
+consumer checks the normal Redis queue first, then polls the durable
+DB every 0.5s when there is capacity and no native part RPC active.
+It shares the existing worker concurrency limit. One bounded
+temporary part RPC per turn, no DB transaction across network I/O.
+If ingress has not supplied a complete part, no slot waits for bytes.
+Queue saturation can delay native forwarding; multi-user fairness and
+large-transfer throughput require release benchmarking.
+
+The additive migration stores acknowledged bytes, Telegram state,
+file ID, authenticated self ID, media DC, HMAC route fingerprint,
+generation creation time, ordered SHA-256 digests, pending digest,
+lease token/expiry, available-at, attempts and sanitized error kind.
+Use a random positive 64-bit file ID once per generation, 512 KiB
+parts and known total parts with saveBigFilePart above 10 MiB.
+Admission also bounds the source to 4,000 parts. Start once one full
+part is committed, or for a fully received short file; there is no
+independent initial-buffer tuning yet. Read only the DB-authorized
+offset under the row lock, with the full protected header validated.
+The local spool checkpoint ahead of PostgreSQL is never consumed.
+
+The worker claims a DB lease for the configured deadline plus 30s,
+commits the immutable pending part identity/digest before its RPC,
+and advances the exact ACK cursor only on Bool true with the current
+lease and destination still valid. No network yield inside these
+transactions. A stale token or expired lease cannot acknowledge a
+part. Lost worker ownership invalidates the process-local coordinator;
+the lease expires before a new owner may claim it. Retiring uploads
+retain source and reservation while a lease is live. A lost ACK can
+retry the same file ID, index and digest after backoff; unknown or
+permanent errors stop rather than guessing. The generation age cap
+is one hour, not a guaranteed Telegram retention period. A route
+change or FileRedirect fails closed; route_redirected is recorded
+without changing file ID or advancing acknowledged bytes. Recovery
+with a new generation or expired part replay is FILE-10D.
+
+The native Roxi transport reads the installed MadelineProto
+loginState.authorizedDc and requires a corresponding media DC.
+Personal IPC uses a deadline-bound help.getNearestDc with USER_RELATED
+routing (vendor chooses authorizedDc) and uses the responding this_dc,
+not nearest_dc or getDataCenterId/currentDatacenter. This adds a
+read-only network RPC for each part on personal sessions, deliberately
+favoring correctness over throughput initially. No silent redirect
+or fallback to another route. The route fingerprint includes session
+identity, proxy and transport settings without persisting credentials.
+This checks logical affinity/configuration, not physical proxy egress
+identity. Internal MadelineProto interfaces are version-sensitive
+(8.7.0 tested); revalidate on upgrades. Only existing authenticated
+worker-owned sessions are used. Personal session bootstrap and native
+DC discovery can still encounter network stalls; release stress and
+crash testing remain necessary.
+
+Owner-authorized tus responses expose Roxi-Telegram-Offset and
+Roxi-Telegram-State, independent of Upload-Offset. These are polling
+headers, not Reverb progress or a completed-file API. Optional
+backpressure limits committed-minus-acknowledged bytes (minimum
+effective cap 4 MiB), returns 503 Retry-After: 3 before advancing
+offset, and does not shrink the fully reserved/retained source.
+Default zero permits ingress to finish while Telegram is offline.
+
+```dotenv
+ROXI_TUS_FORWARD_ENABLED=false
+ROXI_TUS_PART_TIMEOUT_SECONDS=90
+ROXI_TUS_MAX_PART_ATTEMPTS=5
+ROXI_TUS_BACKLOG_BYTES=0
+```
+
+Local additive migration batch 39 applied after no active operations,
+no queued Telegram jobs and no reservations were confirmed. Existing
+.env DC/proxy/credentials retained; the four new settings were added,
+all native candidate flags remain false. All four services restarted,
+TLS /up 200 verification 0, Horizon running, cleanup command
+succeeded, .env mode 0600. No worktree or dependencies added.
+
+Verification: targeted tus and IPC 33 tests / 353 assertions;
+full PHPUnit 878 total (869 passed, 9 skipped), 7,815 assertions,
+exit 0; isolated PostgreSQL HTTP kernel 60 / 1,330 assertions and
+23 independent DB checks, exit 0. Two concurrent workers obtained
+only one lease, stale results and duplicate offsets were fenced.
+Targeted PHPStan and Pint passed. Tests include source corruption,
+route redirect/change, lost ACK, replay, invalidated ownership,
+retirement, big-file part shape and backlog. The earlier real
+candidate test passed before the authorized-route correction; the
+final repeat with corrected route also passed:
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-worker
+```
+
+Actual personal QA IPC/worker coordinator, first 512 KiB ACK at
+78.98s while ingress still receiving, remaining 17 bytes committed
+afterward, same file ID across coordinator recreation, ordered digests
+and remote reassembled ciphertext SHA-256 equal. PHPUnit 1/18
+assertions, 95.036s, launcher 95.79s, exit 0. Test uses private SQLite
+state, real Telegram personal session and existing consumer, no
+deployed worker process restart or real main-account upload. Only
+messages.uploadMedia and download for verification, no sendMedia
+publication, File/FileOperation creation or release on completion.
+QA sandbox removed and no pending message journal. The network was
+slow; the prior outage is not permanently resolved or causally
+attributed to one proxy/DC issue. Big-file complete reassembly,
+system-account native transport live QA, real PostgreSQL/worker
+crash/restart, expiry recovery, final digest/part revalidation,
+idempotent publication, atomic reservation conversion, cleanup and
+UI remain FILE-10D–F gates. No production flag opened.

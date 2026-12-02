@@ -64,6 +64,15 @@ class PersonalTelegramRuntimeManager
         return $this->sessions->exists($this->configuredSessionName($account), $messageId);
     }
 
+    public function partOperation(TelegramAccount $account, callable $operation): bool
+    {
+        if (! $this->sessions instanceof MadelineProtoPersonalTelegramSessionClient) {
+            throw new RuntimeNotAvailable('Personal part runtime not available.');
+        }
+
+        return $this->sessions->partOperation($this->configuredSessionName($account), $operation);
+    }
+
     public function musicOperation(TelegramAccount $account, callable $operation): mixed
     {
         if (! $this->sessions instanceof MadelineProtoPersonalTelegramSessionClient) {
@@ -73,6 +82,7 @@ class PersonalTelegramRuntimeManager
         return $this->sessions->musicOperation($this->configuredSessionName($account), $operation);
     }
 
+    /** @return array<int, array{id: string, name: string, type: string}> */
     public function musicDialogs(TelegramAccount $account): array
     {
         if (! $this->sessions instanceof MadelineProtoPersonalTelegramSessionClient) {

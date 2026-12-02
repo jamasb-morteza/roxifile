@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domains\Files\Actions\ForwardResumableUploadPart;
 use App\Domains\Files\Actions\ManageResumableUpload;
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
 use App\Domains\Files\Data\CreateResumableUploadData;
@@ -87,6 +88,12 @@ function runOperation(array $job): array
     try {
         // Device proof rejection must commit challenge consumption, not be
         // rolled back by an extra transaction in this test harness.
+        if ($job['kind'] === 'tus-claim') {
+            config(['resumable-upload.enabled' => true, 'resumable-upload.allow_plaintext' => true, 'resumable-upload.forward_enabled' => true]);
+            $claim = app(ForwardResumableUploadPart::class)->claim();
+
+            return ['status' => $claim === null ? 409 : 200];
+        }
         if (in_array($job['kind'], ['tus-create', 'tus-patch'], true)) {
             config(['resumable-upload.allow_plaintext' => true, 'resumable-upload.max_global_bytes' => 10]);
             $action = app(ManageResumableUpload::class);
@@ -482,7 +489,14 @@ $action = app(ManageResumableUpload::class);
 $user = User::findOrFail($upload->user_id);
 $action->append($user, $upload->id, 4, 'efgh');
 check(hash_file('sha256', $private.'/tus-spool/'.$upload->id.'/payload') === hash('sha256', 'abcdefgh'), 'Resumed payload differs.');
+$claimJob = ['kind' => 'tus-claim'];
+check(race([$claimJob, $claimJob], fn () => ResumableUpload::query()->whereKey($upload->id)->lockForUpdate()->firstOrFail()) === [200, 409], 'Concurrent part claims acquired same lease.');
+check($upload->fresh()->telegram_attempts === 1 && $upload->fresh()->telegram_lease_token !== null, 'Part lease checkpoint mismatch.');
+pass('real native pipeline: two competing workers acquire exactly one part lease');
 $action->terminate($user, $upload->id);
+check($upload->fresh()->state === 'retiring' && file_exists($private.'/tus-spool/'.$upload->id.'/payload'), 'Retirement removed in-flight part source.');
+$upload->fresh()->forceFill(['telegram_lease_expires_at' => now()->subSecond()])->save();
+$action->expire($upload->id);
 check(ResumableUpload::query()->count() === 0 && ! file_exists($private.'/tus-spool/'.$upload->id), 'Retired spool not removed.');
 pass('real native tus PATCH: two competing writers, exact resume and retirement');
 

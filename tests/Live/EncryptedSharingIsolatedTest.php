@@ -4,6 +4,8 @@ namespace Tests\Live;
 
 use Amp\DeferredFuture;
 use Amp\TimeoutCancellation;
+use App\Domains\Files\Actions\ManageResumableUpload;
+use App\Domains\Files\Data\CreateResumableUploadData;
 use App\Domains\Files\Enums\FileOperationStatus;
 use App\Domains\Files\Enums\FileOperationType;
 use App\Domains\Files\Enums\FileType;
@@ -25,6 +27,7 @@ use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
+use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\StorageManager;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
@@ -425,6 +428,121 @@ class EncryptedSharingIsolatedTest extends TestCase
             $this->assertTrue($checkpoint->acknowledged(0, $first));
             $save($checkpoint, 0, $first);
             fwrite(STDERR, "QA big-file first part and identical replay acknowledged; no finalization.\n");
+        } finally {
+            $session->restoreTransport();
+        }
+    }
+
+    public function test_pipeline_worker_commits_real_telegram_parts_before_full_ingress(): void
+    {
+        if (getenv('ROXI_QA_PIPELINE') !== '5' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PERSONAL') !== '1') {
+            $this->markTestSkipped('Explicit disposable-account worker pipeline QA required.');
+        }
+
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || $state === '' || file_exists($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
+        }
+        $this->artisan('migrate', ['--force' => true])->assertSuccessful();
+        config(['resumable-upload.enabled' => true, 'resumable-upload.allow_encrypted' => true,
+            'resumable-upload.allow_plaintext' => false, 'resumable-upload.forward_enabled' => true,
+            'resumable-upload.part_timeout_seconds' => 180]);
+        $session = new QaMtprotoSession($state);
+        try {
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
+            $api = $session->personalApi();
+            $self = (int) $api->getSelf()['id'];
+            $owner = User::factory()->create();
+            $account = TelegramAccount::factory()->forUser($owner)->create(['status' => TelegramAccountStatus::Connected]);
+            $connection = TelegramConnection::factory()->connected()->create([
+                'user_id' => $owner->id, 'telegram_account_id' => $account->id,
+                'method' => TelegramMethod::Personal, 'chat_id' => $self, 'encryption_mode' => 'contents',
+            ]);
+            $sessionName = app(PersonalTelegramRuntimeManager::class)->sessionNameFor($account);
+            $factory = new class($api, $sessionName) extends MadelineProtoFactory
+            {
+                public function __construct(private readonly API $api, private readonly string $allowed) {}
+
+                public function makePersonal(array $config, string $session): API
+                {
+                    if ($session !== $this->allowed) {
+                        throw new \RuntimeException('Unexpected personal QA session.');
+                    }
+
+                    return $this->api;
+                }
+            };
+            $this->app->instance(PersonalTelegramSessionClient::class, new MadelineProtoPersonalTelegramSessionClient($factory));
+            $this->app->forgetInstance(PersonalTelegramRuntimeManager::class);
+            $this->app->forgetInstance(TelegramQueueConsumer::class);
+
+            $part = PipelinedUploadSpool::PART_BYTES;
+            $plaintext = random_bytes($part + 17 - 80);
+            $salt = random_bytes(32);
+            $header = 'ROXIF001'.$salt.pack('JJNN', strlen($plaintext), $connection->id, 1048576, 0);
+            $key = hash_hkdf('sha256', random_bytes(32), 32, "roxifile:vault:1:{$owner->id}:{$connection->id}:contents:1", $salt);
+            $encrypted = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 12), $tag, $header.pack('N', 0));
+            $this->assertIsString($encrypted);
+            $bytes = $header.$encrypted.$tag;
+            $this->assertSame($part + 17, strlen($bytes));
+            $ingress = app(ManageResumableUpload::class);
+            $upload = $ingress->create($owner, new CreateResumableUploadData(
+                strlen($bytes), $connection->id, null, (string) Str::uuid(), '', base64_encode($header), hash('sha256', $bytes),
+            ));
+            $ingress->append($owner, $upload->id, 0, substr($bytes, 0, $part));
+            $worker = app(TelegramQueueConsumer::class);
+            $started = hrtime(true);
+            $worker->tick();
+            $deadline = new TimeoutCancellation(210);
+            while (! $worker->isDrained()) {
+                \Amp\delay(0.1, cancellation: $deadline);
+            }
+            $upload->refresh();
+            $this->assertSame($part, $upload->telegram_acked_bytes, $upload->telegram_error ?? 'Part not acknowledged.');
+            $this->assertSame('receiving', $upload->state);
+            $this->assertSame($part, $upload->offset);
+            $id = $upload->telegram_file_id;
+            $this->assertIsInt($id);
+            $this->assertLessThan(0, $upload->telegram_dc);
+            fwrite(STDERR, 'QA worker first real ACK before final ingress, seconds='.round((hrtime(true) - $started) / 1e9, 2).PHP_EOL);
+
+            // Recreate coordinator/consumer; its next part is determined
+            // solely by the persisted checkpoint, not process-local state.
+            $this->app->forgetInstance(TelegramQueueConsumer::class);
+            $ingress->append($owner, $upload->id, $part, substr($bytes, $part));
+            $worker = app(TelegramQueueConsumer::class);
+            $worker->tick();
+            $deadline = new TimeoutCancellation(210);
+            while (! $worker->isDrained()) {
+                \Amp\delay(0.1, cancellation: $deadline);
+            }
+            $upload->refresh();
+            $this->assertSame('parts_ready', $upload->telegram_state, $upload->telegram_error ?? 'Part not acknowledged.');
+            $this->assertSame($id, $upload->telegram_file_id);
+            $this->assertSame(strlen($bytes), $upload->telegram_acked_bytes);
+            $this->assertSame([hash('sha256', substr($bytes, 0, $part)), hash('sha256', substr($bytes, $part))], $upload->telegram_part_digests);
+
+            // Verify server-side reassembly with uploadMedia only. No chat
+            // message, no file/operation row, no production finalization.
+            $client = Client::giveInstanceBySession($api->getSessionName());
+            $this->assertInstanceOf(Client::class, $client);
+            $deadline = new MadelineProtoTransferDeadline(90);
+            $media = \Amp\async(fn () => $client->__call('methodCallAsyncRead', ['messages.uploadMedia', [
+                'peer' => ['_' => 'inputPeerSelf'], 'media' => ['_' => 'inputMediaUploadedDocument',
+                    'file' => ['_' => 'inputFile', 'id' => $id, 'parts' => 2, 'name' => $upload->filename, 'md5_checksum' => md5($bytes)],
+                    'mime_type' => 'application/octet-stream',
+                    'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => $upload->filename]]],
+                'cancellation' => $deadline, 'timeout' => 90,
+            ], abs($upload->telegram_dc)]))->ignore()->await(new TimeoutCancellation(95));
+            $this->assertSame('messageMediaDocument', $media['_']);
+            $session->download($media, storage_path('worker-pipeline-result'));
+            $this->assertSame(hash('sha256', $bytes), hash_file('sha256', storage_path('worker-pipeline-result')));
+            $this->assertDatabaseCount('files', 0);
+            $this->assertDatabaseCount('file_operations', 0);
+            $ingress->terminate($owner, $upload->id);
+            $this->assertDatabaseCount('resumable_uploads', 0);
+            fwrite(STDERR, "QA worker checkpoint and remote SHA-256 verified; no publication.\n");
         } finally {
             $session->restoreTransport();
         }

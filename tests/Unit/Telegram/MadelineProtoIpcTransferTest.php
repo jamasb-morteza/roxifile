@@ -8,11 +8,13 @@ use Amp\Ipc\IpcServer;
 use Amp\TimeoutCancellation;
 use Amp\TimeoutException;
 use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
+use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\TelegramUploadContent;
 use danog\MadelineProto\Ipc\Client;
 use danog\MadelineProto\Ipc\Wrapper;
 use danog\MadelineProto\Logger;
+use danog\MadelineProto\MTProto\SpecialMethodType;
 use danog\MadelineProto\SessionPaths;
 use danog\MadelineProto\Settings\Logger as LoggerSettings;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
@@ -146,5 +148,29 @@ final class MadelineProtoIpcTransferTest extends TestCase
             }
             rmdir($root);
         }
+    }
+
+    public function test_part_route_uses_responding_authorized_dc_not_nearest_or_current_dc(): void
+    {
+        $deadline = new MadelineProtoTransferDeadline(30);
+        $calls = [];
+        $dc = MadelineProtoPartTransport::resolveIpcMediaDc(function ($method, $args) use ($deadline, &$calls) {
+            $calls[] = $method;
+            $this->assertSame('help.getNearestDc', $args[0]);
+            $this->assertSame(SpecialMethodType::USER_RELATED, $args[1]['specialMethodType']);
+            $this->assertSame($deadline, $args[1]['cancellation']);
+            $this->assertNull($args[2]);
+
+            return ['this_dc' => 4, 'nearest_dc' => 2];
+        }, $deadline);
+        $this->assertSame(-4, $dc);
+        $this->assertSame(['methodCallAsyncRead'], $calls);
+    }
+
+    public function test_part_route_rejects_missing_authorized_dc_even_when_nearest_is_known(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Authorized Telegram DC could not be verified.');
+        MadelineProtoPartTransport::resolveIpcMediaDc(fn () => ['nearest_dc' => 2], new MadelineProtoTransferDeadline(30));
     }
 }

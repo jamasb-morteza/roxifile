@@ -1,8 +1,12 @@
 <?php
 
 return [
-    // Candidate ingress only: no worker, publication or frontend integration.
+    // Candidate ingress and temporary-part forwarding: no publication or frontend integration.
     'enabled' => (bool) env('ROXI_TUS_ENABLED', false),
+    'forward_enabled' => (bool) env('ROXI_TUS_FORWARD_ENABLED', false),
+    'part_timeout_seconds' => (int) env('ROXI_TUS_PART_TIMEOUT_SECONDS', 90),
+    'max_part_attempts' => (int) env('ROXI_TUS_MAX_PART_ATTEMPTS', 5),
+    'backlog_bytes' => (int) env('ROXI_TUS_BACKLOG_BYTES', 0),
     'allow_encrypted' => (bool) env('ROXI_TUS_ALLOW_ENCRYPTED', false),
     'allow_plaintext' => (bool) env('ROXI_TUS_ALLOW_PLAINTEXT', false),
     'max_global_bytes' => (int) env('ROXI_TUS_MAX_GLOBAL_BYTES', 4 * 1024 ** 3),

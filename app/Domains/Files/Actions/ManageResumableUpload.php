@@ -23,7 +23,7 @@ final class ManageResumableUpload
 
     public function maxSize(): int
     {
-        return max(0, min((int) config('telegram.storage.max_upload_kib', 204800) * 1024, (int) config('resumable-upload.max_global_bytes')));
+        return max(0, min((int) config('telegram.storage.max_upload_kib', 204800) * 1024, (int) config('resumable-upload.max_global_bytes'), 4000 * PipelinedUploadSpool::PART_BYTES));
     }
 
     public function create(User $user, CreateResumableUploadData $data): ResumableUpload
@@ -96,6 +96,13 @@ final class ManageResumableUpload
                 return $upload;
             }
             abort_unless($upload->state === 'receiving', 409);
+            $watermark = (int) config('resumable-upload.backlog_bytes');
+            if (config('resumable-upload.forward_enabled') && $watermark > 0) {
+                // A request larger than the cap must still be able to advance;
+                // do not hold a web worker waiting for Telegram.
+                $watermark = max(PipelinedUploadSpool::MAX_CHUNK_BYTES, $watermark);
+                abort_if($upload->offset - $upload->telegram_acked_bytes + strlen($bytes) > $watermark, 503, 'Transfer backpressure.', ['Retry-After' => '3']);
+            }
             if ($upload->encryption_header !== null && $offset < 64) {
                 $header = base64_decode($upload->encryption_header, true);
                 $prefixLength = min(strlen($bytes), 64 - $offset);
@@ -157,7 +164,8 @@ final class ManageResumableUpload
     {
         DB::transaction(function () use ($id): void {
             $upload = ResumableUpload::query()->lockForUpdate()->find($id);
-            if ($upload === null || $upload->state !== 'retiring') {
+            if ($upload === null || $upload->state !== 'retiring'
+                || $upload->telegram_lease_expires_at?->gt(now())) {
                 return;
             }
             $path = $this->path($id);
@@ -201,6 +209,26 @@ final class ManageResumableUpload
             && $connection->encryption_mode === $upload->encryption_mode, 409);
 
         return $upload;
+    }
+
+    /**
+     * Worker-only, under the upload row lock. Read exactly one already
+     * DB-committed part without waiting or exposing an uncommitted file tail.
+     */
+    public function committedPart(ResumableUpload $upload, int $offset, int $length): string
+    {
+        if ($offset < 0 || $length <= 0 || $length > PipelinedUploadSpool::PART_BYTES
+            || $offset + $length > $upload->offset
+            || ($upload->encryption_mode !== 'none' && ($upload->offset < 64 || $upload->encryption_header === null))) {
+            throw new RuntimeException('Requested source range is not committed.');
+        }
+        $this->assertCommitted($upload);
+        $bytes = file_get_contents($this->path($upload->id).'/payload', offset: $offset, length: $length);
+        if (! is_string($bytes) || strlen($bytes) !== $length) {
+            throw new RuntimeException('Committed source range unavailable.');
+        }
+
+        return $bytes;
     }
 
     private function assertModeEnabled(bool $encrypted): void

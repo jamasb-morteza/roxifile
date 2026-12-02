@@ -2,14 +2,21 @@
 
 namespace Tests\Feature\Files;
 
+use Amp\TimeoutException;
+use App\Domains\Files\Actions\ForwardResumableUploadPart;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\PipelinedUploadSpool;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Actions\ManageTelegramConnection;
+use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
+use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use danog\MadelineProto\FileRedirect;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
@@ -330,5 +337,288 @@ class TusIngressTest extends TestCase
         $patch(0, 'abcd', 'sha1 '.base64_encode(sha1('abcd', true)))->assertNoContent();
         $patch(4, 'efgh', 'sha256 '.base64_encode(hash('sha256', 'efgh', true)))->assertNoContent();
         $this->assertSame(hash('sha256', 'abcdefgh'), ResumableUpload::query()->sole()->checksum);
+    }
+
+    private function enableForwarding(): void
+    {
+        config(['resumable-upload.forward_enabled' => true]);
+        $this->connection->update(['telegram_account_id' => TelegramAccount::factory()->system()->create()->id]);
+    }
+
+    private function fakePartTransport(callable $send): ForwardResumableUploadPart
+    {
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->andReturnUsing(function ($connection, $prepare) use ($send) {
+            $request = $prepare(123456, -4, str_repeat('a', 64));
+
+            return $send($request);
+        });
+
+        return app(ForwardResumableUploadPart::class);
+    }
+
+    public function test_worker_forwards_only_db_committed_full_parts_before_ingress_finishes(): void
+    {
+        $this->enableForwarding();
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $first = random_bytes($part);
+        $last = random_bytes(17);
+        $url = $this->createUpload($part + 17)->assertCreated()->assertHeader('Roxi-Telegram-Offset', '0')->headers->get('Location');
+        $calls = [];
+        $action = $this->fakePartTransport(function ($request) use (&$calls) {
+            $calls[] = $request;
+
+            return true;
+        });
+        $this->patchBytes($url, 0, substr($first, 0, 64))->assertNoContent();
+        $record = ResumableUpload::query()->sole();
+        PipelinedUploadSpool::open($this->spoolPath($record))->append(64, substr($first, 64));
+        $this->assertNull($action->claim(), 'Ahead-of-DB checkpoint exposed.');
+        $this->patchBytes($url, 64, substr($first, 64))->assertNoContent();
+        $claim = $action->claim();
+        $this->assertNotNull($claim);
+        $this->assertNull($action->claim());
+        $action->forward($claim);
+        $record->refresh();
+        $this->assertSame($part, $record->telegram_acked_bytes);
+        $this->assertSame('receiving', $record->state);
+        $this->assertSame([$first], array_column(array_column($calls, 'args'), 'bytes'));
+        $this->assertSame([hash('sha256', $first)], $record->telegram_part_digests);
+        $this->assertNull($action->claim());
+        $this->headUpload($url)->assertHeader('Roxi-Telegram-Offset', (string) $part)->assertHeader('Roxi-Telegram-State', 'waiting');
+        $id = $record->telegram_file_id;
+        $this->patchBytes($url, $part, $last)->assertNoContent();
+        $action->forward($action->claim());
+        $this->assertSame($id, $calls[1]['args']['file_id']);
+        $this->assertSame(1, $calls[1]['args']['file_part']);
+        $this->assertSame($last, $calls[1]['args']['bytes']);
+        $this->assertSame('upload.saveFilePart', $calls[1]['method']);
+        $this->assertSame('parts_ready', $record->fresh()->telegram_state);
+        $this->assertSame($part + 17, $record->fresh()->telegram_acked_bytes);
+        $this->assertDatabaseCount('files', 0);
+        $this->assertDatabaseCount('file_operations', 0);
+        $this->assertFileExists($this->spoolPath($record).'/payload');
+    }
+
+    public function test_lost_ack_retries_exact_part_and_id_only_after_delay(): void
+    {
+        $this->enableForwarding();
+        $this->freezeTime();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $calls = [];
+        $action = $this->fakePartTransport(function ($request) use (&$calls) {
+            $calls[] = $request;
+            if (count($calls) === 1) {
+                throw new TimeoutException('Lost part acknowledgement.');
+            }
+
+            return true;
+        });
+        $action->forward($action->claim());
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame('retrying', $record->telegram_state);
+        $this->assertSame(0, $record->telegram_acked_bytes);
+        $this->assertSame(hash('sha256', 'abcdefgh'), $record->telegram_pending_digest);
+        $this->assertNull($action->claim());
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame($calls[0], $calls[1]);
+        $this->assertSame('parts_ready', $record->fresh()->telegram_state);
+        $this->assertSame(0, $record->fresh()->telegram_attempts);
+    }
+
+    public function test_expired_lease_fences_old_result_and_reclaims_same_pending_part(): void
+    {
+        $this->enableForwarding();
+        $this->freezeTime();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $calls = [];
+        $action = $this->fakePartTransport(function ($request) use (&$calls) {
+            $calls[] = $request;
+            if (count($calls) === 1) {
+                $this->travel(121)->seconds();
+            }
+
+            return true;
+        });
+        $action->forward($action->claim());
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame(0, $record->telegram_acked_bytes);
+        $this->assertNotNull($record->telegram_pending_digest);
+        $action->forward($action->claim());
+        $this->assertSame($calls[0], $calls[1]);
+        $this->assertSame('parts_ready', $record->fresh()->telegram_state);
+    }
+
+    public function test_termination_retires_but_does_not_remove_spool_while_part_is_in_flight(): void
+    {
+        $this->enableForwarding();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $record = ResumableUpload::query()->sole();
+        $action = $this->fakePartTransport(function () use ($url, $record) {
+            $this->terminate($url)->assertNoContent();
+            $this->assertFileExists($this->spoolPath($record).'/payload');
+
+            return true;
+        });
+        $action->forward($action->claim());
+        $this->assertSame('retiring', $record->fresh()->state);
+        $this->assertSame(0, $record->fresh()->telegram_acked_bytes);
+        $this->assertNull($action->claim());
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->assertDatabaseCount('resumable_uploads', 0);
+        $this->assertDirectoryDoesNotExist($this->spoolPath($record));
+    }
+
+    public function test_backpressure_keeps_offset_and_allows_progress_after_ack(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.backlog_bytes' => 4 * 1024 * 1024]);
+        $limit = PipelinedUploadSpool::MAX_CHUNK_BYTES;
+        $url = $this->createUpload($limit + 1)->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, str_repeat('a', $limit))->assertNoContent();
+        $this->patchBytes($url, $limit, 'b')->assertStatus(503)->assertHeader('Retry-After', '3');
+        $this->headUpload($url)->assertHeader('Upload-Offset', (string) $limit);
+        $action = $this->fakePartTransport(fn () => true);
+        $action->forward($action->claim());
+        $this->patchBytes($url, $limit, 'b')->assertNoContent();
+    }
+
+    public function test_worker_consumer_uses_a_bounded_slot_and_respects_disabled_gate(): void
+    {
+        $this->enableForwarding();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $calls = 0;
+        $this->fakePartTransport(function () use (&$calls) {
+            $calls++;
+
+            return true;
+        });
+        // The consumer checks the shared queue first; use a Redis fake pop
+        // without contacting a live queue.
+        Queue::shouldReceive('connection')->with('redis')->andReturnSelf();
+        Queue::shouldReceive('pop')->andReturn(null);
+        $consumer = app(TelegramQueueConsumer::class);
+        config(['resumable-upload.forward_enabled' => false]);
+        $consumer->tick();
+        $this->assertTrue($consumer->isDrained());
+        config(['resumable-upload.forward_enabled' => true]);
+        $consumer->tick();
+        $consumer->tick();
+        $this->assertFalse($consumer->isDrained());
+        \Amp\delay(0.01);
+        $this->assertSame(1, $calls);
+        $this->assertTrue($consumer->isDrained());
+        $this->assertSame('parts_ready', ResumableUpload::query()->sole()->telegram_state);
+    }
+
+    public function test_big_file_part_uses_known_total_parts_and_does_not_wait_for_full_source(): void
+    {
+        $this->enableForwarding();
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $length = 10 * 1024 * 1024 + 17;
+        $url = $this->createUpload($length)->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, str_repeat('x', $part))->assertNoContent();
+        $action = $this->fakePartTransport(function ($request) use ($part) {
+            $this->assertSame('upload.saveBigFilePart', $request['method']);
+            $this->assertSame(21, $request['args']['file_total_parts']);
+            $this->assertSame(0, $request['args']['file_part']);
+            $this->assertSame($part, strlen($request['args']['bytes']));
+
+            return true;
+        });
+        $action->forward($action->claim());
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame($part, $record->telegram_acked_bytes);
+        $this->assertSame('receiving', $record->state);
+    }
+
+    public function test_changed_route_cannot_reuse_previous_telegram_generation(): void
+    {
+        $this->enableForwarding();
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $url = $this->createUpload($part + 1)->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, str_repeat('x', $part))->assertNoContent();
+        $calls = 0;
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->andReturnUsing(function ($connection, $prepare) use (&$calls) {
+            $request = $prepare(123456, -4, str_repeat($calls === 0 ? 'a' : 'b', 64));
+            $calls++;
+
+            return true;
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $action->forward($action->claim());
+        $this->patchBytes($url, $part, 'z')->assertNoContent();
+        $action->forward($action->claim());
+        $this->assertSame(1, $calls);
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame($part, $record->telegram_acked_bytes);
+        $this->assertSame('failed', $record->telegram_state);
+        $this->assertFileExists($this->spoolPath($record).'/payload');
+    }
+
+    public function test_pending_part_digest_prevents_replaying_mutated_source_bytes(): void
+    {
+        $this->enableForwarding();
+        $this->freezeTime();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $calls = 0;
+        $action = $this->fakePartTransport(function () use (&$calls) {
+            $calls++;
+            throw new TimeoutException('Lost part acknowledgement.');
+        });
+        $action->forward($action->claim());
+        $record = ResumableUpload::query()->sole();
+        file_put_contents($this->spoolPath($record).'/payload', '12345678');
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame(1, $calls);
+        $this->assertSame('failed', $record->fresh()->telegram_state);
+        $this->assertSame(0, $record->fresh()->telegram_acked_bytes);
+        $this->assertSame(hash('sha256', 'abcdefgh'), $record->fresh()->telegram_pending_digest);
+    }
+
+    public function test_lost_worker_ownership_cannot_acknowledge_part_or_release_live_lease(): void
+    {
+        $this->enableForwarding();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $action = null;
+        $action = $this->fakePartTransport(function () use (&$action) {
+            $action->invalidate();
+
+            return true;
+        });
+        $claim = $action->claim();
+        $action->forward($claim);
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame(0, $record->telegram_acked_bytes);
+        $this->assertSame($claim['token'], $record->telegram_lease_token);
+        $this->assertNull($action->claim());
+    }
+
+    public function test_worker_retains_checkpoint_on_telegram_media_redirect(): void
+    {
+        $this->enableForwarding();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $action = $this->fakePartTransport(function () {
+            throw new FileRedirect(-2);
+        });
+        $action->forward($action->claim());
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame('failed', $record->telegram_state);
+        $this->assertSame('route_redirected', $record->telegram_error);
+        $this->assertSame(-4, $record->telegram_dc);
+        $this->assertSame(0, $record->telegram_acked_bytes);
+        $this->assertSame(hash('sha256', 'abcdefgh'), $record->telegram_pending_digest);
+        $this->assertNull($action->claim());
+        $this->assertFileExists($this->spoolPath($record).'/payload');
     }
 }

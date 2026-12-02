@@ -2,6 +2,7 @@
 
 namespace App\Domains\Telegram\Runtime;
 
+use App\Domains\Files\Actions\ForwardResumableUploadPart;
 use Illuminate\Support\Facades\Queue;
 use Throwable;
 
@@ -13,7 +14,11 @@ class TelegramQueueConsumer
 
     private ?float $stoppingAt = null;
 
-    public function __construct(private readonly WorkerHealth $health) {}
+    private bool $activePart = false;
+
+    private float $nextPartPoll = 0;
+
+    public function __construct(private readonly WorkerHealth $health, private readonly ForwardResumableUploadPart $parts) {}
 
     public function tick(): void
     {
@@ -25,7 +30,7 @@ class TelegramQueueConsumer
             while ($this->activeJobs < $limit) {
                 $job = Queue::connection('redis')->pop((string) config('telegram.worker.queue', 'telegram'));
                 if ($job === null) {
-                    return;
+                    break;
                 }
                 $this->activeJobs++;
                 async(function () use ($job): void {
@@ -39,9 +44,33 @@ class TelegramQueueConsumer
                     }
                 });
             }
+            if (! $this->activePart && $this->activeJobs < $limit && microtime(true) >= $this->nextPartPoll && $this->parts->enabled()) {
+                $this->nextPartPoll = microtime(true) + 0.5;
+                $claim = $this->parts->claim();
+                if ($claim !== null) {
+                    $this->activePart = true;
+                    $this->activeJobs++;
+                    async(function () use ($claim): void {
+                        try {
+                            $this->parts->forward($claim);
+                        } catch (Throwable $error) {
+                            $this->health->recordError(new \RuntimeException('Native part coordinator failed: '.$error::class));
+                        } finally {
+                            $this->activeJobs--;
+                            $this->activePart = false;
+                        }
+                    })->ignore();
+                }
+            }
         } catch (Throwable $error) {
             $this->health->recordError($error);
         }
+    }
+
+    public function invalidateParts(): void
+    {
+        $this->parts->invalidate();
+        $this->stop();
     }
 
     public function stop(): void

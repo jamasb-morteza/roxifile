@@ -42,6 +42,7 @@ class WorkerHeartbeat
             $this->health->heartbeat($running, $running);
         } catch (Throwable) {
             $this->leases->invalidate();
+            app(TelegramQueueConsumer::class)->invalidateParts();
             $this->runtime->unbind();
             RoxiEventHandler::$stopRequested = true;
             throw new SignalException('Runtime ownership lost; stopping the worker.');
