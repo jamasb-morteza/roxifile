@@ -20,7 +20,7 @@ class MadelineProtoPartTransport
 {
     public function __construct(private readonly RoxiRuntime $runtime, private readonly PersonalTelegramRuntimeManager $personal) {}
 
-    /** @param callable(int, int, string): array{method: string, args: array<string, mixed>} $prepare */
+    /** @param callable(int, int, string): array{method: string, args: array<string, mixed>, dc?: int} $prepare */
     public function send(TelegramConnection $connection, callable $prepare, MadelineProtoTransferDeadline $deadline): bool
     {
         $account = $connection->account()->firstOrFail();
@@ -39,7 +39,7 @@ class MadelineProtoPartTransport
         throw new RuntimeException('Unsupported part transport account.');
     }
 
-    /** @param callable(int, int, string): array{method: string, args: array<string, mixed>} $prepare */
+    /** @param callable(int, int, string): array{method: string, args: array<string, mixed>, dc?: int} $prepare */
     public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf): bool
     {
         if (! $api->isIpc()) {
@@ -65,13 +65,14 @@ class MadelineProtoPartTransport
         $route = $this->route($settings->getConnection(), $api->getSessionName());
         $request = $prepare($self['id'], $dc, $route);
         $args = $this->arguments($request['method'], $request['args'], $deadline);
-        $result = $call('methodCallAsyncRead', [$request['method'], $args, $dc]);
+        $selected = self::partDc($request['dc'] ?? $dc);
+        $result = $call('methodCallAsyncRead', [$request['method'], $args, $selected]);
         $deadline->throwIfRequested();
 
         return $result === true;
     }
 
-    /** @param callable(int, int, string): array{method: string, args: array<string, mixed>} $prepare */
+    /** @param callable(int, int, string): array{method: string, args: array<string, mixed>, dc?: int} $prepare */
     private function sendViaNative(MTProto $api, callable $prepare, MadelineProtoTransferDeadline $deadline): bool
     {
         $self = $api->getSelf();
@@ -83,7 +84,11 @@ class MadelineProtoPartTransport
         }
         $dc = -$logical;
         $request = $prepare($self['id'], $dc, $this->route($api->getSettings()->getConnection(), 'roxi'));
-        $result = $api->methodCallAsyncRead($request['method'], $this->arguments($request['method'], $request['args'], $deadline), $dc);
+        $selected = self::partDc($request['dc'] ?? $dc);
+        if (! $api->datacenter->has($selected)) {
+            throw new RuntimeException('Selected Telegram DC is unavailable.');
+        }
+        $result = $api->methodCallAsyncRead($request['method'], $this->arguments($request['method'], $request['args'], $deadline), $selected);
         $deadline->throwIfRequested();
 
         return $result === true;
@@ -111,6 +116,15 @@ class MadelineProtoPartTransport
         }
 
         return -$result['this_dc'];
+    }
+
+    private static function partDc(int $dc): int
+    {
+        if ($dc === 0 || abs($dc) > 5) {
+            throw new RuntimeException('Invalid production Telegram DC.');
+        }
+
+        return $dc;
     }
 
     private function route(Connection $settings, string $session): string

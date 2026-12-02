@@ -21,10 +21,13 @@ parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
 parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
+parser.add_argument("--tus-generation", action="store_true")
 parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_generation:
+    args.tus_recovery = True
 if args.resilience:
     args.stress = True
 if args.backup_recovery:
@@ -156,6 +159,8 @@ try:
     if args.tus_recovery:
         env.update(ROXI_QA_TUS_RECOVERY="1", ROXI_TUS_FORWARD_ENABLED="true",
                    ROXI_TUS_PART_TIMEOUT_SECONDS="10", ROXI_TUS_MAX_PART_ATTEMPTS="5")
+        if args.tus_generation:
+            env.update(ROXI_QA_TUS_GENERATION="1")
     run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify();'])
     run(["php","artisan","migrate","--force","--no-interaction"],stdout=subprocess.DEVNULL)
     print("Private PostgreSQL migrated",flush=True)

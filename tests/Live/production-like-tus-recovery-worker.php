@@ -8,6 +8,7 @@ use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerLock;
+use danog\MadelineProto\FileRedirect;
 use Illuminate\Contracts\Console\Kernel;
 use Revolt\EventLoop;
 use Tests\Live\ProductionLikeIsolation;
@@ -46,6 +47,12 @@ try {
             if (! is_int($id) || $id <= 0 || ! is_int($index) || $index < 0 || ! is_string($bytes) || $request['method'] !== 'upload.saveFilePart') {
                 throw new RuntimeException('Invalid fixture RPC.');
             }
+            $generationFixture = getenv('ROXI_QA_TUS_GENERATION') === '1';
+            $dc = $request['dc'] ?? -4;
+            if ($generationFixture && $index === 1 && $dc === -4) {
+                touch($this->root.'/remote-redirected');
+                throw new FileRedirect(-2);
+            }
             $path = $this->root.'/remote-parts/'.$id.'-'.$index;
             if (is_file($path)) {
                 if (! hash_equals(hash_file('sha256', $path), hash('sha256', $bytes))) {
@@ -58,14 +65,14 @@ try {
                 }
                 fclose($file);
             }
-            $record = ['id' => (string) $id, 'part' => $index, 'digest' => hash('sha256', $bytes), 'pid' => getmypid()];
+            $record = ['id' => (string) $id, 'part' => $index, 'digest' => hash('sha256', $bytes), 'pid' => getmypid(), 'dc' => $dc];
             $journal = fopen($this->root.'/remote-calls.jsonl', 'ab');
             if ($journal === false || fwrite($journal, json_encode($record, JSON_THROW_ON_ERROR).PHP_EOL) === false
                 || ! fflush($journal) || ! fsync($journal)) {
                 throw new RuntimeException('Fixture journal write failed.');
             }
             fclose($journal);
-            if ($index === 1 && ! $this->resume) {
+            if ($index === 1 && ! $this->resume && ! $generationFixture) {
                 // Parent observes acceptance and kills this isolated process
                 // before the true result can return to the real coordinator.
                 touch($this->root.'/remote-accepted-before-ack');

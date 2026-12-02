@@ -1620,3 +1620,102 @@ targeted PHPStan and Pint passed. Local worker restarted after
 idle/disabled gates verified, other services remain active,
 HTTPS health 200 with certificate verification, Horizon running.
 All candidate gates remain disabled. No new dependency or migration.
+
+
+## FILE-10D.2 — Generation recovery
+
+The native part coordinator now replays retained source into a
+new temporary Telegram generation when the current generation
+exceeds its conservative age limit, its verified authorized media
+DC or route fingerprint changes, or a typed FileRedirect or
+FILE_PART_<number>_MISSING is received. Other RPC errors, including
+FILE_PARTS_INVALID, are not treated as expiry. A normal transient
+network failure still retries the same ID/index/digest. A changed
+authenticated self ID, unauthorized destination, invalid redirect
+or corrupted source fails closed. No server-side decryption.
+
+Additive migration stores telegram_generation (starts at 1),
+telegram_source_digests, telegram_authorized_media_dc,
+telegram_redirect_dc, telegram_recovery_reason and
+telegram_generation_reason. The independent source digest ledger
+preserves acknowledged and uncertain part hashes across generation
+rotations. Existing C-era checkpoint digests are imported on first
+use; consistency checks reject mismatches. Under the currently
+valid DB lease, destination authorization and verified account,
+the worker allocates a different random 64-bit file ID, resets only
+Telegram ACK cursor/current-generation digests and preserves the
+entire ingress offset, ciphertext, quota reservation and source
+ledger. Previously seen ranges must match their original digest
+before each replay. The new state and pending digest are committed
+before the RPC. Old temporary parts are abandoned to Telegram's
+retention policy, never combined with new generation parts.
+
+A valid server redirect is recorded with backoff; the old
+checkpoint survives until the next authorized attempt. The
+redirect target is used only if the previous authorized DC and
+route fingerprint still match, then pinned for that generation.
+If the route changed again, resolve from the newly verified
+authorized DC instead. Limit explicit production DC IDs to
+nonzero +/-1..5 and require native DC availability. Personal IPC
+uses the existing authenticated route and explicit RPC target.
+The route fingerprint checks settings/session name and self ID,
+not physical egress or an independent auth-key fingerprint.
+Session-key replacement or Telegram-side retention loss without
+an explicit error cannot be reliably detected here; D.3 must
+reconcile missing parts before publication. No automatic proxy
+selection/failover or forced DC2.
+
+```dotenv
+ROXI_TUS_GENERATION_MAX_AGE_SECONDS=3600
+ROXI_TUS_MAX_GENERATION_RESTARTS=2
+```
+
+Bounds: age 60..3600 seconds, restart count 0..5. These are local
+conservative policy limits, not guarantees of Telegram retention.
+Default allows initial generation plus two replacements, with the
+existing per-part attempt cap. Exhaustion retains the source and
+reservation in failed state until explicit retirement/expiry.
+Completely acknowledged but aged parts_ready rows can be replayed;
+an abandoned lease at the start of this replay remains reclaimable.
+In the candidate before finalization exists, long-lived ready
+rows may consume the generation budget; all feature flags remain
+disabled. The owner-authorized HEAD/PATCH adds
+Roxi-Telegram-Generation (integer); Telegram progress may reset
+on generation change, but Upload-Offset never rewinds.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/Live/run-production-like.py --tus-generation
+PYTHONDONTWRITEBYTECODE=1 python3 tests/Live/run-production-like.py --tus-recovery
+```
+
+Real disposable PostgreSQL, Redis, Octane HTTP, auth/CSRF, existing
+TelegramQueueConsumer and WorkerLock with synthetic disk-backed
+temporary part RPC boundary. Real client WebCrypto generated
+1,048,689 ciphertext bytes and encrypted metadata. First part
+accepted in old generation at DC -4; second part receives synthetic
+FileRedirect(-2). Before backoff ends, old file ID/ACK retained.
+Client finishes ingress; new generation sends parts 0,1,2 at DC -2
+under one different file ID. Accepted journal [0,0,1,2] and
+DCs [-4,-2,-2,-2]. Both source and current-generation ordered
+digests match; HEAD reports generation 2 and complete unchanged
+ingress offset; reconstructed ciphertext matches exact source and
+client AES-GCM/metadata authentication succeeds. Foreign retirement
+denied, explicit owner cleanup succeeds, no File/FileOperation
+rows. Scenario 9.602s, launcher 34.21s exit 0. No Telegram requests
+or changes to actual proxy/DC. D.1 regression separately passed
+with unchanged ID, [0,1,1,2], 45.139s scenario / 49.75s launcher.
+Successful private sandboxes removed by launcher.
+
+Feature suite 35 tests/415 assertions: route change, redirect,
+missing part versus invalid part count, ready-generation age and
+abandoned claim, bounded restart, mutated earlier part, changed
+self identity and invalid redirect. Full PHPUnit 885 total
+(876 passed, 9 skipped), 7,909 assertions; PostgreSQL HTTP kernel
+67/1,424 and 23 independent concurrency checks; targeted PHPStan
+and Pint passed. Local migration batch 40 applied when no active
+operations, queue or reservations; both new settings written to
+.env (0600), existing DC/proxy/credentials retained. All four
+services restarted, TLS health 200 verification 0 and Horizon
+running. All four candidate flags remain false. Actual Telegram
+generation expiry, reconnect/redirect replay and sendMedia
+publication/uncertain-send reconciliation remain later D.3–D.6 QA.

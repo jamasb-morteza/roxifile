@@ -71,6 +71,50 @@ def recover_tus(root, env, origin, run, start, wait_for):
         first=inspect()
         check(first["file_id"] and first["digests"]==[hashlib.sha256(ciphertext[:PART]).hexdigest()],"First ACK checkpoint differs")
         check(patch(path,PART,ciphertext[PART:2*PART])[0]==204,"Second PATCH failed")
+        if env.get("ROXI_QA_TUS_GENERATION") == "1":
+            wait_for(lambda:(root/"remote-redirected").is_file(),worker,15,"Synthetic media redirect")
+            def redirected():
+                time.sleep(.5)
+                return head()==(2*PART,PART,"retrying")
+            wait_for(redirected,worker,4,"Retained old generation")
+            before=inspect()
+            check(before["generation"]==1 and before["file_id"]==first["file_id"]
+                  and before["error"]=="route_redirected","Old checkpoint changed before reauthorization")
+            check(patch(path,2*PART,ciphertext[2*PART:])[0]==204,"Final ingress failed")
+            def generation_complete():
+                time.sleep(.75)
+                return head()==(len(ciphertext),len(ciphertext),"parts_ready")
+            wait_for(generation_complete,worker,25,"New generation fully acknowledged")
+            done=inspect()
+            expected=[hashlib.sha256(ciphertext[i:i+PART]).hexdigest() for i in range(0,len(ciphertext),PART)]
+            check(done["generation"]==2 and done["file_id"]!=first["file_id"] and done["dc"]==-2
+                  and done["generation_reason"]=="route_redirected" and done["source_digests"]==expected
+                  and done["digests"]==expected,"New generation checkpoint mismatch")
+            status,headers=req(owner,"HEAD",path)
+            check(status==204 and headers.get("roxi-telegram-generation")=="2"
+                  and headers.get("upload-offset")==str(len(ciphertext)),"Generation progress contract failed")
+            calls=[json.loads(line) for line in (root/"remote-calls.jsonl").read_text().splitlines()]
+            check([c["part"] for c in calls]==[0,0,1,2] and [c["dc"] for c in calls]==[-4,-2,-2,-2],
+                  "Old/new generation RPC sequence mismatch")
+            check(calls[0]["id"]==first["file_id"] and all(c["id"]==done["file_id"] for c in calls[1:]),
+                  "Remote generation mixed file IDs")
+            reconstructed=b"".join((root/"remote-parts"/(done["file_id"]+"-"+str(i))).read_bytes() for i in range(3))
+            check(reconstructed==ciphertext,"New generation source differs")
+            verified=invoke(["node","tests/Live/production-like-tus-crypto.mjs","verify"],{
+                "context":context,"envelope":material["envelope"],"password":material["password"],
+                "plaintextDigest":material["plaintextDigest"],"metadata":done["protected_metadata"],
+                "bytes":base64.b64encode(reconstructed).decode()})
+            check(verified["verified"] is True,"New generation ciphertext authentication failed")
+            check(req(foreign,"DELETE",path)[0]==404,"Cross-user cleanup accepted")
+            check(req(owner,"DELETE",path)[0]==204,"Explicit cleanup failed")
+            check(invoke(["php","tests/Live/production-like-tus-fixture.php","inspect"])==[],"Reservation not removed")
+            (root/"stop").touch()
+            check(worker.wait(timeout=15)==0,"Worker did not drain")
+            print("Native tus generation recovery:",json.dumps({"seconds":round(time.monotonic()-begin,3),
+                  "ciphertext_bytes":len(ciphertext),"generation":2,"accepted_parts":[c["part"] for c in calls],
+                  "media_dcs":[c["dc"] for c in calls],"new_file_id":True,"sha256":True,"client_decrypt":True,
+                  "cleanup":True,"transport":"synthetic"}),flush=True)
+            return
         wait_for(lambda:(root/"remote-accepted-before-ack").is_file(),worker,15,"Remote accepted second part before local ACK")
         # Only the child spawned in this disposable root, never the main worker.
         check(worker.poll() is None,"Worker exited before crash injection")
