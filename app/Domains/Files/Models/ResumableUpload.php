@@ -28,6 +28,14 @@ use Illuminate\Support\Carbon;
  * @property string|null $checksum
  * @property array{version: int, salt: string, iv: string, ciphertext: string}|null $protected_metadata
  * @property string|null $plaintext_mime
+ * @property int|null $publication_random_id
+ * @property Carbon|null $publication_started_at
+ * @property int|null $publication_document_id
+ * @property int|null $publication_candidate_message_id
+ * @property int|null $publication_message_id
+ * @property int|null $publication_file_id
+ * @property string|null $publication_mime
+ * @property int $publication_attempts
  * @property int $telegram_generation
  * @property array<int, string>|null $telegram_source_digests
  * @property int|null $telegram_authorized_media_dc
@@ -57,9 +65,10 @@ class ResumableUpload extends Model
     /** @use HasFactory<ResumableUploadFactory> */
     use HasFactory, HasUuids;
 
-    protected $attributes = ['telegram_acked_bytes' => 0, 'telegram_state' => 'waiting', 'telegram_attempts' => 0, 'telegram_generation' => 1];
+    protected $attributes = ['telegram_acked_bytes' => 0, 'telegram_state' => 'waiting', 'telegram_attempts' => 0, 'telegram_generation' => 1, 'publication_attempts' => 0];
 
     protected $hidden = ['upload_metadata', 'encryption_header', 'expected_sha256', 'checksum', 'protected_metadata', 'plaintext_mime',
+        'publication_random_id', 'publication_started_at', 'publication_document_id', 'publication_mime', 'publication_candidate_message_id', 'publication_message_id',
         'telegram_file_id', 'telegram_self_id', 'telegram_dc', 'telegram_route', 'telegram_part_digests',
         'telegram_source_digests', 'telegram_authorized_media_dc', 'telegram_redirect_dc', 'telegram_recovery_reason',
         'telegram_pending_digest', 'telegram_lease_token', 'telegram_lease_expires_at'];
@@ -70,7 +79,9 @@ class ResumableUpload extends Model
             'user_id' => 'integer', 'telegram_connection_id' => 'integer', 'telegram_account_id' => 'integer',
             'telegram_chat_id' => 'integer', 'directory_id' => 'integer', 'length' => 'integer', 'offset' => 'integer',
             'expires_at' => 'datetime', 'protected_metadata' => 'array',
-            'telegram_generation' => 'integer', 'telegram_source_digests' => 'array',
+            'publication_random_id' => 'integer', 'publication_started_at' => 'datetime',
+            'publication_document_id' => 'integer', 'publication_candidate_message_id' => 'integer', 'publication_message_id' => 'integer', 'publication_file_id' => 'integer',
+            'publication_attempts' => 'integer', 'telegram_generation' => 'integer', 'telegram_source_digests' => 'array',
             'telegram_authorized_media_dc' => 'integer', 'telegram_redirect_dc' => 'integer',
             'telegram_acked_bytes' => 'integer', 'telegram_file_id' => 'integer', 'telegram_self_id' => 'integer',
             'telegram_dc' => 'integer', 'telegram_part_digests' => 'array', 'telegram_attempts' => 'integer',

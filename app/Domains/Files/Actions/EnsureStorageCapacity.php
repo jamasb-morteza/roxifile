@@ -21,7 +21,7 @@ class EnsureStorageCapacity
         $used += (int) (clone $imports)->sum('size');
         $uploads = ResumableUpload::query()->where('user_id', $user->id);
         $ingressBytes = (int) (clone $uploads)->sum('length');
-        $used += $ingressBytes;
+        $used += (int) (clone $uploads)->whereNull('publication_file_id')->sum('length');
         if ($used + $additionalBytes > (int) config('telegram.storage.max_user_bytes', 10 * 1024 ** 3)) {
             throw new \InvalidArgumentException('Your storage limit has been reached. Permanently delete files to free space.');
         }

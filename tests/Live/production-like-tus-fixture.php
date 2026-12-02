@@ -29,10 +29,10 @@ if (($argv[1] ?? '') === 'seed') {
     }
     echo json_encode($rows, JSON_THROW_ON_ERROR);
 } elseif (($argv[1] ?? '') === 'inspect') {
-    if (File::query()->exists() || FileOperation::query()->exists()) {
+    if (getenv('ROXI_QA_TUS_PUBLICATION') !== '1' && (File::query()->exists() || FileOperation::query()->exists())) {
         throw new RuntimeException('Candidate ingress unexpectedly created a file or operation.');
     }
-    echo json_encode(ResumableUpload::query()->get(['id', 'state', 'offset', 'length', 'checksum', 'protected_metadata', 'encryption_header', 'telegram_acked_bytes', 'telegram_state', 'telegram_file_id', 'telegram_part_digests', 'telegram_pending_digest', 'telegram_lease_token', 'telegram_lease_expires_at', 'telegram_attempts', 'telegram_error', 'telegram_generation', 'telegram_dc', 'telegram_source_digests', 'telegram_generation_reason'])->map(fn ($upload) => [
+    echo json_encode(ResumableUpload::query()->get(['id', 'state', 'offset', 'length', 'checksum', 'protected_metadata', 'encryption_header', 'telegram_acked_bytes', 'telegram_state', 'telegram_file_id', 'telegram_part_digests', 'telegram_pending_digest', 'telegram_lease_token', 'telegram_lease_expires_at', 'telegram_attempts', 'telegram_error', 'telegram_generation', 'telegram_dc', 'telegram_source_digests', 'telegram_generation_reason', 'publication_random_id', 'publication_started_at', 'publication_document_id', 'publication_file_id', 'publication_message_id'])->map(fn ($upload) => [
         'id' => $upload->id, 'state' => $upload->state, 'offset' => $upload->offset,
         'length' => $upload->length, 'checksum' => $upload->checksum,
         'protected_metadata' => $upload->protected_metadata, 'encryption_header' => $upload->encryption_header,
@@ -43,6 +43,10 @@ if (($argv[1] ?? '') === 'seed') {
         'attempts' => $upload->telegram_attempts, 'error' => $upload->telegram_error,
         'generation' => $upload->telegram_generation, 'dc' => $upload->telegram_dc,
         'source_digests' => $upload->telegram_source_digests, 'generation_reason' => $upload->telegram_generation_reason,
+        'random_id' => $upload->publication_random_id === null ? null : (string) $upload->publication_random_id,
+        'send_started' => $upload->publication_started_at !== null,
+        'document_id' => $upload->publication_document_id, 'published_file' => $upload->publication_file_id,
+        'message_id' => $upload->publication_message_id, 'files' => File::query()->count(), 'operations' => FileOperation::query()->count(),
     ]), JSON_THROW_ON_ERROR);
 } else {
     throw new RuntimeException('Unknown QA operation.');

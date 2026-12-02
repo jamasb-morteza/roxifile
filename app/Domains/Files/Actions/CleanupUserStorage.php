@@ -6,6 +6,7 @@ use App\Domains\Files\Enums\FileOperationStatus;
 use App\Domains\Files\Enums\FileOperationType;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Services\TelegramTempStorage;
@@ -52,7 +53,8 @@ class CleanupUserStorage
             if ($user === null) {
                 return true;
             }
-            if (File::withTrashed()->where('user_id', $user->id)->exists()
+            if (ResumableUpload::query()->where('user_id', $user->id)->whereNotNull('publication_started_at')->exists()
+                || File::withTrashed()->where('user_id', $user->id)->exists()
                 || $user->fileOperations()->whereNotIn('status', ['completed', 'failed', 'cancelled'])->exists()) {
                 return false;
             }

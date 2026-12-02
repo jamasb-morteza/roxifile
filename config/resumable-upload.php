@@ -1,8 +1,9 @@
 <?php
 
 return [
-    // Candidate ingress and temporary-part forwarding: no publication or frontend integration.
+    // Candidate ingress, temporary-part forwarding and fenced publication; frontend/cleanup not enabled.
     'enabled' => (bool) env('ROXI_TUS_ENABLED', false),
+    'publication_enabled' => (bool) env('ROXI_TUS_PUBLICATION_ENABLED', false),
     'forward_enabled' => (bool) env('ROXI_TUS_FORWARD_ENABLED', false),
     'part_timeout_seconds' => (int) env('ROXI_TUS_PART_TIMEOUT_SECONDS', 90),
     'max_part_attempts' => (int) env('ROXI_TUS_MAX_PART_ATTEMPTS', 5),

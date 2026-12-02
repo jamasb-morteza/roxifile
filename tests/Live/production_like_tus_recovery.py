@@ -71,6 +71,55 @@ def recover_tus(root, env, origin, run, start, wait_for):
         first=inspect()
         check(first["file_id"] and first["digests"]==[hashlib.sha256(ciphertext[:PART]).hexdigest()],"First ACK checkpoint differs")
         check(patch(path,PART,ciphertext[PART:2*PART])[0]==204,"Second PATCH failed")
+        if env.get("ROXI_QA_TUS_PUBLICATION") == "1":
+            check(patch(path,2*PART,ciphertext[2*PART:])[0]==204,"Final ingress failed")
+            wait_for(lambda:(root/"remote-published-before-ack").is_file(),worker,15,"Remote message accepted before DB commit")
+            check(worker.poll() is None,"Worker exited before publication crash")
+            os.kill(worker.pid,signal.SIGKILL)
+            check(worker.wait(timeout=5)==-signal.SIGKILL,"Expected real SIGKILL")
+            crashed=inspect()
+            check(crashed["send_started"] and crashed["random_id"] and crashed["document_id"]==741
+                  and crashed["telegram_state"]=="reconciling" and crashed["files"]==0 and crashed["operations"]==0,
+                  "Publication checkpoint not durable before send")
+            check(req(owner,"DELETE",path)[0]==409,"Uncertain publication could be retired")
+            check(req(foreign,"HEAD",path)[0]==404,"Cross-user read accepted")
+            blocked=start("publication-worker-blocked",command+["--resume"])
+            check(blocked.wait(timeout=5)==3,"Worker ownership not fenced")
+            time.sleep(6)
+            replacement=start("publication-worker-resumed",command+["--resume"])
+            try:
+                wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,15,"Replacement worker")
+                check(head()==(len(ciphertext),len(ciphertext),"reconciling"),"Unexpected early reconciliation")
+                def published():
+                    time.sleep(1)
+                    return head()==(len(ciphertext),len(ciphertext),"published")
+                wait_for(published,replacement,55,"Publication reconciled")
+                done=inspect()
+                check(done["random_id"]==crashed["random_id"] and done["message_id"]==97
+                      and done["published_file"] and done["files"]==1 and done["operations"]==1,
+                      "Publication registration is not exactly once")
+                calls=[json.loads(line) for line in (root/"publication-calls.jsonl").read_text().splitlines()]
+                check([c["method"] for c in calls]==["messages.uploadMedia","messages.sendMedia","messages.search"]
+                      and calls[1]["pid"]!=calls[2]["pid"],"Duplicate send or missing reconciliation")
+                time.sleep(2)
+                check(inspect()["files"]==1 and inspect()["operations"]==1,"Duplicate local registration")
+                check(len((root/"publication-calls.jsonl").read_text().splitlines())==3,"Unexpected additional RPC")
+                spool=root/"storage/app/private/tus-spool"/done["id"]/"payload"
+                check(spool.read_bytes()==ciphertext,"Publication source prematurely removed")
+                verified=invoke(["node","tests/Live/production-like-tus-crypto.mjs","verify"],{
+                    "context":context,"envelope":material["envelope"],"password":material["password"],
+                    "plaintextDigest":material["plaintextDigest"],"metadata":done["protected_metadata"],
+                    "bytes":base64.b64encode(spool.read_bytes()).decode()})
+                check(verified["verified"] is True,"Publication source authentication failed")
+                (root/"stop").touch()
+                check(replacement.wait(timeout=15)==0,"Replacement failed to drain")
+                print("Native tus publication recovery:",json.dumps({"seconds":round(time.monotonic()-begin,3),
+                      "ciphertext_bytes":len(ciphertext),"calls":[c["method"] for c in calls],"worker_sigkill":True,
+                      "remote_messages":1,"local_files":1,"local_operations":1,"stable_random_id":True,
+                      "source_retained":True,"client_decrypt":True,"transport":"synthetic"}),flush=True)
+                return
+            finally:
+                (root/"stop").touch()
         if env.get("ROXI_QA_TUS_GENERATION") == "1":
             wait_for(lambda:(root/"remote-redirected").is_file(),worker,15,"Synthetic media redirect")
             def redirected():

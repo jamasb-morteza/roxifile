@@ -132,6 +132,7 @@ final class ManageResumableUpload
         DB::transaction(function () use ($user, $id): void {
             $this->lockUser($user);
             $upload = ResumableUpload::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($id);
+            abort_if($upload->publication_started_at !== null, 409, 'Publication requires reconciliation or final cleanup.');
             // Deletion must remain possible if a destination was removed.
             $upload->update(['state' => 'retiring']);
         });
@@ -143,7 +144,7 @@ final class ManageResumableUpload
     {
         $retired = DB::transaction(function () use ($id): bool {
             $upload = ResumableUpload::query()->lockForUpdate()->find($id);
-            if ($upload === null) {
+            if ($upload === null || $upload->publication_started_at !== null) {
                 return false;
             }
             if ($upload->state !== 'retiring' && $upload->expires_at->gt(now())
@@ -164,7 +165,7 @@ final class ManageResumableUpload
     {
         DB::transaction(function () use ($id): void {
             $upload = ResumableUpload::query()->lockForUpdate()->find($id);
-            if ($upload === null || $upload->state !== 'retiring'
+            if ($upload === null || $upload->publication_started_at !== null || $upload->state !== 'retiring'
                 || $upload->telegram_lease_expires_at?->gt(now())) {
                 return;
             }
@@ -202,7 +203,7 @@ final class ManageResumableUpload
     {
         $this->lockUser($user);
         $upload = ResumableUpload::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($id);
-        abort_if($upload->state === 'retiring' || $upload->expires_at->lte(now()), 410);
+        abort_if($upload->state === 'retiring' || ($upload->expires_at->lte(now()) && $upload->publication_started_at === null), 410);
         $this->assertModeEnabled($upload->encryption_mode !== 'none');
         $connection = $this->destination($user->id, $upload->telegram_connection_id, $upload->directory_id);
         abort_unless($connection->telegram_account_id === $upload->telegram_account_id && $connection->chat_id === $upload->telegram_chat_id
@@ -229,6 +230,47 @@ final class ManageResumableUpload
         }
 
         return $bytes;
+    }
+
+    /** @return array{md5: string, mime: string} */
+    public function verifyPublicationSource(ResumableUpload $upload): array
+    {
+        $this->assertCommitted($upload);
+        $path = $this->path($upload->id).'/payload';
+        $digests = $upload->telegram_source_digests ?? [];
+        $part = PipelinedUploadSpool::PART_BYTES;
+        if ($upload->state !== 'received' || $upload->offset !== $upload->length
+            || $upload->telegram_acked_bytes !== $upload->length || $upload->telegram_pending_digest !== null
+            || $digests !== $upload->telegram_part_digests || ! array_is_list($digests)
+            || count($digests) !== intdiv($upload->length - 1, $part) + 1
+            || ! is_string($upload->checksum) || ($upload->expected_sha256 !== null && ! hash_equals($upload->expected_sha256, $upload->checksum))) {
+            throw new RuntimeException('Incomplete publication checkpoint.');
+        }
+        $stream = fopen($path, 'rb');
+        if ($stream === false) {
+            throw new RuntimeException('Publication source unavailable.');
+        }
+        $sha = hash_init('sha256');
+        $md5 = hash_init('md5');
+        try {
+            foreach ($digests as $i => $digest) {
+                $length = min($part, $upload->length - $i * $part);
+                $bytes = stream_get_contents($stream, $length);
+                if (! is_string($bytes) || strlen($bytes) !== $length || ! hash_equals($digest, hash('sha256', $bytes))) {
+                    throw new RuntimeException('Publication part integrity mismatch.');
+                }
+                hash_update($sha, $bytes);
+                hash_update($md5, $bytes);
+            }
+            if (fread($stream, 1) !== '' || ! hash_equals($upload->checksum, hash_final($sha))) {
+                throw new RuntimeException('Publication source integrity mismatch.');
+            }
+        } finally {
+            fclose($stream);
+        }
+
+        return ['md5' => hash_final($md5), 'mime' => $upload->encryption_mode === 'none'
+            ? ((new \finfo(FILEINFO_MIME_TYPE))->file($path) ?: 'application/octet-stream') : 'application/octet-stream'];
     }
 
     private function assertModeEnabled(bool $encrypted): void

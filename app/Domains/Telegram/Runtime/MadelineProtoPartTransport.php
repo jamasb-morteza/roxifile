@@ -15,7 +15,7 @@ use RuntimeException;
 
 use function Amp\async;
 
-/** Only existing worker-owned sessions. No sendMedia or new session ownership. */
+/** Only existing worker-owned sessions; temporary parts and fenced publication. */
 class MadelineProtoPartTransport
 {
     public function __construct(private readonly RoxiRuntime $runtime, private readonly PersonalTelegramRuntimeManager $personal) {}
@@ -39,8 +39,27 @@ class MadelineProtoPartTransport
         throw new RuntimeException('Unsupported part transport account.');
     }
 
-    /** @param callable(int, int, string): array{method: string, args: array<string, mixed>, dc?: int} $prepare */
-    public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf): bool
+    /** @param callable(int, int, string, callable(string, array<string, mixed>, int): mixed): bool $operation */
+    public function publication(TelegramConnection $connection, callable $operation, MadelineProtoTransferDeadline $deadline): bool
+    {
+        $account = $connection->account()->firstOrFail();
+        if ($account->status !== TelegramAccountStatus::Connected) {
+            throw new RuntimeNotAvailable('Telegram account temporarily unavailable.');
+        }
+        if ($connection->method === TelegramMethod::Personal && $account->method === TelegramMethod::Personal
+            && ! $account->is_system && $account->user_id === $connection->user_id) {
+            return $this->personal->partOperation($account, fn (API $api): bool => $this->sendViaApi($api, $operation, $deadline, $connection->chat_id, true));
+        }
+        if (in_array($connection->method, [TelegramMethod::Roxi, TelegramMethod::Invite], true)
+            && $account->method === TelegramMethod::Roxi && $account->is_system) {
+            return $this->sendViaNative($this->runtime->client(), $operation, $deadline, true);
+        }
+
+        throw new RuntimeException('Unsupported publication account.');
+    }
+
+    /** @param callable(int, int, string, callable): mixed $prepare */
+    public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf, bool $publication = false): bool
     {
         if (! $api->isIpc()) {
             throw new RuntimeException('Expected an existing personal IPC session.');
@@ -63,7 +82,10 @@ class MadelineProtoPartTransport
         $dc = self::resolveIpcMediaDc($call, $deadline);
         $settings = $call('getSettings', []);
         $route = $this->route($settings->getConnection(), $api->getSessionName());
-        $request = $prepare($self['id'], $dc, $route);
+        if ($publication) {
+            return $prepare($self['id'], $dc, $route, fn (string $method, array $args, int $target): mixed => $call('methodCallAsyncRead', [$method, $this->publicationArguments($method, $args, $deadline), self::partDc($target)])) === true;
+        }
+        $request = $prepare($self['id'], $dc, $route, static fn (): never => throw new RuntimeException('Publication unavailable in part mode.'));
         $args = $this->arguments($request['method'], $request['args'], $deadline);
         $selected = self::partDc($request['dc'] ?? $dc);
         $result = $call('methodCallAsyncRead', [$request['method'], $args, $selected]);
@@ -72,8 +94,8 @@ class MadelineProtoPartTransport
         return $result === true;
     }
 
-    /** @param callable(int, int, string): array{method: string, args: array<string, mixed>, dc?: int} $prepare */
-    private function sendViaNative(MTProto $api, callable $prepare, MadelineProtoTransferDeadline $deadline): bool
+    /** @param callable(int, int, string, callable): mixed $prepare */
+    private function sendViaNative(MTProto $api, callable $prepare, MadelineProtoTransferDeadline $deadline, bool $publication = false): bool
     {
         $self = $api->getSelf();
         $login = $api->loginState->getState();
@@ -83,7 +105,18 @@ class MadelineProtoPartTransport
             throw new RuntimeException('Expected an authorized media DC.');
         }
         $dc = -$logical;
-        $request = $prepare($self['id'], $dc, $this->route($api->getSettings()->getConnection(), 'roxi'));
+        $route = $this->route($api->getSettings()->getConnection(), 'roxi');
+        if ($publication) {
+            return $prepare($self['id'], $dc, $route, function (string $method, array $args, int $target) use ($api, $deadline): mixed {
+                $target = self::partDc($target);
+                if (! $api->datacenter->has($target)) {
+                    throw new RuntimeException('Selected Telegram DC is unavailable.');
+                }
+
+                return $api->methodCallAsyncRead($method, $this->publicationArguments($method, $args, $deadline), $target);
+            }) === true;
+        }
+        $request = $prepare($self['id'], $dc, $route, static fn (): never => throw new RuntimeException('Publication unavailable in part mode.'));
         $selected = self::partDc($request['dc'] ?? $dc);
         if (! $api->datacenter->has($selected)) {
             throw new RuntimeException('Selected Telegram DC is unavailable.');
@@ -125,6 +158,20 @@ class MadelineProtoPartTransport
         }
 
         return $dc;
+    }
+
+    /** @param array<string, mixed> $args
+     * @return array<string, mixed>
+     */
+    private function publicationArguments(string $method, array $args, MadelineProtoTransferDeadline $deadline): array
+    {
+        if (! in_array($method, ['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.getMessages', 'channels.getMessages'], true)) {
+            throw new RuntimeException('Unsupported publication RPC.');
+        }
+        $deadline->throwIfRequested();
+
+        return $args + ['cancellation' => $deadline, 'timeout' => max(0.001, $deadline->remainingSeconds()),
+            'floodWaitLimit' => 0, 'specialMethodType' => $method === 'messages.uploadMedia' ? SpecialMethodType::FILE_RELATED : SpecialMethodType::USER_RELATED];
     }
 
     private function route(Connection $settings, string $session): string

@@ -1719,3 +1719,122 @@ services restarted, TLS health 200 verification 0 and Horizon
 running. All four candidate flags remain false. Actual Telegram
 generation expiry, reconnect/redirect replay and sendMedia
 publication/uncertain-send reconciliation remain later D.3–D.6 QA.
+
+
+## FILE-10D.3/D.4 — Fenced publication and duplicate prevention
+
+Native tus publication is an independently disabled candidate
+in the existing Telegram worker's single native RPC slot.
+No new queue, service or session owner. Claim after complete
+ingress and ACK cursor, with a durable DB lease and bounded
+monotonic attempt budget. Same ownership/destination checks
+as part forwarding. Verify full committed source in 512 KiB
+reads, immutable source ledger and current-generation ordered
+part digests, complete SHA-256 (including expected encrypted
+digest), exact file length and EOF. MD5 is only the Telegram
+inputFile protocol field; SHA-256 is the source integrity check.
+For inputFileBig use exact total parts and no MD5. Plain source
+MIME is detected from the file; protected content is always
+application/octet-stream with client metadata preserved.
+
+Use messages.uploadMedia first at the pinned generation's
+logical DC (FILE_RELATED, no hidden redirect), verify returned
+document ID/access hash/reference/length. This materializes a
+temporary document, not a chat message. Changed/aged generation,
+explicit missing part or valid redirect before send returns
+to the existing bounded generation recovery path; retain
+random_id across generations. Other errors fail or use the
+existing bounded transient retry/backoff. A remote document
+reference can be abandoned before publication.
+
+Before messages.sendMedia with inputMediaDocument, commit
+publication_started_at, preflight document ID, MIME, and stable
+random_id under the revalidated lease/destination. Random ID
+allocated once per reservation under row lock and unique DB
+constraint. Caption is a fixed opaque RoxiFile transfer UUID
+marker, not plaintext protected metadata. The publication RPC
+uses the authenticated route and existing personal IPC or native
+Roxi session. No application-level sendMedia retry after the
+durable marker, even on timeout or rejection: the server outcome
+may be uncertain. A crash between marker commit and actual send
+can conservatively require review even if nothing was published.
+The vendor may internally retransmit a request with the same
+random_id; no claim of network-level exactly-once delivery.
+
+Direct full message result, or read-only reconciliation via
+messages.getMessages/channels.getMessages and messages.search:
+match exact outgoing peer, caption marker, preflight document ID
+and length. updateShortSentMessage/updateMessageID is a hint, not
+proof; persist a single candidate ID and verify with direct lookup,
+then search when no match. A unique matching result is required;
+zero/multiple matches never authorize resending. Bounded attempts
+transition to needs_review. Search indexing and visibility are
+not proof that no message exists. Auth/destination changes prevent
+unsafe registration. The marker/source reservation is retained
+even after TTL/owner termination attempts; account final deletion
+is blocked while a publication checkpoint remains. No automatic
+manual-review resolution interface in this phase.
+
+Registration in one transaction under user/reservation/destination
+locks: existing unique files.uuid equals upload UUID, reject a
+preexisting file or matching recorded remote message, create one
+Uploaded File and one Completed FileOperation, and record their
+publication checkpoint. An ambiguous DB commit is recovered by the
+persisted row; a stale token cannot commit. No second registration
+after published state. This is idempotence per accepted reservation,
+not content deduplication across separately created uploads. Existing
+file metadata conventions for client encryption are retained.
+The logical user quota counts a pending reservation OR its registered
+file, never both. Physical temporary reservation, spool, active count
+and publication evidence remain until D.5; successful reservations
+cannot yet be retired by the candidate DELETE/expiry path.
+The local verification scan holds DB locks and runs synchronous I/O;
+large-file lock latency and throughput require F-phase validation.
+
+Eight additive publication fields: unique publication_random_id,
+publication_started_at, publication_document_id,
+publication_candidate_message_id, publication_message_id,
+publication_file_id, publication_mime and publication_attempts.
+New ROXI_TUS_PUBLICATION_ENABLED=false is independent of ingress,
+forwarding and encryption-mode gates. All five gates remain false.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/Live/run-production-like.py --tus-publication
+```
+
+Actual private PostgreSQL, Redis, Octane HTTP/auth/CSRF, existing
+TelegramQueueConsumer and WorkerLock; synthetic disk-backed
+temporary part and publication RPC boundary. Real client WebCrypto
+generates 1,048,689 ciphertext bytes and encrypted metadata. All
+three parts acknowledged. Synthetic uploadMedia checks MD5 of
+assembled source, returns document reference. Synthetic sendMedia
+verifies the durable marker/random ID and fsyncs exactly one remote
+message before acknowledging. Parent SIGKILLs the exact isolated
+worker process in that window. DB contains marker and random ID but
+zero File/FileOperation rows. Owner DELETE denied, foreign HEAD
+denied, premature replacement denied by real worker lock. Natural
+lease expiry with no timestamp edits; replacement performs only
+messages.search, same marker/document and random ID. Durable
+registration produces one File and one FileOperation; journal
+exactly [messages.uploadMedia, messages.sendMedia, messages.search]
+from different process IDs. Additional polling produces no RPC or
+row duplicate. Spool remains identical, client AES-GCM/metadata
+verification succeeds. Final scenario 46.673s; launcher 51.05s
+exit 0; prior run also passed. Private QA roots removed. No real
+Telegram message was sent; real MTProto publication semantics,
+actual server deduplication, real search visibility and failure
+windows are D.6 gates, including native system account transport.
+
+Feature tests 42/567 assertions, including corrupt source, 21-part
+inputFileBig shape, missing-part generation replay, stable ID,
+short-response direct lookup after lost reply, ambiguous search,
+retention and logical/temporary quota separation. Full PHPUnit
+892 total (883 passed, 9 skipped), 8,061 assertions, exit 0.
+Private PostgreSQL HTTP kernel 74/1,576; 24 independent DB
+concurrency checks including competing publication claims and
+stable random ID after abandoned lease. Targeted PHPStan and
+Pint passed. Local migration batch 41 applied with idle queue,
+no active operations/reservations, .env mode 0600, all five
+gates false. All four services restarted, HTTPS health 200
+verification 0, Horizon running. No dependency or worktree
+created. D.5 cleanup/retirement and D.6 real Telegram QA remain.

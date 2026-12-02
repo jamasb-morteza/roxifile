@@ -5,6 +5,8 @@ namespace Tests\Feature\Files;
 use Amp\TimeoutException;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
 use App\Domains\Files\Models\Directory;
+use App\Domains\Files\Models\File;
+use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\PipelinedUploadSpool;
 use App\Domains\Identity\Models\User;
@@ -822,5 +824,285 @@ class TusIngressTest extends TestCase
         $this->assertNotSame($calls[0]['args']['file_id'], $calls[1]['args']['file_id']);
         $this->assertSame($calls[0]['args']['bytes'], $calls[1]['args']['bytes']);
         $this->assertNull($action->claim());
+    }
+
+    private function readyPublication(string $bytes = 'abcdefgh'): array
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.publication_enabled' => true]);
+        $url = $this->createUpload(strlen($bytes))->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, $bytes)->assertNoContent();
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->andReturnUsing(function ($connection, $prepare) {
+            $prepare(123456, -4, str_repeat('a', 64));
+
+            return true;
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $action->forward($action->claim());
+
+        return [$url, ResumableUpload::query()->sole(), $action, $transport];
+    }
+
+    private function publicationDocument(int $length): array
+    {
+        return ['_' => 'messageMediaDocument', 'document' => ['_' => 'document', 'id' => 741,
+            'access_hash' => 123, 'file_reference' => 'fixture-reference', 'size' => $length]];
+    }
+
+    private function publicationMessage(ResumableUpload $upload, int $id = 97): array
+    {
+        return ['_' => 'message', 'id' => $id, 'out' => true, 'peer_id' => $upload->telegram_chat_id,
+            'message' => 'RoxiFile transfer: '.$upload->id, 'media' => $this->publicationDocument($upload->length)];
+    }
+
+    public function test_finalization_verifies_source_and_publishes_one_file_and_operation(): void
+    {
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        $calls = [];
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) use (&$calls, $upload) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args, $dc) use (&$calls, $upload) {
+                $calls[] = $method;
+                if ($method === 'messages.uploadMedia') {
+                    $this->assertSame(4, $dc);
+                    $this->assertSame(md5('abcdefgh'), $args['media']['file']['md5_checksum']);
+                    $this->assertSame($upload->telegram_file_id, $args['media']['file']['id']);
+                    $this->assertNull($upload->fresh()->publication_started_at);
+
+                    return $this->publicationDocument(8);
+                }
+                $this->assertSame('messages.sendMedia', $method);
+                $this->assertSame($upload->fresh()->publication_random_id, $args['random_id']);
+                $this->assertNotNull($upload->fresh()->publication_started_at);
+                $this->assertSame(741, $args['media']['id']['id']);
+                $this->assertSame('RoxiFile transfer: '.$upload->id, $args['message']);
+
+                return ['updates' => [['_' => 'updateNewChannelMessage', 'message' => $this->publicationMessage($upload)]]];
+            });
+        });
+        $claim = $action->claim();
+        $this->assertTrue($claim['publication']);
+        $this->assertNull($action->claim());
+        $action->forward($claim);
+        $upload->refresh();
+        $this->assertSame(['messages.uploadMedia', 'messages.sendMedia'], $calls);
+        $this->assertSame('published', $upload->telegram_state);
+        $file = File::query()->sole();
+        $this->assertSame($upload->id, $file->uuid);
+        $this->assertSame($file->id, $upload->publication_file_id);
+        $this->assertSame(97, $file->telegram_message_id);
+        $this->assertSame(hash('sha256', 'abcdefgh'), $file->checksum);
+        $this->assertSame('uploaded', $file->status->value);
+        $op = FileOperation::query()->sole();
+        $this->assertSame('completed', $op->status->value);
+        $this->assertSame($file->id, $op->file_id);
+        $this->assertNull($action->claim());
+        $action->forward($claim);
+        $this->assertDatabaseCount('files', 1);
+        $this->assertDatabaseCount('file_operations', 1);
+        $this->headUpload($url)->assertHeader('Roxi-Telegram-State', 'published');
+        $this->terminate($url)->assertConflict();
+        $this->assertFileExists($this->spoolPath($upload).'/payload');
+        config(['telegram.storage.max_user_bytes' => 16, 'telegram.storage.max_temp_user_bytes' => 8]);
+        $this->createUpload(1)->assertConflict();
+        config(['telegram.storage.max_temp_user_bytes' => 16]);
+        $next = $this->createUpload(8)->assertCreated()->headers->get('Location');
+        $this->terminate($next)->assertNoContent();
+    }
+
+    public function test_lost_publication_ack_reconciles_exact_remote_message_without_second_send(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        $calls = [];
+        $transport->shouldReceive('publication')->twice()->andReturnUsing(function ($connection, $run) use (&$calls, $upload) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use (&$calls, $upload) {
+                $calls[] = $method;
+                if ($method === 'messages.uploadMedia') {
+                    return $this->publicationDocument(8);
+                }
+                if ($method === 'messages.sendMedia') {
+                    throw new TimeoutException('Remote accepted but response lost.');
+                }
+                $wrong = $this->publicationMessage($upload, 99);
+                $wrong['peer_id'] = 99999;
+                $wrongDoc = $this->publicationMessage($upload, 100);
+                $wrongDoc['media']['document']['id'] = 999;
+
+                return ['messages' => [$wrong, $wrongDoc, $this->publicationMessage($upload)]];
+            });
+        });
+        $action->forward($action->claim());
+        $upload->refresh();
+        $id = $upload->publication_random_id;
+        $this->assertSame('reconciling', $upload->telegram_state);
+        $this->assertNotNull($upload->publication_started_at);
+        $this->assertDatabaseCount('files', 0);
+        $this->terminate($url)->assertConflict();
+        $this->assertNull($action->claim());
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search'], $calls);
+        $this->assertSame($id, $upload->fresh()->publication_random_id);
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $this->assertDatabaseCount('files', 1);
+        $this->assertDatabaseCount('file_operations', 1);
+    }
+
+    public function test_ambiguous_search_never_publishes_again_and_retains_source_after_expiry(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        config(['resumable-upload.max_part_attempts' => 1]);
+        $transport->shouldReceive('publication')->twice()->andReturnUsing(function ($connection, $run) use ($upload) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use ($upload) {
+                return match ($method) {
+                    'messages.uploadMedia' => $this->publicationDocument(8),
+                    'messages.sendMedia' => throw new TimeoutException('Lost reply'),
+                    'messages.search' => ['messages' => [$this->publicationMessage($upload), $this->publicationMessage($upload, 98)]],
+                    default => throw new \RuntimeException('Unexpected RPC'),
+                };
+            });
+        });
+        $action->forward($action->claim());
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame('needs_review', $upload->fresh()->telegram_state);
+        $this->assertNull($action->claim());
+        $this->travel(25)->hours();
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->assertFileExists($this->spoolPath($upload).'/payload');
+        $this->assertDatabaseCount('resumable_uploads', 1);
+        $this->assertDatabaseCount('files', 0);
+        $this->terminate($url)->assertConflict();
+    }
+
+    public function test_preflight_missing_parts_recovers_before_send_using_same_random_id(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        $transport->shouldReceive('publication')->twice()->andReturnUsing(function ($connection, $run) use ($upload) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use ($upload) {
+                if ($method === 'messages.uploadMedia') {
+                    if ($upload->fresh()->telegram_generation === 1) {
+                        throw RPCErrorException::make('FILE_PART_0_MISSING', 400, '');
+                    }
+
+                    return $this->publicationDocument(8);
+                }
+                $this->assertSame('messages.sendMedia', $method);
+
+                return ['messages' => [$this->publicationMessage($upload)]];
+            });
+        });
+        $action->forward($action->claim());
+        $upload->refresh();
+        $id = $upload->publication_random_id;
+        $old = $upload->telegram_file_id;
+        $this->assertSame('retrying', $upload->telegram_state);
+        $this->assertNull($upload->publication_started_at);
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame(2, $upload->fresh()->telegram_generation);
+        $this->assertNotSame($old, $upload->fresh()->telegram_file_id);
+        $action->forward($action->claim());
+        $this->assertSame($id, $upload->fresh()->publication_random_id);
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_corrupted_source_cannot_reach_publication_rpc(): void
+    {
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        file_put_contents($this->spoolPath($upload).'/payload', '12345678');
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) {
+            return $run(123456, -4, str_repeat('a', 64), function () {
+                $this->fail('Corrupt bytes reached remote publication.');
+            });
+        });
+        $action->forward($action->claim());
+        $this->assertSame('failed', $upload->fresh()->telegram_state);
+        $this->assertNull($upload->fresh()->publication_started_at);
+        $this->assertDatabaseCount('files', 0);
+    }
+
+    public function test_short_send_response_is_only_a_hint_and_is_persisted_for_recovery(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        $calls = [];
+        $transport->shouldReceive('publication')->twice()->andReturnUsing(function ($connection, $run) use (&$calls, $upload) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use (&$calls, $upload) {
+                $calls[] = $method;
+                if ($method === 'messages.uploadMedia') {
+                    return $this->publicationDocument(8);
+                }
+                if ($method === 'messages.sendMedia') {
+                    return ['_' => 'updateShortSentMessage', 'id' => 97];
+                }
+                $this->assertContains($method, ['messages.getMessages', 'channels.getMessages']);
+                $this->assertSame([97], $args['id']);
+                $this->assertSame(97, $upload->fresh()->publication_candidate_message_id);
+                if (count($calls) === 3) {
+                    throw new TimeoutException('Direct lookup interrupted.');
+                }
+
+                return ['messages' => [$this->publicationMessage($upload)]];
+            });
+        });
+        $action->forward($action->claim());
+        $this->assertSame('reconciling', $upload->fresh()->telegram_state);
+        $this->assertSame(97, $upload->fresh()->publication_candidate_message_id);
+        $this->assertDatabaseCount('files', 0);
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $this->assertSame(1, count(array_filter($calls, fn ($method) => $method === 'messages.sendMedia')));
+        $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_big_file_publication_uses_input_file_big_and_exact_total_parts(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.publication_enabled' => true]);
+        $length = 10 * 1024 * 1024 + 17;
+        $url = $this->createUpload($length)->assertCreated()->headers->get('Location');
+        $offset = 0;
+        while ($offset < $length) {
+            $bytes = str_repeat('x', min(PipelinedUploadSpool::MAX_CHUNK_BYTES, $length - $offset));
+            $this->patchBytes($url, $offset, $bytes)->assertNoContent();
+            $offset += strlen($bytes);
+        }
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->times(21)->andReturnUsing(function ($connection, $prepare) {
+            $request = $prepare(123456, -4, str_repeat('a', 64));
+            $this->assertSame('upload.saveBigFilePart', $request['method']);
+            $this->assertSame(21, $request['args']['file_total_parts']);
+
+            return true;
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        for ($i = 0; $i < 21; $i++) {
+            $action->forward($action->claim());
+        }
+        $upload = ResumableUpload::query()->sole();
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) use ($upload, $length) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use ($upload, $length) {
+                if ($method === 'messages.uploadMedia') {
+                    $file = $args['media']['file'];
+                    $this->assertSame('inputFileBig', $file['_']);
+                    $this->assertSame(21, $file['parts']);
+                    $this->assertArrayNotHasKey('md5_checksum', $file);
+
+                    return $this->publicationDocument($length);
+                }
+                $this->assertSame('messages.sendMedia', $method);
+
+                return ['messages' => [$this->publicationMessage($upload)]];
+            });
+        });
+        $action->forward($action->claim());
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $this->assertDatabaseCount('files', 1);
     }
 }

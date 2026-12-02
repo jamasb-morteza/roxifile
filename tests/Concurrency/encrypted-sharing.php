@@ -88,9 +88,13 @@ function runOperation(array $job): array
     try {
         // Device proof rejection must commit challenge consumption, not be
         // rolled back by an extra transaction in this test harness.
-        if ($job['kind'] === 'tus-claim') {
-            config(['resumable-upload.enabled' => true, 'resumable-upload.allow_plaintext' => true, 'resumable-upload.forward_enabled' => true]);
+        if (in_array($job['kind'], ['tus-claim', 'tus-publication-claim'], true)) {
+            config(['resumable-upload.enabled' => true, 'resumable-upload.allow_plaintext' => true,
+                'resumable-upload.forward_enabled' => true, 'resumable-upload.publication_enabled' => $job['kind'] === 'tus-publication-claim']);
             $claim = app(ForwardResumableUploadPart::class)->claim();
+            if ($job['kind'] === 'tus-publication-claim' && $claim !== null && ! ($claim['publication'] ?? false)) {
+                throw new RuntimeException('Unexpected part claim instead of publication.');
+            }
 
             return ['status' => $claim === null ? 409 : 200];
         }
@@ -499,5 +503,26 @@ $upload->fresh()->forceFill(['telegram_lease_expires_at' => now()->subSecond()])
 $action->expire($upload->id);
 check(ResumableUpload::query()->count() === 0 && ! file_exists($private.'/tus-spool/'.$upload->id), 'Retired spool not removed.');
 pass('real native tus PATCH: two competing writers, exact resume and retirement');
+
+$ready = $action->create($user, new CreateResumableUploadData(8, $upload->telegram_connection_id, null, 'publication.bin', ''));
+$action->append($user, $ready->id, 0, 'abcdefgh');
+$ready->refresh()->forceFill(['telegram_state' => 'parts_ready', 'telegram_acked_bytes' => 8,
+    'telegram_file_id' => 741, 'telegram_self_id' => 123456, 'telegram_dc' => -4, 'telegram_authorized_media_dc' => -4,
+    'telegram_route' => str_repeat('a', 64), 'telegram_started_at' => now(),
+    'telegram_part_digests' => [hash('sha256', 'abcdefgh')], 'telegram_source_digests' => [hash('sha256', 'abcdefgh')]])->save();
+$publicationJob = ['kind' => 'tus-publication-claim'];
+$publicationLock = fn () => ResumableUpload::query()->whereKey($ready->id)->lockForUpdate()->firstOrFail();
+check(race([$publicationJob, $publicationJob], $publicationLock) === [200, 409], 'Concurrent publication claims acquired same lease.');
+$ready->refresh();
+check($ready->publication_random_id !== null && $ready->publication_attempts === 1 && $ready->telegram_state === 'finalizing', 'Publication claim checkpoint mismatch.');
+$randomId = $ready->publication_random_id;
+$ready->forceFill(['telegram_lease_expires_at' => now()->subSecond()])->save();
+check(race([$publicationJob, $publicationJob], $publicationLock) === [200, 409], 'Concurrent recovery claims acquired same lease.');
+check($ready->fresh()->publication_random_id === $randomId && $ready->fresh()->publication_attempts === 2, 'Publication random ID changed on lease recovery.');
+$action->terminate($user, $ready->id);
+$ready->refresh()->forceFill(['telegram_lease_expires_at' => now()->subSecond()])->save();
+$action->expire($ready->id);
+check(ResumableUpload::query()->count() === 0, 'Publication preflight reservation cleanup failed.');
+pass('real native publication: exactly one competing claim and stable random ID after abandoned lease');
 
 echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;

@@ -2,7 +2,13 @@
 
 namespace App\Domains\Files\Actions;
 
+use App\Domains\Files\Enums\FileOperationStatus;
+use App\Domains\Files\Enums\FileOperationType;
+use App\Domains\Files\Enums\FileStatus;
+use App\Domains\Files\Enums\FileType;
 use App\Domains\Files\Models\Directory;
+use App\Domains\Files\Models\File;
+use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\PipelinedUploadSpool;
 use App\Domains\Identity\Models\User;
@@ -14,6 +20,7 @@ use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\ErrorClassifier;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
+use danog\DialogId\DialogId;
 use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\RPCErrorException;
 use Illuminate\Support\Facades\DB;
@@ -43,7 +50,7 @@ final class ForwardResumableUploadPart
             && (config('resumable-upload.allow_encrypted') || config('resumable-upload.allow_plaintext'));
     }
 
-    /** @return array{id: string, token: string, deadline: MadelineProtoTransferDeadline}|null */
+    /** @return array{id: string, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool}|null */
     public function claim(): ?array
     {
         if (! $this->enabled()) {
@@ -53,7 +60,7 @@ final class ForwardResumableUploadPart
         return DB::transaction(function (): ?array {
             $part = PipelinedUploadSpool::PART_BYTES;
             $query = ResumableUpload::query()->whereIn('state', ['receiving', 'received'])
-                ->where('expires_at', '>', now())
+                ->where('expires_at', '>', now())->whereNull('publication_started_at')
                 ->where(function ($q) use ($part): void {
                     $q->where(function ($active) use ($part): void {
                         $active->whereIn('telegram_state', ['waiting', 'retrying', 'forwarding'])
@@ -63,7 +70,8 @@ final class ForwardResumableUploadPart
                     })->orWhere(function ($expired): void {
                         $expired->whereIn('telegram_state', ['parts_ready', 'forwarding', 'retrying'])->where('state', 'received')
                             ->whereColumn('offset', 'length')->whereColumn('telegram_acked_bytes', 'length')
-                            ->where('telegram_started_at', '<=', now()->subSeconds($this->generationAge()));
+                            ->where(fn ($due) => $due->where('telegram_started_at', '<=', now()->subSeconds($this->generationAge()))
+                                ->orWhereNotNull('telegram_recovery_reason'));
                     });
                 })
                 ->where(fn ($q) => $q->whereNull('telegram_lease_expires_at')->orWhere('telegram_lease_expires_at', '<=', now()))
@@ -76,7 +84,7 @@ final class ForwardResumableUploadPart
             }
             $upload = $query->orderBy('updated_at')->orderBy('id')->lockForUpdate()->first();
             if ($upload === null) {
-                return null;
+                return $this->claimPublication();
             }
             if ($upload->telegram_attempts >= $this->maxAttempts()) {
                 $upload->forceFill(['telegram_state' => 'failed', 'telegram_error' => 'attempts_exhausted',
@@ -97,9 +105,14 @@ final class ForwardResumableUploadPart
         });
     }
 
-    /** @param array{id: string, token: string, deadline: MadelineProtoTransferDeadline} $claim */
+    /** @param array{id: string, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool} $claim */
     public function forward(array $claim): void
     {
+        if ($claim['publication'] ?? false) {
+            $this->forwardPublication($claim);
+
+            return;
+        }
         $deadline = $claim['deadline'];
         try {
             $deadline->throwIfRequested();
@@ -199,6 +212,307 @@ final class ForwardResumableUploadPart
         }
     }
 
+    /** @return array{id: string, token: string, deadline: MadelineProtoTransferDeadline, publication: bool}|null */
+    private function claimPublication(): ?array
+    {
+        if (! config('resumable-upload.publication_enabled')) {
+            return null;
+        }
+        $query = ResumableUpload::query()->where('state', 'received')->whereColumn('offset', 'length')
+            ->whereColumn('telegram_acked_bytes', 'length')->whereNull('publication_file_id')
+            ->whereIn('telegram_state', ['parts_ready', 'finalizing', 'reconciling'])
+            ->where(fn ($q) => $q->where('expires_at', '>', now())->orWhereNotNull('publication_started_at'))
+            ->where(fn ($q) => $q->whereNull('telegram_lease_expires_at')->orWhere('telegram_lease_expires_at', '<=', now()))
+            ->where(fn ($q) => $q->whereNull('telegram_available_at')->orWhere('telegram_available_at', '<=', now()));
+        if (! config('resumable-upload.allow_plaintext')) {
+            $query->where('encryption_mode', '!=', 'none');
+        }
+        if (! config('resumable-upload.allow_encrypted')) {
+            $query->where('encryption_mode', 'none');
+        }
+        $upload = $query->orderBy('updated_at')->orderBy('id')->lockForUpdate()->first();
+        if ($upload === null) {
+            return null;
+        }
+        if ($upload->publication_attempts >= $this->maxAttempts()) {
+            $upload->forceFill(['telegram_state' => $upload->publication_started_at === null ? 'failed' : 'needs_review',
+                'telegram_error' => 'publication_attempts_exhausted', 'telegram_lease_token' => null,
+                'telegram_lease_expires_at' => null])->save();
+
+            return null;
+        }
+        $token = (string) Str::uuid();
+        $deadline = new MadelineProtoTransferDeadline($this->timeout());
+        $upload->forceFill(['telegram_state' => $upload->publication_started_at === null ? 'finalizing' : 'reconciling',
+            'publication_random_id' => $upload->publication_random_id ?? random_int(1, PHP_INT_MAX),
+            'publication_attempts' => $upload->publication_attempts + 1,
+            'telegram_lease_token' => $token, 'telegram_lease_expires_at' => now()->addSeconds($this->timeout() + 30)])->save();
+
+        return ['id' => $upload->id, 'token' => $token, 'deadline' => $deadline, 'publication' => true];
+    }
+
+    /** @param array{id: string, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool} $claim */
+    private function forwardPublication(array $claim): void
+    {
+        $deadline = $claim['deadline'];
+        try {
+            $deadline->throwIfRequested();
+            $connection = $this->withOwned($claim, fn (ResumableUpload $upload, TelegramConnection $connection) => $connection);
+            $result = $this->transport->publication($connection, function (int $self, int $dc, string $route, callable $rpc) use ($claim, $deadline): bool {
+                $prepared = $this->withOwned($claim, function (ResumableUpload $upload, TelegramConnection $connection) use ($self, $dc, $route, $deadline): array {
+                    $deadline->throwIfRequested();
+                    if (! config('resumable-upload.publication_enabled') || $upload->telegram_self_id !== $self
+                        || $upload->publication_random_id === null || $upload->publication_file_id !== null) {
+                        throw new RuntimeException('Publication identity or authorization changed.');
+                    }
+                    $peer = $connection->method === TelegramMethod::Personal ? ['_' => 'inputPeerSelf'] : $upload->telegram_chat_id;
+                    $caption = 'RoxiFile transfer: '.$upload->id;
+                    if ($upload->publication_started_at !== null) {
+                        return ['reconcile' => true, 'peer' => $peer, 'caption' => $caption, 'candidate_id' => $upload->publication_candidate_message_id, 'chat_id' => $upload->telegram_chat_id];
+                    }
+                    if ($upload->telegram_file_id === null || $upload->telegram_dc === null || $upload->telegram_started_at === null) {
+                        throw new RuntimeException('Missing publication generation.');
+                    }
+                    if (($upload->telegram_authorized_media_dc ?? $upload->telegram_dc) !== $dc
+                        || $upload->telegram_route !== $route || $upload->telegram_started_at->lte(now()->subSeconds($this->generationAge()))) {
+                        throw new RuntimeException('Publication generation requires recovery.');
+                    }
+                    $source = $this->ingress->verifyPublicationSource($upload);
+                    $parts = intdiv($upload->length - 1, PipelinedUploadSpool::PART_BYTES) + 1;
+                    $big = $upload->length > 10 * 1024 * 1024;
+                    $file = ['_' => $big ? 'inputFileBig' : 'inputFile', 'id' => $upload->telegram_file_id,
+                        'parts' => $parts, 'name' => $upload->filename];
+                    if (! $big) {
+                        $file['md5_checksum'] = $source['md5'];
+                    }
+
+                    return ['reconcile' => false, 'peer' => $peer, 'caption' => $caption, 'dc' => abs($upload->telegram_dc),
+                        'mime' => $source['mime'], 'generation' => $upload->telegram_generation, 'file_id' => $upload->telegram_file_id,
+                        'length' => $upload->length, 'filename' => $upload->filename, 'random_id' => $upload->publication_random_id,
+                        'media' => ['_' => 'inputMediaUploadedDocument', 'file' => $file, 'mime_type' => $source['mime'],
+                            'force_file' => true, 'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => $upload->filename]]]];
+                });
+                if ($prepared['reconcile']) {
+                    $response = $prepared['candidate_id'] === null ? [] : $this->lookupPublicationMessage($rpc, $prepared['chat_id'], $prepared['candidate_id'], abs($dc));
+                    $matches = $this->withOwned($claim, fn (ResumableUpload $upload) => $this->confirmedMessageIds($upload, $response));
+                    if ($matches === []) {
+                        $response = $rpc('messages.search', ['peer' => $prepared['peer'], 'q' => $prepared['caption'],
+                            'filter' => ['_' => 'inputMessagesFilterEmpty'], 'limit' => 100], abs($dc));
+                    }
+                } else {
+                    // uploadMedia creates a document reference, not a chat message.
+                    // A missing part/redirect here is safe to recover before send.
+                    $media = $rpc('messages.uploadMedia', ['peer' => $prepared['peer'], 'media' => $prepared['media']], $prepared['dc']);
+                    $document = is_array($media) && ($media['_'] ?? null) === 'messageMediaDocument' ? ($media['document'] ?? null) : null;
+                    if (! is_array($document) || ($document['_'] ?? null) !== 'document' || ! is_int($document['id'] ?? null)
+                        || $document['id'] === 0 || ! is_int($document['access_hash'] ?? null)
+                        || ! isset($document['file_reference']) || ($document['size'] ?? null) !== $prepared['length']) {
+                        throw new RuntimeException('Telegram document preflight not confirmed.');
+                    }
+                    $deadline->throwIfRequested();
+                    // Durable point of no return. A crash after this commit
+                    // never results in a second application sendMedia call.
+                    $this->withOwned($claim, function (ResumableUpload $upload) use ($prepared, $document, $deadline): void {
+                        $deadline->throwIfRequested();
+                        if (! config('resumable-upload.publication_enabled') || $upload->publication_started_at !== null
+                            || $upload->telegram_generation !== $prepared['generation'] || $upload->telegram_file_id !== $prepared['file_id']
+                            || $upload->publication_random_id !== $prepared['random_id']) {
+                            throw new RuntimeException('Publication checkpoint changed.');
+                        }
+                        $upload->forceFill(['publication_started_at' => now(), 'publication_document_id' => $document['id'],
+                            'publication_mime' => $prepared['mime'], 'telegram_state' => 'reconciling',
+                            'publication_attempts' => 0])->save();
+                    });
+                    $response = $rpc('messages.sendMedia', ['peer' => $prepared['peer'],
+                        'media' => ['_' => 'inputMediaDocument', 'id' => ['_' => 'inputDocument', 'id' => $document['id'],
+                            'access_hash' => $document['access_hash'], 'file_reference' => $document['file_reference']]],
+                        'random_id' => $prepared['random_id'], 'message' => $prepared['caption'], 'entities' => []], abs($dc));
+                    // A short response or updateMessageID is a lookup hint,
+                    // never proof of publication. Persist it before another RPC.
+                    $candidate = $this->withOwned($claim, function (ResumableUpload $upload) use ($response): ?int {
+                        if ($this->confirmedMessageIds($upload, $response) !== []) {
+                            return null;
+                        }
+                        $id = $this->publicationResponseHint($upload, $response);
+                        if ($id !== null) {
+                            $upload->forceFill(['publication_candidate_message_id' => $id])->save();
+                        }
+
+                        return $id;
+                    });
+                    if ($candidate !== null) {
+                        $chat = $this->withOwned($claim, fn (ResumableUpload $upload) => $upload->telegram_chat_id);
+                        $response = $this->lookupPublicationMessage($rpc, $chat, $candidate, abs($dc));
+                    }
+                }
+                $deadline->throwIfRequested();
+                $this->withOwned($claim, function (ResumableUpload $upload) use ($response): void {
+                    $matches = $this->confirmedMessageIds($upload, $response);
+                    if (count($matches) !== 1) {
+                        throw new RuntimeException('Publication not yet confirmed.');
+                    }
+                    $this->recordPublication($upload, $matches[0]);
+                });
+
+                return true;
+            }, $deadline);
+            if (! $result) {
+                throw new RuntimeException('Publication not yet confirmed.');
+            }
+        } catch (Throwable $error) {
+            $this->handlePublicationFailure($claim, $error);
+        }
+    }
+
+    /** @param callable(string, array<string, mixed>, int): mixed $rpc */
+    private function lookupPublicationMessage(callable $rpc, int $chat, int $id, int $dc): mixed
+    {
+        return DialogId::isSupergroupOrChannel($chat)
+            ? $rpc('channels.getMessages', ['channel' => $chat, 'id' => [$id]], $dc)
+            : $rpc('messages.getMessages', ['id' => [$id]], $dc);
+    }
+
+    private function publicationResponseHint(ResumableUpload $upload, mixed $response): ?int
+    {
+        if (! is_array($response)) {
+            return null;
+        }
+        $ids = [];
+        if (($response['_'] ?? null) === 'updateShortSentMessage' && is_int($response['id'] ?? null) && $response['id'] > 0) {
+            $ids[$response['id']] = true;
+        }
+        foreach ($response['updates'] ?? [] as $update) {
+            if (($update['_'] ?? null) === 'updateMessageID' && ($update['random_id'] ?? null) === $upload->publication_random_id
+                && is_int($update['id'] ?? null) && $update['id'] > 0) {
+                $ids[$update['id']] = true;
+            }
+        }
+
+        return count($ids) === 1 ? array_key_first($ids) : null;
+    }
+
+    /** Match exact destination, outgoing marker and preflight document identity.
+     * @return list<int>
+     */
+    private function confirmedMessageIds(ResumableUpload $upload, mixed $response): array
+    {
+        if (! is_array($response) || $upload->publication_document_id === null || $upload->publication_started_at === null) {
+            return [];
+        }
+        $messages = $response['messages'] ?? [];
+        foreach ($response['updates'] ?? [] as $update) {
+            if (in_array($update['_'] ?? null, ['updateNewMessage', 'updateNewChannelMessage'], true)) {
+                $messages[] = $update['message'] ?? null;
+            }
+        }
+        $matches = [];
+        foreach ($messages as $message) {
+            if (! is_array($message) || ($message['_'] ?? null) !== 'message' || ($message['out'] ?? false) !== true
+                || ($message['message'] ?? null) !== 'RoxiFile transfer: '.$upload->id
+                || ! is_int($message['id'] ?? null) || $message['id'] <= 0
+                || ($message['media']['_'] ?? null) !== 'messageMediaDocument'
+                || ($message['media']['document']['_'] ?? null) !== 'document'
+                || ($message['media']['document']['id'] ?? null) !== $upload->publication_document_id
+                || ($message['media']['document']['size'] ?? null) !== $upload->length) {
+                continue;
+            }
+            $peer = $message['peer_id'] ?? null;
+            if (is_array($peer)) {
+                $peer = match ($peer['_'] ?? null) {
+                    'peerUser' => $peer['user_id'] ?? null,
+                    'peerChat' => isset($peer['chat_id']) ? -$peer['chat_id'] : null,
+                    'peerChannel' => isset($peer['channel_id']) ? -1000000000000 - $peer['channel_id'] : null,
+                    default => null,
+                };
+            }
+            if ($peer === $upload->telegram_chat_id) {
+                $matches[$message['id']] = true;
+            }
+        }
+
+        return array_keys($matches);
+    }
+
+    /** The reservation lock and the existing unique files.uuid fence local registration. */
+    private function recordPublication(ResumableUpload $upload, int $messageId): void
+    {
+        if ($upload->publication_file_id !== null || $upload->publication_mime === null || $upload->publication_started_at === null
+            || ! config('resumable-upload.publication_enabled')) {
+            throw new RuntimeException('Publication registration unavailable.');
+        }
+        if (File::withTrashed()->where('uuid', $upload->id)->exists()
+            || File::withTrashed()->where('telegram_account_id', $upload->telegram_account_id)
+                ->where('telegram_chat_id', $upload->telegram_chat_id)->where('telegram_message_id', $messageId)->exists()) {
+            throw new RuntimeException('Publication registration conflicts with an existing file.');
+        }
+        $metadata = match ($upload->encryption_mode) {
+            'contents_and_metadata' => ['protected_metadata' => $upload->protected_metadata],
+            'contents' => ['plaintext_mime' => $upload->plaintext_mime ?? 'application/octet-stream'],
+            default => null,
+        };
+        $file = new File([
+            'user_id' => $upload->user_id, 'directory_id' => $upload->directory_id,
+            'telegram_account_id' => $upload->telegram_account_id, 'telegram_connection_id' => $upload->telegram_connection_id,
+            'telegram_chat_id' => $upload->telegram_chat_id, 'telegram_message_id' => $messageId,
+            'name' => $upload->filename, 'original_name' => $upload->filename,
+            'extension' => mb_substr(pathinfo($upload->filename, PATHINFO_EXTENSION), 0, 16) ?: null,
+            'mime_type' => $upload->publication_mime, 'file_type' => FileType::fromMime($upload->publication_mime),
+            'size' => $upload->length, 'checksum' => $upload->checksum, 'encryption_header' => $upload->encryption_header,
+            'metadata' => $metadata, 'status' => FileStatus::Uploaded,
+        ]);
+        $file->uuid = $upload->id;
+        $file->save();
+        $operation = new FileOperation(['file_id' => $file->id, 'telegram_account_id' => $upload->telegram_account_id,
+            'telegram_connection_id' => $upload->telegram_connection_id, 'operation' => FileOperationType::Upload,
+            'status' => FileOperationStatus::Completed, 'progress' => 100, 'reserved_temp_bytes' => 0,
+            'metadata' => ['upload_source' => 'native_tus', 'random_id' => $upload->publication_random_id,
+                'upload_result' => ['message_id' => $messageId, 'media_id' => null, 'file_id' => null]],
+            'completed_at' => now()]);
+        $operation->user_id = $upload->user_id;
+        $operation->save();
+        $upload->forceFill(['publication_message_id' => $messageId, 'publication_file_id' => $file->id,
+            'telegram_state' => 'published', 'telegram_error' => null, 'telegram_available_at' => null,
+            'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
+    }
+
+    /** @param array{id: string, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool} $claim */
+    private function handlePublicationFailure(array $claim, Throwable $error): void
+    {
+        DB::transaction(function () use ($claim, $error): void {
+            $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
+                ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
+            if ($upload === null || $this->invalidated) {
+                return;
+            }
+            $decision = ErrorClassifier::classify($error);
+            $sent = $upload->publication_started_at !== null;
+            $redirect = $error instanceof FileRedirect && $this->validDc($error->dc) ? $error->dc : null;
+            $missing = $error instanceof RPCErrorException && preg_match('/^FILE_PART_[0-9]+_MISSING$/D', $error->rpc) === 1;
+            $changed = $error instanceof RuntimeException && $error->getMessage() === 'Publication generation requires recovery.';
+            $recovery = ! $sent && ($redirect !== null || $missing || $changed);
+            $retry = $upload->state === 'received' && $upload->publication_attempts < $this->maxAttempts()
+                && ($sent || $decision->retryable || $recovery);
+            if ($recovery && $upload->telegram_generation > $this->maxRestarts()) {
+                $retry = false;
+            }
+            $state = $sent ? ($retry ? 'reconciling' : 'needs_review') : ($retry ? 'finalizing' : 'failed');
+            $kind = $sent ? 'publication_unconfirmed' : $decision->kind;
+            if ($recovery) {
+                $kind = $redirect !== null ? 'route_redirected' : ($missing ? 'part_missing' : 'route_changed');
+                if ($retry) {
+                    $state = 'retrying';
+                    $upload->forceFill(['telegram_recovery_reason' => $kind, 'telegram_redirect_dc' => $redirect, 'publication_attempts' => 0]);
+                } elseif ($upload->telegram_generation > $this->maxRestarts()) {
+                    $kind = 'generation_exhausted';
+                }
+            }
+            $delay = max(5 * 2 ** min(6, max(0, $upload->publication_attempts - 1)), $decision->delaySeconds ?? 0);
+            $upload->forceFill(['telegram_state' => $state, 'telegram_error' => $kind,
+                'telegram_available_at' => $retry ? now()->addSeconds($delay) : null,
+                'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
+        });
+    }
+
     /**
      * Called with the current fenced claim and reauthorized destination.
      * Only the Telegram generation changes; ingress and reservation survive.
@@ -290,7 +604,7 @@ final class ForwardResumableUploadPart
     }
 
     /** @template T
-     * @param  array{id: string, token: string, deadline: MadelineProtoTransferDeadline}  $claim
+     * @param  array{id: string, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool}  $claim
      * @param  callable(ResumableUpload, TelegramConnection): T  $action
      * @return T
      */
@@ -302,7 +616,7 @@ final class ForwardResumableUploadPart
             $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                 ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
             if ($user === null || $user->deletion_requested_at !== null || $upload === null || $upload->user_id !== $user->id
-                || ! $this->enabled() || ! in_array($upload->state, ['receiving', 'received'], true) || $upload->expires_at->lte(now())
+                || ! $this->enabled() || ! in_array($upload->state, ['receiving', 'received'], true) || ($upload->expires_at->lte(now()) && $upload->publication_started_at === null)
                 || ! config($upload->encryption_mode === 'none' ? 'resumable-upload.allow_plaintext' : 'resumable-upload.allow_encrypted')) {
                 throw new RuntimeException('Part execution lease or authorization lost.');
             }
