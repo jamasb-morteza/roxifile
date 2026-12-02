@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { createServer } from 'vite';
 import { qaBrowserBudget } from './qa-browser-budget.mjs';
+import { secondSessionHandler } from './production-like-second-session.mjs';
 
 const root = process.env.ROXI_SHARING_QA_ROOT;
 if (
@@ -37,6 +38,7 @@ const server = await createServer({
         ) : {},
     },
 });
+const secondSession = initial.grantRace ? secondSessionHandler(initial, token) : null;
 let busy = false;
 server.middlewares.stack.unshift({
     route: '',
@@ -51,6 +53,7 @@ server.middlewares.stack.unshift({
             );
             return;
         }
+        if (secondSession && ['/__qa_second_challenge', '/__qa_second_download'].includes(req.url)) return secondSession(req, res);
         if (req.url !== '/__qa_rpc') return next();
         if (initial.realServices) { res.statusCode = 404; res.end(); return; }
         if (

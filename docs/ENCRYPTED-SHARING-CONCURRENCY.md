@@ -101,3 +101,121 @@ HTTP feature-kernel tests, not concurrent HTTP traffic to the deployed
 server. The new process-level enrollment and contact races are covered
 separately by the 19-check primitive/action runner. Full grant/collection,
 account and worker lifecycle HTTP races and load tests remain open.
+
+## F.3.7 — Production-like concurrency and bounded stress (2026-12-02)
+
+Run the two separate isolated scenarios:
+
+```bash
+python3 tests/Live/run-production-like.py --stress
+python3 tests/Live/run-production-like.py --grant-race
+```
+
+Both modes explicitly reject live Telegram. They reuse private PostgreSQL
+and Redis sockets, four Octane HTTP workers, real Fortify sessions and
+CSRF, Reverb, the production queue consumer, storage drivers and
+operation leases. The checkout's production gate and configuration are
+unchanged. There are no new dependencies. Only the external MTProto
+boundary is synthetic for stress; the preceding live E2E fixture remains
+separate. No real user files or production account are used.
+
+### Encrypted transfer stress and worker recovery
+
+Eight authenticated users configure independent vaults through real
+HTTP. The unmodified client crypto module running in Node generates 45
+128 KiB ROXIF001 ciphertexts with encrypted metadata and authenticates
+and decrypts every returned ciphertext; the server does not receive
+vault passwords or plaintext. Client HTTP concurrency is bounded at 16,
+queue-consumer concurrency at four. QA-only limits are six files per
+user by bytes, a 30-second worker lock/operation lease and 45-second
+Redis reserved-job redelivery. The normal encrypted staging mode is
+used. No timestamps are artificially advanced for crash recovery.
+
+The first upload is interrupted by SIGKILL of the dedicated worker
+before publication. Its reservation, lease and random_id are checked.
+Recovery refuses to take the still-leased operation. Remaining uploads
+are submitted while the worker is down. After the lock expires, the
+replacement worker consumes the real Redis backlog and redelivered job;
+the crashed operation completes on its second attempt with unchanged
+random_id. Seven other uploads and seven corresponding downloads
+encounter one synthetic network error each; failed partial downloads
+are discarded. An injected ambiguous publication is retained for
+review, not blindly retried or cancelled. Duplicate queue jobs are
+dispatched while leases are held and the queue must drain.
+
+| Check | Final encrypted stress result |
+| --- | ---: |
+| Active authenticated users/vaults | 8 |
+| Ciphertexts submitted | 45 |
+| Accepted / rejected by quota | 43 / 2 |
+| Completed uploads / downloads | 42 / 42 |
+| Ambiguous publication held for review | 1 |
+| Duplicate deliveries injected | 170 |
+| Distinct synthetic publications / duplicates | 43 / 0 |
+| Peak simultaneous payloads | 4 |
+| Concurrent preparation requests / unique operations | 126 / 42 |
+| Returned ciphertext and authenticated plaintext digests matched | 42 |
+| Cross-user download attempts denied | 42 |
+| Expired download files removed by real cleanup command | 42 |
+| HTTP requests measured (excluding login) | 539 |
+| Stress interval / launcher wall time | 50.75 s / 57.48 s |
+
+All 85 operation rows have terminal states: 84 completed and one
+needs_review. No operation lease remains. The queue drains. Only the
+uncertain upload's reserved 131072 bytes and staged source remain until
+the synthetic sandbox is removed. Prepared-cache expiry is explicitly
+aged for the cleanup test; recovery lease expiry is real elapsed time.
+
+| HTTP request | p50 ms | p95 ms | max ms |
+| --- | ---: | ---: | ---: |
+| Upload | 130.6 | 158.5 | 172.4 |
+| Prepare download | 80.5 | 116.3 | 156.2 |
+| Download | 57.6 | 75.4 | 111.8 |
+| Operation polling | 31.7 | 81.8 | 123.1 |
+| Cross-user denial | 49.1 | 73.2 | 96.0 |
+
+Observed queue peaks: ready 185, reserved 5, delayed 7 (independent
+sampled maxima, not a simultaneous total). Sampled peak process-tree
+RSS: Octane 282.8 MiB, PostgreSQL 228.6 MiB, Redis 14.9 MiB, Reverb
+72.3 MiB and resumed worker 76.6 MiB. Peak CPU sample relative to one
+logical core: 180.2%, 46.8%, 6.9%, 3.7%, and 50.9%, respectively.
+RSS sums may count shared pages more than once, and sampling every
+0.5 seconds can miss shorter peaks. These are local workload
+measurements, not capacity guarantees or actual Telegram throughput.
+The initial plaintext/synthetic baseline also passed; the reproducible
+final runner uses actual ciphertext and the default encrypted staging.
+
+### Real HTTP replay and quota races
+
+Chromium uses the real browser crypto client with the normal
+authenticated HTTP flow. Four concurrent HTTP races passed with four
+Octane workers: six enrollment confirmations for each of two devices
+(one 201, five 404 per device); six key accesses with one proof (one 200,
+five 404); and seven requests competing for the last download allowance
+(one 200, six 404). The download race includes two distinct valid
+challenges/proofs bound to independent Fortify sessions; the second
+session authenticates over real HTTP using a restricted QA-only helper,
+not a shared browser cookie or fake session. The helper is restricted to
+one isolated synthetic grant and a random QA token. Browser decryption,
+independent copy, grant retirement, exact download_count=1 and no
+remaining challenges all passed. Four file operations completed and
+both private upload completion events arrived. Exit 0, launcher 13.38 s.
+
+Regression: all 19 PostgreSQL primitive/action concurrency checks
+passed again. The isolated browser/crypto regression passed 57 tests,
+3884 assertions, two explicit live-only skips, exit 0. Both stress
+modes refuse --live, syntax checks, Pint and git diff checks passed.
+Successful sandboxes were removed; primary Octane and worker remained
+active and were not restarted. No live QA publication journal exists.
+
+### Remaining release coverage
+
+This completes the bounded production-like P0 load/replay/recovery
+scenario, not an exhaustive production capacity or security
+certification. Sustained soak and higher user/file-volume testing,
+concurrent live MTProto payloads, real deployed worker/systemd crash
+recovery and default lease/retry timing, full collection/membership/
+account lifecycle races, Redis/PostgreSQL outages, deployment TLS and
+independent security review remain open. No production release gate
+was relaxed. Do not extrapolate local HTTP latencies to internet or
+Telegram transfer speeds.

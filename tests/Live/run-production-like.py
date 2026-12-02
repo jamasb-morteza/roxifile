@@ -9,14 +9,18 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 import urllib.request
 
+sys.dont_write_bytecode = True
 parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
+parser.add_argument("--stress", action="store_true")
+parser.add_argument("--grant-race", action="store_true")
 args = parser.parse_args()
-if os.getuid() == 0 or (args.interrupt_upload and not args.live):
+if os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
     parser.error("Unprivileged isolated launcher; interruption requires --live")
 source = Path(__file__).resolve().parents[2]
 os.umask(0o077)
@@ -116,12 +120,15 @@ try:
         "TELEGRAM_CONTENTS_ENCRYPTION_ENABLED":"true","TELEGRAM_MAX_CONCURRENT_OPERATIONS":"1","TELEGRAM_MAX_ATTEMPTS":"3","TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS":"75","TELEGRAM_UPLOAD_BRIDGE_URL":"http://127.0.0.1:1",
         "CHROME_BIN":shutil.which("chromium"),"BCRYPT_ROUNDS":"4",
     })
+    if args.stress:
+        env.update(ROXI_QA_STRESS="1", TELEGRAM_MAX_CONCURRENT_OPERATIONS="4", TELEGRAM_UPLOAD_RETRY_MODE="encrypted",
+                   TELEGRAM_MAX_USER_BYTES=str(6*131072), TELEGRAM_OPERATION_LEASE_SECONDS="30", REDIS_QUEUE_RETRY_AFTER="45")
     run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify();'])
     run(["php","artisan","migrate","--force","--no-interaction"],stdout=subprocess.DEVNULL)
     print("Private PostgreSQL migrated",flush=True)
     rev = start("reverb",["php","artisan","reverb:start","--host=127.0.0.1",f"--port={reverb}","--no-interaction"])
     wait_for(lambda:listening(reverb),rev,20,"Reverb")
-    octane = start("octane",["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"])
+    octane = start("octane",["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"])
     def http_ready():
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{http}/up",timeout=1) as r:
@@ -129,11 +136,17 @@ try:
         except OSError:
             return False
     wait_for(http_ready,octane,45,"Octane HTTP")
-    worker = start("worker",["php","tests/Live/production-like-worker.php"])
+    worker = start("worker",["php","tests/Live/production-like-stress-worker.php" if args.stress else "tests/Live/production-like-worker.php"])
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")
     config = json.loads((root/"ready.json").read_text())
     (root/"ready.json").unlink()
-    config.update(realServices=True,httpOrigin=f"http://127.0.0.1:{http}",reverbUrl=f"ws://127.0.0.1:{reverb}/app/{key}?protocol=7&client=js&version=8.4.0",live=args.live,plaintextSize=1048593 if args.interrupt_upload else 73,exerciseFaults=False,allowReupload=False)
+    if args.stress:
+        from production_like_stress import run_stress
+        worker = run_stress(root, f"http://127.0.0.1:{http}", config, worker, start, wait_for, run, processes, env)
+        success = True
+        print("Real-service synthetic stress PASSED", flush=True)
+        raise SystemExit(0)
+    config.update(realServices=True,grantRace=args.grant_race,httpOrigin=f"http://127.0.0.1:{http}",reverbUrl=f"ws://127.0.0.1:{reverb}/app/{key}?protocol=7&client=js&version=8.4.0",live=args.live,plaintextSize=1048593 if args.interrupt_upload else 73,exerciseFaults=False,allowReupload=False)
     browser_log = (root/"storage/logs/browser.log").open("wb")
     browser = subprocess.Popen(["node","tests/Live/encrypted-sharing-browser.mjs"],cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=browser_log,text=True,start_new_session=True)
     browser_log.close()

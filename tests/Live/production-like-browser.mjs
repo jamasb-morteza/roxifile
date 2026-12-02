@@ -3,6 +3,8 @@ export function realServiceFetch(originalFetch, config, currentRole, signal) {
     let activeRole;
     let socket;
     const events = [];
+    const proofRaces = [];
+    let secondaryProof;
     const csrf = () => decodeURIComponent(document.cookie.split('; ').find(c => c.startsWith('XSRF-TOKEN='))?.slice(11) ?? '');
     const request = (path, options = {}) => {
         const headers = new Headers(options.headers);
@@ -53,7 +55,37 @@ export function realServiceFetch(originalFetch, config, currentRole, signal) {
     return {
         async fetch(path, options = {}) {
             await login(currentRole());
+            if (config.grantRace && options.method === 'POST' &&
+                (path === '/settings/sharing-devices/confirm' || /\/access\/(key|download)$/.test(path))) {
+                const requests = Array.from({length: 6}, () => request(path, options));
+                const independent = path.endsWith('/access/download') && secondaryProof;
+                if (independent) {
+                    const primary = JSON.parse(options.body);
+                    if (primary.challenge_id === secondaryProof.proof.challenge_id) throw new Error('Distinct proof required');
+                    requests.push(originalFetch('/__qa_second_download', {
+                        method:'POST', headers:{'X-QA-Token':config.token,'Content-Type':'application/json'},
+                        body:JSON.stringify(secondaryProof), signal,
+                    }));
+                }
+                const replies = await Promise.all(requests);
+                const accepted = replies.filter(reply => reply.ok);
+                const denied = replies.filter(reply => !reply.ok);
+                if (accepted.length !== 1 || denied.length !== requests.length - 1 || denied.some(reply => ![404, 422].includes(reply.status))) {
+                    throw new Error('Proof race violated single-use contract: '+path.split('/').at(-1)+' '+replies.map(reply => reply.status).join(','));
+                }
+                proofRaces.push({operation:path.split('/').at(-1),accepted:1,denied:requests.length-1,independentSessions:independent ? 2 : 1,statuses:replies.map(reply => reply.status)});
+                await Promise.all(denied.map(reply => reply.body?.cancel()));
+                return accepted[0];
+            }
             return request(path, options);
+        },
+        async prepareSecondaryProof(grantId, prove) {
+            if (!config.grantRace) return;
+            const challenge = await (await requireOk(await originalFetch('/__qa_second_challenge', {
+                method:'POST', headers:{'X-QA-Token':config.token,'Content-Type':'application/json'},
+                body:JSON.stringify({grantId}), signal,
+            }), 'Second session challenge')).json();
+            secondaryProof = {grantId, proof: {challenge_id:challenge.challenge_id, proof:await prove(challenge)}};
         },
         async completed(result) {
             for (let attempt = 0; attempt < 900; attempt++) {
@@ -78,7 +110,7 @@ export function realServiceFetch(originalFetch, config, currentRole, signal) {
             }
             throw new Error('Operation polling expired');
         },
-        summary() { return {privateEvents: events.length, completedEvents: events.filter(e => e.status === 'completed').length}; },
+        summary() { return {privateEvents: events.length, completedEvents: events.filter(e => e.status === 'completed').length, ...(config.grantRace ? {proofRaces} : {})}; },
         close() { socket?.close(); },
     };
 }

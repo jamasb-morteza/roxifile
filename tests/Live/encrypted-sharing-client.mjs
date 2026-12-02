@@ -333,6 +333,11 @@ async function run() {
             );
             stage = 'retry with fresh challenge';
         }
+        if (real && window.qaConfig.grantRace) {
+            await real.prepareSecondaryProof(grant.id, challenge => proveEncryptedGrant(
+                b.device, b.identity.account, grant.id, 'download', b.card.fingerprint, challenge,
+            ));
+        }
         const opened = await recipientClient.open(inbox.data[0], (phase) => {
             stage = 'grant ' + phase;
         });
