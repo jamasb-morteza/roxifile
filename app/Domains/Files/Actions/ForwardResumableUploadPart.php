@@ -512,6 +512,10 @@ final class ForwardResumableUploadPart
             }
             $decision = ErrorClassifier::classify($error);
             $sent = $upload->publication_started_at !== null;
+            $deferred = $error instanceof PersonalSessionBusy;
+            if ($deferred) {
+                $upload->publication_attempts = max(0, $upload->publication_attempts - 1);
+            }
             $redirect = $error instanceof FileRedirect && $this->validDc($error->dc) ? $error->dc : null;
             $missing = $error instanceof RPCErrorException && preg_match('/^FILE_PART_[0-9]+_MISSING$/D', $error->rpc) === 1;
             $changed = $error instanceof RuntimeException && $error->getMessage() === 'Publication generation requires recovery.';
@@ -522,7 +526,7 @@ final class ForwardResumableUploadPart
                 $retry = false;
             }
             $state = $sent ? ($retry ? 'reconciling' : 'needs_review') : ($retry ? 'finalizing' : 'failed');
-            $kind = $sent ? 'publication_unconfirmed' : $decision->kind;
+            $kind = $deferred ? 'session_busy' : ($sent ? 'publication_unconfirmed' : $decision->kind);
             if ($recovery) {
                 $kind = $redirect !== null ? 'route_redirected' : ($missing ? 'part_missing' : 'route_changed');
                 if ($retry) {
@@ -532,7 +536,7 @@ final class ForwardResumableUploadPart
                     $kind = 'generation_exhausted';
                 }
             }
-            $delay = max(5 * 2 ** min(6, max(0, $upload->publication_attempts - 1)), $decision->delaySeconds ?? 0);
+            $delay = $deferred ? 5 : max(5 * 2 ** min(6, max(0, $upload->publication_attempts - 1)), $decision->delaySeconds ?? 0);
             $upload->forceFill(['telegram_state' => $state, 'telegram_error' => $kind,
                 'telegram_available_at' => $retry ? now()->addSeconds($delay) : null,
                 'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();

@@ -136,9 +136,16 @@ class MadelineProtoPartTransport
         $deadline->throwIfRequested();
         try {
             $release = $activity?->retain();
-            $result = async(static function () use ($call, $release): mixed {
+            $result = async(static function () use ($call, $release, $activity): mixed {
                 try {
                     return $call();
+                } catch (\Throwable $error) {
+                    // A broken channel can fail locally before the daemon's
+                    // work settles. Do not mark the session safe to restart.
+                    if (ErrorClassifier::classify($error)->kind === 'network') {
+                        $activity?->inhibitReconnect();
+                    }
+                    throw $error;
                 } finally {
                     $release?->__invoke();
                 }

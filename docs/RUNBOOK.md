@@ -290,6 +290,31 @@ drain active requests before a controlled worker restart. Never kill
 a shared daemon or bypass the configured proxy to clear the state.
 A worker restart is required for a config change.
 
+#### Cross-process session fencing
+
+The auto-reconnect candidate now adopts a persistent same-host
+personal session fence. Before enabling for an existing account,
+drain all old application workers/IPC clients and ensure its exact
+personal daemon has stopped. All processes must use fencing-aware
+code, identical session paths and the same private local filesystem.
+Do not enable on an independently mounted/multi-host session layout.
+Already adopted sessions remain fenced even when auto-reconnect is
+turned off; new unadopted sessions retain the old path while off.
+
+The owner-scoped sibling .roxi-owner.lock and .roxi-activity files
+are permanent coordination state, not disposable caches. Do not
+remove/replace them, reset a dirty marker, delete the vendor lock,
+or copy session state over a running daemon. A dirty marker after
+worker crash with a still-held vendor lock intentionally prevents
+new RPCs and restart. Inspect the exact affected account and drain
+or arrange a verified controlled shutdown of that daemon, then let
+the new worker acquire ownership and recover from existing transfer
+checkpoints. Do not send a duplicate publication or force-release
+the reservation. A clean marker and released owner lock can permit
+handoff without a daemon restart. No automatic force-stop of a
+dirty live daemon, distributed multi-host fencing or protection
+against independent uncooperative clients is claimed.
+
 ### Native tus publication retirement
 
 Keep the documented Laravel scheduler running. The

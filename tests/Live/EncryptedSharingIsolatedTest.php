@@ -29,6 +29,7 @@ use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\PersonalSessionActivity;
+use App\Domains\Telegram\Runtime\PersonalSessionFence;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
@@ -587,6 +588,8 @@ class EncryptedSharingIsolatedTest extends TestCase
             $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null,
                 interruptDirection: $interrupt ? 'upload' : null, fixtureBytes: 3145745);
             $api = $session->personalApi();
+            $this->assertFalse(PersonalSessionFence::daemonStopped($api->getSessionName()),
+                'The actual MadelineProto daemon must hold its vendor session lock.');
             $self = (int) $api->getSelf()['id'];
             $owner = User::factory()->create();
             $account = TelegramAccount::factory()->forUser($owner)->create(['status' => TelegramAccountStatus::Connected]);
@@ -854,6 +857,11 @@ class EncryptedSharingIsolatedTest extends TestCase
             $ingress->terminate($owner, $upload->id);
             $this->assertDatabaseCount('resumable_uploads', 0);
             $this->assertDatabaseCount('files', 1);
+            if ($interrupt) {
+                // Publication response was deliberately lost. Preserve the
+                // durable uncertainty marker even after successful reconciliation.
+                $this->assertSame("active\n", file_get_contents($sessionName.'.roxi-activity'));
+            }
             fwrite(STDERR, "QA real publication reconciled once; exact ciphertext, decrypted plaintext and spool cleanup verified.\n");
         } finally {
             try {

@@ -20,9 +20,18 @@ final class PersonalSessionActivity
 
     private int $nextRestartAt = 0;
 
+    /** @param (Closure(): void)|null $assertOwnership */
+    public function __construct(private readonly ?PersonalSessionFence $fence = null, private readonly ?Closure $assertOwnership = null) {}
+
+    public function isFenced(): bool
+    {
+        return $this->fence !== null;
+    }
+
     /** @return Closure(): void */
     public function enter(): Closure
     {
+        $this->assertOwnership?->__invoke();
         if ($this->quarantined) {
             throw new RuntimeNotAvailable('Personal IPC temporarily unavailable; reconnect verification failed.');
         }
@@ -38,6 +47,9 @@ final class PersonalSessionActivity
      */
     public function retain(): Closure
     {
+        if ($this->active === 0) {
+            $this->fence?->begin();
+        }
         $this->active++;
         $released = false;
 
@@ -47,7 +59,16 @@ final class PersonalSessionActivity
             }
             $released = true;
             if (--$this->active === 0) {
-                $this->exclusive = false;
+                try {
+                    $this->fence?->finish($this->inhibited || $this->quarantined);
+                } catch (Throwable $error) {
+                    // Do not admit another operation after an uncertain disk commit.
+                    $this->quarantined = true;
+                    $this->inhibitReconnect();
+                    throw $error;
+                } finally {
+                    $this->exclusive = false;
+                }
             }
         };
     }
@@ -79,8 +100,9 @@ final class PersonalSessionActivity
         if (! $this->pending || $this->inhibited || $this->active !== 0 || $this->exclusive || hrtime(true) < $this->nextRestartAt) {
             return false;
         }
-        $this->exclusive = true;
+        $this->assertOwnership?->__invoke();
         $release = $this->retain();
+        $this->exclusive = true;
         $this->nextRestartAt = hrtime(true) + 30_000_000_000;
         try {
             $restart();

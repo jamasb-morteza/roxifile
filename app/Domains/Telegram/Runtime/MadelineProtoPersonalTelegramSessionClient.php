@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Runtime;
 
 use Amp\Cancellation;
+use Amp\CancelledException;
 use App\Domains\Telegram\Contracts\PersonalTelegramSessionClient;
 use App\Domains\Telegram\Data\PersonalTelegramUploadData;
 use App\Domains\Telegram\Data\TelegramUploadResult;
@@ -30,7 +31,13 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
 
     private function activity(string $sessionName): PersonalSessionActivity
     {
-        return $this->activities[$sessionName] ??= new PersonalSessionActivity;
+        return $this->activities[$sessionName] ??= (config('resumable-upload.auto_reconnect_enabled') || PersonalSessionFence::exists($sessionName))
+            ? new PersonalSessionActivity(new PersonalSessionFence($sessionName), static function (): void {
+                if (RoxiEventHandler::$stopRequested || RoxiEventHandler::$lock === null || ! RoxiEventHandler::$lock->refresh()) {
+                    throw new RuntimeNotAvailable('Personal IPC worker runtime not available.');
+                }
+            })
+            : new PersonalSessionActivity;
     }
 
     /** @param array<string, mixed>|null $proxy */
@@ -387,7 +394,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
 
     private function inhibitOnUncertain(string $sessionName, Throwable $error): void
     {
-        if (! $error instanceof RuntimeNotAvailable && $this->isTransportFailure($error)) {
+        if (! $error instanceof RuntimeNotAvailable && ($this->isTransportFailure($error) || $error instanceof CancelledException)) {
             $this->activity($sessionName)->inhibitReconnect();
         }
     }

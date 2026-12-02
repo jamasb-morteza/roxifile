@@ -2195,3 +2195,107 @@ playing a song during the fault. Cross-process IPC ownership/fencing,
 live concurrent music/transfer QA, actual expired parts, route change,
 native system account and larger live finalization remain release
 gates. D.6 is not complete.
+
+
+### Cross-process personal IPC fencing (same host)
+
+MadelineProto 8.7 AbstractServer::clientLoop queues independent
+clientRequest callbacks; losing a client connection does not establish
+that queued daemon work ended. Therefore Redis worker lease expiry,
+worker PID death and client-side timeout alone do not authorize a
+daemon restart or ownership handoff.
+
+PersonalSessionFence keeps an exclusive, nonblocking OS flock on
+the canonical owner-scoped session sibling .roxi-owner.lock for the
+cooperating application process lifetime, not a TTL. Open with
+close-on-exec; never unlink or replace a live lock. Private owner-only
+directory and regular 0600 single-link marker/lock files; reject
+symlinks, hardlinks, invalid state and mismatched file identity.
+The static owner registry prevents a replacement container binding
+from releasing/reacquiring the same process's lock. Each transition
+from zero to one active operation atomically writes active to
+.roxi-activity, fsyncs file, renames, and fsyncs parent before RPC
+admission. Only after all tracked operations/futures settle, with no
+uncertain transport/restart outcome, atomically commit clean.
+Unknown legacy timeout/cancellation or channel failure inhibits
+reconnect and preserves active across clean or unclean worker exit.
+An I/O error cannot authorize new RPC; failed retirement quarantines
+the affected process-local session. No credentials in markers.
+
+A clean marker from a cooperating owner permits live daemon handoff
+after that application's OS lock is released. Missing/active marker
+requires evidence that the actual vendor SessionPaths lock is free
+(nonblocking exclusive flock on the existing validated vendor lock),
+or that no session directory/legacy flat session exists. The vendor
+uses the same flock primitive and keeps it for the full session.
+No process signal, unlink, forced takeover, logout or proxy change.
+An existing session with absent/unsafe vendor lock fails closed.
+If an old daemon still holds its lock, defer all fresh session RPCs
+and restart, even if the old worker has died. Once the daemon really
+releases it, normal verified connection and checkpoint recovery can
+proceed. This is deliberately not automatic killing of a dirty live
+daemon. The original write-ahead send marker still determines
+read-only reconciliation rather than resend.
+
+The candidate flag ROXI_TUS_AUTO_RECONNECT_ENABLED remains false.
+First adoption requires the old worker/clients drained and old
+personal daemon stopped; previously adopted sessions continue to
+use the fence and tracked music producer even with auto-reconnect
+disabled. Runtime config is fixed for the worker lifetime. All
+cooperating processes must run the same fencing-aware code and
+share the same canonical private local filesystem, APP_KEY, session
+paths and user. This does not fence external MadelineProto clients,
+older binaries, other hosts/independent filesystems or malicious
+same-UID modification. Do not copy/restore/reset/delete a fence
+while any related process is alive. File descriptors are retained
+until process exit (one per adopted session); monitor descriptor
+limits and marker fsync overhead before broad deployment.
+
+Both temporary-part and publication claims that fail before any
+RPC with PersonalSessionBusy refund only their fenced attempt
+increment and defer five seconds. Already-started publication
+retains random ID/document/send marker; no new sendMedia. Other
+operations keep existing error/retry contracts.
+
+Independent real PHP subprocess tests: old owner plus a separate
+simulated full-daemon vendor lock holder; SIGKILL of the old worker
+while detached activity retained; second worker denied while both
+live and after worker death, permitted only after daemon lock
+release. Clean process exit permits reuse of a still-running daemon;
+untracked existing daemon blocked at adoption, unknown outcomes
+retained across graceful exit, other session unaffected, corrupt/
+symlink/hardlink inputs denied. Adoption remains discoverable when
+only owner lock exists. These process tests exercise actual kernel
+locks and disk markers, not real Telegram RPC inside the killed
+worker. Feature test verifies one send, unsuccessful read-only
+reconciliation, four busy deferrals without consuming remaining
+attempt budget, stable random/document identity and final search
+registration. Initial assertion assumed send consumed reconciliation
+budget; corrected to match existing reset at write-ahead marker.
+
+Re-executed the live interrupted dedicated-account publication
+fixture with the new application fence. Asserted actual vendor
+lock held on the verified physical QA session; logical app session
+remains mapped by the preexisting QA-only factory to that dedicated
+session, not a real cross-process handoff of the physical QA daemon.
+Observed TCP cut at 73,908 bytes, automatic exclusive reconnect
+and recovery threshold 80,350 bytes, first ACK at 127.8s before
+remaining ingress; real sendMedia response deliberately discarded,
+explicit QA IPC restart for read-only search, exact ciphertext,
+decrypted plaintext and spool cleanup verified; exact remote fixture
+deletion verified. Durable active marker retained after uncertain
+publication response. Remote Desktop Commander disconnected before
+the final PHPUnit/launcher exit status was retrieved. After device
+reconnected, private QA sandbox and pending journal were absent;
+no claim of a fully observed exit code or successful final transport
+verification. Do not conflate this live regression with the
+independent-process simulated daemon crash test.
+
+Full PHPUnit 918 total (909 passed/9 skipped), 8,356 assertions
+before final adoption-detection refinement; final targeted 94/1,240,
+PHPStan/Pint passed. Isolated PostgreSQL HTTP 84/1,800 and 24
+concurrency checks. No schema or environment changes. D.6 remains
+open, particularly actual application-worker SIGKILL after Telegram
+acceptance, controlled recovery of surviving dirty real daemon,
+concurrent browser playback, expired parts, route change,
+system-account and larger finalization. All candidate gates off.

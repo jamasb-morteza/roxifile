@@ -4,6 +4,7 @@ namespace App\Domains\Telegram\Runtime;
 
 use Amp\ByteStream\Pipe;
 use Amp\ByteStream\WritableStream;
+use Amp\CancelledException;
 use Amp\Http\Server\Request;
 use Amp\Http\Server\Response;
 use danog\MadelineProto\API;
@@ -47,7 +48,7 @@ final class TrackedPersonalMusicStream
                 $download($sink);
             } catch (Throwable $error) {
                 $decision = ErrorClassifier::classify($error);
-                if ($decision->retryable && in_array($decision->kind, ['timeout', 'network'], true)) {
+                if ($error instanceof CancelledException || ($decision->retryable && in_array($decision->kind, ['timeout', 'network'], true))) {
                     $activity->inhibitReconnect();
                 }
             } finally {

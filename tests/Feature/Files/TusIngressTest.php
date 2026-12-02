@@ -1409,4 +1409,69 @@ class TusIngressTest extends TestCase
         $this->assertSame($id, $upload->fresh()->telegram_file_id);
         $this->assertSame([$digest], $upload->fresh()->telegram_part_digests);
     }
+
+    public function test_publication_busy_deferrals_preserve_send_marker_and_reconciliation_budget(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        config(['resumable-upload.max_part_attempts' => 2]);
+        $calls = [];
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) use (&$calls) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use (&$calls) {
+                $calls[] = $method;
+
+                return match ($method) {
+                    'messages.uploadMedia' => $this->publicationDocument(8),
+                    'messages.sendMedia' => throw new TimeoutException('Remote result uncertain'),
+                    default => throw new \RuntimeException('Unexpected RPC.'),
+                };
+            });
+        });
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) use (&$calls) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use (&$calls) {
+                $calls[] = $method;
+                $this->assertContains($method, ['messages.search', 'messages.getHistory']);
+
+                return ['messages' => []];
+            });
+        });
+        $transport->shouldReceive('publication')->times(4)->andThrow(new PersonalSessionBusy);
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) use ($upload, &$calls) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use ($upload, &$calls) {
+                $calls[] = $method;
+                $this->assertSame('messages.search', $method);
+
+                return ['messages' => [$this->publicationMessage($upload)]];
+            });
+        });
+        $action->forward($action->claim());
+        $upload->refresh();
+        $random = $upload->publication_random_id;
+        $document = $upload->publication_document_id;
+        $this->assertNotNull($upload->publication_started_at);
+        $this->assertSame(0, $upload->publication_attempts);
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $upload->refresh();
+        $this->assertSame(1, $upload->publication_attempts);
+        for ($i = 0; $i < 4; $i++) {
+            $this->travel(6)->seconds();
+            $action->forward($action->claim());
+            $upload->refresh();
+            $this->assertSame('reconciling', $upload->telegram_state);
+            $this->assertSame('session_busy', $upload->telegram_error);
+            $this->assertSame(1, $upload->publication_attempts);
+            $this->assertSame($random, $upload->publication_random_id);
+            $this->assertSame($document, $upload->publication_document_id);
+            $this->assertNotNull($upload->publication_started_at);
+            $this->assertNull($upload->telegram_lease_token);
+            $this->assertDatabaseCount('files', 0);
+        }
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $this->assertSame($random, $upload->fresh()->publication_random_id);
+        $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.getHistory', 'messages.search'], $calls);
+        $this->assertDatabaseCount('files', 1);
+    }
 }
