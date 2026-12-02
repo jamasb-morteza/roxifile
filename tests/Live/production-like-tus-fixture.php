@@ -28,6 +28,12 @@ if (($argv[1] ?? '') === 'seed') {
             'identity' => ['connectionId' => $connection->id, 'userId' => $user->id]];
     }
     echo json_encode($rows, JSON_THROW_ON_ERROR);
+} elseif (($argv[1] ?? '') === 'published-file' && getenv('ROXI_QA_TUS_CLEANUP') === '1') {
+    $file = File::query()->sole();
+    $operation = FileOperation::query()->sole();
+    echo json_encode(['id' => $file->id, 'uuid' => $file->uuid, 'checksum' => $file->checksum,
+        'header' => $file->encryption_header, 'metadata' => $file->metadata['protected_metadata'] ?? null,
+        'status' => $file->status->value, 'operation' => $operation->status->value], JSON_THROW_ON_ERROR);
 } elseif (($argv[1] ?? '') === 'inspect') {
     if (getenv('ROXI_QA_TUS_PUBLICATION') !== '1' && (File::query()->exists() || FileOperation::query()->exists())) {
         throw new RuntimeException('Candidate ingress unexpectedly created a file or operation.');

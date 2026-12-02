@@ -1,5 +1,7 @@
 """Private real PG/Redis/HTTP and real worker process crash; synthetic part RPC only."""
 import base64
+import concurrent.futures
+import subprocess
 import hashlib
 import json
 import os
@@ -82,6 +84,12 @@ def recover_tus(root, env, origin, run, start, wait_for):
                   and crashed["telegram_state"]=="reconciling" and crashed["files"]==0 and crashed["operations"]==0,
                   "Publication checkpoint not durable before send")
             check(req(owner,"DELETE",path)[0]==409,"Uncertain publication could be retired")
+            if env.get("ROXI_QA_TUS_CLEANUP") == "1":
+                run(["php","artisan","files:cleanup-resumable-uploads","--no-interaction"])
+                check(inspect()["random_id"]==crashed["random_id"],"Cleanup removed uncertain send checkpoint")
+                check((root/"storage/app/private/tus-spool"/crashed["id"]/"payload").read_bytes()==ciphertext,
+                      "Cleanup removed uncertain source")
+
             check(req(foreign,"HEAD",path)[0]==404,"Cross-user read accepted")
             blocked=start("publication-worker-blocked",command+["--resume"])
             check(blocked.wait(timeout=5)==3,"Worker ownership not fenced")
@@ -111,6 +119,59 @@ def recover_tus(root, env, origin, run, start, wait_for):
                     "plaintextDigest":material["plaintextDigest"],"metadata":done["protected_metadata"],
                     "bytes":base64.b64encode(spool.read_bytes()).decode()})
                 check(verified["verified"] is True,"Publication source authentication failed")
+                if env.get("ROXI_QA_TUS_CLEANUP") == "1":
+                    registration=json.dumps(material["registration"]).encode()
+                    def register():
+                        return req(owner,"POST","/files/tus/register",registration,{"Content-Type":"application/json"})
+                    check(register()[0]==409,"Admission exceeded retained active/temp quota")
+                    command_cleanup=["php","artisan","files:cleanup-resumable-uploads","--no-interaction"]
+                    sentinel=root/"cleanup-sentinel"
+                    sentinel.write_bytes(b"keep")
+                    obstacle=spool.parent/("checkpoint-"+"a"*24)
+                    obstacle.symlink_to(sentinel)
+                    try:
+                        run(command_cleanup,capture_output=True)
+                        raise RuntimeError("Unsafe link was accepted")
+                    except subprocess.CalledProcessError:
+                        pass
+                    check(inspect()["state"]=="received" and spool.read_bytes()==ciphertext
+                          and sentinel.read_bytes()==b"keep","Unsafe cleanup changed reservation or source")
+                    obstacle.unlink()
+                    # Model interrupted disk retirement; the committed File
+                    # remains authoritative and HEAD is still available.
+                    spool.unlink()
+                    check(head()==(len(ciphertext),len(ciphertext),"published"),"Receipt depended on removed payload")
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                        results=list(pool.map(lambda _:run(command_cleanup,capture_output=True),range(2)))
+                    check(all(r.returncode==0 for r in results),"Concurrent cleanup failed")
+                    receipt=inspect()
+                    check(receipt["state"]=="cleaned" and receipt["random_id"]==done["random_id"]
+                          and receipt["published_file"]==done["published_file"] and receipt["files"]==1
+                          and receipt["operations"]==1 and receipt["protected_metadata"] is None
+                          and receipt["source_digests"] is None and not spool.parent.exists(),"Cleaned receipt mismatch")
+                    status,headers=req(owner,"HEAD",path)
+                    check(status==204 and headers.get("roxi-spool-released")=="1"
+                          and headers.get("roxi-telegram-state")=="published","Released receipt unavailable")
+                    check(req(foreign,"HEAD",path)[0]==404 and req(foreign,"DELETE",path)[0]==404,
+                          "Foreign receipt access accepted")
+                    check(patch(path,len(ciphertext),b"x")[0]==409,"Published receipt accepted another chunk")
+                    stored=invoke(["php","tests/Live/production-like-tus-fixture.php","published-file"])
+                    check(stored["uuid"]==done["id"] and stored["id"]==done["published_file"]
+                          and stored["checksum"]==hashlib.sha256(ciphertext).hexdigest()
+                          and stored["metadata"]==done["protected_metadata"] and stored["header"]==done["encryption_header"]
+                          and stored["status"]=="uploaded" and stored["operation"]=="completed",
+                          "Cleanup damaged registered file metadata")
+                    code,headers=register()
+                    check(code==201,"Cleaned receipt still consumes admission quota")
+                    check(req(owner,"DELETE",headers["location"])[0]==204,"New empty reservation cleanup failed")
+                    check(req(owner,"DELETE",path)[0]==204,"Receipt termination failed")
+                    check(invoke(["php","tests/Live/production-like-tus-fixture.php","inspect"])==[],
+                          "Receipt not removed")
+                    check(invoke(["php","tests/Live/production-like-tus-fixture.php","published-file"])==stored,
+                          "Receipt termination removed published file")
+                    check(sentinel.read_bytes()==b"keep","Cleanup touched unrelated data")
+                    print("Native tus cleanup: concurrent commands, interrupted retirement, retained publication, exact quota reuse and receipt authorization verified",flush=True)
+
                 (root/"stop").touch()
                 check(replacement.wait(timeout=15)==0,"Replacement failed to drain")
                 print("Native tus publication recovery:",json.dumps({"seconds":round(time.monotonic()-begin,3),

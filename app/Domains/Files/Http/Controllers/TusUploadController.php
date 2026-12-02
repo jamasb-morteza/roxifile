@@ -64,6 +64,7 @@ final class TusUploadController
     /** @return array<string,string> */
     private function headers(ResumableUpload $upload): array
     {
-        return ['Tus-Resumable' => '1.0.0', 'Cache-Control' => 'private, no-store', 'Upload-Offset' => (string) $upload->offset, 'Roxi-Telegram-Offset' => (string) $upload->telegram_acked_bytes, 'Roxi-Telegram-State' => $upload->telegram_state, 'Roxi-Telegram-Generation' => (string) $upload->telegram_generation, 'Upload-Expires' => $upload->expires_at->clone()->utc()->format('D, d M Y H:i:s').' GMT'];
+        return ['Tus-Resumable' => '1.0.0', 'Cache-Control' => 'private, no-store', 'Upload-Offset' => (string) $upload->offset, 'Roxi-Telegram-Offset' => (string) $upload->telegram_acked_bytes, 'Roxi-Telegram-State' => $upload->telegram_state, 'Roxi-Telegram-Generation' => (string) $upload->telegram_generation,
+            'Roxi-Spool-Released' => $upload->state === 'cleaned' ? '1' : '0', 'Upload-Expires' => $upload->expires_at->clone()->utc()->format('D, d M Y H:i:s').' GMT'];
     }
 }

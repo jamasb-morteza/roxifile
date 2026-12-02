@@ -14,11 +14,17 @@ use Illuminate\Support\Facades\DB;
 
 class CleanupUserStorage
 {
-    public function __construct(private readonly ManageFileOperation $operations, private readonly PurgeFile $purge, private readonly TelegramTempStorage $temp) {}
+    public function __construct(private readonly ManageFileOperation $operations, private readonly PurgeFile $purge, private readonly TelegramTempStorage $temp, private readonly ManageResumableUpload $uploads) {}
 
     public function handle(User $user, bool $retryFailed = false): bool
     {
         if ($user->deletion_requested_at === null) {
+            return false;
+        }
+        ResumableUpload::query()->where('user_id', $user->id)->eachById(fn (ResumableUpload $upload) => $this->uploads->expire($upload->id));
+        // Preserve the destination/session until all in-flight or uncertain
+        // native transfers are safely retired or reconciled.
+        if (ResumableUpload::query()->where('user_id', $user->id)->exists()) {
             return false;
         }
         $user->fileOperations()->where('operation', '!=', FileOperationType::Delete)
@@ -53,7 +59,7 @@ class CleanupUserStorage
             if ($user === null) {
                 return true;
             }
-            if (ResumableUpload::query()->where('user_id', $user->id)->whereNotNull('publication_started_at')->exists()
+            if (ResumableUpload::query()->where('user_id', $user->id)->exists()
                 || File::withTrashed()->where('user_id', $user->id)->exists()
                 || $user->fileOperations()->whereNotIn('status', ['completed', 'failed', 'cancelled'])->exists()) {
                 return false;

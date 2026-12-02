@@ -615,13 +615,19 @@ final class ForwardResumableUploadPart
             $user = User::query()->whereKey($ownerId)->lockForUpdate()->first();
             $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                 ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
-            if ($user === null || $user->deletion_requested_at !== null || $upload === null || $upload->user_id !== $user->id
+            // Account deletion disables connections and blocks new sends. An
+            // existing write-ahead send marker permits only read-only recovery
+            // so that a known remote object can subsequently be purged.
+            $deletionReconciliation = $user?->deletion_requested_at !== null && ($claim['publication'] ?? false)
+                && $upload?->publication_started_at !== null && $upload->publication_file_id === null;
+            if ($user === null || ($user->deletion_requested_at !== null && ! $deletionReconciliation) || $upload === null || $upload->user_id !== $user->id
                 || ! $this->enabled() || ! in_array($upload->state, ['receiving', 'received'], true) || ($upload->expires_at->lte(now()) && $upload->publication_started_at === null)
                 || ! config($upload->encryption_mode === 'none' ? 'resumable-upload.allow_plaintext' : 'resumable-upload.allow_encrypted')) {
                 throw new RuntimeException('Part execution lease or authorization lost.');
             }
             $connection = TelegramConnection::query()->whereKey($upload->telegram_connection_id)->where('user_id', $user->id)->lockForUpdate()->first();
-            if ($connection === null || $connection->status !== TelegramConnectionStatus::Connected
+            if ($connection === null || ($connection->status !== TelegramConnectionStatus::Connected
+                && ! ($deletionReconciliation && $connection->status === TelegramConnectionStatus::Disabled))
                 || $connection->telegram_account_id !== $upload->telegram_account_id || $connection->chat_id !== $upload->telegram_chat_id
                 || $connection->encryption_mode !== $upload->encryption_mode
                 || ($upload->directory_id !== null && ! Directory::query()->whereKey($upload->directory_id)->where('user_id', $user->id)->exists())) {

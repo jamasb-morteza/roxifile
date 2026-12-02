@@ -54,7 +54,7 @@ final class ManageResumableUpload
             $protected = $connection->encryption_mode === 'contents_and_metadata';
             abort_if($protected !== ($data->protectedMetadata !== null), 422);
             abort_if($protected && ($data->plaintextMime !== null || ! preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $data->filename)), 422);
-            $reserved = (int) ResumableUpload::query()->sum('length');
+            $reserved = (int) ResumableUpload::query()->where('state', '!=', 'cleaned')->sum('length');
             $free = disk_free_space($this->privateRoot());
             abort_if($reserved + $data->length > (int) config('resumable-upload.max_global_bytes')
                 || $free === false || $free - $reserved - $data->length < max(0, (int) config('resumable-upload.min_free_bytes')), 507);
@@ -79,7 +79,9 @@ final class ManageResumableUpload
     {
         return DB::transaction(function () use ($user, $id): ResumableUpload {
             $upload = $this->owned($user, $id);
-            $this->assertCommitted($upload);
+            if (! $upload->hasConfirmedPublication()) {
+                $this->assertCommitted($upload);
+            }
 
             return $upload;
         });
@@ -89,8 +91,13 @@ final class ManageResumableUpload
     {
         return DB::transaction(function () use ($user, $id, $offset, $bytes): ResumableUpload {
             $upload = $this->owned($user, $id);
-            $this->assertCommitted($upload);
             abort_unless($upload->offset === $offset, 409);
+            if ($upload->hasConfirmedPublication()) {
+                abort_unless($bytes === '', 409);
+
+                return $upload;
+            }
+            $this->assertCommitted($upload);
             abort_if(strlen($bytes) > $upload->length - $offset, 413);
             if ($bytes === '') {
                 return $upload;
@@ -132,24 +139,46 @@ final class ManageResumableUpload
         DB::transaction(function () use ($user, $id): void {
             $this->lockUser($user);
             $upload = ResumableUpload::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($id);
-            abort_if($upload->publication_started_at !== null, 409, 'Publication requires reconciliation or final cleanup.');
-            // Deletion must remain possible if a destination was removed.
+            if ($upload->hasConfirmedPublication()) {
+                // DELETE terminates the tus receipt, never the published file.
+                abort_if($upload->telegram_lease_expires_at?->gt(now()), 409, 'Publication lease is still active.');
+                $this->purgeLocked($upload, forgetReceipt: true);
+
+                return;
+            }
+            abort_if($upload->publication_started_at !== null, 409, 'Publication requires reconciliation.');
             $upload->update(['state' => 'retiring']);
         });
         $this->purge($id);
     }
 
-    /** Retire an expired or orphaned reservation, then release quota only after deletion. */
+    /** Retire abandoned reservations and release successful spools, even with ingress disabled. */
     public function expire(string $id): void
     {
         $retired = DB::transaction(function () use ($id): bool {
-            $upload = ResumableUpload::query()->lockForUpdate()->find($id);
-            if ($upload === null || $upload->publication_started_at !== null) {
+            $ownerId = ResumableUpload::query()->whereKey($id)->value('user_id');
+            if ($ownerId === null) {
                 return false;
             }
-            if ($upload->state !== 'retiring' && $upload->expires_at->gt(now())
-                && User::query()->whereKey($upload->user_id)->whereNull('deletion_requested_at')->exists()
-                && TelegramConnection::query()->whereKey($upload->telegram_connection_id)->where('user_id', $upload->user_id)->exists()) {
+            $owner = User::query()->whereKey($ownerId)->lockForUpdate()->first();
+            $upload = ResumableUpload::query()->lockForUpdate()->find($id);
+            if ($upload === null) {
+                return false;
+            }
+            $abandoned = $owner === null || $owner->deletion_requested_at !== null
+                || ! TelegramConnection::query()->whereKey($upload->telegram_connection_id)->where('user_id', $upload->user_id)->exists();
+            if ($upload->hasConfirmedPublication()) {
+                if ($upload->state !== 'cleaned' || $abandoned || $upload->expires_at->lte(now())) {
+                    $this->purgeLocked($upload, forgetReceipt: $abandoned || ($upload->state === 'cleaned' && $upload->expires_at->lte(now())));
+                }
+
+                return false;
+            }
+            // Never remove an ambiguous remote publication, even after expiry.
+            if ($upload->publication_started_at !== null) {
+                return false;
+            }
+            if ($upload->state !== 'retiring' && $upload->expires_at->gt(now()) && ! $abandoned) {
                 return false;
             }
             $upload->update(['state' => 'retiring']);
@@ -161,50 +190,113 @@ final class ManageResumableUpload
         }
     }
 
+    public function requestPublicationReconciliation(string $id): bool
+    {
+        if (! Str::isUuid($id) || ! config('resumable-upload.enabled') || ! config('resumable-upload.forward_enabled')
+            || ! config('resumable-upload.publication_enabled')) {
+            return false;
+        }
+
+        return DB::transaction(function () use ($id): bool {
+            $ownerId = ResumableUpload::query()->whereKey($id)->value('user_id');
+            $owner = User::query()->whereKey($ownerId)->lockForUpdate()->first();
+            $upload = ResumableUpload::query()->lockForUpdate()->find($id);
+            if ($owner === null || $upload === null || $upload->state !== 'received'
+                || $upload->telegram_state !== 'needs_review' || $upload->publication_started_at === null
+                || $upload->publication_document_id === null || $upload->publication_random_id === null
+                || $upload->publication_file_id !== null || $upload->publication_message_id !== null
+                || $upload->telegram_lease_expires_at?->gt(now()) || $upload->offset !== $upload->length
+                || $upload->telegram_acked_bytes !== $upload->length
+                || ! config($upload->encryption_mode === 'none' ? 'resumable-upload.allow_plaintext' : 'resumable-upload.allow_encrypted')) {
+                return false;
+            }
+            $upload->forceFill(['telegram_state' => 'reconciling', 'publication_attempts' => 0,
+                'telegram_available_at' => null, 'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
+
+            return true;
+        });
+    }
+
     private function purge(string $id): void
     {
         DB::transaction(function () use ($id): void {
             $upload = ResumableUpload::query()->lockForUpdate()->find($id);
-            if ($upload === null || $upload->publication_started_at !== null || $upload->state !== 'retiring'
-                || $upload->telegram_lease_expires_at?->gt(now())) {
+            if ($upload === null || $upload->publication_started_at !== null || $upload->state !== 'retiring') {
                 return;
             }
-            $path = $this->path($id);
-            clearstatcache(true, $path);
-            if (is_link($path)) {
+            $this->purgeLocked($upload, forgetReceipt: true);
+        });
+    }
+
+    /** Caller holds the reservation row lock. Disk retirement precedes quota release. */
+    private function purgeLocked(ResumableUpload $upload, bool $forgetReceipt): void
+    {
+        if ($upload->telegram_lease_expires_at?->gt(now())) {
+            return;
+        }
+        $published = $upload->hasConfirmedPublication();
+        if (! $published && ($upload->publication_started_at !== null || $upload->state !== 'retiring')) {
+            throw new RuntimeException('Reservation is not safe to retire.');
+        }
+        if ($upload->state === 'cleaned') {
+            if ($forgetReceipt) {
+                $upload->delete();
+            }
+
+            return;
+        }
+
+        $path = $this->path($upload->id);
+        clearstatcache(true, $path);
+        if (is_link($path)) {
+            throw new RuntimeException('Unsafe spool cleanup path.');
+        }
+        if (file_exists($path)) {
+            if (! is_dir($path) || realpath($path) !== $path || fileowner($path) !== posix_geteuid() || (fileperms($path) & 0777) !== 0700) {
                 throw new RuntimeException('Unsafe spool cleanup path.');
             }
-            if (file_exists($path)) {
-                if (! is_dir($path) || realpath($path) !== $path || fileowner($path) !== posix_geteuid() || (fileperms($path) & 0777) !== 0700) {
-                    throw new RuntimeException('Unsafe spool cleanup path.');
+            $entries = iterator_to_array(new \FilesystemIterator($path, \FilesystemIterator::CURRENT_AS_FILEINFO | \FilesystemIterator::SKIP_DOTS));
+            // Validate every entry before removing any of them.
+            foreach ($entries as $entry) {
+                if (! $entry instanceof \SplFileInfo || $entry->isLink() || ! $entry->isFile() || $entry->getOwner() !== posix_geteuid()
+                    || ($entry->getPerms() & 0777) !== 0600 || ! preg_match('/^(payload|writer\.lock|checkpoint|checkpoint-[a-f0-9]{24})$/D', $entry->getFilename())
+                    || (lstat($entry->getPathname())['nlink'] ?? null) !== 1) {
+                    throw new RuntimeException('Unsafe spool cleanup entry.');
                 }
-                $entries = iterator_to_array(new \FilesystemIterator($path, \FilesystemIterator::CURRENT_AS_FILEINFO | \FilesystemIterator::SKIP_DOTS));
-                foreach ($entries as $entry) {
-                    if (! $entry instanceof \SplFileInfo || $entry->isLink() || ! $entry->isFile() || $entry->getOwner() !== posix_geteuid()
-                        || ! preg_match('/^(payload|writer\.lock|checkpoint|checkpoint-[a-f0-9]{24})$/D', $entry->getFilename())) {
-                        throw new RuntimeException('Unsafe spool cleanup entry.');
-                    }
-                }
-                foreach ($entries as $entry) {
-                    if (! unlink($entry->getPathname())) {
-                        throw new RuntimeException('Spool cleanup failed.');
-                    }
-                }
-                if (! rmdir($path)) {
+            }
+            foreach ($entries as $entry) {
+                if (! unlink($entry->getPathname())) {
                     throw new RuntimeException('Spool cleanup failed.');
                 }
-                $this->syncDirectory(dirname($path));
             }
+            if (! rmdir($path)) {
+                throw new RuntimeException('Spool cleanup failed.');
+            }
+        }
+        // Also fsync when a previous process removed the directory but
+        // crashed before the database commit (or the final directory sync).
+        $this->syncDirectory(dirname($path));
+        if ($forgetReceipt) {
             $upload->delete();
-        });
+
+            return;
+        }
+        $upload->forceFill(['state' => 'cleaned',
+            'expires_at' => now()->addHours(max(1, min(168, (int) config('resumable-upload.ttl_hours')))),
+            'telegram_part_digests' => null, 'telegram_source_digests' => null, 'telegram_pending_digest' => null,
+            'protected_metadata' => null, 'encryption_header' => null, 'expected_sha256' => null, 'plaintext_mime' => null,
+            'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
     }
 
     private function owned(User $user, string $id): ResumableUpload
     {
         $this->lockUser($user);
         $upload = ResumableUpload::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($id);
-        abort_if($upload->state === 'retiring' || ($upload->expires_at->lte(now()) && $upload->publication_started_at === null), 410);
+        abort_if($upload->state === 'retiring' || ($upload->expires_at->lte(now()) && ($upload->publication_started_at === null || $upload->state === 'cleaned')), 410);
         $this->assertModeEnabled($upload->encryption_mode !== 'none');
+        if ($upload->hasConfirmedPublication()) {
+            return $upload;
+        }
         $connection = $this->destination($user->id, $upload->telegram_connection_id, $upload->directory_id);
         abort_unless($connection->telegram_account_id === $upload->telegram_account_id && $connection->chat_id === $upload->telegram_chat_id
             && $connection->encryption_mode === $upload->encryption_mode, 409);

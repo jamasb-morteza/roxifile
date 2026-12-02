@@ -73,6 +73,16 @@ class ResumableUpload extends Model
         'telegram_source_digests', 'telegram_authorized_media_dc', 'telegram_redirect_dc', 'telegram_recovery_reason',
         'telegram_pending_digest', 'telegram_lease_token', 'telegram_lease_expires_at'];
 
+    /** The receipt is written atomically with the registered file and operation. */
+    public function hasConfirmedPublication(): bool
+    {
+        return $this->telegram_state === 'published' && in_array($this->state, ['received', 'cleaned'], true)
+            && $this->publication_started_at !== null && $this->publication_random_id !== null
+            && $this->publication_document_id !== null && $this->publication_message_id > 0
+            && $this->publication_file_id > 0 && $this->offset === $this->length
+            && $this->telegram_acked_bytes === $this->length;
+    }
+
     protected function casts(): array
     {
         return [

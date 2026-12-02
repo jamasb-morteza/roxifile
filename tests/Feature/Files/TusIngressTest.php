@@ -3,14 +3,17 @@
 namespace Tests\Feature\Files;
 
 use Amp\TimeoutException;
+use App\Domains\Files\Actions\CleanupUserStorage;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\PipelinedUploadSpool;
+use App\Domains\Identity\Actions\DeleteUserProfile;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Actions\ManageTelegramConnection;
+use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
@@ -900,14 +903,18 @@ class TusIngressTest extends TestCase
         $action->forward($claim);
         $this->assertDatabaseCount('files', 1);
         $this->assertDatabaseCount('file_operations', 1);
-        $this->headUpload($url)->assertHeader('Roxi-Telegram-State', 'published');
-        $this->terminate($url)->assertConflict();
+        $this->headUpload($url)->assertHeader('Roxi-Telegram-State', 'published')->assertHeader('Roxi-Spool-Released', '0');
         $this->assertFileExists($this->spoolPath($upload).'/payload');
         config(['telegram.storage.max_user_bytes' => 16, 'telegram.storage.max_temp_user_bytes' => 8]);
         $this->createUpload(1)->assertConflict();
         config(['telegram.storage.max_temp_user_bytes' => 16]);
         $next = $this->createUpload(8)->assertCreated()->headers->get('Location');
         $this->terminate($next)->assertNoContent();
+        $this->terminate($url)->assertNoContent();
+        $this->assertDirectoryDoesNotExist($this->spoolPath($upload));
+        $this->assertDatabaseCount('resumable_uploads', 0);
+        $this->assertDatabaseCount('files', 1);
+        $this->assertDatabaseCount('file_operations', 1);
     }
 
     public function test_lost_publication_ack_reconciles_exact_remote_message_without_second_send(): void
@@ -1104,5 +1111,192 @@ class TusIngressTest extends TestCase
         $action->forward($action->claim());
         $this->assertSame('published', $upload->fresh()->telegram_state);
         $this->assertDatabaseCount('files', 1);
+    }
+
+    private function publishedFixture(): array
+    {
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) use ($upload) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use ($upload) {
+                return match ($method) {
+                    'messages.uploadMedia' => $this->publicationDocument(8),
+                    'messages.sendMedia' => ['messages' => [$this->publicationMessage($upload)]],
+                    default => throw new \RuntimeException('Unexpected fixture RPC.'),
+                };
+            });
+        });
+        $action->forward($action->claim());
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+
+        return [$url, $upload->fresh(), $action];
+    }
+
+    public function test_published_cleanup_releases_all_temporary_quota_and_preserves_receipt_until_expiry(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action] = $this->publishedFixture();
+        config(['telegram.storage.max_user_bytes' => 16, 'telegram.storage.max_temp_user_bytes' => 8,
+            'telegram.storage.max_active_operations' => 1, 'resumable-upload.max_global_bytes' => 8]);
+        $this->createUpload(1)->assertConflict();
+        config(['resumable-upload.enabled' => false, 'resumable-upload.publication_enabled' => false]);
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->assertSame('cleaned', $upload->fresh()->state);
+        $this->assertDirectoryDoesNotExist($this->spoolPath($upload));
+        $this->assertNull($upload->fresh()->telegram_source_digests);
+        $this->assertDatabaseCount('files', 1);
+        $this->assertDatabaseCount('file_operations', 1);
+        $expiry = $upload->fresh()->expires_at->toIso8601String();
+        $this->travel(1)->hours();
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->assertSame($expiry, $upload->fresh()->expires_at->toIso8601String());
+        config(['resumable-upload.enabled' => true, 'resumable-upload.publication_enabled' => true]);
+        $this->headUpload($url)->assertNoContent()->assertHeader('Roxi-Telegram-State', 'published')
+            ->assertHeader('Roxi-Spool-Released', '1')->assertHeader('Upload-Offset', '8');
+        $this->patchBytes($url, 8, 'x')->assertConflict();
+        $this->assertDirectoryDoesNotExist($this->spoolPath($upload));
+        $this->assertNull($action->claim());
+        $other = User::factory()->create();
+        $this->actingAs($other)->headUpload($url)->assertNotFound();
+        $this->terminate($url)->assertNotFound();
+        $next = $this->actingAs($this->owner)->createUpload(8)->assertCreated()->headers->get('Location');
+        $this->terminate($next)->assertNoContent();
+        $this->travel(24)->hours();
+        $this->headUpload($url)->assertStatus(410);
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->headUpload($url)->assertNotFound();
+        $this->assertDatabaseCount('resumable_uploads', 0);
+        $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_published_cleanup_retries_partial_disk_retirement_and_does_not_follow_links(): void
+    {
+        [$url, $upload] = $this->publishedFixture();
+        $path = $this->spoolPath($upload);
+        $unrelated = Storage::disk('local')->path('cleanup-sentinel-'.$upload->id);
+        file_put_contents($unrelated, 'keep');
+        chmod($unrelated, 0600);
+        try {
+            symlink($unrelated, $path.'/checkpoint-'.str_repeat('a', 24));
+            $this->artisan('files:cleanup-resumable-uploads')->assertFailed();
+            $this->assertSame('received', $upload->fresh()->state);
+            $this->assertSame('abcdefgh', file_get_contents($path.'/payload'));
+            $this->assertSame('keep', file_get_contents($unrelated));
+            unlink($path.'/checkpoint-'.str_repeat('a', 24));
+            link($unrelated, $path.'/checkpoint-'.str_repeat('b', 24));
+            $this->artisan('files:cleanup-resumable-uploads')->assertFailed();
+            $this->assertSame('received', $upload->fresh()->state);
+            $this->assertFileExists($path.'/payload');
+            unlink($path.'/checkpoint-'.str_repeat('b', 24));
+
+            // Simulate process death after unlinking a subset of the spool.
+            unlink($path.'/payload');
+            $this->headUpload($url)->assertHeader('Roxi-Telegram-State', 'published');
+            $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+            $this->assertDirectoryDoesNotExist($path);
+            $this->assertSame('cleaned', $upload->fresh()->state);
+            $this->assertSame('keep', file_get_contents($unrelated));
+            $this->assertDatabaseCount('files', 1);
+            $this->assertDatabaseCount('file_operations', 1);
+        } finally {
+            unlink($unrelated);
+        }
+    }
+
+    public function test_cleanup_retries_after_directory_already_removed_before_database_commit(): void
+    {
+        [$url, $upload] = $this->publishedFixture();
+        $path = $this->spoolPath($upload);
+        foreach (['payload', 'checkpoint', 'writer.lock'] as $name) {
+            unlink($path.'/'.$name);
+        }
+        rmdir($path);
+        $this->assertSame('received', $upload->fresh()->state);
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->headUpload($url)->assertHeader('Roxi-Spool-Released', '1');
+        $this->terminate($url)->assertNoContent();
+        $this->assertDatabaseCount('resumable_uploads', 0);
+        $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_account_cleanup_waits_for_active_part_lease_before_removing_identity(): void
+    {
+        $this->freezeTime();
+        $this->enableForwarding();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $upload = ResumableUpload::query()->sole();
+        $this->assertNotNull(app(ForwardResumableUploadPart::class)->claim());
+        app(DeleteUserProfile::class)->requestDeletion($this->owner);
+        $cleanup = app(CleanupUserStorage::class);
+        $this->assertFalse($cleanup->handle($this->owner->fresh()));
+        $this->assertSame('retiring', $upload->fresh()->state);
+        $this->assertFileExists($this->spoolPath($upload).'/payload');
+        $this->assertNotNull($this->owner->fresh());
+        $this->travel(121)->seconds();
+        $this->assertTrue($cleanup->handle($this->owner->fresh()));
+        $this->assertNull($this->owner->fresh());
+        $this->assertDatabaseCount('resumable_uploads', 0);
+        $this->assertDirectoryDoesNotExist($this->spoolPath($upload));
+    }
+
+    public function test_manual_review_of_uncertain_publication_during_account_deletion_is_read_only(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        $this->artisan('files:reconcile-resumable-upload', ['upload' => $upload->id])->assertFailed();
+        config(['resumable-upload.max_part_attempts' => 1]);
+        $calls = [];
+        $transport->shouldReceive('publication')->times(3)->andReturnUsing(function ($connection, $run) use ($upload, &$calls) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use ($upload, &$calls) {
+                $calls[] = $method;
+
+                return match ($method) {
+                    'messages.uploadMedia' => $this->publicationDocument(8),
+                    'messages.sendMedia' => throw new TimeoutException('Remote result uncertain'),
+                    'messages.search' => ['messages' => count($calls) === 3 ? [] : [$this->publicationMessage($upload)]],
+                    default => throw new \RuntimeException('Unexpected RPC.'),
+                };
+            });
+        });
+        $action->forward($action->claim());
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame('needs_review', $upload->fresh()->telegram_state);
+        $random = $upload->fresh()->publication_random_id;
+        app(DeleteUserProfile::class)->requestDeletion($this->owner);
+        $cleanup = app(CleanupUserStorage::class);
+        $this->assertFalse($cleanup->handle($this->owner->fresh()));
+        $this->assertFileExists($this->spoolPath($upload).'/payload');
+        $this->assertNotNull($this->connection->fresh());
+        config(['resumable-upload.publication_enabled' => false]);
+        $this->artisan('files:reconcile-resumable-upload', ['upload' => $upload->id])->assertFailed();
+        config(['resumable-upload.publication_enabled' => true]);
+        $this->artisan('files:reconcile-resumable-upload', ['upload' => $upload->id])->assertSuccessful();
+        $this->artisan('files:reconcile-resumable-upload', ['upload' => $upload->id])->assertFailed();
+        $action->forward($action->claim());
+        $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.search'], $calls);
+        $this->assertSame($random, $upload->fresh()->publication_random_id);
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        Queue::fake([TelegramOperationJob::class]);
+        $this->assertFalse($cleanup->handle($this->owner->fresh()));
+        $this->assertDatabaseCount('resumable_uploads', 0);
+        $this->assertDirectoryDoesNotExist($this->spoolPath($upload));
+        $this->assertSame('deleting', File::withTrashed()->sole()->status->value);
+        Queue::assertPushed(TelegramOperationJob::class);
+    }
+
+    public function test_cleaned_receipt_does_not_block_normal_connection_file_removal_guard(): void
+    {
+        [$url, $upload] = $this->publishedFixture();
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->assertSame('cleaned', $upload->fresh()->state);
+        try {
+            app(ManageTelegramConnection::class)->delete($this->connection);
+            $this->fail('Existing published files still require removal confirmation.');
+        } catch (\InvalidArgumentException $error) {
+            $this->assertStringContainsString('This connection still has file records', $error->getMessage());
+        }
+        $this->assertDatabaseCount('files', 1);
+        $this->headUpload($url)->assertHeader('Roxi-Spool-Released', '1');
     }
 }

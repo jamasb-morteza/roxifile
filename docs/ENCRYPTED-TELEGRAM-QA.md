@@ -1838,3 +1838,114 @@ no active operations/reservations, .env mode 0600, all five
 gates false. All four services restarted, HTTPS health 200
 verification 0, Horizon running. No dependency or worktree
 created. D.5 cleanup/retirement and D.6 real Telegram QA remain.
+
+
+## FILE-10D.5 — Quota and spool cleanup
+
+The existing five-minute files:cleanup-resumable-uploads sweep
+now selects successfully published reservations immediately rather
+than waiting for upload TTL. The durable publication checkpoint
+written atomically with File and FileOperation is the authority;
+require published state, complete ingress/ACK and confirmed
+publication identifiers. No remote RPC is performed by cleanup.
+The owner may also DELETE a confirmed reservation to retire its
+receipt immediately without deleting its registered file or Telegram
+message. A foreign owner still receives 404.
+
+Under the reservation row lock (owner lock first when applicable),
+respect any active forwarding/publication lease. Validate the private
+directory and every entry before unlinking; only known spool entries,
+regular owner-owned mode-0600 files with a single link, no symlinks,
+and a canonical owner-owned mode-0700 directory. Remove entries and
+directory, fsync its parent, then commit the quota release. Retry
+partial deletion or an already absent directory and fsync the parent
+even when a prior process died after unlink/rmdir but before DB
+commit. An unsafe entry or I/O error retains the reservation and
+returns cleanup failure; do not touch unrelated content.
+
+Reuse the existing state column: cleaned is a terminal published
+receipt. It preserves publication identity and original offsets
+for owner-authorized HEAD independently of the removed spool;
+Roxi-Spool-Released: 1 distinguishes disk release from published
+state. Nonempty PATCH rejected, empty PATCH idempotent. Drop source
+part ledgers and redundant protected metadata/header from receipt;
+registered File preserves them. Original tus metadata remains
+owner-scoped. The receipt TTL starts at successful retirement and
+uses existing ROXI_TUS_TTL_HOURS (default 24h, clamped 1..168h).
+Subsequent cleanup does not extend it. Cleaned receipts count
+neither toward global spool reservation, user temporary bytes nor
+active transfer count. The registered File still consumes normal
+logical quota. Receipt expiry/explicit termination does not delete
+the File or completed operation. Cleaned receipts do not block
+connection removal; the existing file-removal confirmation remains.
+
+Unpublished/expired/orphaned reservations retain existing retirement
+and lease fencing. An uncertain write-ahead publication marker is
+never deleted by expiry/DELETE. Account cleanup waits for all native
+reservations to retire/reconcile before removing registered files,
+accounts or session credentials. During an explicit account deletion
+request only read-only reconciliation of an already-started
+publication may use the otherwise reauthorized disabled connection;
+no new upload or send is authorized. A known message can be
+registered and then purged by the existing account cleanup workflow.
+For needs_review, an operator can request another bounded search/lookup
+cycle with the existing gates enabled:
+
+```bash
+php artisan files:reconcile-resumable-upload <upload-uuid>
+```
+
+Only eligible needs_review rows with intact write-ahead identity,
+no active lease, no existing registered file, full ingress/ACK and
+the corresponding enabled flags are accepted. Retain original
+random_id, document, destination and send marker. The command
+does not send a message or reset a published reservation; an
+unconfirmed outcome returns to needs_review and keeps evidence.
+No automatic discard of ambiguous remote state or force-release
+command. Destination/auth changes still fail closed; manual
+investigation may be required indefinitely if no unique message
+can be verified. No claim of secure physical erasure on SSD/Btrfs
+snapshots; this is unlink and durable quota accounting.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/Live/run-production-like.py --tus-cleanup
+```
+
+Disposable PostgreSQL, Redis, Octane HTTP/auth/CSRF, existing
+TelegramQueueConsumer and WorkerLock; synthetic disk-backed
+Telegram RPC boundary. Real WebCrypto produced 1,048,689 bytes
+of ciphertext. Real SIGKILL after synthetic remote publication
+and before DB registration; cleanup during uncertainty retains
+source and original random ID. Natural worker lock/DB lease
+expiry, read-only search and exactly one File/FileOperation.
+Fixture global/temp quota equals source size and active limit 1:
+admission denied before cleanup. Symlink obstruction rejected
+without changing source or sentinel; deliberate partial unlink
+models interrupted disk retirement. Two independent simultaneous
+PHP cleanup command processes succeed under real PostgreSQL locks.
+HEAD reports published and released, nonempty PATCH/foreign
+HEAD/DELETE denied, receipt drops source ledger/metadata while
+File preserves exact checksum, encrypted header and protected
+metadata. Client AES-GCM verification succeeds before cleanup.
+New equal-sized upload admitted, proving quota reuse; retiring
+the new empty reservation and confirmed receipt leaves original
+registered file and completed operation unchanged. Journal still
+one sendMedia, one search, no duplicate. Scenario 49.944s,
+launcher 57.21s exit 0; private sandbox removed. Actual Telegram
+send/reconciliation behavior and actual disk power-loss/ENOSPC
+are not tested here; D.6/F gates remain.
+
+Targeted TusIngress/AccountCleanup 50 tests/707 assertions; full
+PHPUnit 898 total (889 passed, 9 skipped), 8,179 assertions,
+exit 0; isolated PostgreSQL HTTP kernel 80/1,694 and 24
+independent concurrency checks; targeted PHPStan/Pint passed.
+No schema change or new environment value. Local feature gates
+remain false. Idle operations/queue/reservations, no pending
+account deletions/invites verified before restart. Four existing
+services restarted, TLS health 200 verification 0 and Horizon
+running. The documented Laravel scheduler was missing locally:
+added user systemd roxifile-scheduler.service adapted to existing
+mise PHP, working directory and roxifile.target; enabled and
+active. This also activates the previously defined non-tus
+maintenance schedules. Manual cleanup command exit 0; schedule:list
+shows five-minute cleanup. The local unit is not a repo file.

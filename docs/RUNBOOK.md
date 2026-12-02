@@ -274,6 +274,36 @@ preserve downloadability. Telegram documents a larger sendDocument limit, a
 20 MB getFile limit, and deleteMessage age/permission restrictions; verification
 cannot promise future deletion. See the [official Bot API](https://core.telegram.org/bots/api#deleteMessage).
 
+### Native tus publication retirement
+
+Keep the documented Laravel scheduler running. The
+`files:cleanup-resumable-uploads` command runs every five minutes and
+can also be run manually, even when candidate flags are disabled.
+It releases published spools only after durable publication and
+safe disk retirement. Owner-authorized HEAD retains a lightweight
+published receipt for the configured upload TTL (24h by default),
+with `Roxi-Spool-Released: 1`. Receipt DELETE/expiry does not remove
+the registered File or Telegram message. A disk/path cleanup error
+retains capacity until corrected; do not manually delete DB rows
+or recursively remove unexpected entries to bypass this safeguard.
+
+Uncertain publication remains reserved even after expiry or
+account deletion. Investigate with the original authenticated
+destination and keep the write-ahead checkpoint. When the native
+ingress/forward/publication and relevant encryption-mode gates are
+enabled, the following operator command requeues only read-only
+reconciliation of an eligible needs_review reservation:
+
+```bash
+php artisan files:reconcile-resumable-upload <upload-uuid>
+```
+
+No new sendMedia is attempted. If a unique message cannot be
+verified, the reservation remains held for review; do not interpret
+an empty search as proof of absence. Account final deletion waits
+until native reservations are safely retired. Do not enable the
+candidate gates solely to run this command before live QA.
+
 ## 9. Account deletion and retained cleanup failures
 
 Account deletion immediately ends sessions and disables new requests. It records

@@ -1,7 +1,7 @@
 <?php
 
 return [
-    // Candidate ingress, temporary-part forwarding and fenced publication; frontend/cleanup not enabled.
+    // Candidate ingress, temporary-part forwarding and fenced publication; frontend not enabled.
     'enabled' => (bool) env('ROXI_TUS_ENABLED', false),
     'publication_enabled' => (bool) env('ROXI_TUS_PUBLICATION_ENABLED', false),
     'forward_enabled' => (bool) env('ROXI_TUS_FORWARD_ENABLED', false),

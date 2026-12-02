@@ -19,7 +19,7 @@ class EnsureStorageCapacity
         $used = (int) File::withTrashed()->where('user_id', $user->id)->where('status', '!=', 'failed')->sum('size');
         $imports = TelegramImportRequest::query()->where('user_id', $user->id)->whereIn('state', ['copying', 'uncertain', 'conflict', 'cancelling']);
         $used += (int) (clone $imports)->sum('size');
-        $uploads = ResumableUpload::query()->where('user_id', $user->id);
+        $uploads = ResumableUpload::query()->where('user_id', $user->id)->where('state', '!=', 'cleaned');
         $ingressBytes = (int) (clone $uploads)->sum('length');
         $used += (int) (clone $uploads)->whereNull('publication_file_id')->sum('length');
         if ($used + $additionalBytes > (int) config('telegram.storage.max_user_bytes', 10 * 1024 ** 3)) {

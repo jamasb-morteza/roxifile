@@ -23,10 +23,13 @@ parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--tus-generation", action="store_true")
 parser.add_argument("--tus-publication", action="store_true")
+parser.add_argument("--tus-cleanup", action="store_true")
 parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_cleanup:
+    args.tus_publication = True
 if args.tus_generation or args.tus_publication:
     args.tus_recovery = True
 if args.tus_generation and args.tus_publication:
@@ -166,6 +169,10 @@ try:
             env.update(ROXI_QA_TUS_GENERATION="1")
         if args.tus_publication:
             env.update(ROXI_QA_TUS_PUBLICATION="1", ROXI_TUS_PUBLICATION_ENABLED="true")
+        if args.tus_cleanup:
+            env.update(ROXI_QA_TUS_CLEANUP="1", ROXI_TUS_MAX_GLOBAL_BYTES="1048689",
+                       TELEGRAM_MAX_USER_BYTES="2097378", TELEGRAM_MAX_TEMP_USER_BYTES="1048689",
+                       TELEGRAM_MAX_ACTIVE_OPERATIONS="1")
     run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify();'])
     run(["php","artisan","migrate","--force","--no-interaction"],stdout=subprocess.DEVNULL)
     print("Private PostgreSQL migrated",flush=True)
