@@ -41,6 +41,7 @@ case "${1:-}" in
                 --fixture=large) filter_args=(--filter 'large-four-chunk') ;;
                 --fixture=multi-chunk) filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
                 --fixture=interrupted-download) interrupt_direction=download; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
+                --fixture=pipeline-benchmark) pipeline=4; personal=1; filter_args=(--filter 'test_pipeline_live_benchmark') ;;
                 --fixture=pipeline-restart) pipeline=3; personal=1; filter_args=(--filter 'test_pipeline_low_level_stable_part_ids') ;;
                 --fixture=pipeline-parts) pipeline=2; personal=1; filter_args=(--filter 'test_pipeline_low_level_stable_part_ids') ;;
                 --fixture=pipeline) pipeline=1; personal=1; filter_args=(--filter 'test_pipeline_ack_before_ingress_complete') ;;
@@ -48,7 +49,7 @@ case "${1:-}" in
                 --fixture=personal-interrupted-upload) personal=1; interrupt_direction=upload; filter_args=(--filter 'test_personal_ipc_roundtrip') ;;
                 --fixture=personal-interrupted-download) personal=1; interrupt_direction=download; filter_args=(--filter 'test_personal_ipc_roundtrip') ;;
                 --fixture=interrupted-upload) interrupt_direction=upload; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
-                *) echo "Invalid fixture; choose empty, small, multi-chunk, large, interrupted-download, interrupted-upload, personal-interrupted-upload, personal-interrupted-download, personal-cleanup, pipeline, pipeline-parts or pipeline-restart." >&2; exit 2 ;;
+                *) echo "Invalid fixture; choose empty, small, multi-chunk, large, interrupted-download, interrupted-upload, personal-interrupted-upload, personal-interrupted-download, personal-cleanup, pipeline, pipeline-parts, pipeline-restart or pipeline-benchmark." >&2; exit 2 ;;
             esac
         fi
         qa_session="$(php -r 'echo posix_getpwuid(posix_geteuid())["dir"];')/.local/share/roxifile-sharing-qa"
@@ -64,7 +65,7 @@ case "${1:-}" in
         if [[ "${2:-}" == --fixture=large ]]; then time_limit=2800s; fi
         tests=(tests/Live/EncryptedSharingIsolatedTest.php)
         ;;
-    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|large|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup|pipeline|pipeline-parts|pipeline-restart]]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|large|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup|pipeline|pipeline-parts|pipeline-restart|pipeline-benchmark]]" >&2; exit 2 ;;
 esac
 root=$(mktemp -d /tmp/roxifile-sharing-qa.XXXXXXXX)
 cleanup() {

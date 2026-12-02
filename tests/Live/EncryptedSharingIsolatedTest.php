@@ -39,6 +39,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Revolt\EventLoop;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Tests\TestCase;
@@ -206,6 +207,118 @@ class EncryptedSharingIsolatedTest extends TestCase
                     }
                 }
             }
+        } finally {
+            $session->restoreTransport();
+        }
+    }
+
+    public function test_pipeline_live_benchmark(): void
+    {
+        if (getenv('ROXI_QA_PIPELINE') !== '4' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PERSONAL') !== '1') {
+            $this->markTestSkipped('Explicit disposable-account benchmark required.');
+        }
+
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || $state === '' || file_exists($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
+        }
+        $session = new QaMtprotoSession($state);
+        $size = 3 * 1024 * 1024 + 17;
+        $part = PipelinedUploadSpool::PART_BYTES;
+        // The identical random fixture is reused across both trials, with
+        // new Telegram upload IDs and independent private spool directories.
+        $source = random_bytes($size);
+        $digest = hash('sha256', $source);
+        $results = [];
+        try {
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: $size);
+            $api = $session->personalApi();
+            $transfer = MadelineProtoIpcTransfer::forApi($api);
+            foreach (['sequential', 'pipelined'] as $mode) {
+                $path = storage_path('benchmark-'.$mode);
+                $writer = PipelinedUploadSpool::create($path, $size);
+                $reader = PipelinedUploadSpool::open($path);
+                $deadline = new MadelineProtoTransferDeadline(300);
+                $receivedAt = null;
+                $firstAck = null;
+                $ackCount = 0;
+                $partCount = intdiv($size - 1, $part) + 1;
+                $peakRss = QaPipelineBenchmark::rssBytes();
+                $baseline = memory_get_usage(true);
+                memory_reset_peak_usage();
+                $started = hrtime(true);
+                $elapsed = static fn (): float => (hrtime(true) - $started) / 1e9;
+                $sampler = EventLoop::repeat(0.1, static function () use (&$peakRss): void {
+                    $peakRss = max($peakRss, QaPipelineBenchmark::rssBytes());
+                });
+                $producer = \Amp\async(function () use ($writer, $source, $size, $part, $deadline, $elapsed, &$receivedAt): void {
+                    for ($offset = 0; $offset < $size; $offset += $part) {
+                        $bytes = substr($source, $offset, $part);
+                        \Amp\delay(strlen($bytes) / 65536, cancellation: $deadline);
+                        $writer->append($offset, $bytes);
+                    }
+                    $receivedAt = $elapsed();
+                    fwrite(STDERR, 'QA ingress complete at '.round($receivedAt, 2).'s'.PHP_EOL);
+                })->ignore();
+                $upload = null;
+                try {
+                    if ($mode === 'sequential') {
+                        $producer->await($deadline);
+                    }
+                    $progress = static function (float $percent) use (&$ackCount, &$firstAck, $elapsed, $reader, $partCount): void {
+                        $ackCount = max($ackCount, (int) round($percent * $partCount / 100));
+                        if ($ackCount > 0 && $firstAck === null) {
+                            $firstAck = ['seconds' => round($elapsed(), 3), 'received_bytes' => $reader->checkpoint()['offset']];
+                            fwrite(STDERR, 'QA benchmark first ACK '.json_encode($firstAck, JSON_THROW_ON_ERROR).PHP_EOL);
+                        }
+                    };
+                    $upload = \Amp\async(fn () => $transfer->upload(
+                        fn (int $offset, int $length): string => $reader->read($offset, $length, $deadline),
+                        $size, 'application/octet-stream', (string) Str::uuid(), $progress, $deadline,
+                    ))->ignore();
+                    $result = $upload->await($deadline);
+                    $producer->await($deadline);
+                    $this->assertSame($partCount, $result['parts']);
+                    $this->assertSame($partCount, $ackCount);
+                    $this->assertNotNull($firstAck);
+                    $this->assertSame($size, $reader->checkpoint()['offset']);
+                    $this->assertSame($digest, hash_file('sha256', $path.'/payload'));
+                    $stats = stat($path.'/payload');
+                    $results[$mode] = [
+                        'bytes' => $size, 'parts' => $partCount, 'ingress_target_bytes_per_second' => 65536,
+                        'ingress_seconds' => round($receivedAt, 3), 'first_ack' => $firstAck,
+                        'total_seconds' => round($elapsed(), 3),
+                        'php_baseline_bytes' => $baseline, 'php_peak_bytes' => memory_get_peak_usage(true),
+                        'sampled_caller_rss_bytes' => max($peakRss, QaPipelineBenchmark::rssBytes()),
+                        'retained_payload_bytes' => $stats['size'], 'allocated_payload_bytes' => $stats['blocks'] * 512,
+                    ];
+                    fwrite(STDERR, 'QA LIVE BENCHMARK '.$mode.' '.json_encode($results[$mode], JSON_THROW_ON_ERROR).PHP_EOL);
+                } finally {
+                    EventLoop::cancel($sampler);
+                    foreach ([$producer, $upload] as $future) {
+                        if ($future !== null && ! $future->isComplete()) {
+                            try {
+                                $future->await(new TimeoutCancellation($deadline->remainingSeconds() + 6));
+                            } catch (\Throwable) {
+                                // No message publication; allow the bounded attempt to terminate.
+                            }
+                        }
+                    }
+                    unset($reader, $writer);
+                    foreach (new \FilesystemIterator($path) as $entry) {
+                        unlink($entry->getPathname());
+                    }
+                    rmdir($path);
+                }
+            }
+            $this->assertSame($size, $results['sequential']['first_ack']['received_bytes']);
+            fwrite(STDERR, 'QA LIVE COMPARISON '.json_encode([
+                'sequential_seconds' => $results['sequential']['total_seconds'],
+                'pipelined_seconds' => $results['pipelined']['total_seconds'],
+                'reduction_percent' => round(100 * (1 - $results['pipelined']['total_seconds'] / $results['sequential']['total_seconds']), 2),
+                'overlap_observed' => $results['pipelined']['first_ack']['received_bytes'] < $size,
+            ], JSON_THROW_ON_ERROR).PHP_EOL);
         } finally {
             $session->restoreTransport();
         }

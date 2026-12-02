@@ -978,3 +978,154 @@ protection. Full worker crash with PostgreSQL checkpoints, actual
 expiry, proxy/DC migration, full large-file finalization, and
 controlled throughput/resource benchmark remain required. No public
 feature gate was opened.
+
+
+### A.4 controlled pipeline benchmark
+
+Run the opt-in controlled benchmark (no network, application DB, or
+account credentials required):
+
+```bash
+ROXI_QA_PIPELINE_BENCHMARK=1 vendor/bin/phpunit tests/Live/QaPipelineBenchmarkTest.php
+```
+
+This runs both sequential and pipelined transfers against the real
+private spool, with bounded synthetic source files and independent
+producer/consumer delays. The synthetic transport acknowledges only
+after its simulated service delay. The source and reconstructed output
+SHA-256 are checked on every run. Results include first ACK, ingress
+completion, total elapsed time, exact peak committed-but-unacknowledged
+backlog, optional producer wait, allocated PHP memory, sampled process
+RSS and retained/allocated payload bytes. Timing comparisons are
+observations, not brittle speed assertions. Six cases, 12 trials,
+470 assertions, exit 0 (48.034s PHPUnit) on the first run.
+
+The first run used /tmp (tmpfs). The rate targets below are MiB/s,
+not measured WAN or Telegram throughput:
+
+| Source / rates (in/out) | Chunk and initial buffer | Backlog cap | Sequential (s) | Pipeline (s) | Reduction |
+| --- | --- | --- | ---: | ---: | ---: |
+| 16 MiB / 16/16 | 512 KiB | none | 2.219 | 1.180 | 46.82% |
+| 16 MiB / 16/16 | 4 MiB | none | 2.151 | 1.390 | 35.38% |
+| 32 MiB / 32/8 | 512 KiB | none | 5.435 | 4.412 | 18.82% |
+| 32 MiB / 32/8 | 512 KiB | 8 MiB | 5.432 | 4.373 | 19.50% |
+| 32 MiB / 8/32 | 512 KiB | none | 5.425 | 4.185 | 22.86% |
+| 64 MiB / 32/32 | 4 MiB | none | 5.003 | 2.950 | 41.04% |
+
+For the balanced 16 MiB case, first simulated ACK was 0.071s with
+512 KiB chunks vs 0.300s with 4 MiB chunks. The smaller chunk also had
+a lower observed PHP allocation peak (28.5 MiB vs 36.5 MiB).
+PHP memory_get_peak_usage(true) is the allocator footprint, not actual
+payload-only memory; RSS is sampled at 50ms and includes shared pages.
+On the 64 MiB trial the allocator peaked at 36.5 MiB and RSS at
+65.7 MiB, while all 64 MiB remained in spool. Input fixture files are
+separate test artifacts, not included in spool occupancy.
+
+Slow Telegram with the same 32 MiB input accumulated 24.5 MiB of
+unacknowledged backlog without a cap. An 8 MiB synthetic admission
+watermark reduced this to 8 MiB (67.35%) and delayed ingress by about
+2.2s without a material total-time penalty in this run. Both retained
+all 32 MiB in their spool. This is a prototype of backpressure on
+unacknowledged bytes, not a way to shrink retained disk usage; it
+does not exercise HTTP retries or proxy buffering.
+
+The second run used a mode-0700 disposable directory under the user's
+cache on the actual Btrfs/LUKS filesystem (outside application storage).
+All 12 trials passed, 470 assertions, 51.385s PHPUnit:
+
+| Scenario (same order/rates as above) | Sequential (s) | Pipeline (s) | Reduction |
+| --- | ---: | ---: | ---: |
+| 16 MiB balanced, 512 KiB | 2.595 | 1.374 | 47.05% |
+| 16 MiB balanced, 4 MiB | 2.408 | 1.526 | 36.63% |
+| 32 MiB slow Telegram | 6.093 | 4.407 | 27.67% |
+| 32 MiB slow Telegram, capped | 5.839 | 4.300 | 26.36% |
+| 32 MiB slow ingress | 5.766 | 4.704 | 18.42% |
+| 64 MiB balanced | 5.241 | 3.120 | 40.47% |
+
+Btrfs backlog was 20.5 MiB uncapped and 8 MiB capped; both still
+retained 32 MiB. All 64 MiB of the larger spool were allocated and
+retained; allocator peak remained 36.5 MiB. The reported allocated
+bytes are filesystem stat blocks, not device-level physical writes
+(including copy-on-write, metadata or filesystem overhead). No shared
+disk was filled or existing data modified. The test removes its source
+and spool after each trial. The local filesystem had approximately
+44 GiB free before this bounded experiment.
+
+### A.4 real Telegram comparison
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-benchmark
+```
+
+A single paired experiment, 3,145,745 identical random bytes, seven
+parts, same pinned QA personal session and loopback SOCKS5 path, one
+configured vendor upload parallel chunk. The producer commits 512 KiB
+chunks at a controlled 64 KiB/s target (last 17 bytes separately).
+Sequential starts IPC only after all ingress; pipelined starts at
+time zero, waits for committed ranges and proceeds independently of
+the producer. Both trials use fresh temporary upload IDs. Timings
+exclude session setup, publication and download; the input was held
+in memory in this bounded live experiment. No sendMedia or uploadMedia
+is performed. All seven part acknowledgements and local SHA-256
+were verified for each run. Actual remote reassembly was independently
+verified in the preceding A.3 experiment, not repeated here.
+
+| Metric | Sequential | Pipelined |
+| --- | ---: | ---: |
+| Ingress (s) | 48.009 | 48.006 |
+| First Telegram ACK (s) | 57.859 | 13.939 |
+| Committed bytes at first ACK | 3,145,745 | 524,288 |
+| All parts acknowledged (s) | 146.352 | 63.173 |
+| PHP allocator peak | 53.5 MiB | 53.5 MiB |
+| Sampled caller RSS peak | 85.53 MiB | 86.09 MiB |
+| Retained payload bytes | 3,145,745 | 3,145,745 |
+| Allocated payload bytes (tmpfs) | 3,149,824 | 3,149,824 |
+
+Observed time reduction 56.83% (83.179 seconds). This is **not**
+a causal throughput estimate: sequential remote transport alone took
+98.343s after ingress, and the two sequentially scheduled trials
+experienced different Telegram/proxy service times. For fixed
+independent rates, ideal overlap alone saves at most 50% of the sum
+of the two transfer times; startup/buffer costs reduce that bound.
+The credible controlled range across the two filesystem runs is
+18.42–47.05%; actual results depend on both links. Repeated randomized
+AB/BA WAN trials, more sizes and multi-transfer tests are still needed
+before claiming production speed or resource capacity.
+PHPUnit passed 1 test / 11 assertions, 210.016s; launcher exit 0,
+212.31s. The caller RSS sample excludes the IPC daemon, kernel buffers,
+Octane, database and Redis. Spool is on tmpfs in this live fixture;
+the separate Btrfs experiment covers local file allocation/fsync only.
+
+Design decisions for FILE-10B/C:
+- Start with one available full 512 KiB Telegram part (or a shorter
+  entire final file), rather than requiring 4 MiB before forwarding.
+  Default browser chunk proposal 1 MiB; tune in the 512 KiB–4 MiB
+  range in actual HTTP benchmarks. Maximum initial ingress chunk 4 MiB.
+- Retain all committed bytes until durable finalization or explicit
+  retirement. Reserve declared length (ciphertext length when protected)
+  against per-user/global quotas before accepting any bytes.
+- Keep an independently measured exact acknowledged-byte backlog for
+  low-level parts, not the physical file size or aggregate progress.
+  An 8 MiB per-transfer watermark is an opt-in tuning candidate, not
+  a hard production default: when Telegram is offline, a user may
+  prefer completing browser upload into a fully reserved spool.
+  For pressure responses preserve offset and use a bounded retry delay,
+  not a long request holding an Octane worker or database lock.
+- Keep Telegram part size 512 KiB and one in-flight acknowledged-part
+  slot initially on the tested proxy. Tune concurrency separately; the
+  vendor high-level upload_parallel setting controls pending writes,
+  and is not proof of a bound on all unacknowledged RPCs.
+- Retain native high-level IPC for baseline/full-attempt fallback.
+  The low-level coordinator must persist per-part ACKs, bind account,
+  logical and actual route/DC/generation, and fence leases; expiry or
+  redirect cannot silently reuse the old checkpoint.
+- Enforce cancellation and admission independently of any long wait.
+  FILE-10B must define atomic DB/spool reconciliation and immutable
+  committed bytes; FILE-10C/D must reconcile expired parts and preserve
+  stable publication random_id and uncertain-send handling.
+
+Neither the synthetic benchmark nor the live bounded transport trial
+exercises the eventual HTTP ingress stack, multi-user production load,
+full big-file finalization, Telegram temporary part expiry, storage
+power loss or real encrypted-browser resume. No new dependency,
+production route or release flag has been enabled.
