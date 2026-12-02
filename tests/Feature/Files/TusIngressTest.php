@@ -25,6 +25,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
 use Tests\TestCase;
 
@@ -75,6 +76,35 @@ class TusIngressTest extends TestCase
     private function spoolPath(ResumableUpload $upload): string
     {
         return Storage::disk('local')->path('tus-spool/'.$upload->id);
+    }
+
+    public function test_owner_can_retry_exhausted_transport_without_reuploading_or_resetting_checkpoint(): void
+    {
+        config(['resumable-upload.forward_enabled' => true]);
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $row = ResumableUpload::query()->sole();
+        $row->forceFill(['telegram_state' => 'failed', 'telegram_error' => 'timeout',
+            'telegram_attempts' => 5, 'telegram_pending_digest' => hash('sha256', 'abcdefgh')])->save();
+        $before = $row->fresh();
+        $retry = fn () => $this->call('POST', $url.'/retry', [], [], [], ['HTTP_TUS_RESUMABLE' => '1.0.0'], '');
+        $this->actingAs(User::factory()->create());
+        $retry()->assertNotFound();
+        $this->actingAs($this->owner);
+        $row->forceFill(['telegram_error' => 'unauthorized'])->save();
+        $retry()->assertConflict();
+        $row->forceFill(['telegram_error' => 'timeout', 'telegram_lease_token' => (string) Str::uuid(), 'telegram_lease_expires_at' => now()->addMinute()])->save();
+        $retry()->assertConflict();
+        $row->forceFill(['telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
+        $retry()->assertNoContent()->assertHeader('Upload-Offset', '8')->assertHeader('Roxi-Telegram-State', 'retrying');
+        $after = $row->fresh();
+        $this->assertSame(0, $after->telegram_attempts);
+        $this->assertSame($before->telegram_pending_digest, $after->telegram_pending_digest);
+        $this->assertSame($before->telegram_generation, $after->telegram_generation);
+        $this->assertTrue($before->expires_at->equalTo($after->expires_at));
+        $this->assertSame('abcdefgh', file_get_contents($this->spoolPath($row).'/payload'));
+        $retry()->assertConflict();
+        $this->terminate($url)->assertNoContent();
     }
 
     public function test_create_head_patch_resume_and_terminate(): void

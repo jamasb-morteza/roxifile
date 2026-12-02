@@ -134,6 +134,34 @@ final class ManageResumableUpload
         });
     }
 
+    /** Explicit owner retry of temporary-part transport only, never publication. */
+    public function retryForwarding(User $user, string $id): ResumableUpload
+    {
+        abort_unless(config('resumable-upload.enabled') && config('resumable-upload.forward_enabled'), 404);
+
+        return DB::transaction(function () use ($user, $id): ResumableUpload {
+            $upload = $this->owned($user, $id);
+            abort_unless(in_array($upload->state, ['receiving', 'received'], true)
+                && $upload->telegram_state === 'failed'
+                && in_array($upload->telegram_error, ['timeout', 'network', 'attempts_exhausted'], true)
+                && $upload->publication_started_at === null
+                && $upload->publication_document_id === null
+                && $upload->publication_random_id === null
+                && $upload->publication_file_id === null
+                && $upload->publication_message_id === null
+                && $upload->telegram_lease_token === null
+                && $upload->telegram_lease_expires_at === null
+                && $upload->telegram_acked_bytes < $upload->offset, 409);
+            $this->assertCommitted($upload);
+            // Retain every source digest, generation, identity, quota and expiry.
+            // The coordinator reauthorizes the route and rechecks the part bytes.
+            $upload->forceFill(['telegram_state' => 'retrying', 'telegram_attempts' => 0,
+                'telegram_error' => null, 'telegram_available_at' => null])->save();
+
+            return $upload;
+        });
+    }
+
     public function terminate(User $user, string $id): void
     {
         DB::transaction(function () use ($user, $id): void {

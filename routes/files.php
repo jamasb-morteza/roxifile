@@ -228,6 +228,7 @@ Route::middleware(['auth'])->group(function (): void {
         Route::post('/', [TusUploadController::class, 'store'])->middleware('throttle:20,1,tus-create')->name('store');
         Route::match(['HEAD'], '{upload}', [TusUploadController::class, 'head'])->whereUuid('upload')->middleware('throttle:120,1,tus-head')->name('head');
         Route::patch('{upload}', [TusUploadController::class, 'patch'])->whereUuid('upload')->middleware('throttle:1200,1,tus-patch')->name('patch');
+        Route::post('{upload}/retry', [TusUploadController::class, 'retry'])->whereUuid('upload')->middleware('throttle:10,1,tus-retry')->name('retry');
         Route::delete('{upload}', [TusUploadController::class, 'destroy'])->whereUuid('upload')->middleware('throttle:60,1,tus-delete')->name('destroy');
     });
     Route::post('files/upload', UploadFileController::class)->middleware('throttle:20,1')->name('files.upload');

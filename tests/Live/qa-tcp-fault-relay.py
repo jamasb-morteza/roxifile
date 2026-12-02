@@ -33,6 +33,7 @@ received_after = 0
 connections = 0
 forwarded_total = {"up": 0, "down": 0}
 armed_bytes = 0
+cut_count = 0
 
 
 def record(name, value):
@@ -57,7 +58,7 @@ async def bridge(reader, writer):
         record("connections", connections)
 
         async def pump(source, dest, downstream):
-            global cut_at, received_after, armed_bytes
+            global cut_at, received_after, armed_bytes, cut_count
             key = "down" if downstream else "up"
             selected = downstream == (direction == "download")
             while data := await source.read(16384):
@@ -67,12 +68,18 @@ async def bridge(reader, writer):
                 await dest.drain()
                 forwarded_total[key] += len(data)
                 record("forwarded-" + key, forwarded_total[key])
-                if selected and cut_at is None and (state / "armed").exists():
+                if selected and (cut_at is None or time.monotonic() - cut_at >= BLACKOUT) and (state / "armed").exists():
                     armed_bytes += len(data)
                     if armed_bytes >= THRESHOLD:
                         # Count only bytes actually forwarded before aborting sockets.
+                        (state / "armed").unlink()
+                        cut_count += 1
+                        record("cut-count", cut_count)
+                        received_after = 0
+                        (state / "recovered").unlink(missing_ok=True)
                         cut_at = time.monotonic()
                         record("cut", armed_bytes)
+                        armed_bytes = 0
                         record("cut-connections", connections)
                         for active in tuple(writers):
                             active.transport.abort()

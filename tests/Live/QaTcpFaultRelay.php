@@ -66,9 +66,15 @@ final class QaTcpFaultRelay
     public function arm(): void
     {
         $this->assertTraffic();
-        if (is_file($this->state.'/cut') || ! touch($this->state.'/armed')) {
+        if (($this->count('cut-count') > 0 && (getenv('ROXI_QA_REPEATED') !== '1' || $this->count('cut-count') >= 2))
+            || is_file($this->state.'/armed') || ! touch($this->state.'/armed')) {
             throw new RuntimeException('Could not arm one-shot QA fault relay.');
         }
+    }
+
+    public function cutCount(): int
+    {
+        return $this->count('cut-count');
     }
 
     public function wasCut(): bool

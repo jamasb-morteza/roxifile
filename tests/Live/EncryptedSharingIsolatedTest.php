@@ -365,11 +365,13 @@ class EncryptedSharingIsolatedTest extends TestCase
                         } while ($status['running'] && hrtime(true) < $until);
                         $this->assertFalse($status['running']);
                         $this->assertSame(9, $status['termsig']);
+
                         return;
                     }
                     if (! $status['running']) {
                         $this->assertFalse($kill, 'Child exited before real ACK');
                         $this->assertSame(0, $status['exitcode'], file_get_contents($root.'/crash-child.log'));
+
                         return;
                     }
                     usleep(100000);
@@ -513,8 +515,24 @@ class EncryptedSharingIsolatedTest extends TestCase
             'resumable-upload.allow_plaintext' => false, 'resumable-upload.forward_enabled' => true,
             'resumable-upload.part_timeout_seconds' => 180]);
         $session = new QaMtprotoSession($state);
+        $changeRoute = getenv('ROXI_QA_ROUTE_CHANGE') === '1';
+        $interrupt = getenv('ROXI_QA_WORKER_INTERRUPT') === '1';
+        $repeated = getenv('ROXI_QA_REPEATED') === '1';
+        $outage = getenv('ROXI_QA_OUTAGE') === '1';
+        $lock = null;
+        $previousLock = RoxiEventHandler::$lock;
         try {
-            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
+            if ($interrupt) {
+                config(['resumable-upload.part_timeout_seconds' => 90, 'resumable-upload.auto_reconnect_enabled' => true]);
+                if ($outage) {
+                    config(['resumable-upload.max_part_attempts' => 2]);
+                }
+                $lock = new WorkerLock('native-pipeline-interruption-qa', 600);
+                $this->assertTrue($lock->acquire());
+                RoxiEventHandler::$lock = $lock;
+            }
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null,
+                interruptDirection: ($changeRoute || $interrupt) ? 'upload' : null, fixtureBytes: 3145745);
             $api = $session->personalApi();
             $self = (int) $api->getSelf()['id'];
             $owner = User::factory()->create();
@@ -527,6 +545,17 @@ class EncryptedSharingIsolatedTest extends TestCase
             $factory = new class($api, $sessionName) extends MadelineProtoFactory
             {
                 public function __construct(private readonly API $api, private readonly string $allowed) {}
+
+                public int $restarts = 0;
+
+                public function restartPersonal(API $api, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity, callable $assertOwnership): void
+                {
+                    if ($session !== $this->allowed || $api !== $this->api) {
+                        throw new \RuntimeException('Unexpected QA reconnect session.');
+                    }
+                    parent::restartPersonal($api, $api->getSessionName(), $expectedSelf, $deadline, $activity, $assertOwnership);
+                    $this->restarts++;
+                }
 
                 public function makePersonal(array $config, string $session): API
                 {
@@ -557,18 +586,119 @@ class EncryptedSharingIsolatedTest extends TestCase
             $ingress->append($owner, $upload->id, 0, substr($bytes, 0, $part));
             $worker = app(TelegramQueueConsumer::class);
             $started = hrtime(true);
-            $worker->tick();
-            $deadline = new TimeoutCancellation(210);
-            while (! $worker->isDrained()) {
-                \Amp\delay(0.1, cancellation: $deadline);
+            if ($interrupt) {
+                $session->armPersonalFault();
             }
-            $upload->refresh();
+            $deadline = new TimeoutCancellation(480);
+            $pendingId = null;
+            $pendingDigest = null;
+            $failedAttempts = [];
+            $resumed = false;
+            do {
+                $worker->tick();
+                while (! $worker->isDrained()) {
+                    \Amp\delay(0.1, cancellation: $deadline);
+                }
+                $upload->refresh();
+                if ($outage && ! $resumed && $upload->telegram_state === 'failed') {
+                    $this->assertSame(2, $upload->telegram_attempts);
+                    $this->assertContains($upload->telegram_error, ['timeout', 'network']);
+                    $this->assertSame(2, $session->interruptionCount());
+                    $this->assertSame($pendingId, $upload->telegram_file_id);
+                    $this->assertSame($pendingDigest, $upload->telegram_pending_digest);
+                    $this->assertSame(0, $upload->telegram_acked_bytes);
+                    $this->assertSame($part, $upload->offset);
+                    $this->assertNull($upload->telegram_lease_token);
+                    $this->assertNull($upload->telegram_available_at);
+                    $this->assertSame(1, $factory->restarts);
+                    $expiry = $upload->expires_at;
+                    for ($i = 0; $i < 3; $i++) {
+                        $worker->tick();
+                        \Amp\delay(1, cancellation: $deadline);
+                        $this->assertTrue($worker->isDrained());
+                    }
+                    $this->assertSame(2, $upload->fresh()->telegram_attempts);
+                    $this->assertSame(1, $factory->restarts);
+                    $upload = $ingress->retryForwarding($owner, $upload->id);
+                    $this->assertSame($pendingId, $upload->telegram_file_id);
+                    $this->assertSame($pendingDigest, $upload->telegram_pending_digest);
+                    $this->assertSame($part, $upload->offset);
+                    $this->assertSame(0, $upload->telegram_attempts);
+                    $this->assertTrue($expiry->equalTo($upload->expires_at));
+                    $resumed = true;
+                    fwrite(STDERR, "QA retry budget exhausted; explicit owner resume retained source and checkpoint.\n");
+
+                    continue;
+                }
+                if ($upload->telegram_acked_bytes === $part || $upload->telegram_state === 'failed' || ! $interrupt) {
+                    break;
+                }
+                if ($upload->telegram_state === 'retrying' && $pendingId === null) {
+                    $this->assertContains($upload->telegram_error, ['timeout', 'network']);
+                    $this->assertTrue($session->interruptionObserved());
+                    $pendingId = $upload->telegram_file_id;
+                    $pendingDigest = $upload->telegram_pending_digest;
+                    $this->assertIsInt($pendingId);
+                    $this->assertSame(hash('sha256', substr($bytes, 0, $part)), $pendingDigest);
+                    $this->assertSame(0, $upload->telegram_acked_bytes);
+                    $this->assertSame($part, $upload->offset);
+                    $this->assertNull($upload->telegram_lease_token);
+                    fwrite(STDERR, "QA durable retry checkpoint verified; awaiting automatic reconnect.\n");
+                }
+                if ($repeated && $upload->telegram_state === 'retrying' && in_array($upload->telegram_error, ['timeout', 'network'], true)
+                    && ! isset($failedAttempts[$upload->telegram_attempts])) {
+                    $attempt = $upload->telegram_attempts;
+                    $failedAttempts[$attempt] = true;
+                    $this->assertSame($pendingId, $upload->telegram_file_id);
+                    $this->assertSame($pendingDigest, $upload->telegram_pending_digest);
+                    $this->assertSame(0, $upload->telegram_acked_bytes);
+                    $this->assertSame($part, $upload->offset);
+                    $this->assertNull($upload->telegram_lease_token);
+                    $this->assertSame($attempt, $session->interruptionCount());
+                    $this->assertNotNull($upload->telegram_available_at);
+                    $this->assertGreaterThanOrEqual(5 * 2 ** ($attempt - 1) - 1, now()->diffInSeconds($upload->telegram_available_at, false));
+                    fwrite(STDERR, "QA retry attempt $attempt: durable checkpoint and backoff verified.\n");
+                    if ($attempt === 1) {
+                        $session->armPersonalFault();
+                    }
+                }
+                \Amp\delay(1, cancellation: $deadline);
+            } while (true);
             $this->assertSame($part, $upload->telegram_acked_bytes, $upload->telegram_error ?? 'Part not acknowledged.');
             $this->assertSame('receiving', $upload->state);
             $this->assertSame($part, $upload->offset);
             $id = $upload->telegram_file_id;
             $this->assertIsInt($id);
             $this->assertLessThan(0, $upload->telegram_dc);
+            if ($interrupt) {
+                $session->confirmPersonalRecovery();
+                if ($repeated) {
+                    $this->assertSame($outage ? [1] : [1, 2], array_keys($failedAttempts));
+                    if ($outage) {
+                        $this->assertTrue($resumed);
+                    }
+                    $this->assertSame(2, $session->interruptionCount());
+                    $this->assertSame(0, $upload->telegram_attempts);
+                }
+                $this->assertTrue($session->interruptionRecovered());
+                if ($pendingId !== null) {
+                    $this->assertSame($pendingId, $upload->telegram_file_id);
+                    $this->assertSame([$pendingDigest], $upload->telegram_part_digests);
+                    $this->assertSame(1, $upload->telegram_generation);
+                    $this->assertSame($repeated ? 2 : 1, $factory->restarts);
+                    fwrite(STDERR, "QA automatic reconnect and identical pending part replay verified.\n");
+                }
+            }
+            $oldRoute = $upload->telegram_route;
+            $oldGeneration = $upload->telegram_generation;
+            if ($changeRoute) {
+                $session->switchPipelineRoute();
+                $upload->refresh();
+                $this->assertSame($id, $upload->telegram_file_id);
+                $this->assertSame($part, $upload->telegram_acked_bytes);
+                $this->assertSame($part, $upload->offset);
+                $this->assertSame($oldRoute, $upload->telegram_route);
+            }
             fwrite(STDERR, 'QA worker first real ACK before final ingress, seconds='.round((hrtime(true) - $started) / 1e9, 2).PHP_EOL);
 
             // Recreate coordinator/consumer; its next part is determined
@@ -576,14 +706,29 @@ class EncryptedSharingIsolatedTest extends TestCase
             $this->app->forgetInstance(TelegramQueueConsumer::class);
             $ingress->append($owner, $upload->id, $part, substr($bytes, $part));
             $worker = app(TelegramQueueConsumer::class);
-            $worker->tick();
-            $deadline = new TimeoutCancellation(210);
-            while (! $worker->isDrained()) {
-                \Amp\delay(0.1, cancellation: $deadline);
-            }
-            $upload->refresh();
+            $deadline = new TimeoutCancellation(360);
+            do {
+                $worker->tick();
+                while (! $worker->isDrained()) {
+                    \Amp\delay(0.1, cancellation: $deadline);
+                }
+                $upload->refresh();
+                if (in_array($upload->telegram_state, ['parts_ready', 'failed'], true) || ! $changeRoute) {
+                    break;
+                }
+                \Amp\delay(0.5, cancellation: $deadline);
+            } while (true);
             $this->assertSame('parts_ready', $upload->telegram_state, $upload->telegram_error ?? 'Part not acknowledged.');
-            $this->assertSame($id, $upload->telegram_file_id);
+            if ($changeRoute) {
+                $this->assertNotSame($id, $upload->telegram_file_id);
+                $this->assertNotSame($oldRoute, $upload->telegram_route);
+                $this->assertSame($oldGeneration + 1, $upload->telegram_generation);
+                $this->assertSame(hash('sha256', substr($bytes, 0, $part)), $upload->telegram_source_digests[0]);
+                $id = $upload->telegram_file_id;
+                fwrite(STDERR, "QA route changed: new Telegram generation, retained ingress and source digest.\n");
+            } else {
+                $this->assertSame($id, $upload->telegram_file_id);
+            }
             $this->assertSame(strlen($bytes), $upload->telegram_acked_bytes);
             $this->assertSame([hash('sha256', substr($bytes, 0, $part)), hash('sha256', substr($bytes, $part))], $upload->telegram_part_digests);
 
@@ -608,7 +753,12 @@ class EncryptedSharingIsolatedTest extends TestCase
             $this->assertDatabaseCount('resumable_uploads', 0);
             fwrite(STDERR, "QA worker checkpoint and remote SHA-256 verified; no publication.\n");
         } finally {
-            $session->restoreTransport();
+            try {
+                $session->restoreTransport();
+            } finally {
+                RoxiEventHandler::$lock = $previousLock;
+                $lock?->release();
+            }
         }
     }
 

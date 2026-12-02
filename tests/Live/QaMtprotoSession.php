@@ -5,8 +5,10 @@ namespace Tests\Live;
 use Amp\TimeoutCancellation;
 use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
+use App\Domains\Telegram\Runtime\PersonalSessionFence;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\API;
+use danog\MadelineProto\Ipc\Client;
 use danog\MadelineProto\Logger;
 use danog\MadelineProto\Settings;
 use danog\MadelineProto\Settings\Connection;
@@ -506,20 +508,32 @@ final class QaMtprotoSession implements QaMtprotoClient
         ProductionLikeIsolation::verify();
         $api = $this->personalApi();
         $name = $api->getSessionName();
-        $client = \danog\MadelineProto\Ipc\Client::giveInstanceBySession($name);
-        if (! $client instanceof \danog\MadelineProto\Ipc\Client
-            || \App\Domains\Telegram\Runtime\PersonalSessionFence::daemonStopped($name)) {
+        $client = Client::giveInstanceBySession($name);
+        if (! $client instanceof Client
+            || PersonalSessionFence::daemonStopped($name)) {
             throw new RuntimeException('Expected the dedicated running IPC daemon.');
         }
         async($client->stopIpcServer(...))->await(new TimeoutCancellation(30));
         $until = hrtime(true) + 60_000_000_000;
-        while (! \App\Domains\Telegram\Runtime\PersonalSessionFence::daemonStopped($name)) {
+        while (! PersonalSessionFence::daemonStopped($name)) {
             if (hrtime(true) >= $until) {
                 throw new RuntimeException('Could not prove dedicated IPC shutdown.');
             }
             delay(0.25);
         }
         fwrite(STDERR, "QA dedicated IPC shutdown verified by the actual vendor lock.\n");
+    }
+
+    /** Switch a drained, unfinished upload from the isolated relay to its authorized upstream. */
+    public function switchPipelineRoute(): void
+    {
+        if (getenv('ROXI_QA_ROUTE_CHANGE') !== '1' || getenv('ROXI_QA_PIPELINE') !== '5'
+            || $this->faultRelay === null || $this->originalConnection === null) {
+            throw new RuntimeException('Explicit pipeline route-change QA required.');
+        }
+        $this->faultRelay->assertTraffic();
+        $this->restoreTransport();
+        fwrite(STDERR, "QA switched actual SOCKS5 endpoint; original authorized route verified.\n");
     }
 
     public function armPersonalFault(): void
@@ -539,6 +553,11 @@ final class QaMtprotoSession implements QaMtprotoClient
         }
         $this->faultRelay->assertRecovered();
         $this->interruptionRecovered = true;
+    }
+
+    public function interruptionCount(): int
+    {
+        return $this->faultRelay?->cutCount() ?? 0;
     }
 
     public function interruptionObserved(): bool

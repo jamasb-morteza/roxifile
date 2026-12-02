@@ -53,6 +53,15 @@ final class TusUploadController
         return response('', 204, $this->headers($record));
     }
 
+    public function retry(TusUploadRequest $request, string $upload): Response
+    {
+        $request->requireProtocol();
+        abort_unless($request->getContent() === '', 400);
+        $record = $this->uploads->retryForwarding($request->user(), $upload);
+
+        return response('', 204, $this->headers($record));
+    }
+
     public function destroy(TusUploadRequest $request, string $upload): Response
     {
         $request->requireProtocol();
