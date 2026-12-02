@@ -2299,3 +2299,10 @@ open, particularly actual application-worker SIGKILL after Telegram
 acceptance, controlled recovery of surviving dirty real daemon,
 concurrent browser playback, expired parts, route change,
 system-account and larger finalization. All candidate gates off.
+
+### FILE-10D.6 — Live worker crash recovery (clean handoff, 2026-12-02)
+
+- Run `tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-crash` for the low-level independent-process checkpoint fixture: 1 test, 12 assertions, 46.22 seconds, exit 0. Finalization uses the positive logical DC.
+- Run `python tests/Live/run-production-like.py --tus-live-recovery` for the private real-service fixture: 179.29 seconds, exit 0. Real Telegram accepted part 1 before the application DB ACK; SIGKILL, natural Redis and PostgreSQL lease expiry, and a replacement worker recovered the same file ID. RPC sequence 0,1,1,2, three distinct parts, 1,048,689 ciphertext bytes, exact downloaded SHA-256, client decryption and cleanup verified. The session handoff was clean at the RPC boundary.
+- HEAD polling respects Retry-After and a bounded retry budget; production throttles are unchanged.
+- This is temporary-part recovery and uploadMedia verification, not a real sendMedia publication crash or proof of dirty-daemon recovery. Concurrent music, proxy changes, expiry and large live transfers remain open. No production flags or services changed.

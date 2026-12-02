@@ -4,7 +4,7 @@ import { createVault, encryptFile, encryptMetadata, unlockVault, decryptFile, de
 
 const root = process.env.ROXI_SHARING_QA_ROOT;
 if (!root || root !== process.cwd() || !/^\/tmp\/roxifile-sharing-qa\.[A-Za-z0-9]{8}$/.test(root) ||
-    process.env.ROXI_QA_TUS !== '1' || process.env.ROXI_QA_TRANSPORT !== 'synthetic') {
+    process.env.ROXI_QA_TUS !== '1' || (process.env.ROXI_QA_TRANSPORT !== 'synthetic' && !(process.env.ROXI_QA_TRANSPORT === 'live' && process.env.ROXI_QA_TUS_LIVE_RECOVERY === '1'))) {
     throw new Error('Isolated tus crypto fixture required');
 }
 const input = JSON.parse(readFileSync(0, 'utf8'));

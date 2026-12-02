@@ -14,16 +14,25 @@ require __DIR__.'/production-like-autoload.php';
 $app = require __DIR__.'/../../bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 ProductionLikeIsolation::verify();
-if (getenv('ROXI_QA_TUS') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'synthetic') {
+$live = getenv('ROXI_QA_TUS_LIVE_RECOVERY') === '1' && getenv('ROXI_QA_TRANSPORT') === 'live';
+if (getenv('ROXI_QA_TUS') !== '1' || (! $live && getenv('ROXI_QA_TRANSPORT') !== 'synthetic')) {
     throw new RuntimeException('Explicit isolated tus QA required.');
 }
 if (($argv[1] ?? '') === 'seed') {
     $rows = [];
-    $systemAccount = getenv('ROXI_QA_TUS_RECOVERY') === '1' ? TelegramAccount::factory()->system()->create() : null;
+    $self = null;
+    if ($live) {
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        $qa = new \Tests\Live\QaMtprotoSession($state);
+        $qa->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
+        $self = (int) $qa->personalApi()->getSelf()['id'];
+    }
+    $systemAccount = ! $live && getenv('ROXI_QA_TUS_RECOVERY') === '1' ? TelegramAccount::factory()->system()->create() : null;
     foreach (['contents_and_metadata', 'none'] as $mode) {
         $password = bin2hex(random_bytes(24));
         $user = User::factory()->create(['password' => Hash::make($password)]);
-        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => $mode, ...($systemAccount ? ['telegram_account_id' => $systemAccount->id] : [])]);
+        $personal = $live ? TelegramAccount::factory()->forUser($user)->create(['status' => \App\Domains\Telegram\Enums\TelegramAccountStatus::Connected]) : null;
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => $mode, ...($systemAccount ? ['telegram_account_id' => $systemAccount->id] : []), ...($personal ? ['telegram_account_id' => $personal->id, 'method' => \App\Domains\Telegram\Enums\TelegramMethod::Personal, 'chat_id' => $self] : [])]);
         $rows[] = ['credentials' => ['email' => $user->email, 'password' => $password],
             'identity' => ['connectionId' => $connection->id, 'userId' => $user->id]];
     }

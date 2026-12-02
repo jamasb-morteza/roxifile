@@ -16,13 +16,14 @@ PART = 512 * 1024
 
 
 def recover_tus(root, env, origin, run, start, wait_for):
+    live = env.get("ROXI_QA_TUS_LIVE_RECOVERY") == "1"
     check(env.get("ROXI_QA_TUS_RECOVERY") == "1"
-          and env.get("ROXI_QA_TRANSPORT") == "synthetic"
+          and env.get("ROXI_QA_TRANSPORT") == ("live" if live else "synthetic")
           and env.get("DB_HOST") == str(root/"pg-socket"), "Private synthetic recovery required")
     begin = time.monotonic()
     def invoke(cmd, data=None):
         result = run(cmd, input=json.dumps(data) if data is not None else None,
-                     capture_output=True, text=True, timeout=30)
+                     capture_output=True, text=True, timeout=180 if live else 30)
         return json.loads(result.stdout)
 
     accounts = invoke(["php","tests/Live/production-like-tus-fixture.php","seed"])
@@ -55,7 +56,15 @@ def recover_tus(root, env, origin, run, start, wait_for):
         return rows[0]
 
     def head():
-        status, headers = req(owner,"HEAD",path)
+        # Respect the application throttle, including shared authenticated limits.
+        deadline = time.monotonic() + 90
+        while True:
+            status, headers = req(owner,"HEAD",path)
+            if status != 429:
+                break
+            delay = max(1, int(headers.get("retry-after", "60")))
+            check(time.monotonic() + delay <= deadline, "HEAD rate-limit retry budget exhausted")
+            time.sleep(delay)
         check(status==204,f"HEAD rejected: {status}")
         return int(headers["upload-offset"]),int(headers["roxi-telegram-offset"]),headers["roxi-telegram-state"]
 
@@ -65,11 +74,11 @@ def recover_tus(root, env, origin, run, start, wait_for):
     path=headers["location"]
     check(path.startswith("/files/tus/"),"Unexpected upload location")
     check(patch(path,0,ciphertext[:PART])[0]==204,"First PATCH failed")
-    command=["php","tests/Live/production-like-tus-recovery-worker.php"]
+    command=["php","tests/Live/production-like-tus-live-worker.php" if live else "tests/Live/production-like-tus-recovery-worker.php"]
     worker=start("tus-worker-initial",command)
-    wait_for(lambda:(root/"initial-worker-ready").is_file(),worker,15,"Initial native worker")
+    wait_for(lambda:(root/"initial-worker-ready").is_file(),worker,180 if live else 15,"Initial native worker")
     try:
-        wait_for(lambda:head()==(PART,PART,"waiting"),worker,15,"First committed ACK")
+        wait_for(lambda:head()==(PART,PART,"waiting"),worker,100 if live else 15,"First committed ACK")
         first=inspect()
         check(first["file_id"] and first["digests"]==[hashlib.sha256(ciphertext[:PART]).hexdigest()],"First ACK checkpoint differs")
         check(patch(path,PART,ciphertext[PART:2*PART])[0]==204,"Second PATCH failed")
@@ -96,7 +105,7 @@ def recover_tus(root, env, origin, run, start, wait_for):
             time.sleep(6)
             replacement=start("publication-worker-resumed",command+["--resume"])
             try:
-                wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,15,"Replacement worker")
+                wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,180 if live else 15,"Replacement worker")
                 check(head()==(len(ciphertext),len(ciphertext),"reconciling"),"Unexpected early reconciliation")
                 def published():
                     time.sleep(1)
@@ -225,7 +234,7 @@ def recover_tus(root, env, origin, run, start, wait_for):
                   "media_dcs":[c["dc"] for c in calls],"new_file_id":True,"sha256":True,"client_decrypt":True,
                   "cleanup":True,"transport":"synthetic"}),flush=True)
             return
-        wait_for(lambda:(root/"remote-accepted-before-ack").is_file(),worker,15,"Remote accepted second part before local ACK")
+        wait_for(lambda:(root/"remote-accepted-before-ack").is_file(),worker,100 if live else 15,"Remote accepted second part before local ACK")
         # Only the child spawned in this disposable root, never the main worker.
         check(worker.poll() is None,"Worker exited before crash injection")
         os.kill(worker.pid,signal.SIGKILL)
@@ -249,14 +258,14 @@ def recover_tus(root, env, origin, run, start, wait_for):
         time.sleep(6)
         replacement=start("tus-worker-resumed",command+["--resume"])
         try:
-            wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,15,"Replacement worker")
+            wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,180 if live else 15,"Replacement worker")
             check(head()==(len(ciphertext),PART,"forwarding"),"Replacement did not respect live DB lease")
             check((root/"remote-calls.jsonl").read_text().splitlines()==calls_before,"Replay began before lease expiration")
             def complete():
                 # Stay comfortably below the real authenticated HEAD throttle.
-                time.sleep(1)
+                time.sleep(5 if live else 1)
                 return head()==(len(ciphertext),len(ciphertext),"parts_ready")
-            wait_for(complete,replacement,55,"Recovered acknowledged cursor")
+            wait_for(complete,replacement,300 if live else 55,"Recovered acknowledged cursor")
             done=inspect()
             digests=[hashlib.sha256(ciphertext[i:i+PART]).hexdigest() for i in range(0,len(ciphertext),PART)]
             check(done["file_id"]==first["file_id"] and done["digests"]==digests and done["pending"] is None
@@ -266,9 +275,15 @@ def recover_tus(root, env, origin, run, start, wait_for):
             check([c["part"] for c in calls]==[0,1,1,2],"Committed part replayed or pending replay missing")
             check(all(c["id"]==first["file_id"] for c in calls),"File generation changed")
             check(calls[1]["digest"]==calls[2]["digest"] and calls[1]["pid"]!=calls[2]["pid"],"Replay not identical across processes")
-            remote=list((root/"remote-parts").iterdir())
-            check(len(remote)==3,"Duplicate or missing remote parts")
-            reconstructed=b"".join((root/"remote-parts"/(first["file_id"]+"-"+str(i))).read_bytes() for i in range(3))
+            if live:
+                (root/"verify-remote").touch()
+                wait_for(lambda:(root/"verified-remote").is_file(),replacement,240,"Real Telegram media downloaded")
+                reconstructed=(root/"remote-result").read_bytes()
+                remote=done["digests"]
+            else:
+                remote=list((root/"remote-parts").iterdir())
+                check(len(remote)==3,"Duplicate or missing remote parts")
+                reconstructed=b"".join((root/"remote-parts"/(first["file_id"]+"-"+str(i))).read_bytes() for i in range(3))
             check(reconstructed==ciphertext,"Reconstructed ciphertext mismatch")
             spool=root/"storage/app/private/tus-spool"/done["id"]/"payload"
             check(spool.read_bytes()==ciphertext,"Source lost during recovery")
@@ -285,7 +300,7 @@ def recover_tus(root, env, origin, run, start, wait_for):
                   "ciphertext_bytes":len(ciphertext),"remote_calls":[c["part"] for c in calls],
                   "unique_parts":len(remote),"worker_sigkill":True,"cache_lock_fenced":True,
                   "db_lease_fenced":True,"new_worker":True,"sha256":True,"client_decrypt":True,
-                  "cleanup":True,"transport":"synthetic"}),flush=True)
+                  "cleanup":True,"transport":"live" if live else "synthetic"}),flush=True)
         finally:
             (root/"stop").touch()
     finally:

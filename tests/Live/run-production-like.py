@@ -21,6 +21,7 @@ parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
 parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
+parser.add_argument("--tus-live-recovery", action="store_true")
 parser.add_argument("--tus-generation", action="store_true")
 parser.add_argument("--tus-publication", action="store_true")
 parser.add_argument("--tus-cleanup", action="store_true")
@@ -28,6 +29,11 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_live_recovery:
+    if args.tus_generation or args.tus_publication or args.tus_cleanup:
+        parser.error("Choose one recovery fixture")
+    args.live = True
+    args.tus_recovery = True
 if args.tus_cleanup:
     args.tus_publication = True
 if args.tus_generation or args.tus_publication:
@@ -38,7 +44,7 @@ if args.resilience:
     args.stress = True
 if args.backup_recovery:
     args.grant_race = True
-if (args.tus_recovery and (args.tus_ingress or args.live or args.stress or args.grant_race or args.interrupt_upload)) or (args.tus_ingress and (args.live or args.stress or args.grant_race or args.interrupt_upload)) or os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
+if (args.tus_recovery and (args.tus_ingress or (args.live and not args.tus_live_recovery) or args.stress or args.grant_race or args.interrupt_upload)) or (args.tus_ingress and (args.live or args.stress or args.grant_race or args.interrupt_upload)) or os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
     parser.error("Unprivileged isolated launcher; interruption requires --live")
 source = Path(__file__).resolve().parents[2]
 os.umask(0o077)
@@ -165,6 +171,8 @@ try:
     if args.tus_recovery:
         env.update(ROXI_QA_TUS_RECOVERY="1", ROXI_TUS_FORWARD_ENABLED="true",
                    ROXI_TUS_PART_TIMEOUT_SECONDS="10", ROXI_TUS_MAX_PART_ATTEMPTS="5")
+        if args.tus_live_recovery:
+            env.update(ROXI_QA_TUS_LIVE_RECOVERY="1", ROXI_QA_PERSONAL="1", ROXI_QA_PIPELINE="7", ROXI_TUS_PART_TIMEOUT_SECONDS="90", ROXI_TUS_AUTO_RECONNECT_ENABLED="true")
         if args.tus_generation:
             env.update(ROXI_QA_TUS_GENERATION="1")
         if args.tus_publication:

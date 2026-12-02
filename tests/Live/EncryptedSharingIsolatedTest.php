@@ -335,6 +335,62 @@ class EncryptedSharingIsolatedTest extends TestCase
         }
     }
 
+    public function test_pipeline_real_part_process_crash(): void
+    {
+        if (getenv('ROXI_QA_PIPELINE') !== '7' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PERSONAL') !== '1') {
+            $this->markTestSkipped('Explicit disposable-account crash fixture required.');
+        }
+
+        $root = storage_path();
+        $source = random_bytes(524288 + 17);
+        $this->assertSame(strlen($source), file_put_contents($root.'/crash-source', $source));
+        $script = base_path('tests/Live/pipeline-crash-child.php');
+        $run = function (string $mode, bool $kill = false) use ($script, $root): void {
+            $process = proc_open([PHP_BINARY, $script, $mode], [
+                ['file', '/dev/null', 'r'], ['file', $root.'/crash-child.log', 'a'],
+                ['file', $root.'/crash-child.log', 'a'],
+            ], $pipes);
+            $this->assertIsResource($process);
+            try {
+                $until = hrtime(true) + 360_000_000_000;
+                do {
+                    $status = proc_get_status($process);
+                    if ($kill && is_file($root.'/crash-accepted')) {
+                        $this->assertTrue($status['running']);
+                        $this->assertTrue(proc_terminate($process, 9));
+                        do {
+                            usleep(100000);
+                            $status = proc_get_status($process);
+                        } while ($status['running'] && hrtime(true) < $until);
+                        $this->assertFalse($status['running']);
+                        $this->assertSame(9, $status['termsig']);
+                        return;
+                    }
+                    if (! $status['running']) {
+                        $this->assertFalse($kill, 'Child exited before real ACK');
+                        $this->assertSame(0, $status['exitcode'], file_get_contents($root.'/crash-child.log'));
+                        return;
+                    }
+                    usleep(100000);
+                } while (hrtime(true) < $until);
+                $this->fail('Child deadline exceeded');
+            } finally {
+                if (proc_get_status($process)['running']) {
+                    proc_terminate($process, 9);
+                }
+                proc_close($process);
+            }
+        };
+        $run('initial', true);
+        $checkpoint = json_decode(file_get_contents($root.'/crash-checkpoint'), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame([], $checkpoint['acknowledged']);
+        $run('resume');
+        $this->assertSame(hash('sha256', $source), hash_file('sha256', $root.'/crash-result'));
+        $this->assertSame($checkpoint['file_id'], json_decode(file_get_contents($root.'/crash-checkpoint'), true, flags: JSON_THROW_ON_ERROR)['file_id']);
+        fwrite(STDERR, "Real Telegram part ACK, SIGKILL, same-ID replay and downloaded SHA-256 verified.\n");
+    }
+
     public function test_pipeline_low_level_stable_part_ids(): void
     {
         $restart = getenv('ROXI_QA_PIPELINE') === '3';
