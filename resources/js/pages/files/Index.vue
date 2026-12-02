@@ -39,6 +39,7 @@ import {
     watch,
 } from 'vue';
 import ConnectionVault from '@/components/ConnectionVault.vue';
+import TusTransferManager from '@/components/TusTransferManager.vue';
 import BrowserDownloads from '@/components/BrowserDownloads.vue';
 import LanguageSelector from '@/components/LanguageSelector.vue';
 import {
@@ -206,6 +207,7 @@ type Props = {
         chat_title: string | null;
         avatar_url: string | null;
     }[];
+    tus_transfers_enabled?: boolean;
     operations: {
         operation_id: number;
         file_id: number | null;
@@ -3280,6 +3282,8 @@ const { t } = useLocalization();
                 {{ t('Trash') }}
             </Button>
         </div>
+
+        <TusTransferManager v-if="props.tus_transfers_enabled && !filters.trash" :key="String(usePage().props.auth.user.id)" />
 
         <!-- Upload cards -->
         <Teleport to="body">
