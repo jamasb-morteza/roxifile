@@ -321,3 +321,179 @@ account/session and small test file. It was not performed using production
 credentials. Browser playback/visual interaction is not covered by an installed
 browser-test dependency; TypeScript, event contract and HTTP/Range behavior are
 checked without adding dependencies.
+
+
+## 10. Encrypted backup and disaster recovery (P0)
+
+A PostgreSQL backup is a **catalog and authorization-state backup**, not
+an independent copy of the Telegram content. A full disaster recovery
+plan has separate recovery assets and owners:
+
+| Asset | Protection and restore requirement |
+| --- | --- |
+| Application PostgreSQL database | Encrypted custom-format dump; retain schema, rows, sequences, constraints and migration version |
+| Dedicated MadelineProto PostgreSQL state | Separate encrypted dump, captured consistently with private session files; treat as live account credentials |
+| Private Madeline session files | Quiesced worker and IPC, private archive; never restore a socket/PID/lock file or launch a second copy of an active session |
+| Installation secrets | Separately encrypted secret-manager/escrow export: APP_KEY, previous keys, stable ROXIFILE_OFFLINE_INSTANCE_ID, passkey user-handle secret, DB/proxy/API credentials, deployment settings; never put the unencrypted export alongside the database dump |
+| User vault recovery kits | User-controlled, saved independently of the server; server stores wrapped keys, not a way to recover the master key by itself |
+| Original file bytes | Independent, verified user-controlled content backup; database metadata cannot recreate deleted Telegram messages |
+| TLS/ingress configuration | Document domains, origins, firewall, trusted proxies, certificate renewal and protected private keys; reissue certificates when appropriate |
+
+The application key and offline instance identity are **not disposable**.
+Changing APP_KEY can prevent credential decryption and changes offline
+account scopes even if APP_PREVIOUS_KEYS permits old ciphertext to
+decrypt. Keep the original account IDs and creation timestamps. A key
+rotation needs an explicit compatibility/recovery plan. Preserve the
+passkey relying-party origin and stable handle secret, too. Never store
+raw vault passwords/recovery secrets in server backups.
+
+### Backup procedure (operator-controlled)
+
+1. Define RPO, RTO, destination, retention, recovery owner and independent
+   escrow. Suggested starting point: daily encrypted backups, seven daily,
+   four weekly and three monthly recovery points, with access-controlled
+   deletion and more frequent backups if the required RPO is smaller.
+   These are recommendations, not an installed schedule.
+2. Quiesce writes and drain queue workers/scheduler and Telegram IPC.
+   Record exact application revision, DB version and recovery watermark.
+   Do not assume dumps of two separate databases are one atomic snapshot.
+   Use an agreed maintenance window or coordinated snapshot/WAL strategy.
+   Ensure no send is in an ambiguous publication state; preserve its
+   record and required staged source separately when it cannot be resolved.
+3. Produce separate PostgreSQL custom archives and encrypt with a reviewed
+   backup recipient key. Keep private decryption keys in separate escrow.
+   For example, on an authorized backup host with libpq service definitions
+   and protected pgpass, and a verified GPG recipient fingerprint:
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   # Set and validate these operator-specific values first.
+   : "${BACKUP_DIRECTORY:?Set protected backup destination}"
+   : "${BACKUP_RECIPIENT:?Set verified backup public-key fingerprint}"
+   : "${PGSERVICE:?Select the intended read-only backup connection}"
+   stamp=$(date -u +%Y%m%dT%H%M%SZ)
+   tmp=$(mktemp "$BACKUP_DIRECTORY/.database-$stamp.XXXXXXXX")
+   trap 'rm -f -- "$tmp"' EXIT
+   pg_dump --format=custom --no-owner --no-acl |
+       gpg --batch --encrypt --recipient "$BACKUP_RECIPIENT" --output - > "$tmp"
+   test -s "$tmp"
+   # Create a new filename; never silently overwrite an earlier backup.
+   ln -- "$tmp" "$BACKUP_DIRECTORY/database-$stamp.pgdump.gpg"
+   ```
+
+   Use a separate service/filename namespace for the Madeline database.
+   Protect the service definitions and credentials (0600); never use a
+   connection URL with passwords in command arguments. No unencrypted dump
+   should be written to shared temporary storage. Encrypt private session
+   files and installation secrets in separate bundles with appropriately
+   restricted recipients. The example is not a full scheduler or content
+   backup implementation. Record encrypted archive checksums/size and
+   signed inventory in an independently protected manifest; test actual
+   decryption with the designated recovery custodian.
+4. Store a copy off-machine in a separate failure domain (prefer immutable
+   storage with separately controlled deletion). Check backup age,
+   successful encryption, transfer, restore-test freshness and retention;
+   an exit code alone is not proof of recoverability. Never automatically
+   purge the sole known-good copy. Verify backup files are not included
+   in public storage, Git, crash dumps, or external telemetry.
+
+### Restore procedure: quarantine first
+
+1. Stop/keep disabled the old and restored workers, scheduled jobs and
+   outbound Telegram network access. Restore to a new private database
+   with a new DB role, not over the primary database. Verify the target
+   identity/host/database before every restore. Restore only trusted
+   archives (SQL archives can execute code). Check backup manifest and
+   GPG integrity before feeding the archive to pg_restore. For larger
+   archives use a mode-0700 encrypted scratch volume or suitably sized
+   private tmpfs; delete scratch plaintext after verification. Do not pipe
+   unverified decrypted bytes straight into a live database.
+2. Use pg_restore with --exit-on-error --single-transaction --no-owner
+   --no-acl on an empty isolated target; provision target roles/grants
+   separately. Match supported PostgreSQL/extension and application
+   versions, then apply reviewed migrations when required. Restore
+   installation identity from independent escrow. Do not start actual
+   Madeline IPC until the authorized original is confirmed stopped.
+3. Verify counts, checksums, sequences, owner-scoped records, encrypted
+   credentials, vault wraps, user-held recovery credentials and sample
+   independent file bytes. Validate a known offline recovery anchor and
+   the original account scope. Repeat after restoring state files/database.
+4. **Do not blindly trust authorization state from an old backup.**
+   Restoring an older snapshot can resurrect revoked grants/devices/cards,
+   reset quotas and undo account deletion or recovery-anchor revocation.
+   Keep the candidate gate closed and all public share/request access
+   quarantined until reconciled with independently retained post-backup
+   revocation/deletion records. If trustworthy history is unavailable,
+   fail closed: retire affected links/grants, revoke stale device/card
+   trust and require new authorization. Preserve an audit trail. Do not
+   silently reset download counts or re-enable retired identities.
+   Previously downloaded plaintext cannot be revoked remotely.
+5. Redis is ephemeral runtime state, not the source of truth for
+   operations. Do not replay old Redis jobs, sessions, challenges, worker
+   locks or leases from a snapshot. Reconcile pending/ambiguous Telegram
+   sends with remote evidence; never retry an uncertain publication
+   merely because a restored row says pending. Verify staging paths and
+   hashes or require a new upload. Invalidate application sessions and
+   outstanding challenges as part of planned recovery; verify any offline
+   manifest recovery/revocation implications first.
+6. Re-run security:preflight, verify permissions and ingress, TLS
+   chain/hostname/renewal, Reverb origins, proxy forwarding, browser CSP,
+   protected storage and session boundaries. Perform a staged read-only
+   smoke test, then controlled reconciliation with the correct Telegram
+   account before restoring writes. Measure actual recovery time and
+   document missing content. Do not enable Encrypted Sharing publicly
+   without the independent release review.
+
+### Local log policy and access logging
+
+Production defaults now use daily file rotation (14 files), warning level,
+0600 file permissions and locked writes for Laravel single/daily/monthly
+and TTS file channels. Existing explicit environment values override
+defaults. Monolog's retention cleanup is opportunistic; single-file
+logs, emergency fallback, systemd journal, Madeline and external logging
+require separate operator retention and access controls. Use one
+dedicated service identity, 0077 umask, mode-0700 private and log
+directories; ensure the web and worker have the intended shared access.
+Do not enable verbose upstream logging on sensitive request paths.
+Do not automatically delete historical evidence; inspect and rotate
+potentially exposed secrets through the appropriate owner.
+
+Both Caddy templates replace the entire request URI in access logs,
+rather than only one query parameter, because public link and receipt
+tokens occur in path segments. Referer, Authorization, Cookie and
+Set-Cookie fields are excluded; method/status/timing remain available.
+This reduces URL-level troubleshooting detail. Apply equivalent policy
+to the actual reverse proxy, CDN, APM and error logs; redaction of access
+logs is not comprehensive telemetry sanitization. The static offline
+entry receives HTTP frame-ancestors none and X-Frame-Options DENY in
+addition to its meta CSP. The production sample's extra cleartext
+all-interface port 8010 site has been removed; deployments depending on
+it must migrate to the reviewed TLS ingress instead.
+
+### Reproducible recovery drill
+
+```bash
+python3 tests/Live/run-production-like.py --backup-recovery
+```
+
+This opt-in mode refuses live Telegram and uses the existing private
+PostgreSQL/Redis/Octane/worker/browser sandbox. After a successful
+encrypted sharing/browser roundtrip and worker drain, it adds synthetic
+encrypted credentials and a revoked offline anchor, dumps the real
+application schema and a separate **synthetic** session-state database,
+encrypts both with GPG AES-256, and encrypts the installation identity
+with a different random secret. The small test archives are processed
+in memory before restore; no plaintext dump file is written. Incorrect
+passphrase, damaged archive and use of the data-backup key on the
+identity bundle all fail. Both databases are restored into new databases
+in the verified disposable cluster, never over the source. It compares
+all table SHA-256 digests and sequence values, loads restored Laravel
+models with recovered identity, verifies encrypted credentials, unchanged
+vault/file metadata, retired grant and revoked anchor, and rejects a
+wrong application key. This verifies recovery of the captured state,
+not prevention of rollback to a stale backup. The private sandbox and
+test archives are removed on success; on failure private diagnostics
+are retained. No actual Telegram session, production database or user
+file is backed up or restored. Production RPO/RTO and off-host escrow
+still require a separate authorized drill.

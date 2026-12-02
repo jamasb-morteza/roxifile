@@ -18,13 +18,16 @@
 	log {
 		level {$CADDY_SERVER_LOG_LEVEL}
 
-		# Redact the authorization query parameter that can be set by Mercure...
+		# Public share/request tokens and signed parameters can occur in
+		# either the path or query. Keep status and timing, not full URLs.
 		format filter {
 			wrap {$CADDY_SERVER_LOGGER}
 			fields {
-				uri query {
-					replace authorization REDACTED
-				}
+				request>uri replace REDACTED
+				request>headers>Referer delete
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+				resp_headers>Set-Cookie delete
 			}
 		}
 	}
@@ -33,6 +36,13 @@
 		@reverb path /app/* /apps/*
 		reverse_proxy @reverb 127.0.0.1:8080
 
+		# Static offline entry bypasses Laravel; frame-ancestors needs an HTTP header.
+		header /build/resources/offline.html {
+			Content-Security-Policy "frame-ancestors 'none'"
+			X-Frame-Options DENY
+			X-Content-Type-Options nosniff
+			Referrer-Policy no-referrer
+		}
 		root * "{$APP_PUBLIC_PATH}"
 		encode zstd br gzip
 
@@ -46,18 +56,4 @@
 			resolve_root_symlink
 		}
 	}
-}
-
-http://:8010 {
-    route {
-        @reverb path /app/* /apps/*
-        reverse_proxy @reverb 127.0.0.1:8080
-        root * "{$APP_PUBLIC_PATH}"
-        encode zstd br gzip
-        php_server {
-            index frankenphp-worker.php
-            try_files {path} frankenphp-worker.php
-            resolve_root_symlink
-        }
-    }
 }

@@ -395,3 +395,59 @@ visual/accessibility coverage, deployment TLS and CSP/Realtime
 configuration. CSP enforcement on the main installation and the
 public encrypted-sharing gate remain unchanged. The independent
 cryptographic review and penetration test remain required.
+
+
+### F.3.11 — P0 deployment security and bounded backup/recovery drill (2026-12-02)
+
+**Release remains NO-GO.** See the [production runbook](RUNBOOK.md#10-encrypted-backup-and-disaster-recovery-p0)
+for asset inventory, encrypted off-host backup, independent key escrow,
+quarantined restore, revocation rollback, ambiguous sends and retention.
+
+The isolated --backup-recovery mode passed three runs. Final run used
+real PostgreSQL, Redis, Octane, Reverb and Chromium with synthetic
+Telegram transport, then drained the worker and restored both a real
+application dump (63 tables plus sequences) and a one-table synthetic
+session-state dump into separate new databases in the private cluster.
+GPG AES-256 encrypted the two custom dumps; a different key encrypted
+APP_KEY and ROXIFILE_OFFLINE_INSTANCE_ID. Total encrypted archive size
+35,960 bytes; final backup/restore/checks 5.19s, whole launcher 22.81s.
+Wrong passphrase, tampered archive and wrong identity-bundle key were
+rejected before restore. Exact table/sequence digests, restored encrypted
+credentials, scope, wrapped vaults and file metadata matched; revoked
+grant/anchor remained revoked and wrong APP_KEY failed. No source
+mutation during restore, no live Telegram account or real content
+backup, no plaintext dump file, successful sandbox cleaned. This does
+not validate decrypting all actual user files or restore of real
+Madeline authorization state, and timings are not production RTO.
+
+On the workstation, LUKS-backed Btrfs mounts covered the project and
+observed PostgreSQL path, and local TLS succeeded with the explicit
+localhost certificate (SAN localhost/127.0.0.1, verify result 0, HTTP
+200). This is not a public CA/ingress or remote-storage verification.
+PostgreSQL, Redis, Octane, Reverb, bridge and Caddy admin observed
+listening locally; ports 80/443 and MariaDB were also listening on non-loopback; their firewall, ownership and exposure were not verified or changed. Current preflight remains
+9/15 due to the six known development settings. No existing off-host
+backup target, independent encryption-key escrow or successful
+production restore evidence was established.
+
+Restricted two owned directories (storage/logs and storage/app/private)
+to 0700 and nine existing owned regular log/state files to 0600; no log
+contents deleted. Four private file-channel permission tests passed
+even with a permissive umask. Full PHPUnit passed: 839 tests, 830 passed,
+9 skipped, 7455 assertions, exit 0. Default production logging uses rotating
+daily files and warning level; current explicit local LOG_STACK=single
+and LOG_LEVEL=debug are unchanged. Service processes use umask 0077.
+A bounded scan of existing local logs identified four auth_key-like
+query matches in laravel.log requiring operator review; values were not
+printed, and validity/exposure is not established. External logs,
+journald retention and credential rotation are not certified.
+
+Caddy templates redact request URI and sensitive headers, deny framing
+of static offline shell and remove the extra public cleartext 8010
+example site. Private real-service Caddy log probe passed with synthetic
+path/query/header secrets absent, method/status/timing retained; static
+framing header verified and production template adapted successfully.
+Local active service configurations were not reloaded. Any actual
+deployment must adopt the new templates and independently verify
+ingress, backup custody, retention and restore procedures. No gate
+relaxation or production database/secret changes.

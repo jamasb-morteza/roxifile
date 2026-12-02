@@ -54,34 +54,42 @@ return [
 
         'stack' => [
             'driver' => 'stack',
-            'channels' => explode(',', (string) env('LOG_STACK', 'single')),
+            'channels' => explode(',', (string) env('LOG_STACK', env('APP_ENV', 'production') === 'production' ? 'daily' : 'single')),
             'ignore_exceptions' => false,
         ],
 
         'single' => [
+            'permission' => 0600,
+            'locking' => true,
             'driver' => 'single',
             'path' => storage_path('logs/laravel.log'),
-            'level' => env('LOG_LEVEL', 'debug'),
+            'level' => env('LOG_LEVEL', env('APP_ENV', 'production') === 'production' ? 'warning' : 'debug'),
             'replace_placeholders' => true,
         ],
 
         'daily' => [
+            'permission' => 0600,
+            'locking' => true,
             'driver' => 'daily',
             'path' => storage_path('logs/laravel.log'),
-            'level' => env('LOG_LEVEL', 'debug'),
+            'level' => env('LOG_LEVEL', env('APP_ENV', 'production') === 'production' ? 'warning' : 'debug'),
             'max_files' => env('LOG_DAILY_DAYS', 14),
             'replace_placeholders' => true,
         ],
 
         'monthly' => [
+            'permission' => 0600,
+            'locking' => true,
             'driver' => 'monthly',
             'path' => storage_path('logs/laravel.log'),
-            'level' => env('LOG_LEVEL', 'debug'),
+            'level' => env('LOG_LEVEL', env('APP_ENV', 'production') === 'production' ? 'warning' : 'debug'),
             'max_files' => 3,
             'replace_placeholders' => true,
         ],
 
         'elevenlabs_tts' => [
+            'permission' => 0600,
+            'locking' => true,
             'driver' => 'daily',
             'path' => storage_path('logs/elevenlabs-tts.log'),
             'level' => env('ELEVENLABS_TTS_LOG_LEVEL', 'info'),
@@ -99,7 +107,7 @@ return [
 
         'papertrail' => [
             'driver' => 'monolog',
-            'level' => env('LOG_LEVEL', 'debug'),
+            'level' => env('LOG_LEVEL', env('APP_ENV', 'production') === 'production' ? 'warning' : 'debug'),
             'handler' => env('LOG_PAPERTRAIL_HANDLER', SyslogUdpHandler::class),
             'handler_with' => [
                 'host' => env('PAPERTRAIL_URL'),
@@ -111,7 +119,7 @@ return [
 
         'stderr' => [
             'driver' => 'monolog',
-            'level' => env('LOG_LEVEL', 'debug'),
+            'level' => env('LOG_LEVEL', env('APP_ENV', 'production') === 'production' ? 'warning' : 'debug'),
             'handler' => StreamHandler::class,
             'handler_with' => [
                 'stream' => 'php://stderr',
@@ -122,14 +130,14 @@ return [
 
         'syslog' => [
             'driver' => 'syslog',
-            'level' => env('LOG_LEVEL', 'debug'),
+            'level' => env('LOG_LEVEL', env('APP_ENV', 'production') === 'production' ? 'warning' : 'debug'),
             'facility' => env('LOG_SYSLOG_FACILITY', LOG_USER),
             'replace_placeholders' => true,
         ],
 
         'errorlog' => [
             'driver' => 'errorlog',
-            'level' => env('LOG_LEVEL', 'debug'),
+            'level' => env('LOG_LEVEL', env('APP_ENV', 'production') === 'production' ? 'warning' : 'debug'),
             'replace_placeholders' => true,
         ],
 

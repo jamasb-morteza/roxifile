@@ -20,7 +20,10 @@ parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
+parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.backup_recovery:
+    args.grant_race = True
 if os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
     parser.error("Unprivileged isolated launcher; interruption requires --live")
 source = Path(__file__).resolve().parents[2]
@@ -134,6 +137,8 @@ try:
         replace("config/inertia.php", "'enabled' => true", "'enabled' => false")
         env.update(ROXI_CSP_MODE="enforce", ROXI_CSP_CONNECT_ORIGINS=f"ws://127.0.0.1:{reverb}",
                    REVERB_ALLOWED_ORIGINS="127.0.0.1")
+    if args.backup_recovery:
+        env.update(ROXI_QA_RECOVERY="1")
     if args.stress:
         env.update(ROXI_QA_STRESS="1", TELEGRAM_MAX_CONCURRENT_OPERATIONS="4", TELEGRAM_UPLOAD_RETRY_MODE="encrypted",
                    TELEGRAM_MAX_USER_BYTES=str(6*131072), TELEGRAM_OPERATION_LEASE_SECONDS="30", REDIS_QUEUE_RETRY_AFTER="45")
@@ -142,7 +147,7 @@ try:
     print("Private PostgreSQL migrated",flush=True)
     rev = start("reverb",["php","artisan","reverb:start","--host=127.0.0.1",f"--port={reverb}","--no-interaction"])
     wait_for(lambda:listening(reverb),rev,20,"Reverb")
-    octane = start("octane",["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"])
+    octane = start("octane",["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"] + (["--log-level=INFO"] if args.backup_recovery else []))
     def http_ready():
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{http}/up",timeout=1) as r:
@@ -150,12 +155,45 @@ try:
         except OSError:
             return False
     wait_for(http_ready,octane,45,"Octane HTTP")
+    if args.backup_recovery:
+        # Use unique synthetic values only; assert a real access record
+        # keeps the method/status/timing but does not retain these fields.
+        from urllib.error import HTTPError
+        log_marker = "roxi-qa-log-" + secrets.token_hex(8)
+        sensitive_markers = [secrets.token_hex(32) for _ in range(5)]
+        url = f"http://127.0.0.1:{http}/s/{sensitive_markers[0]}?signature={sensitive_markers[1]}"
+        request = urllib.request.Request(url, headers={
+            "User-Agent":log_marker, "Referer":f"http://127.0.0.1:{http}/r/{sensitive_markers[2]}",
+            "Authorization":"Bearer "+sensitive_markers[3], "Cookie":"qa_only="+sensitive_markers[4],
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                response.read()
+        except HTTPError as error:
+            error.close()
+            if error.code != 404:
+                raise
+        def private_access_record():
+            log = (root/"storage/logs/octane.log").read_text(errors="replace")
+            if any(marker in log for marker in sensitive_markers):
+                raise RuntimeError("Synthetic secret leaked into access log")
+            for line in log.splitlines():
+                if log_marker in line and '"handled request"' in line:
+                    record = json.loads(line)
+                    if record.get("request", {}).get("uri") != "REDACTED" or record.get("status") != 404 or not isinstance(record.get("duration"), (int,float)):
+                        raise RuntimeError("Access log did not preserve the expected safe fields")
+                    return True
+            return False
+        wait_for(private_access_record,octane,10,"Redacted access log")
     if args.grant_race:
         with urllib.request.urlopen(f"http://127.0.0.1:{http}/login", timeout=10) as response:
             policy = response.headers.get("Content-Security-Policy", "")
             if "'strict-dynamic'" not in policy or "'nonce-" not in policy:
                 raise RuntimeError("Built app CSP enforcement header absent")
-        print("Built app CSP enforcement header verified", flush=True)
+        with urllib.request.urlopen(f"http://127.0.0.1:{http}/build/resources/offline.html", timeout=10) as response:
+            if response.headers.get("X-Frame-Options") != "DENY" or response.headers.get("Content-Security-Policy") != "frame-ancestors 'none'":
+                raise RuntimeError("Static offline entry framing protection absent")
+        print("Built app and static offline CSP headers verified", flush=True)
     worker = start("worker",["php","tests/Live/production-like-stress-worker.php" if args.stress else "tests/Live/production-like-worker.php"])
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")
     config = json.loads((root/"ready.json").read_text())
@@ -195,6 +233,13 @@ try:
     (root/"stop").touch()
     if worker.wait(timeout=150) != 0:
         raise RuntimeError("Worker integrity or cleanup failed")
+    if args.backup_recovery:
+        from production_like_recovery import recover
+        # The worker has drained and the disposable web process is stopped.
+        # No restored worker, session cache or external Telegram API is started.
+        if octane.poll() is None:
+            octane.wait(timeout=15)
+        recover(root, env)
     success=True
     print("Real-service QA PASSED; persistent invariants and remote cleanup verified",flush=True)
 finally:
