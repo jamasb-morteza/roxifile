@@ -1254,6 +1254,7 @@ class TusIngressTest extends TestCase
                     'messages.uploadMedia' => $this->publicationDocument(8),
                     'messages.sendMedia' => throw new TimeoutException('Remote result uncertain'),
                     'messages.search' => ['messages' => count($calls) === 3 ? [] : [$this->publicationMessage($upload)]],
+                    'messages.getHistory' => ['messages' => []],
                     default => throw new \RuntimeException('Unexpected RPC.'),
                 };
             });
@@ -1274,7 +1275,7 @@ class TusIngressTest extends TestCase
         $this->artisan('files:reconcile-resumable-upload', ['upload' => $upload->id])->assertSuccessful();
         $this->artisan('files:reconcile-resumable-upload', ['upload' => $upload->id])->assertFailed();
         $action->forward($action->claim());
-        $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.search'], $calls);
+        $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.getHistory', 'messages.search'], $calls);
         $this->assertSame($random, $upload->fresh()->publication_random_id);
         $this->assertSame('published', $upload->fresh()->telegram_state);
         Queue::fake([TelegramOperationJob::class]);
@@ -1298,5 +1299,68 @@ class TusIngressTest extends TestCase
         }
         $this->assertDatabaseCount('files', 1);
         $this->headUpload($url)->assertHeader('Roxi-Spool-Released', '1');
+    }
+
+    public function test_reconciliation_checks_bounded_destination_history_when_search_is_empty(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        $calls = [];
+        $transport->shouldReceive('publication')->twice()->andReturnUsing(function ($connection, $run) use ($upload, &$calls) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use ($upload, &$calls) {
+                $calls[] = $method;
+                if ($method === 'messages.getHistory') {
+                    $this->assertSame(100, $args['limit']);
+                    $this->assertSame($upload->telegram_chat_id, $args['peer']);
+
+                    return ['messages' => [$this->publicationMessage($upload)]];
+                }
+
+                return match ($method) {
+                    'messages.uploadMedia' => $this->publicationDocument(8),
+                    'messages.sendMedia' => throw new TimeoutException('Remote result uncertain'),
+                    'messages.search' => ['messages' => []],
+                    default => throw new \RuntimeException('Unexpected fixture RPC.'),
+                };
+            });
+        });
+        $action->forward($action->claim());
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.getHistory'], $calls);
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_saved_messages_reconciliation_accepts_exact_self_peer_without_outgoing_flag(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        // Keep real destination authorization consistent with the checkpoint.
+        $this->connection->update(['chat_id' => 123456]);
+        $upload->forceFill(['telegram_chat_id' => 123456])->save();
+        $transport->shouldReceive('publication')->twice()->andReturnUsing(function ($connection, $run) use ($upload) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use ($upload) {
+                if ($method === 'messages.uploadMedia') {
+                    return $this->publicationDocument(8);
+                }
+                if ($method === 'messages.sendMedia') {
+                    throw new TimeoutException('Remote result uncertain');
+                }
+                $message = $this->publicationMessage($upload);
+                $message['out'] = false;
+                $message['peer_id'] = ['_' => 'peerUser', 'user_id' => 123456];
+                $foreign = $message;
+                $foreign['id'] = 999;
+                $foreign['from_id'] = ['_' => 'peerUser', 'user_id' => 987654];
+
+                return ['messages' => [$foreign, $message]];
+            });
+        });
+        $action->forward($action->claim());
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $this->assertSame(97, File::query()->sole()->telegram_message_id);
     }
 }

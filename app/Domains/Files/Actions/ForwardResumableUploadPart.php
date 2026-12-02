@@ -298,6 +298,13 @@ final class ForwardResumableUploadPart
                     if ($matches === []) {
                         $response = $rpc('messages.search', ['peer' => $prepared['peer'], 'q' => $prepared['caption'],
                             'filter' => ['_' => 'inputMessagesFilterEmpty'], 'limit' => 100], abs($dc));
+                        $matches = $this->withOwned($claim, fn (ResumableUpload $upload) => $this->confirmedMessageIds($upload, $response));
+                        if ($matches === []) {
+                            // Search indexing/tokenization is not a delivery
+                            // guarantee (notably Saved Messages). Inspect a
+                            // bounded recent history of the same destination.
+                            $response = $rpc('messages.getHistory', ['peer' => $prepared['peer'], 'limit' => 100], abs($dc));
+                        }
                     }
                 } else {
                     // uploadMedia creates a document reference, not a chat message.
@@ -407,7 +414,7 @@ final class ForwardResumableUploadPart
         }
         $matches = [];
         foreach ($messages as $message) {
-            if (! is_array($message) || ($message['_'] ?? null) !== 'message' || ($message['out'] ?? false) !== true
+            if (! is_array($message) || ($message['_'] ?? null) !== 'message'
                 || ($message['message'] ?? null) !== 'RoxiFile transfer: '.$upload->id
                 || ! is_int($message['id'] ?? null) || $message['id'] <= 0
                 || ($message['media']['_'] ?? null) !== 'messageMediaDocument'
@@ -425,7 +432,16 @@ final class ForwardResumableUploadPart
                     default => null,
                 };
             }
-            if ($peer === $upload->telegram_chat_id) {
+            // Telegram represents Saved Messages as incoming even for the
+            // authenticated account's own upload. Only that exact self peer
+            // may bypass the outgoing flag; reject a foreign explicit sender.
+            $sender = $message['from_id'] ?? null;
+            if (is_array($sender)) {
+                $sender = ($sender['_'] ?? null) === 'peerUser' ? ($sender['user_id'] ?? false) : false;
+            }
+            $savedMessage = $upload->telegram_self_id > 0 && $peer === $upload->telegram_self_id
+                && ($sender === null || $sender === $upload->telegram_self_id);
+            if ($peer === $upload->telegram_chat_id && (($message['out'] ?? false) === true || $savedMessage)) {
                 $matches[$message['id']] = true;
             }
         }

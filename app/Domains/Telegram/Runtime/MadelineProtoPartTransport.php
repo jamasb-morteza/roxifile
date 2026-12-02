@@ -165,13 +165,20 @@ class MadelineProtoPartTransport
      */
     private function publicationArguments(string $method, array $args, MadelineProtoTransferDeadline $deadline): array
     {
-        if (! in_array($method, ['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.getMessages', 'channels.getMessages'], true)) {
+        if (! in_array($method, ['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.getHistory', 'messages.getMessages', 'channels.getMessages'], true)) {
             throw new RuntimeException('Unsupported publication RPC.');
         }
         $deadline->throwIfRequested();
 
-        return $args + ['cancellation' => $deadline, 'timeout' => max(0.001, $deadline->remainingSeconds()),
-            'floodWaitLimit' => 0, 'specialMethodType' => $method === 'messages.uploadMedia' ? SpecialMethodType::FILE_RELATED : SpecialMethodType::USER_RELATED];
+        $args += ['cancellation' => $deadline, 'timeout' => max(0.001, $deadline->remainingSeconds()), 'floodWaitLimit' => 0];
+        // uploadMedia is a messages RPC on the generation's positive logical
+        // DC. FILE_RELATED would cause MadelineProto to switch to a media
+        // cluster and Telegram rejects it with MTPROTO_CLUSTER_INVALID.
+        if ($method !== 'messages.uploadMedia') {
+            $args['specialMethodType'] = SpecialMethodType::USER_RELATED;
+        }
+
+        return $args;
     }
 
     private function route(Connection $settings, string $session): string

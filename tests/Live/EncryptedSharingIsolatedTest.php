@@ -4,6 +4,8 @@ namespace Tests\Live;
 
 use Amp\DeferredFuture;
 use Amp\TimeoutCancellation;
+use Amp\TimeoutException;
+use App\Domains\Files\Actions\ForwardResumableUploadPart;
 use App\Domains\Files\Actions\ManageResumableUpload;
 use App\Domains\Files\Data\CreateResumableUploadData;
 use App\Domains\Files\Enums\FileOperationStatus;
@@ -11,6 +13,7 @@ use App\Domains\Files\Enums\FileOperationType;
 use App\Domains\Files\Enums\FileType;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\PipelinedUploadSpool;
 use App\Domains\Identity\Models\User;
 use App\Domains\Identity\Services\OfflineScope;
@@ -22,6 +25,7 @@ use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\MadelineProtoFactory;
 use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
+use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
@@ -548,6 +552,290 @@ class EncryptedSharingIsolatedTest extends TestCase
         }
     }
 
+    public function test_pipeline_worker_reconciles_real_publication(): void
+    {
+        if (getenv('ROXI_QA_PIPELINE') !== '6' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PERSONAL') !== '1') {
+            $this->markTestSkipped('Explicit disposable-account worker pipeline QA required.');
+        }
+
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || $state === '' || file_exists($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
+        }
+        $this->artisan('migrate', ['--force' => true])->assertSuccessful();
+        config(['resumable-upload.enabled' => true, 'resumable-upload.allow_encrypted' => true,
+            'resumable-upload.allow_plaintext' => false, 'resumable-upload.forward_enabled' => true,
+            'resumable-upload.part_timeout_seconds' => 300, 'resumable-upload.publication_enabled' => false]);
+        $session = new QaMtprotoSession($state);
+        $record = null;
+        $upload = null;
+        $journal = $state.'/pending.json';
+        try {
+            $interrupt = getenv('ROXI_QA_INTERRUPT_DIRECTION') === 'upload';
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null,
+                interruptDirection: $interrupt ? 'upload' : null, fixtureBytes: 3145745);
+            $api = $session->personalApi();
+            $self = (int) $api->getSelf()['id'];
+            $owner = User::factory()->create();
+            $account = TelegramAccount::factory()->forUser($owner)->create(['status' => TelegramAccountStatus::Connected]);
+            $connection = TelegramConnection::factory()->connected()->create([
+                'user_id' => $owner->id, 'telegram_account_id' => $account->id,
+                'method' => TelegramMethod::Personal, 'chat_id' => $self, 'encryption_mode' => 'contents',
+            ]);
+            $sessionName = app(PersonalTelegramRuntimeManager::class)->sessionNameFor($account);
+            $factory = new class($api, $sessionName) extends MadelineProtoFactory
+            {
+                public function __construct(private readonly API $api, private readonly string $allowed) {}
+
+                public function makePersonal(array $config, string $session): API
+                {
+                    if ($session !== $this->allowed) {
+                        throw new \RuntimeException('Unexpected personal QA session.');
+                    }
+
+                    return $this->api;
+                }
+            };
+            $this->app->instance(PersonalTelegramSessionClient::class, new MadelineProtoPersonalTelegramSessionClient($factory));
+            $this->app->forgetInstance(PersonalTelegramRuntimeManager::class);
+            $this->app->forgetInstance(TelegramQueueConsumer::class);
+
+            $part = PipelinedUploadSpool::PART_BYTES;
+            $plaintext = random_bytes($part + 17 - 80);
+            $salt = random_bytes(32);
+            $header = 'ROXIF001'.$salt.pack('JJNN', strlen($plaintext), $connection->id, 1048576, 0);
+            $key = hash_hkdf('sha256', random_bytes(32), 32, "roxifile:vault:1:{$owner->id}:{$connection->id}:contents:1", $salt);
+            $encrypted = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 12), $tag, $header.pack('N', 0));
+            $this->assertIsString($encrypted);
+            $bytes = $header.$encrypted.$tag;
+            $this->assertSame($part + 17, strlen($bytes));
+            $ingress = app(ManageResumableUpload::class);
+            $upload = $ingress->create($owner, new CreateResumableUploadData(
+                strlen($bytes), $connection->id, null, (string) Str::uuid(), '', base64_encode($header), hash('sha256', $bytes),
+            ));
+            $ingress->append($owner, $upload->id, 0, substr($bytes, 0, $part));
+            $worker = app(TelegramQueueConsumer::class);
+            $started = hrtime(true);
+            if ($interrupt) {
+                $session->armPersonalFault();
+            }
+            $deadline = new TimeoutCancellation(330);
+            do {
+                $worker->tick();
+                while (! $worker->isDrained()) {
+                    \Amp\delay(0.1, cancellation: $deadline);
+                }
+                $upload->refresh();
+                if ($upload->telegram_acked_bytes === $part || $upload->telegram_state === 'failed' || ! $interrupt) {
+                    break;
+                }
+                \Amp\delay(1, cancellation: $deadline);
+            } while (true);
+            $this->assertSame($part, $upload->telegram_acked_bytes, $upload->telegram_error ?? 'Part not acknowledged.');
+            if ($interrupt) {
+                $session->confirmPersonalRecovery();
+                $this->assertTrue($session->interruptionObserved());
+                $this->assertTrue($session->interruptionRecovered());
+            }
+            $this->assertSame('receiving', $upload->state);
+            $this->assertSame($part, $upload->offset);
+            $id = $upload->telegram_file_id;
+            $this->assertIsInt($id);
+            $this->assertLessThan(0, $upload->telegram_dc);
+            fwrite(STDERR, 'QA worker first real ACK before final ingress, seconds='.round((hrtime(true) - $started) / 1e9, 2).PHP_EOL);
+
+            // Recreate coordinator/consumer; its next part is determined
+            // solely by the persisted checkpoint, not process-local state.
+            $this->app->forgetInstance(TelegramQueueConsumer::class);
+            $ingress->append($owner, $upload->id, $part, substr($bytes, $part));
+            $worker = app(TelegramQueueConsumer::class);
+            $worker->tick();
+            $deadline = new TimeoutCancellation(210);
+            while (! $worker->isDrained()) {
+                \Amp\delay(0.1, cancellation: $deadline);
+            }
+            $upload->refresh();
+            $this->assertSame('parts_ready', $upload->telegram_state, $upload->telegram_error ?? 'Part not acknowledged.');
+            $this->assertSame($id, $upload->telegram_file_id);
+            $this->assertSame(strlen($bytes), $upload->telegram_acked_bytes);
+            $this->assertSame([hash('sha256', substr($bytes, 0, $part)), hash('sha256', substr($bytes, $part))], $upload->telegram_part_digests);
+
+            // The real transport is wrapped only at the RPC response boundary.
+            // Write a durable external cleanup journal before any possible send.
+            $record = ['personal_qa' => true, 'native_pipeline_qa' => true, 'account_id' => $self,
+                'name' => $upload->filename, 'size' => strlen($bytes), 'sha256' => hash('sha256', $bytes),
+                'random_id' => null, 'message_id' => null, 'marker' => 'RoxiFile transfer: '.$upload->id];
+            $handle = fopen($journal, 'x');
+            if ($handle === false) {
+                throw new \RuntimeException('QA journal already exists.');
+            }
+            chmod($journal, 0600);
+            $encoded = json_encode($record, JSON_THROW_ON_ERROR);
+            $this->assertSame(strlen($encoded), fwrite($handle, $encoded));
+            $this->assertTrue(fflush($handle) && fsync($handle));
+            fclose($handle);
+            $transport = new class(app(RoxiRuntime::class), app(PersonalTelegramRuntimeManager::class), $journal) extends MadelineProtoPartTransport
+            {
+                public array $calls = [];
+
+                public function __construct(RoxiRuntime $runtime, PersonalTelegramRuntimeManager $personal, private readonly string $journal)
+                {
+                    parent::__construct($runtime, $personal);
+                }
+
+                public function publication(TelegramConnection $connection, callable $operation, MadelineProtoTransferDeadline $deadline): bool
+                {
+                    return parent::publication($connection, function ($self, $dc, $route, $rpc) use ($operation) {
+                        return $operation($self, $dc, $route, function ($method, $args, $target) use ($rpc) {
+                            $this->calls[] = $method;
+                            if ($method !== 'messages.sendMedia') {
+                                $response = $rpc($method, $args, $target);
+                                if (in_array($method, ['messages.search', 'messages.getHistory'], true)) {
+                                    $row = ResumableUpload::query()->sole();
+                                    $messages = $response['messages'] ?? [];
+                                    $exact = array_values(array_filter($messages, fn ($m) => ($m['message'] ?? null) === 'RoxiFile transfer: '.$row->id));
+                                    fwrite(STDERR, 'QA '.$method.' results='.count($messages).', exact marker='.count($exact).', outgoing='.count(array_filter($exact, fn ($m) => ($m['out'] ?? false) === true)).PHP_EOL);
+                                }
+
+                                return $response;
+                            }
+                            $row = ResumableUpload::query()->sole();
+                            if ($row->publication_started_at === null || $row->publication_random_id !== $args['random_id']) {
+                                throw new \RuntimeException('Unsafe live publication.');
+                            }
+                            $record = json_decode(file_get_contents($this->journal), true, flags: JSON_THROW_ON_ERROR);
+                            $record['random_id'] = $args['random_id'];
+                            $record['document_id'] = $row->publication_document_id;
+                            $this->saveJournal($record);
+                            $response = $rpc($method, $args, $target);
+                            // Capture a cleanup hint externally, never expose it
+                            // to the application or its reconciliation state.
+                            $ids = [];
+                            foreach ($response['updates'] ?? [] as $update) {
+                                if (($update['_'] ?? null) === 'updateMessageID' && ($update['random_id'] ?? null) === $args['random_id']) {
+                                    $ids[] = $update['id'];
+                                }
+                            }
+                            if (($response['_'] ?? null) === 'updateShortSentMessage') {
+                                $ids[] = $response['id'];
+                            }
+                            if (count(array_unique($ids)) === 1 && is_int($ids[0]) && $ids[0] > 0) {
+                                $record['message_id'] = $ids[0];
+                                $this->saveJournal($record);
+                            }
+                            fwrite(STDERR, "QA real sendMedia response received; simulating lost application response.\n");
+                            throw new TimeoutException('QA discarded real publication response.');
+                        });
+                    }, $deadline);
+                }
+
+                private function saveJournal(array $record): void
+                {
+                    $temporary = tempnam(dirname($this->journal), 'journal-');
+                    $handle = fopen($temporary, 'wb');
+                    chmod($temporary, 0600);
+                    $encoded = json_encode($record, JSON_THROW_ON_ERROR);
+                    if (fwrite($handle, $encoded) !== strlen($encoded) || ! fflush($handle) || ! fsync($handle)) {
+                        fclose($handle);
+                        throw new \RuntimeException('QA write-ahead journal failed.');
+                    }
+                    fclose($handle);
+                    if (! rename($temporary, $this->journal)) {
+                        throw new \RuntimeException('QA journal replacement failed.');
+                    }
+                    $dir = fopen(dirname($this->journal), 'r');
+                    if (! fsync($dir)) {
+                        fclose($dir);
+                        throw new \RuntimeException('QA journal directory sync failed.');
+                    }
+                    fclose($dir);
+                }
+            };
+            $this->app->instance(MadelineProtoPartTransport::class, $transport);
+            config(['resumable-upload.publication_enabled' => true]);
+            $action = app(ForwardResumableUploadPart::class);
+            $claim = $action->claim();
+            $this->assertTrue($claim['publication']);
+            $action->forward($claim);
+            $upload->refresh();
+            $this->assertSame('reconciling', $upload->telegram_state, $upload->telegram_error ?? '');
+            $this->assertNotNull($upload->publication_started_at);
+            $this->assertDatabaseCount('files', 0);
+            $this->assertSame(['messages.uploadMedia', 'messages.sendMedia'], $transport->calls);
+            $random = $upload->publication_random_id;
+            $session->restartPipelineIpc();
+            fwrite(STDERR, "QA dedicated IPC restarted; reconciling without resend.\n");
+            $action = app(ForwardResumableUploadPart::class);
+            $until = hrtime(true) + 360_000_000_000;
+            do {
+                $claim = $action->claim();
+                if ($claim !== null) {
+                    $action->forward($claim);
+                }
+                $upload->refresh();
+                if (in_array($upload->telegram_state, ['published', 'needs_review', 'failed'], true)) {
+                    break;
+                }
+                \Amp\delay(1);
+            } while (hrtime(true) < $until);
+            $this->assertSame('published', $upload->telegram_state, $upload->telegram_error ?? '');
+            $this->assertSame($random, $upload->publication_random_id);
+            $this->assertSame(1, count(array_filter($transport->calls, fn ($method) => $method === 'messages.sendMedia')));
+            $this->assertContains('messages.search', $transport->calls);
+            $this->assertDatabaseCount('files', 1);
+            $this->assertDatabaseCount('file_operations', 1);
+            $this->assertNull($action->claim());
+            $file = File::query()->sole();
+            $this->assertSame($upload->id, $file->uuid);
+            $this->assertSame($upload->publication_message_id, $file->telegram_message_id);
+            $record = json_decode(file_get_contents($journal), true, flags: JSON_THROW_ON_ERROR);
+            $record['message_id'] = $file->telegram_message_id;
+            $this->writePersonalJournal($journal, $record);
+            $this->assertPersonalMessage($session, $record);
+            $message = $api->messages->getMessages(id: [$file->telegram_message_id])['messages'][0];
+            $this->assertSame($record['marker'], $message['message']);
+            $this->assertSame($record['document_id'], $message['media']['document']['id']);
+            $history = $api->messages->getHistory(peer: ['_' => 'inputPeerSelf'], limit: 100);
+            $matches = array_filter($history['messages'] ?? [], fn ($m) => ($m['message'] ?? null) === $record['marker']);
+            $this->assertCount(1, $matches);
+            $session->download($message['media'], storage_path('worker-publication-result'));
+            $downloaded = file_get_contents(storage_path('worker-publication-result'));
+            $this->assertSame($bytes, $downloaded);
+            $this->assertSame($plaintext, openssl_decrypt(substr($downloaded, 64, -16), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 12), substr($downloaded, -16), $header.pack('N', 0)));
+            $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+            $this->assertSame('cleaned', $ingress->head($owner, $upload->id)->state);
+            $this->assertDirectoryDoesNotExist(Storage::disk('local')->path('tus-spool/'.$upload->id));
+            $ingress->terminate($owner, $upload->id);
+            $this->assertDatabaseCount('resumable_uploads', 0);
+            $this->assertDatabaseCount('files', 1);
+            fwrite(STDERR, "QA real publication reconciled once; exact ciphertext, decrypted plaintext and spool cleanup verified.\n");
+        } finally {
+            try {
+                if ($record !== null && is_file($journal)) {
+                    $record = json_decode(file_get_contents($journal), true, flags: JSON_THROW_ON_ERROR);
+                    if ($upload !== null && $upload->fresh()?->publication_started_at === null && $record['random_id'] === null) {
+                        unlink($journal);
+                    } elseif (is_int($record['message_id'] ?? null) && $record['message_id'] > 0) {
+                        $api = $session->personalApi();
+                        $this->assertPersonalMessage($session, $record);
+                        $message = $api->messages->getMessages(id: [$record['message_id']])['messages'][0];
+                        $this->assertSame($record['marker'], $message['message']);
+                        $this->assertSame($record['document_id'], $message['media']['document']['id']);
+                        $api->messages->deleteMessages(id: [$record['message_id']], revoke: false, floodWaitLimit: 5);
+                        $this->assertPersonalMessageDeleted($api, $record['message_id'], $record['account_id']);
+                        unlink($journal);
+                        fwrite(STDERR, "QA exact remote fixture deletion verified.\n");
+                    } else {
+                        fwrite(STDERR, "Uncertain QA publication; private journal retained for review.\n");
+                    }
+                }
+            } finally {
+                $session->restoreTransport();
+            }
+        }
+    }
+
     public function test_personal_ipc_roundtrip_recovers_a_real_tcp_interruption(): void
     {
         if (getenv('ROXI_QA_PERSONAL') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'live') {
@@ -722,7 +1010,7 @@ class EncryptedSharingIsolatedTest extends TestCase
         if (($record['personal_qa'] ?? false) !== true || ! is_int($record['account_id'] ?? null)
             || ! is_int($record['message_id'] ?? null) || $record['message_id'] < 1
             || ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $record['name'] ?? '')
-            || ! is_int($record['size'] ?? null) || $record['size'] !== 1048689
+            || ! is_int($record['size'] ?? null) || (! in_array($record['size'], [1048689, 524305], true) || ($record['size'] === 524305 && ($record['native_pipeline_qa'] ?? false) !== true))
             || ! preg_match('/^[a-f0-9]{64}$/D', $record['sha256'] ?? '')) {
             throw new \RuntimeException('Unknown or invalid personal QA journal; manual review required.');
         }
@@ -732,6 +1020,11 @@ class EncryptedSharingIsolatedTest extends TestCase
         $id = $record['message_id'];
         if (! $this->personalMessageAbsent($api, $id, $record['account_id'])) {
             $this->assertPersonalMessage($session, $record);
+            if (($record['native_pipeline_qa'] ?? false) === true) {
+                $message = $api->messages->getMessages(id: [$id])['messages'][0];
+                $this->assertSame($record['marker'], $message['message']);
+                $this->assertSame($record['document_id'], $message['media']['document']['id']);
+            }
             $result = $api->messages->deleteMessages(id: [$id], revoke: false, floodWaitLimit: 5);
             $this->assertSame('messages.affectedMessages', $result['_'] ?? null);
             fwrite(STDERR, 'Personal QA local-delete acknowledgement; pts_count='.(int) ($result['pts_count'] ?? -1)."\n");

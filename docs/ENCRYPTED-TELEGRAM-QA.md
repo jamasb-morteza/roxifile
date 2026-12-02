@@ -1949,3 +1949,91 @@ mise PHP, working directory and roxifile.target; enabled and
 active. This also activates the previously defined non-tus
 maintenance schedules. Manual cleanup command exit 0; schedule:list
 shows five-minute cleanup. The local unit is not a repo file.
+
+## FILE-10D.6 — Live publication and reconciliation QA (bounded)
+
+The dedicated Saved Messages fixture now exercises the actual native
+part coordinator, real personal MadelineProto IPC, real uploadMedia
+and sendMedia, stable publication checkpoint, read-only reconciliation
+after IPC restart, exact ciphertext download and authenticated
+plaintext recovery, reservation retirement and exact remote deletion.
+The fixture is isolated in a private source copy with SQLite memory
+state, not the deployed primary account or real-service PostgreSQL.
+It pins the disposable QA account, checks the primary username hash,
+holds the existing exclusive QA lock and writes a private durable
+external recovery journal before the RPC. The journal captures a
+message-ID hint for cleanup independently of the application. No
+production gate or credential is changed.
+
+Three diagnostic runs exposed real protocol mismatches. FILE_RELATED
+on messages.uploadMedia caused MadelineProto to switch the positive
+logical DC to its media cluster, rejected by Telegram as
+MTPROTO_CLUSTER_INVALID. Use the positive generation DC without
+FILE_RELATED for materialization; this nonpublishing RPC may follow
+vendor DC migration. Actual temporary-part RPCs retain FILE_RELATED.
+Publication and read-only lookups use USER_RELATED. A successful
+sendMedia response then exposed that Telegram Saved Messages returns
+the exact message with out=false. Accept that exception only when
+the returned peer equals the destination AND the verified positive
+Telegram self ID; an explicit foreign sender is rejected. Other
+destinations still require out=true. Always verify exact caption,
+document ID and byte length. An empty/nonmatching search can now
+fall back to the latest 100 messages of the same authenticated
+destination, with the same exact matching rules; zero or multiple
+matches cannot authorize resend or registration. Bounded history
+is not proof of absence. Tests cover history fallback and exact
+self-peer acceptance versus explicit foreign sender.
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-publication
+```
+
+Final unmodified-route live run: ciphertext 524,305 bytes (two
+parts, first full 512 KiB ACK before final ingress at 60.65s).
+Real uploadMedia succeeded and real sendMedia returned. QA deliberately
+discarded that response at the application RPC boundary after saving
+an independent cleanup hint, without mutating application publication
+state. Restarted the actual dedicated IPC daemon, recreated coordinator
+and reconciled via real messages.search (one exact marker, out=false).
+One application sendMedia call, one matching remote message in the
+recent history, one local File and one completed FileOperation with
+stable random_id; no resend. Downloaded exact ciphertext and verified
+AES-GCM plaintext, ran actual spool cleanup, confirmed cleaned receipt,
+removed receipt without removing file record, then deleted only the
+verified disposable message and confirmed absence. PHPUnit 1/55
+assertions, 83.634s; launcher 84.36s exit 0. No pending journal or
+private app copy left. This is a real IPC restart and simulated lost
+application response, not an actual app-worker SIGKILL with real
+Telegram. Previous D.1/D.4/D.5 real-service tests used synthetic RPC
+boundaries for that crash window. Actual server-side part expiry,
+system-account native transport, large-file live finalization and
+real app-worker crash after remote acceptance remain outstanding.
+
+Targeted 55 tests/732 assertions; full PHP 900 total (891 passed,
+9 skipped), 8,194 assertions; private PG HTTP kernel 82/1,709 and
+24 independent concurrency checks; targeted PHPStan/Pint passed.
+
+
+### Actual TCP interruption — unresolved
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-publication-interrupted
+```
+
+The same native pipeline fixture uses the existing run-scoped
+SOCKS5 relay (upload direction), with the original proxy service
+untouched. Bidirectional traffic verified; relay cut after 73,908
+forwarded upstream bytes, three connections at cut and one new
+connection observed. No recovered-payload threshold was reached.
+First 512 KiB ACK remained zero; coordinator recorded sanitized
+unknown error. PHPUnit 1 test / 4 assertions, failed at 306.482s,
+launcher 308.73s exit 1. No sendMedia or pending publication
+journal. Finally restored original QA transport and restarted its
+dedicated IPC; disposable app/relay state removed. Exact causal
+exception at the coordinator boundary was not captured; do not
+infer a confirmed proxy or server defect. Investigate sanitized
+exception type/chain and cancellation/reconnect semantics before
+classifying another retry or adding automatic IPC restart. D.6
+remains open; real IPC restart success above does not establish
+real process-crash or network recovery. No main-account traffic
+or proxy configuration changes were made by either fixture.
