@@ -1255,3 +1255,135 @@ No unverified harness is checked in. Real tus wire/client and
 browser retry validation, protected source admission, worker
 pipeline/finalization, and full release QA are still open. Neither
 candidate flag nor encrypted-sharing release gate was opened.
+
+
+## FILE-10B.2 — Protected ingress and wire validation
+
+This supersedes B.1's plaintext-only restriction and blocked local HTTP
+harness. Candidate remains disabled. No Telegram sends, worker integration,
+browser UI, or project dependency changes in this phase.
+
+### Registration contract
+
+For protected connections, authenticate and POST JSON to
+`/files/tus/register` with the existing CSRF header. Body cap 128 KiB,
+strict top-level keys, no query parameters. Required fields:
+
+- length (complete ciphertext length), connection_id, filename;
+  optional directory_id.
+- encryption_header (canonical base64 of the 64-byte ROXIF001 public
+  header), expected_sha256 (lowercase hex digest of the complete
+  ciphertext).
+- For contents_and_metadata, filename is an opaque identifier and
+  protected_metadata is required (version/salt/iv/ciphertext, existing
+  envelope shape and canonical base64). Plaintext MIME and extra
+  plaintext metadata fields are rejected. For contents-only, protected
+  metadata is rejected and plaintext_mime is optional.
+
+Return 201 and a relative Location at the existing tus resource.
+Use tus-js-client uploadUrl with the same retained ciphertext and
+no fallback creation endpoint for this registered upload. HEAD
+does not echo the JSON descriptor. Full declared ciphertext length
+counts against the shared quota. The separate JSON registration is a
+RoxiFile application contract, not a tus creation extension.
+
+The common encrypted format inspector now also accepts a public header
+and declared length (existing legacy upload validation retained).
+Header/version, connection binding, length and format are validated
+before reservation. Each PATCH that overlaps the header must match
+the corresponding declared bytes before storage; the stored committed
+prefix is checked on reopening. Connection identity and encryption mode
+are revalidated on every HEAD/PATCH. No server decryption and no keys
+or vault passwords are accepted by the API.
+
+The final PATCH computes SHA-256 over the full retained source for
+both plain and protected uploads. Protected completion requires the
+expected digest. A final mismatch returns 460 and the database does
+not advance the offset or mark the upload received; the ahead-of-DB
+tail can be replaced at the same offset. If an earlier committed
+chunk is already wrong, cancel and start a fresh upload; no arbitrary
+rewind. The hash is synchronous under the admission/row transaction
+for the existing bounded file limit; measure final-request latency
+and lock contention with larger files later. Upfront protected
+registration assumes the client can hash the already staged ciphertext
+before starting ingress. It does not prove authenticity or that an
+untrusted sender encrypted its body: AES-GCM and metadata authentication
+remain exclusively client-side.
+
+OPTIONS now advertises checksum, sha1 and sha256. Optional
+Upload-Checksum verifies each complete PATCH before touching storage;
+invalid algorithm/encoding returns 400, mismatch 460. No checksum
+trailers. Empty ordinary file admission remains unsupported; zero-byte
+encrypted plaintext is allowed because ROXIF001 ciphertext is 80 bytes.
+No concatenation/deferred length/creation-with-upload support.
+
+New additive migration adds encryption_mode, encryption_header,
+expected_sha256, checksum, protected_metadata and plaintext_mime
+to resumable_uploads. Existing reservations default to none. The
+additional environment flag ROXI_TUS_ALLOW_ENCRYPTED=false permits
+independent policy control for existing encrypted destinations when
+enabled later. ROXI_TUS_ENABLED and ROXI_TUS_ALLOW_PLAINTEXT remain
+false. The migration and new setting were applied locally while no
+active transfer or reservation was present. All four services were
+restarted; HTTPS health 200 (certificate verification 0) and Horizon
+running. The legacy upload path is unchanged.
+
+### Real wire QA
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/Live/run-production-like.py --tus-ingress
+```
+
+This opt-in harness refuses live Telegram and the other QA modes.
+It reuses the guarded disposable application copy, private
+socket-only PostgreSQL/Redis, and loopback Octane/FrankenPHP/Caddy
+with four workers. No Telegram worker is started. The official
+tus-js-client@4.3.1 and its dependencies are installed only inside
+the disposable root, lifecycle scripts disabled (registry access
+required); no repo manifest, lockfile or node_modules change.
+Synthetic accounts are seeded only after isolation checks. Login
+and CSRF use real Fortify session cookies. Node WebCrypto uses
+the actual contentsEncryption.ts library, not synthetic encryption.
+
+Final run exit 0 (13.65s launcher). A 1,048,593-byte random
+plaintext produced 1,048,689 bytes of ciphertext, and the real
+encrypted metadata had 36,552 base64 characters. Registration
+returned 201. First official client HEAD/PATCH accepted 524,288
+bytes, then paused. A separate raw HTTP request declared another
+524,288-byte PATCH, sent only 65,536 bytes and closed the TCP socket.
+HEAD still returned 524,288. The private Octane server was stopped
+via its guarded state/admin address and restarted; HEAD retained
+the same committed offset. A fresh login and new tus-js-client
+process sent HEAD then PATCH at offsets 524,288 and 1,048,576
+(524,288 and 113 bytes); no replay of the first committed chunk.
+Exact spool bytes and full database SHA-256 matched; authenticated
+client decrypted the actual spool ciphertext and stored database
+metadata successfully. Termination removed the spool/reservation.
+No file or operation rows were created.
+
+Wire checks: missing CSRF 419, foreign registration and HEAD 404,
+wrong per-chunk checksum 460 (offset unchanged), 4 MiB + 1 byte
+PATCH 413 (offset unchanged), 4 MiB accepted and final one-byte
+PATCH successful. The Caddy templates also redact X-Xsrf-Token,
+X-Csrf-Token and Upload-Checksum. Nineteen marked real access-log
+records from both private web instances preserved status/timing
+but did not expose URI, sensitive headers or response Location.
+This verifies those access records, not all external logs.
+All successful private QA directories were removed.
+
+Endpoint tests: 17 / 203 assertions. Full PHP regression:
+865 tests (856 passed, 9 skipped), 7,689 assertions, exit 0.
+Private PostgreSQL HTTP kernel: 49 / 1,212 assertions, exit 0.
+All 22 independent PostgreSQL concurrency checks passed. Targeted
+PHPStan, Pint, JS/Python syntax and diff checks passed.
+
+This is actual Node tus client/HTTP wire and local server restart,
+not browser UI/OPFS resume, TLS/external reverse proxy testing or
+a complete slow-client/timeouts benchmark. Those are release gates.
+The mandatory full-source digest and header checks do not make
+the local checkpoint safe for forwarding before the DB commits.
+FILE-10C must fence a reader on the authoritative DB offset and
+validated full protected header, maintain durable Telegram part
+checkpoints and prevent retirement/cleanup racing active workers.
+FILE-10D must finalize and convert reservations atomically without
+duplicate publication. All three native tus flags remain disabled.

@@ -20,6 +20,13 @@ class EncryptedFileFormat
         } finally {
             fclose($stream);
         }
+
+        return $this->inspectHeader($header, (int) $file->getSize(), $connectionId);
+    }
+
+    /** Validate the public header against the declared complete ciphertext length. */
+    public function inspectHeader(string|false $header, int $length, int $connectionId): string
+    {
         if ($header === false || strlen($header) !== 64 || substr($header, 0, 8) !== 'ROXIF001') {
             throw ValidationException::withMessages(['file' => 'A version 1 encrypted file is required.']);
         }
@@ -30,7 +37,7 @@ class EncryptedFileFormat
         $size = $fields['size'];
         $chunks = max(1, (int) ceil($size / 1048576));
         if ($size < 0 || $size > 9007199254740991 || $chunks > 0xFFFFFFFF || $fields['connection'] !== $connectionId
-            || $fields['chunk'] !== 1048576 || $fields['reserved'] !== 0 || $file->getSize() !== 64 + $size + $chunks * 16) {
+            || $fields['chunk'] !== 1048576 || $fields['reserved'] !== 0 || $length !== 64 + $size + $chunks * 16) {
             throw ValidationException::withMessages(['file' => 'The encrypted file header or ciphertext length is invalid.']);
         }
 

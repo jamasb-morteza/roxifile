@@ -19,6 +19,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
+parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
@@ -27,7 +28,7 @@ if args.resilience:
     args.stress = True
 if args.backup_recovery:
     args.grant_race = True
-if os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
+if (args.tus_ingress and (args.live or args.stress or args.grant_race or args.interrupt_upload)) or os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
     parser.error("Unprivileged isolated launcher; interruption requires --live")
 source = Path(__file__).resolve().parents[2]
 os.umask(0o077)
@@ -147,12 +148,16 @@ try:
                    TELEGRAM_MAX_USER_BYTES=str(6*131072), TELEGRAM_OPERATION_LEASE_SECONDS="30", REDIS_QUEUE_RETRY_AFTER="45")
     if args.resilience:
         env.update(ROXI_QA_RESILIENCE="1")
+    if args.tus_ingress:
+        env.update(ROXI_QA_TUS="1", ROXI_TUS_ENABLED="true", ROXI_TUS_ALLOW_ENCRYPTED="true",
+                   ROXI_TUS_ALLOW_PLAINTEXT="true", ROXI_TUS_MAX_GLOBAL_BYTES=str(8*1024*1024),
+                   TELEGRAM_MAX_USER_BYTES=str(8*1024*1024), TELEGRAM_MAX_TEMP_USER_BYTES=str(8*1024*1024))
     run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify();'])
     run(["php","artisan","migrate","--force","--no-interaction"],stdout=subprocess.DEVNULL)
     print("Private PostgreSQL migrated",flush=True)
     rev = start("reverb",["php","artisan","reverb:start","--host=127.0.0.1",f"--port={reverb}","--no-interaction"])
     wait_for(lambda:listening(reverb),rev,20,"Reverb")
-    octane_command = ["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"] + (["--log-level=INFO"] if args.backup_recovery else [])
+    octane_command = ["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race or args.tus_ingress) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"] + (["--log-level=INFO"] if (args.backup_recovery or args.tus_ingress) else [])
     octane = start("octane", octane_command)
     def http_ready():
         try:
@@ -200,6 +205,23 @@ try:
             if response.headers.get("X-Frame-Options") != "DENY" or response.headers.get("Content-Security-Policy") != "frame-ancestors 'none'":
                 raise RuntimeError("Static offline entry framing protection absent")
         print("Built app and static offline CSP headers verified", flush=True)
+    if args.tus_ingress:
+        from production_like_tus import run_tus
+        def restart_tus_web():
+            state_file = root/"storage/logs/octane-server-state.json"
+            if state_file.is_symlink() or state_file.resolve().parent != root/"storage/logs":
+                raise RuntimeError("Unexpected private Octane state path")
+            state = json.loads(state_file.read_text())["state"]
+            if int(state["adminPort"]) != admin or int(state["port"]) != http or state["adminHost"] not in ("127.0.0.1", "localhost"):
+                raise RuntimeError("Unexpected private Octane admin address")
+            run(["php","artisan","octane:stop","--server=frankenphp","--no-interaction"],timeout=20)
+            octane.wait(timeout=20)
+            replacement = start("octane-resumed",octane_command)
+            wait_for(http_ready,replacement,45,"Restarted private Octane")
+        run_tus(root, env, f"http://127.0.0.1:{http}", run, restart_tus_web)
+        success = True
+        print("Real-service native tus ingress PASSED", flush=True)
+        raise SystemExit(0)
     worker = start("worker",["php","tests/Live/production-like-stress-worker.php" if args.stress else "tests/Live/production-like-worker.php"])
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")
     config = json.loads((root/"ready.json").read_text())
@@ -265,7 +287,8 @@ finally:
     if pg_started:
         subprocess.run(["pg_ctl","-D",str(root/"pg-data"),"-m","fast","-w","stop"],cwd=root,env=base_env,stdout=subprocess.DEVNULL)
     if success:
-        print((root/"storage/logs/worker.log").read_text()[-2500:],flush=True)
+        if (root/"storage/logs/worker.log").is_file():
+            print((root/"storage/logs/worker.log").read_text()[-2500:],flush=True)
         shutil.rmtree(root)
     else:
         print("QA failed; private diagnostics retained at",root,flush=True)

@@ -224,4 +224,111 @@ class TusIngressTest extends TestCase
         $this->assertNotNull($this->connection->fresh());
         $this->terminate($url)->assertNoContent();
     }
+
+    /** @return array{string, array<string, mixed>} */
+    private function protectedFixture(int $size = 23, string $mode = 'contents_and_metadata'): array
+    {
+        config(['resumable-upload.allow_encrypted' => true, 'resumable-upload.allow_plaintext' => false]);
+        $this->connection->update(['encryption_mode' => $mode]);
+        $header = 'ROXIF001'.random_bytes(32).pack('JJNN', $size, $this->connection->id, 1048576, 0);
+        $bytes = $header.random_bytes($size + 16 * max(1, (int) ceil($size / 1048576)));
+        $data = ['connection_id' => $this->connection->id, 'filename' => 'opaque-fixture',
+            'length' => strlen($bytes), 'encryption_header' => base64_encode($header), 'expected_sha256' => hash('sha256', $bytes)];
+        if ($mode === 'contents_and_metadata') {
+            $data['protected_metadata'] = ['version' => 1, 'salt' => base64_encode(random_bytes(32)),
+                'iv' => base64_encode(random_bytes(12)), 'ciphertext' => base64_encode(random_bytes(60000))];
+        }
+
+        return [$bytes, $data];
+    }
+
+    public function test_protected_registration_resumes_same_ciphertext_with_large_metadata_and_verifies_digest(): void
+    {
+        [$bytes, $data] = $this->protectedFixture();
+        $url = $this->postJson('/files/tus/register', $data)->assertCreated()->headers->get('Location');
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame($data['protected_metadata'], $record->protected_metadata);
+        $this->assertSame('contents_and_metadata', $record->encryption_mode);
+        $this->assertArrayNotHasKey('protected_metadata', $record->toArray());
+        $this->headUpload($url)->assertNoContent()->assertHeaderMissing('Upload-Metadata');
+        $this->patchBytes($url, 0, substr($bytes, 0, 7))->assertNoContent()->assertHeader('Upload-Offset', '7');
+        $this->patchBytes($url, 7, 'not matching')->assertUnprocessable();
+        $this->patchBytes($url, 7, substr($bytes, 7, 64))->assertNoContent()->assertHeader('Upload-Offset', '71');
+        $this->headUpload($url)->assertHeader('Upload-Offset', '71');
+        $this->patchBytes($url, 71, str_repeat('x', strlen($bytes) - 71))->assertStatus(460);
+        $this->assertSame('receiving', $record->fresh()->state);
+        $this->assertNull($record->fresh()->checksum);
+        $this->headUpload($url)->assertHeader('Upload-Offset', '71');
+        $this->patchBytes($url, 71, substr($bytes, 71))->assertNoContent();
+        $this->assertSame('received', $record->fresh()->state);
+        $this->assertSame($data['expected_sha256'], $record->fresh()->checksum);
+        $this->assertSame($bytes, file_get_contents($this->spoolPath($record).'/payload'));
+        $this->assertDatabaseCount('files', 0);
+        $this->assertDatabaseCount('file_operations', 0);
+        $this->terminate($url)->assertNoContent();
+    }
+
+    public function test_protected_registration_rejects_foreign_header_plaintext_metadata_and_disabled_gate(): void
+    {
+        [$bytes, $data] = $this->protectedFixture();
+        config(['resumable-upload.allow_encrypted' => false]);
+        $this->postJson('/files/tus/register', $data)->assertNotFound();
+        config(['resumable-upload.allow_encrypted' => true]);
+        $this->postJson('/files/tus/register', [...$data, 'filename' => 'private.pdf'])->assertUnprocessable();
+        $this->postJson('/files/tus/register', [...$data, 'plaintext_mime' => 'application/pdf'])->assertUnprocessable();
+        $this->postJson('/files/tus/register', [...$data, 'name' => 'secret'])->assertBadRequest();
+        $this->postJson('/files/tus/register', [...$data, 'protected_metadata' => null])->assertUnprocessable();
+        $this->postJson('/files/tus/register', [...$data, 'length' => strlen($bytes) + 1])->assertUnprocessable();
+        $badHeader = 'ROXIF001'.random_bytes(32).pack('JJNN', 23, $this->connection->id + 1, 1048576, 0);
+        $this->postJson('/files/tus/register', [...$data, 'encryption_header' => base64_encode($badHeader)])->assertUnprocessable();
+        $this->actingAs(User::factory()->create());
+        $this->postJson('/files/tus/register', $data)->assertNotFound();
+        $this->assertDatabaseCount('resumable_uploads', 0);
+    }
+
+    public function test_encrypted_empty_plaintext_is_admitted_and_contents_only_rejects_protected_metadata(): void
+    {
+        [$bytes, $data] = $this->protectedFixture(0, 'contents');
+        $this->assertSame(80, strlen($bytes));
+        $this->postJson('/files/tus/register', [...$data, 'protected_metadata' => ['version' => 1,
+            'salt' => base64_encode(random_bytes(32)), 'iv' => base64_encode(random_bytes(12)),
+            'ciphertext' => base64_encode(random_bytes(20))]])->assertUnprocessable();
+        $url = $this->postJson('/files/tus/register', [...$data, 'filename' => 'empty.txt', 'plaintext_mime' => 'text/plain'])->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, $bytes)->assertNoContent()->assertHeader('Upload-Offset', '80');
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame('text/plain', $record->plaintext_mime);
+        $this->assertSame(hash('sha256', $bytes), $record->checksum);
+    }
+
+    public function test_ciphertext_header_is_checked_before_committing_and_when_reopening(): void
+    {
+        [$bytes, $data] = $this->protectedFixture();
+        $url = $this->postJson('/files/tus/register', $data)->assertCreated()->headers->get('Location');
+        $record = ResumableUpload::query()->sole();
+        $this->patchBytes($url, 0, 'plaintext')->assertUnprocessable();
+        $this->assertDirectoryDoesNotExist($this->spoolPath($record));
+        $this->patchBytes($url, 0, substr($bytes, 0, 64))->assertNoContent();
+        file_put_contents($this->spoolPath($record).'/payload', str_repeat('x', 64));
+        $this->headUpload($url)->assertServerError();
+        $this->patchBytes($url, 64, substr($bytes, 64))->assertServerError();
+        $this->assertSame(64, $record->fresh()->offset);
+        $this->terminate($url)->assertNoContent();
+    }
+
+    public function test_tus_checksum_extension_rejects_wrong_checksum_without_advancing(): void
+    {
+        $this->call('OPTIONS', '/files/tus')->assertNoContent()->assertHeader('Tus-Checksum-Algorithm', 'sha1,sha256')
+            ->assertHeader('Tus-Extension', 'creation,expiration,termination,checksum');
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $patch = fn (int $offset, string $bytes, string $checksum) => $this->call('PATCH', $url, [], [], [], [
+            'HTTP_TUS_RESUMABLE' => '1.0.0', 'HTTP_UPLOAD_OFFSET' => (string) $offset, 'HTTP_UPLOAD_CHECKSUM' => $checksum,
+            'CONTENT_TYPE' => 'application/offset+octet-stream', 'CONTENT_LENGTH' => (string) strlen($bytes),
+        ], $bytes);
+        $patch(0, 'abcd', 'md5 '.base64_encode(md5('abcd', true)))->assertBadRequest();
+        $patch(0, 'abcd', 'sha256 '.base64_encode(hash('sha256', 'wrong', true)))->assertStatus(460);
+        $this->headUpload($url)->assertHeader('Upload-Offset', '0');
+        $patch(0, 'abcd', 'sha1 '.base64_encode(sha1('abcd', true)))->assertNoContent();
+        $patch(4, 'efgh', 'sha256 '.base64_encode(hash('sha256', 'efgh', true)))->assertNoContent();
+        $this->assertSame(hash('sha256', 'abcdefgh'), ResumableUpload::query()->sole()->checksum);
+    }
 }

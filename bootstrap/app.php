@@ -56,7 +56,7 @@ return Application::configure(basePath: dirname(__DIR__))
         );
         $neverFlash = ['current_password', 'password', 'password_confirmation', 'proof', 'sender_card', 'recipient_card',
             'signed_envelope', 'presentation_manifest', 'metadata_sidecar', 'protected_metadata', 'previous_metadata', 'vault_envelope',
-            'envelope', 'previous_envelope', 'credential', 'private_key', 'recovery_secret'];
+            'envelope', 'previous_envelope', 'encryption_header', 'expected_sha256', 'credential', 'private_key', 'recovery_secret'];
         $exceptions->dontFlash($neverFlash);
         // Query/worker exceptions can contain SQL bindings, ciphertext envelopes,
         // operation paths and credentials. Preserve a minimal diagnostic, not raw

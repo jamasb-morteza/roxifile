@@ -61,9 +61,20 @@ class TusUploadRequest extends FormRequest
     {
         $this->requireProtocol();
         abort_unless($this->header('Content-Type') === 'application/offset+octet-stream', 415);
-        abort_if($this->header('Upload-Checksum') !== null || $this->header('Content-Encoding') !== null || $this->header('Upload-Concat') !== null, 400);
+        abort_if($this->header('Content-Encoding') !== null || $this->header('Upload-Concat') !== null, 400);
 
-        return $this->boundedBody(PipelinedUploadSpool::MAX_CHUNK_BYTES);
+        $bytes = $this->boundedBody(PipelinedUploadSpool::MAX_CHUNK_BYTES);
+        $checksum = $this->header('Upload-Checksum');
+        if ($checksum !== null) {
+            $parts = explode(' ', $checksum, 2);
+            abort_unless(count($parts) === 2 && in_array($parts[0], ['sha1', 'sha256'], true), 400);
+            $expected = base64_decode($parts[1], true);
+            abort_unless(is_string($expected) && base64_encode($expected) === $parts[1]
+                && strlen($expected) === ($parts[0] === 'sha1' ? 20 : 32), 400);
+            abort_unless(hash_equals($expected, hash($parts[0], $bytes, true)), 460);
+        }
+
+        return $bytes;
     }
 
     private function unsigned(?string $value): int

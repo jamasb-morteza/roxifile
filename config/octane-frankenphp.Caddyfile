@@ -30,6 +30,9 @@
 				request>headers>Referer delete
 				request>headers>Authorization delete
 				request>headers>Cookie delete
+				request>headers>X-Xsrf-Token delete
+				request>headers>X-Csrf-Token delete
+				request>headers>Upload-Checksum delete
 				request>headers>Upload-Metadata delete
 				resp_headers>Upload-Metadata delete
 				resp_headers>Location delete

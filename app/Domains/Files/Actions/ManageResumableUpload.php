@@ -5,6 +5,7 @@ namespace App\Domains\Files\Actions;
 use App\Domains\Files\Data\CreateResumableUploadData;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\ResumableUpload;
+use App\Domains\Files\Services\EncryptedFileFormat;
 use App\Domains\Files\Services\PipelinedUploadSpool;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
@@ -18,7 +19,7 @@ use RuntimeException;
 
 final class ManageResumableUpload
 {
-    public function __construct(private readonly EnsureStorageCapacity $capacity) {}
+    public function __construct(private readonly EnsureStorageCapacity $capacity, private readonly EncryptedFileFormat $format) {}
 
     public function maxSize(): int
     {
@@ -27,7 +28,7 @@ final class ManageResumableUpload
 
     public function create(User $user, CreateResumableUploadData $data): ResumableUpload
     {
-        abort_unless(config('resumable-upload.allow_plaintext'), 403);
+        $this->assertModeEnabled($data->encryptionHeader !== null);
         abort_if($data->length <= 0 || $data->length > $this->maxSize(), 413);
 
         return DB::transaction(function () use ($user, $data): ResumableUpload {
@@ -42,6 +43,17 @@ final class ManageResumableUpload
                 abort(409, 'Transfer capacity exceeded.');
             }
             $connection = $this->destination($user->id, $data->connectionId, $data->directoryId);
+            $encrypted = $data->encryptionHeader !== null;
+            abort_unless(($connection->encryption_mode !== 'none') === $encrypted, 409);
+            if ($encrypted) {
+                $header = base64_decode($data->encryptionHeader, true);
+                abort_unless(is_string($header) && base64_encode($header) === $data->encryptionHeader, 422);
+                $this->format->inspectHeader($header, $data->length, $connection->id);
+                abort_unless(is_string($data->expectedSha256) && preg_match('/^[a-f0-9]{64}$/D', $data->expectedSha256), 422);
+            }
+            $protected = $connection->encryption_mode === 'contents_and_metadata';
+            abort_if($protected !== ($data->protectedMetadata !== null), 422);
+            abort_if($protected && ($data->plaintextMime !== null || ! preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $data->filename)), 422);
             $reserved = (int) ResumableUpload::query()->sum('length');
             $free = disk_free_space($this->privateRoot());
             abort_if($reserved + $data->length > (int) config('resumable-upload.max_global_bytes')
@@ -55,6 +67,9 @@ final class ManageResumableUpload
                 'telegram_account_id' => $connection->telegram_account_id, 'telegram_chat_id' => $connection->chat_id,
                 'directory_id' => $data->directoryId, 'length' => $data->length, 'offset' => 0,
                 'state' => 'receiving', 'filename' => $data->filename, 'upload_metadata' => $data->metadata,
+                'encryption_mode' => $connection->encryption_mode, 'encryption_header' => $data->encryptionHeader,
+                'expected_sha256' => $data->expectedSha256, 'protected_metadata' => $data->protectedMetadata,
+                'plaintext_mime' => $data->plaintextMime,
                 'expires_at' => now()->addHours(max(1, min(168, (int) config('resumable-upload.ttl_hours')))),
             ]);
         });
@@ -81,12 +96,25 @@ final class ManageResumableUpload
                 return $upload;
             }
             abort_unless($upload->state === 'receiving', 409);
+            if ($upload->encryption_header !== null && $offset < 64) {
+                $header = base64_decode($upload->encryption_header, true);
+                $prefixLength = min(strlen($bytes), 64 - $offset);
+                abort_unless(is_string($header) && hash_equals(substr($header, $offset, $prefixLength), substr($bytes, 0, $prefixLength)), 422);
+            }
             $path = $this->path($upload->id);
             $spool = is_dir($path)
                 ? PipelinedUploadSpool::open($path)
                 : PipelinedUploadSpool::create($path, $upload->length);
             $next = $spool->appendAtDatabaseOffset($offset, $bytes);
-            $upload->update(['offset' => $next, 'state' => $next === $upload->length ? 'received' : 'receiving']);
+            $checksum = null;
+            if ($next === $upload->length) {
+                $checksum = hash_file('sha256', $path.'/payload');
+                if (! is_string($checksum)) {
+                    throw new RuntimeException('Cannot hash completed source.');
+                }
+                abort_if($upload->expected_sha256 !== null && ! hash_equals($upload->expected_sha256, $checksum), 460);
+            }
+            $upload->update(['offset' => $next, 'state' => $next === $upload->length ? 'received' : 'receiving', 'checksum' => $checksum]);
 
             return $upload;
         });
@@ -167,11 +195,17 @@ final class ManageResumableUpload
         $this->lockUser($user);
         $upload = ResumableUpload::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($id);
         abort_if($upload->state === 'retiring' || $upload->expires_at->lte(now()), 410);
-        abort_unless(config('resumable-upload.allow_plaintext'), 403);
+        $this->assertModeEnabled($upload->encryption_mode !== 'none');
         $connection = $this->destination($user->id, $upload->telegram_connection_id, $upload->directory_id);
-        abort_unless($connection->telegram_account_id === $upload->telegram_account_id && $connection->chat_id === $upload->telegram_chat_id, 409);
+        abort_unless($connection->telegram_account_id === $upload->telegram_account_id && $connection->chat_id === $upload->telegram_chat_id
+            && $connection->encryption_mode === $upload->encryption_mode, 409);
 
         return $upload;
+    }
+
+    private function assertModeEnabled(bool $encrypted): void
+    {
+        abort_unless(config($encrypted ? 'resumable-upload.allow_encrypted' : 'resumable-upload.allow_plaintext'), 403);
     }
 
     private function lockUser(User $user): void
@@ -184,7 +218,7 @@ final class ManageResumableUpload
     {
         $connection = TelegramConnection::query()->where('user_id', $userId)->lockForUpdate()->findOrFail($connectionId);
         abort_unless($connection->status === TelegramConnectionStatus::Connected && $connection->chat_id !== null
-            && $connection->method !== TelegramMethod::Bot && $connection->encryption_mode === 'none', 409);
+            && $connection->method !== TelegramMethod::Bot && in_array($connection->encryption_mode, ['none', 'contents', 'contents_and_metadata'], true), 409);
         if ($directoryId !== null) {
             Directory::query()->where('user_id', $userId)->lockForUpdate()->findOrFail($directoryId);
         }
@@ -204,6 +238,14 @@ final class ManageResumableUpload
         $size = filesize($path.'/payload');
         if ($checkpoint['length'] !== $upload->length || $checkpoint['offset'] < $upload->offset || $size === false || $size < $upload->offset) {
             throw new RuntimeException('Durable ingress bytes missing.');
+        }
+        if ($upload->encryption_header !== null && $upload->offset > 0) {
+            $header = base64_decode($upload->encryption_header, true);
+            $length = min(64, $upload->offset);
+            $prefix = file_get_contents($path.'/payload', length: $length);
+            if (! is_string($header) || ! is_string($prefix) || ! hash_equals(substr($header, 0, $length), $prefix)) {
+                throw new RuntimeException('Committed encrypted header mismatch.');
+            }
         }
     }
 
