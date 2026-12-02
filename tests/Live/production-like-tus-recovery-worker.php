@@ -1,0 +1,108 @@
+<?php
+
+use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
+use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
+use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
+use App\Domains\Telegram\Runtime\RoxiRuntime;
+use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use App\Domains\Telegram\Runtime\WorkerHealth;
+use App\Domains\Telegram\Runtime\WorkerLock;
+use Illuminate\Contracts\Console\Kernel;
+use Revolt\EventLoop;
+use Tests\Live\ProductionLikeIsolation;
+
+require __DIR__.'/production-like-autoload.php';
+$app = require __DIR__.'/../../bootstrap/app.php';
+$app->make(Kernel::class)->bootstrap();
+ProductionLikeIsolation::verify();
+$root = ProductionLikeIsolation::root();
+if (getenv('ROXI_QA_TUS_RECOVERY') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'synthetic') {
+    throw new RuntimeException('Explicit synthetic recovery fixture required.');
+}
+$lock = new WorkerLock('qa-tus-recovery', 5);
+if (! $lock->acquire()) {
+    exit(3);
+}
+$health = app(WorkerHealth::class);
+$resuming = in_array('--resume', $argv, true);
+try {
+    // The simulated remote store persists outside the killed worker process.
+    // The only substituted boundary is the temporary-part RPC.
+    $transport = new class(app(RoxiRuntime::class), app(PersonalTelegramRuntimeManager::class), $root, $resuming) extends MadelineProtoPartTransport
+    {
+        public function __construct(RoxiRuntime $runtime, PersonalTelegramRuntimeManager $personal, private readonly string $root, private readonly bool $resume)
+        {
+            parent::__construct($runtime, $personal);
+        }
+
+        public function send(TelegramConnection $connection, callable $prepare, MadelineProtoTransferDeadline $deadline): bool
+        {
+            $request = $prepare(123456, -4, str_repeat('a', 64));
+            $args = $request['args'];
+            $id = $args['file_id'];
+            $index = $args['file_part'];
+            $bytes = $args['bytes'];
+            if (! is_int($id) || $id <= 0 || ! is_int($index) || $index < 0 || ! is_string($bytes) || $request['method'] !== 'upload.saveFilePart') {
+                throw new RuntimeException('Invalid fixture RPC.');
+            }
+            $path = $this->root.'/remote-parts/'.$id.'-'.$index;
+            if (is_file($path)) {
+                if (! hash_equals(hash_file('sha256', $path), hash('sha256', $bytes))) {
+                    throw new RuntimeException('Replay changed remote part bytes.');
+                }
+            } else {
+                $file = fopen($path, 'xb');
+                if ($file === false || fwrite($file, $bytes) !== strlen($bytes) || ! fflush($file) || ! fsync($file)) {
+                    throw new RuntimeException('Fixture remote write failed.');
+                }
+                fclose($file);
+            }
+            $record = ['id' => (string) $id, 'part' => $index, 'digest' => hash('sha256', $bytes), 'pid' => getmypid()];
+            $journal = fopen($this->root.'/remote-calls.jsonl', 'ab');
+            if ($journal === false || fwrite($journal, json_encode($record, JSON_THROW_ON_ERROR).PHP_EOL) === false
+                || ! fflush($journal) || ! fsync($journal)) {
+                throw new RuntimeException('Fixture journal write failed.');
+            }
+            fclose($journal);
+            if ($index === 1 && ! $this->resume) {
+                // Parent observes acceptance and kills this isolated process
+                // before the true result can return to the real coordinator.
+                touch($this->root.'/remote-accepted-before-ack');
+                \Amp\delay(9, cancellation: $deadline);
+                throw new RuntimeException('Crash fixture did not interrupt RPC.');
+            }
+
+            return true;
+        }
+    };
+    $app->instance(MadelineProtoPartTransport::class, $transport);
+    $health->register(true);
+    $health->heartbeat(true, true);
+    $consumer = app(TelegramQueueConsumer::class);
+    $tick = EventLoop::repeat(0.05, $consumer->tick(...));
+    $heartbeat = EventLoop::repeat(1, static function () use ($lock, $consumer, $health): void {
+        if (! $lock->refresh()) {
+            $consumer->invalidateParts();
+            throw new RuntimeException('Fixture ownership lost.');
+        }
+        $health->heartbeat(true, true);
+    });
+    touch($root.($resuming ? '/recovery-worker-ready' : '/initial-worker-ready'));
+    while (! is_file($root.'/stop')) {
+        \Amp\delay(0.1);
+    }
+    $consumer->stop();
+    EventLoop::cancel($tick);
+    EventLoop::cancel($heartbeat);
+    $deadline = microtime(true) + 10;
+    while (! $consumer->isDrained() && microtime(true) < $deadline) {
+        \Amp\delay(0.1);
+    }
+    if (! $consumer->isDrained()) {
+        throw new RuntimeException('Fixture worker failed to drain.');
+    }
+} finally {
+    $health->markStopped();
+    $lock->release();
+}

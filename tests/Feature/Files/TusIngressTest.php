@@ -621,4 +621,51 @@ class TusIngressTest extends TestCase
         $this->assertNull($action->claim());
         $this->assertFileExists($this->spoolPath($record).'/payload');
     }
+
+    public function test_delayed_worker_does_not_get_a_fresh_rpc_deadline_after_claim(): void
+    {
+        $this->enableForwarding();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $this->mock(MadelineProtoPartTransport::class)->shouldNotReceive('send');
+        $action = app(ForwardResumableUploadPart::class);
+        $claim = $action->claim();
+        $this->assertNotNull($claim);
+        // Model a delayed consumer fiber without waiting in wall time.
+        $claim['deadline']->__unserialize(['expires_at' => hrtime(true) - 1]);
+        $action->forward($claim);
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame('retrying', $record->telegram_state);
+        $this->assertSame('timeout', $record->telegram_error);
+        $this->assertSame(0, $record->telegram_acked_bytes);
+        $this->assertNull($record->telegram_file_id);
+        $this->assertNull($record->telegram_lease_token);
+    }
+
+    public function test_repeated_worker_crashes_exhaust_attempt_budget_without_losing_source(): void
+    {
+        $this->enableForwarding();
+        $this->freezeTime();
+        config(['resumable-upload.max_part_attempts' => 2]);
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $this->mock(MadelineProtoPartTransport::class)->shouldNotReceive('send');
+        $action = app(ForwardResumableUploadPart::class);
+        $first = $action->claim();
+        $this->assertNotNull($first);
+        $this->travel(121)->seconds();
+        $second = $action->claim();
+        $this->assertNotNull($second);
+        $this->assertNotSame($first['token'], $second['token']);
+        $this->travel(121)->seconds();
+        $this->assertNull($action->claim());
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame('failed', $record->telegram_state);
+        $this->assertSame('attempts_exhausted', $record->telegram_error);
+        $this->assertSame(2, $record->telegram_attempts);
+        $this->assertSame(8, $record->offset);
+        $this->assertSame(0, $record->telegram_acked_bytes);
+        $this->assertFileExists($this->spoolPath($record).'/payload');
+        $this->assertNull($record->telegram_lease_token);
+    }
 }

@@ -20,6 +20,7 @@ parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
 parser.add_argument("--tus-ingress", action="store_true")
+parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
@@ -28,7 +29,7 @@ if args.resilience:
     args.stress = True
 if args.backup_recovery:
     args.grant_race = True
-if (args.tus_ingress and (args.live or args.stress or args.grant_race or args.interrupt_upload)) or os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
+if (args.tus_recovery and (args.tus_ingress or args.live or args.stress or args.grant_race or args.interrupt_upload)) or (args.tus_ingress and (args.live or args.stress or args.grant_race or args.interrupt_upload)) or os.getuid() == 0 or (args.interrupt_upload and not args.live) or ((args.stress or args.grant_race) and args.live) or (args.stress and args.grant_race):
     parser.error("Unprivileged isolated launcher; interruption requires --live")
 source = Path(__file__).resolve().parents[2]
 os.umask(0o077)
@@ -148,10 +149,13 @@ try:
                    TELEGRAM_MAX_USER_BYTES=str(6*131072), TELEGRAM_OPERATION_LEASE_SECONDS="30", REDIS_QUEUE_RETRY_AFTER="45")
     if args.resilience:
         env.update(ROXI_QA_RESILIENCE="1")
-    if args.tus_ingress:
+    if args.tus_ingress or args.tus_recovery:
         env.update(ROXI_QA_TUS="1", ROXI_TUS_ENABLED="true", ROXI_TUS_ALLOW_ENCRYPTED="true",
                    ROXI_TUS_ALLOW_PLAINTEXT="true", ROXI_TUS_MAX_GLOBAL_BYTES=str(8*1024*1024),
                    TELEGRAM_MAX_USER_BYTES=str(8*1024*1024), TELEGRAM_MAX_TEMP_USER_BYTES=str(8*1024*1024))
+    if args.tus_recovery:
+        env.update(ROXI_QA_TUS_RECOVERY="1", ROXI_TUS_FORWARD_ENABLED="true",
+                   ROXI_TUS_PART_TIMEOUT_SECONDS="10", ROXI_TUS_MAX_PART_ATTEMPTS="5")
     run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify();'])
     run(["php","artisan","migrate","--force","--no-interaction"],stdout=subprocess.DEVNULL)
     print("Private PostgreSQL migrated",flush=True)
@@ -221,6 +225,12 @@ try:
         run_tus(root, env, f"http://127.0.0.1:{http}", run, restart_tus_web)
         success = True
         print("Real-service native tus ingress PASSED", flush=True)
+        raise SystemExit(0)
+    if args.tus_recovery:
+        from production_like_tus_recovery import recover_tus
+        recover_tus(root, env, f"http://127.0.0.1:{http}", run, start, wait_for)
+        success = True
+        print("Real-service native tus worker recovery PASSED", flush=True)
         raise SystemExit(0)
     worker = start("worker",["php","tests/Live/production-like-stress-worker.php" if args.stress else "tests/Live/production-like-worker.php"])
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")

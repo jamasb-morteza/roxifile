@@ -42,7 +42,7 @@ final class ForwardResumableUploadPart
             && (config('resumable-upload.allow_encrypted') || config('resumable-upload.allow_plaintext'));
     }
 
-    /** @return array{id: string, token: string}|null */
+    /** @return array{id: string, token: string, deadline: MadelineProtoTransferDeadline}|null */
     public function claim(): ?array
     {
         if (! $this->enabled()) {
@@ -75,20 +75,25 @@ final class ForwardResumableUploadPart
 
                 return null;
             }
+            // Start the monotonic attempt budget at claim time, not when
+            // the consumer fiber eventually starts. The DB lease includes
+            // a separate grace period for IPC cancellation and fencing.
+            $deadline = new MadelineProtoTransferDeadline($this->timeout());
             $token = (string) Str::uuid();
             $upload->forceFill(['telegram_state' => 'forwarding', 'telegram_lease_token' => $token,
                 'telegram_lease_expires_at' => now()->addSeconds($this->timeout() + 30),
                 'telegram_attempts' => $upload->telegram_attempts + 1])->save();
 
-            return ['id' => $upload->id, 'token' => $token];
+            return ['id' => $upload->id, 'token' => $token, 'deadline' => $deadline];
         });
     }
 
-    /** @param array{id: string, token: string} $claim */
+    /** @param array{id: string, token: string, deadline: MadelineProtoTransferDeadline} $claim */
     public function forward(array $claim): void
     {
-        $deadline = new MadelineProtoTransferDeadline($this->timeout());
+        $deadline = $claim['deadline'];
         try {
+            $deadline->throwIfRequested();
             $connection = $this->withOwned($claim, fn (ResumableUpload $upload, TelegramConnection $connection) => $connection);
             $result = $this->transport->send($connection, function (int $self, int $dc, string $route) use ($claim, $deadline): array {
                 $deadline->throwIfRequested();
@@ -174,7 +179,7 @@ final class ForwardResumableUploadPart
     }
 
     /** @template T
-     * @param  array{id: string, token: string}  $claim
+     * @param  array{id: string, token: string, deadline: MadelineProtoTransferDeadline}  $claim
      * @param  callable(ResumableUpload, TelegramConnection): T  $action
      * @return T
      */

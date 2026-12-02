@@ -4,6 +4,7 @@ use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\Hash;
@@ -18,10 +19,11 @@ if (getenv('ROXI_QA_TUS') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'synthetic'
 }
 if (($argv[1] ?? '') === 'seed') {
     $rows = [];
+    $systemAccount = getenv('ROXI_QA_TUS_RECOVERY') === '1' ? TelegramAccount::factory()->system()->create() : null;
     foreach (['contents_and_metadata', 'none'] as $mode) {
         $password = bin2hex(random_bytes(24));
         $user = User::factory()->create(['password' => Hash::make($password)]);
-        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => $mode]);
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => $mode, ...($systemAccount ? ['telegram_account_id' => $systemAccount->id] : [])]);
         $rows[] = ['credentials' => ['email' => $user->email, 'password' => $password],
             'identity' => ['connectionId' => $connection->id, 'userId' => $user->id]];
     }
@@ -30,10 +32,15 @@ if (($argv[1] ?? '') === 'seed') {
     if (File::query()->exists() || FileOperation::query()->exists()) {
         throw new RuntimeException('Candidate ingress unexpectedly created a file or operation.');
     }
-    echo json_encode(ResumableUpload::query()->get(['id', 'state', 'offset', 'length', 'checksum', 'protected_metadata', 'encryption_header'])->map(fn ($upload) => [
+    echo json_encode(ResumableUpload::query()->get(['id', 'state', 'offset', 'length', 'checksum', 'protected_metadata', 'encryption_header', 'telegram_acked_bytes', 'telegram_state', 'telegram_file_id', 'telegram_part_digests', 'telegram_pending_digest', 'telegram_lease_token', 'telegram_lease_expires_at', 'telegram_attempts', 'telegram_error'])->map(fn ($upload) => [
         'id' => $upload->id, 'state' => $upload->state, 'offset' => $upload->offset,
         'length' => $upload->length, 'checksum' => $upload->checksum,
         'protected_metadata' => $upload->protected_metadata, 'encryption_header' => $upload->encryption_header,
+        'acked' => $upload->telegram_acked_bytes, 'telegram_state' => $upload->telegram_state,
+        'file_id' => $upload->telegram_file_id === null ? null : (string) $upload->telegram_file_id,
+        'digests' => $upload->telegram_part_digests, 'pending' => $upload->telegram_pending_digest,
+        'lease' => $upload->telegram_lease_token, 'lease_expires_at' => $upload->telegram_lease_expires_at?->toIso8601String(),
+        'attempts' => $upload->telegram_attempts, 'error' => $upload->telegram_error,
     ]), JSON_THROW_ON_ERROR);
 } else {
     throw new RuntimeException('Unknown QA operation.');

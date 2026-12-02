@@ -1564,3 +1564,59 @@ system-account native transport live QA, real PostgreSQL/worker
 crash/restart, expiry recovery, final digest/part revalidation,
 idempotent publication, atomic reservation conversion, cleanup and
 UI remain FILE-10D–F gates. No production flag opened.
+
+
+## FILE-10D.1 — Worker crash recovery
+
+The native part coordinator already reclaimed abandoned DB leases.
+Corrected a deadline window: the monotonic attempt deadline now
+starts when the claim is created, not when its consumer fiber
+eventually begins execution. It travels with the process-local claim;
+the persisted DB lease retains the existing extra 30-second grace.
+An already expired claim cannot initiate a transport call. Repeated
+abandoned claims consume the bounded attempt budget; exhaustion
+retains source, reservation and pending checkpoint rather than
+discarding bytes. No schema or environment setting change.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/Live/run-production-like.py --tus-recovery
+```
+
+Opt-in isolated real-service harness: actual PostgreSQL/Redis,
+Octane HTTP, session/CSRF, existing TelegramQueueConsumer,
+real WorkerLock and native forwarding action. Only temporary
+part transport substituted with a private disk-backed remote store
+and fsynced call journal. Actual client WebCrypto generated
+1,048,689 ciphertext bytes and encrypted metadata. No real Telegram
+traffic, session, sendMedia or main application resources.
+The first worker acknowledged part 0; after the destination accepted
+part 1 but before the DB ACK, the launcher SIGKILLed its exact child
+process. DB cursor retained 524,288 bytes, same file ID, pending
+digest, one attempt, live lease. A premature replacement was denied
+by the Redis worker lock. Authenticated browser finished the final
+ingress chunk while worker down; foreign HEAD/DELETE denied.
+Real cache TTL (5s fixture) and DB lease (10s timeout + 30s grace)
+expired naturally; no forced lock release, timestamp edit or simulated
+time. Replacement initially did not replay the still-leased part.
+After expiry it replayed part 1 with identical ID/index/digest and
+sent final part 2. Journal [0,1,1,2], exactly 3 unique remote parts,
+different worker PIDs, zero replay of acknowledged part 0.
+Final DB cursor/digests and SHA-256 matched; reconstructed ciphertext
+and protected metadata authenticated by actual client crypto.
+Spool retained until explicit owner termination, reservation removed,
+no File/FileOperation rows. Worker drained normally; successful
+private sandbox removed. Final recovery scenario 44.348s, full
+launcher 59.75s exit 0. First harness attempt failed during rapid
+HEAD polling; slowing polling below the actual route throttle
+resolved the harness failure, without changing application limits.
+This is a real process crash with synthetic transport, not real
+Telegram's retention or replay guarantee. Live failure/restart and
+generation recovery remain D.2/D.6. Prior live C evidence remains valid.
+
+Targeted 30 tests/346 assertions; complete PHPUnit 880 tests
+(871 passed, 9 skipped), 7,840 assertions; isolated PostgreSQL HTTP
+kernel 62 tests/1,355 assertions; 23 independent PostgreSQL checks;
+targeted PHPStan and Pint passed. Local worker restarted after
+idle/disabled gates verified, other services remain active,
+HTTPS health 200 with certificate verification, Horizon running.
+All candidate gates remain disabled. No new dependency or migration.
