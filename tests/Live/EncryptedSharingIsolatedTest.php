@@ -516,6 +516,7 @@ class EncryptedSharingIsolatedTest extends TestCase
             'resumable-upload.part_timeout_seconds' => 180]);
         $session = new QaMtprotoSession($state);
         $changeRoute = getenv('ROXI_QA_ROUTE_CHANGE') === '1';
+        $expiry = getenv('ROXI_QA_EXPIRY') === '1';
         $interrupt = getenv('ROXI_QA_WORKER_INTERRUPT') === '1';
         $repeated = getenv('ROXI_QA_REPEATED') === '1';
         $outage = getenv('ROXI_QA_OUTAGE') === '1';
@@ -731,6 +732,50 @@ class EncryptedSharingIsolatedTest extends TestCase
             }
             $this->assertSame(strlen($bytes), $upload->telegram_acked_bytes);
             $this->assertSame([hash('sha256', substr($bytes, 0, $part)), hash('sha256', substr($bytes, $part))], $upload->telegram_part_digests);
+
+            if ($expiry) {
+                // Use the minimum supported local age, real wall-clock time,
+                // and actual Telegram ACKs; never edit a persisted timestamp.
+                config(['resumable-upload.generation_max_age_seconds' => 60]);
+                $original = $upload->fresh();
+                $this->assertSame('received', $original->state);
+                $this->assertSame($original->length, $original->offset);
+                $this->assertNotNull($original->telegram_started_at);
+                $deadline = new TimeoutCancellation(75);
+                while ($original->telegram_started_at->gt(now()->subSeconds(60))) {
+                    \Amp\delay(0.5, cancellation: $deadline);
+                }
+                fwrite(STDERR, "QA natural local generation expiry reached; replaying fully committed source.\n");
+                $this->app->forgetInstance(TelegramQueueConsumer::class);
+                $worker = app(TelegramQueueConsumer::class);
+                $deadline = new TimeoutCancellation(300);
+                do {
+                    $worker->tick();
+                    while (! $worker->isDrained()) {
+                        \Amp\delay(0.1, cancellation: $deadline);
+                    }
+                    $upload->refresh();
+                    if ($upload->telegram_state === 'failed' || ($upload->telegram_state === 'parts_ready'
+                        && $upload->telegram_generation > $original->telegram_generation)) {
+                        break;
+                    }
+                    \Amp\delay(0.5, cancellation: $deadline);
+                } while (true);
+                $this->assertSame('parts_ready', $upload->telegram_state, $upload->telegram_error ?? 'Expired generation replay failed.');
+                $this->assertSame($original->telegram_generation + 1, $upload->telegram_generation);
+                $this->assertSame('generation_expired', $upload->telegram_generation_reason);
+                $this->assertNotSame($original->telegram_file_id, $upload->telegram_file_id);
+                $this->assertSame($original->telegram_route, $upload->telegram_route);
+                $this->assertSame($original->telegram_self_id, $upload->telegram_self_id);
+                $this->assertSame($original->offset, $upload->offset);
+                $this->assertSame($original->checksum, $upload->checksum);
+                $this->assertSame($original->telegram_source_digests, $upload->telegram_source_digests);
+                $this->assertSame($original->telegram_part_digests, $upload->telegram_part_digests);
+                $this->assertSame($original->length, $upload->telegram_acked_bytes);
+                $this->assertTrue($original->expires_at->equalTo($upload->expires_at));
+                $id = $upload->telegram_file_id;
+                fwrite(STDERR, "QA real generation replay completed without any new ingress.\n");
+            }
 
             // Verify server-side reassembly with uploadMedia only. No chat
             // message, no file/operation row, no production finalization.

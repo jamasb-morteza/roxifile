@@ -44,6 +44,7 @@ case "${1:-}" in
                 --fixture=pipeline-crash) pipeline=7; personal=1; filter_args=(--filter test_pipeline_real_part_process_crash) ;;
                 --fixture=pipeline-publication) pipeline=6; personal=1; filter_args=(--filter 'test_pipeline_worker_reconciles_real_publication') ;;
                 --fixture=pipeline-publication-interrupted) pipeline=6; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_reconciles_real_publication') ;;
+                --fixture=pipeline-worker-expiry) pipeline=5; personal=1; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-worker-route-change) pipeline=5; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-worker-outage) pipeline=5; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-worker-repeated) pipeline=5; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
@@ -57,7 +58,7 @@ case "${1:-}" in
                 --fixture=personal-interrupted-upload) personal=1; interrupt_direction=upload; filter_args=(--filter 'test_personal_ipc_roundtrip') ;;
                 --fixture=personal-interrupted-download) personal=1; interrupt_direction=download; filter_args=(--filter 'test_personal_ipc_roundtrip') ;;
                 --fixture=interrupted-upload) interrupt_direction=upload; filter_args=(--filter 'multi-chunk-with-failure-retry-and-expiry') ;;
-                *) echo "Invalid fixture; choose empty, small, multi-chunk, large, interrupted-download, interrupted-upload, personal-interrupted-upload, personal-interrupted-download, personal-cleanup, pipeline, pipeline-parts, pipeline-restart, pipeline-benchmark, pipeline-worker, pipeline-worker-interrupted, pipeline-worker-repeated, pipeline-worker-outage, pipeline-worker-route-change, pipeline-publication, pipeline-publication-interrupted or pipeline-crash." >&2; exit 2 ;;
+                *) echo "Invalid fixture; choose empty, small, multi-chunk, large, interrupted-download, interrupted-upload, personal-interrupted-upload, personal-interrupted-download, personal-cleanup, pipeline, pipeline-parts, pipeline-restart, pipeline-benchmark, pipeline-worker, pipeline-worker-interrupted, pipeline-worker-repeated, pipeline-worker-outage, pipeline-worker-expiry, pipeline-worker-route-change, pipeline-publication, pipeline-publication-interrupted or pipeline-crash." >&2; exit 2 ;;
             esac
         fi
         qa_session="$(php -r 'echo posix_getpwuid(posix_geteuid())["dir"];')/.local/share/roxifile-sharing-qa"
@@ -73,7 +74,7 @@ case "${1:-}" in
         if [[ "${2:-}" == --fixture=large ]]; then time_limit=2800s; fi
         tests=(tests/Live/EncryptedSharingIsolatedTest.php)
         ;;
-    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|large|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup|pipeline|pipeline-parts|pipeline-restart|pipeline-benchmark|pipeline-worker|pipeline-worker-interrupted|pipeline-worker-repeated|pipeline-worker-outage|pipeline-worker-route-change|pipeline-publication|pipeline-publication-interrupted|pipeline-crash]]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|large|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup|pipeline|pipeline-parts|pipeline-restart|pipeline-benchmark|pipeline-worker|pipeline-worker-interrupted|pipeline-worker-repeated|pipeline-worker-outage|pipeline-worker-expiry|pipeline-worker-route-change|pipeline-publication|pipeline-publication-interrupted|pipeline-crash]]" >&2; exit 2 ;;
 esac
 root=$(mktemp -d /tmp/roxifile-sharing-qa.XXXXXXXX)
 cleanup() {
@@ -97,7 +98,7 @@ env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root/tmp" \
     APP_BASE_PATH="$root" LARAVEL_STORAGE_PATH="$root/storage" \
     APP_ENV=testing APP_KEY="base64:$key" APP_DEBUG=false APP_URL=http://127.0.0.1 \
     ROXIFILE_OFFLINE_INSTANCE_ID="$instance" ROXI_SHARING_QA_ROOT="$root" \
-    ROXI_QA_ROUTE_CHANGE="$([[ "${2:-}" == --fixture=pipeline-worker-route-change ]] && echo 1 || echo 0)" ROXI_QA_OUTAGE="$([[ "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_REPEATED="$([[ "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_WORKER_INTERRUPT="$([[ "${2:-}" == --fixture=pipeline-worker-interrupted || "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_TRANSPORT="$mode" ROXI_QA_PIPELINE="$pipeline" ROXI_QA_PERSONAL="$personal" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_COMPARE_PROXY_PORT="$comparison" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
+    ROXI_QA_EXPIRY="$([[ "${2:-}" == --fixture=pipeline-worker-expiry ]] && echo 1 || echo 0)" ROXI_QA_ROUTE_CHANGE="$([[ "${2:-}" == --fixture=pipeline-worker-route-change ]] && echo 1 || echo 0)" ROXI_QA_OUTAGE="$([[ "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_REPEATED="$([[ "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_WORKER_INTERRUPT="$([[ "${2:-}" == --fixture=pipeline-worker-interrupted || "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_TRANSPORT="$mode" ROXI_QA_PIPELINE="$pipeline" ROXI_QA_PERSONAL="$personal" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_COMPARE_PROXY_PORT="$comparison" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
     APP_CONFIG_CACHE="$root/bootstrap/cache/config.testing.php" \
     APP_ROUTES_CACHE="$root/bootstrap/cache/routes.php" APP_EVENTS_CACHE="$root/bootstrap/cache/events.php" \
     APP_PACKAGES_CACHE="$root/bootstrap/cache/packages.php" APP_SERVICES_CACHE="$root/bootstrap/cache/services.php" \
