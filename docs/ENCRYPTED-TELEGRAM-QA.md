@@ -2336,3 +2336,10 @@ system-account and larger finalization. All candidate gates off.
 ### FILE-10D.6.6 — Local generation expiration (2026-12-02)
 
 - `--fixture=pipeline-worker-expiry`: 83.36s, 33 assertions, exit 0. Fully received source and real ACKs; naturally elapsed minimum 60-second local generation age without editing timestamps. New file ID/generation, unchanged route, identity, ingress offset, source and ACK digests, checksum and reservation expiry. Actual remote reassembly and downloaded SHA-256 verified; no publication. This does not establish actual server-side Telegram part expiration.
+
+### FILE-10D.6.8 — Internal security hardening (2026-12-02)
+
+- Retry POST now uses the same bounded empty-body reader as tus creation; oversized/malformed Content-Length may be rejected earlier by Laravel with 413. Reserved publication random ID is retained on eligible temporary-part retry; any actual send marker, document, candidate message, MIME or confirmed receipt blocks retry. Existing ownership, destination, expiration, lease and spool checks remain mandatory.
+- New negative HTTP cases cover body, publication state, expired reservation, disabled flags, changed destination and truncated source. Real independent PostgreSQL processes verify competing owner retries, subsequent competing worker claim, preserved random ID, lease fencing and deferred retirement. This uses synthetic transport/state fixtures, not a new live publication test.
+- Targeted PHPUnit: 94 tests, 997 assertions; private PostgreSQL 18.7 HTTP kernel: 87 tests, 1,850 assertions; independent PostgreSQL process checks: 25 passed. Combined launcher exit 0 (56.55s). Pint and diff checks passed.
+- Internal candidate validation only. Independent penetration review, real publication crash, actual remote expiry, system-account transport and outstanding large-file tests remain release gates. No production flag or worker change.

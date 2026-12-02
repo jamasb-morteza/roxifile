@@ -52,6 +52,12 @@ class TusUploadRequest extends FormRequest
         return new CreateResumableUploadData($length, $connection, $directory, $name, $raw);
     }
 
+    public function requireEmptyBody(): void
+    {
+        $this->requireProtocol();
+        $this->boundedBody(0);
+    }
+
     public function offset(): int
     {
         return $this->unsigned($this->header('Upload-Offset'));

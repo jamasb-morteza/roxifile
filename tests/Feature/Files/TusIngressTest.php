@@ -107,6 +107,64 @@ class TusIngressTest extends TestCase
         $this->terminate($url)->assertNoContent();
     }
 
+    public function test_retry_body_is_bounded_and_reserved_publication_identity_is_preserved(): void
+    {
+        config(['resumable-upload.forward_enabled' => true]);
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $row = ResumableUpload::query()->sole();
+        $row->forceFill(['telegram_state' => 'failed', 'telegram_error' => 'timeout',
+            'telegram_attempts' => 5, 'publication_random_id' => 12345])->save();
+        $retry = fn (array $headers = [], string $body = '') => $this->call('POST', $url.'/retry', [], [], [],
+            ['HTTP_TUS_RESUMABLE' => '1.0.0', ...$headers], $body);
+        $retry(['CONTENT_LENGTH' => '999999999'])->assertStatus(413);
+        $retry(['CONTENT_LENGTH' => 'invalid'])->assertStatus(413);
+        $retry([], 'x')->assertStatus(400);
+        $retry(['CONTENT_LENGTH' => '0'], 'x')->assertStatus(400);
+        $this->assertSame(5, $row->fresh()->telegram_attempts);
+        $row->forceFill(['publication_candidate_message_id' => 123])->save();
+        $retry()->assertConflict();
+        $row->forceFill(['publication_candidate_message_id' => null, 'publication_started_at' => now()])->save();
+        $retry()->assertConflict();
+        $row->forceFill(['publication_started_at' => null, 'publication_document_id' => 456])->save();
+        $retry()->assertConflict();
+        $row->forceFill(['publication_document_id' => null, 'publication_mime' => 'application/octet-stream'])->save();
+        $retry()->assertConflict();
+        $row->forceFill(['publication_mime' => null])->save();
+        $retry()->assertNoContent();
+        $this->assertSame(12345, $row->fresh()->publication_random_id);
+        $this->assertSame(0, $row->fresh()->telegram_attempts);
+        $this->terminate($url)->assertNoContent();
+    }
+
+    public function test_retry_rejects_expired_revoked_disabled_and_missing_source(): void
+    {
+        config(['resumable-upload.forward_enabled' => true]);
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $row = ResumableUpload::query()->sole();
+        $row->forceFill(['telegram_state' => 'failed', 'telegram_error' => 'network', 'telegram_attempts' => 5])->save();
+        $retry = fn () => $this->call('POST', $url.'/retry', [], [], [], ['HTTP_TUS_RESUMABLE' => '1.0.0'], '');
+        $expiry = $row->expires_at;
+        $row->forceFill(['expires_at' => now()->subSecond()])->save();
+        $retry()->assertGone();
+        $row->forceFill(['expires_at' => $expiry])->save();
+        config(['resumable-upload.forward_enabled' => false]);
+        $retry()->assertNotFound();
+        config(['resumable-upload.forward_enabled' => true, 'resumable-upload.allow_plaintext' => false]);
+        $retry()->assertForbidden();
+        config(['resumable-upload.allow_plaintext' => true]);
+        $chat = $this->connection->chat_id;
+        $this->connection->update(['chat_id' => $chat + 1]);
+        $retry()->assertConflict();
+        $this->connection->update(['chat_id' => $chat]);
+        file_put_contents($this->spoolPath($row).'/payload', 'abc');
+        $retry()->assertServerError();
+        $this->assertSame(5, $row->fresh()->telegram_attempts);
+        $this->assertSame('failed', $row->fresh()->telegram_state);
+        $this->terminate($url)->assertNoContent();
+    }
+
     public function test_create_head_patch_resume_and_terminate(): void
     {
         $this->call('OPTIONS', '/files/tus')->assertNoContent()->assertHeader('Tus-Version', '1.0.0');

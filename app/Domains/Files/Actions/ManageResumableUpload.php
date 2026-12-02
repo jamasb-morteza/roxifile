@@ -146,7 +146,9 @@ final class ManageResumableUpload
                 && in_array($upload->telegram_error, ['timeout', 'network', 'attempts_exhausted'], true)
                 && $upload->publication_started_at === null
                 && $upload->publication_document_id === null
-                && $upload->publication_random_id === null
+                // A reserved random ID alone is not a send marker.
+                && $upload->publication_candidate_message_id === null
+                && $upload->publication_mime === null
                 && $upload->publication_file_id === null
                 && $upload->publication_message_id === null
                 && $upload->telegram_lease_token === null

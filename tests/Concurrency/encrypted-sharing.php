@@ -98,6 +98,13 @@ function runOperation(array $job): array
 
             return ['status' => $claim === null ? 409 : 200];
         }
+        if ($job['kind'] === 'tus-retry') {
+            config(['resumable-upload.enabled' => true, 'resumable-upload.allow_plaintext' => true,
+                'resumable-upload.forward_enabled' => true]);
+            app(ManageResumableUpload::class)->retryForwarding(User::findOrFail($job['user']), $job['upload']);
+
+            return ['status' => 204];
+        }
         if (in_array($job['kind'], ['tus-create', 'tus-patch'], true)) {
             config(['resumable-upload.allow_plaintext' => true, 'resumable-upload.max_global_bytes' => 10]);
             $action = app(ManageResumableUpload::class);
@@ -524,5 +531,24 @@ $ready->refresh()->forceFill(['telegram_lease_expires_at' => now()->subSecond()]
 $action->expire($ready->id);
 check(ResumableUpload::query()->count() === 0, 'Publication preflight reservation cleanup failed.');
 pass('real native publication: exactly one competing claim and stable random ID after abandoned lease');
+
+// Owner retry is serialized with other retries and fresh worker claims.
+$failed = $action->create($user, new CreateResumableUploadData(8, $upload->telegram_connection_id, null, 'retry.bin', ''));
+$action->append($user, $failed->id, 0, 'abcdefgh');
+$failed->refresh()->forceFill(['telegram_state' => 'failed', 'telegram_error' => 'timeout',
+    'telegram_attempts' => 5, 'publication_random_id' => 98765])->save();
+$retryJob = ['kind' => 'tus-retry', 'user' => $user->id, 'upload' => $failed->id];
+$ownerLock = fn () => User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+check(race([$retryJob, $retryJob], $ownerLock) === [204, 409], 'Concurrent owner retry reset budget twice.');
+check($failed->fresh()->telegram_attempts === 0 && $failed->fresh()->publication_random_id === 98765, 'Retry changed reserved publication identity.');
+check(race([$retryJob, $claimJob], fn () => ResumableUpload::query()->whereKey($failed->id)->lockForUpdate()->firstOrFail()) === [200, 409], 'Retry bypassed claimed part state.');
+$failed->refresh();
+check($failed->telegram_attempts === 1 && $failed->telegram_lease_token !== null, 'Retry reset a new worker lease.');
+$action->terminate($user, $failed->id);
+check($failed->fresh()->state === 'retiring' && file_exists($private.'/tus-spool/'.$failed->id.'/payload'), 'Retirement removed retried source under lease.');
+$failed->fresh()->forceFill(['telegram_lease_expires_at' => now()->subSecond()])->save();
+$action->expire($failed->id);
+check(ResumableUpload::query()->count() === 0, 'Retry reservation cleanup failed.');
+pass('real native retry: competing owners, worker lease fencing and deferred retirement');
 
 echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;

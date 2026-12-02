@@ -55,8 +55,7 @@ final class TusUploadController
 
     public function retry(TusUploadRequest $request, string $upload): Response
     {
-        $request->requireProtocol();
-        abort_unless($request->getContent() === '', 400);
+        $request->requireEmptyBody();
         $record = $this->uploads->retryForwarding($request->user(), $upload);
 
         return response('', 204, $this->headers($record));
