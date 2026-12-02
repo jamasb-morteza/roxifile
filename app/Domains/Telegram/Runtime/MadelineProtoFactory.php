@@ -186,7 +186,29 @@ class MadelineProtoFactory
         $deadline->throwIfRequested();
     }
 
-    private function reconnectRoute(Connection $settings): string
+    /** Stop only an authenticated, previously fenced orphan; never attach an auto-reconnecting client. */
+    public function stopDirtyPersonal(array $config, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, callable $assertOwnership): void
+    {
+        $expected = $this->buildPersonal($config, $session)->getConnection();
+        (new DirtyPersonalIpcRecovery)->stop($session, $expectedSelf, $deadline, $assertOwnership,
+            fn (Settings $actual): bool => hash_equals($this->reconnectRoute($expected), $this->reconnectRoute($actual->getConnection())));
+    }
+
+    public function verifyRecoveredPersonal(API $api, array $config, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity): void
+    {
+        $call = static fn (callable $rpc): mixed => MadelineProtoPartTransport::awaitIpcCall($rpc, $deadline, $activity);
+        $self = $call($api->getSelf(...));
+        $actual = $call($api->getSettings(...));
+        $expected = $this->buildPersonal($config, $session)->getConnection();
+        if (! $api->isIpc() || $call($api->getSessionName(...)) !== $session
+            || $call($api->getAuthorization(...)) !== API::LOGGED_IN || ! is_array($self)
+            || ($self['id'] ?? null) !== $expectedSelf || ($self['bot'] ?? false)
+            || ! $actual instanceof Settings || ! hash_equals($this->reconnectRoute($expected), $this->reconnectRoute($actual->getConnection()))) {
+            throw new RuntimeException('Recovered personal IPC identity or route mismatch.');
+        }
+    }
+
+    protected function reconnectRoute(Connection $settings): string
     {
         return hash('sha256', serialize([$settings->getProxies(), $settings->getRetry(), $settings->getProtocol(),
             $settings->getTransport(), $settings->getIpv6(), $settings->getTestMode(), $settings->getObfuscated()]));

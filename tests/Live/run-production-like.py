@@ -23,6 +23,7 @@ parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--tus-live-recovery", action="store_true")
 parser.add_argument("--tus-dirty-recovery", action="store_true")
+parser.add_argument("--tus-auto-dirty-recovery", action="store_true")
 parser.add_argument("--tus-generation", action="store_true")
 parser.add_argument("--tus-publication", action="store_true")
 parser.add_argument("--tus-cleanup", action="store_true")
@@ -30,6 +31,8 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_auto_dirty_recovery:
+    args.tus_dirty_recovery = True
 if args.tus_dirty_recovery:
     args.tus_live_recovery = True
 if args.tus_live_recovery:
@@ -190,6 +193,8 @@ try:
             env.update(ROXI_QA_TUS_LIVE_RECOVERY="1", ROXI_QA_PERSONAL="1", ROXI_QA_PIPELINE="7", ROXI_TUS_PART_TIMEOUT_SECONDS="90", ROXI_TUS_AUTO_RECONNECT_ENABLED="true")
         if args.tus_dirty_recovery:
             env.update(ROXI_QA_TUS_DIRTY_RECOVERY="1")
+        if args.tus_auto_dirty_recovery:
+            env.update(ROXI_TUS_AUTO_DIRTY_RECOVERY_ENABLED="true", ROXI_QA_TUS_AUTO_DIRTY_RECOVERY="1")
         if args.tus_generation:
             env.update(ROXI_QA_TUS_GENERATION="1")
         if args.tus_publication:

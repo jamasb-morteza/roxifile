@@ -18,6 +18,7 @@ PART = 512 * 1024
 def recover_tus(root, env, origin, run, start, wait_for):
     live = env.get("ROXI_QA_TUS_LIVE_RECOVERY") == "1"
     dirty = live and env.get("ROXI_QA_TUS_DIRTY_RECOVERY") == "1"
+    automatic = dirty and env.get("ROXI_QA_TUS_AUTO_DIRTY_RECOVERY") == "1"
     check(env.get("ROXI_QA_TUS_RECOVERY") == "1"
           and env.get("ROXI_QA_TRANSPORT") == ("live" if live else "synthetic")
           and env.get("DB_HOST") == str(root/"pg-socket"), "Private synthetic recovery required")
@@ -272,7 +273,7 @@ def recover_tus(root, env, origin, run, start, wait_for):
             wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,180 if live else 15,"Replacement worker")
             check(head()==(len(ciphertext),PART,"forwarding"),"Replacement did not respect live DB lease")
             check((root/"remote-calls.jsonl").read_text().splitlines()==calls_before,"Replay began before lease expiration")
-            if dirty:
+            if dirty and not automatic:
                 wait_for(lambda:(root/"dirty-worker-paused").is_file(),replacement,240,"Dirty session blocked by live vendor lock")
                 deferred=inspect()
                 check(deferred["telegram_state"]=="retrying" and deferred["error"]=="session_busy"
@@ -292,6 +293,8 @@ def recover_tus(root, env, origin, run, start, wait_for):
                 time.sleep(5 if live else 1)
                 return head()==(len(ciphertext),len(ciphertext),"parts_ready")
             wait_for(complete,replacement,300 if live else 55,"Recovered acknowledged cursor")
+            if automatic:
+                check((root/"automatic-dirty-recovered").is_file() and not (root/"dirty-worker-paused").exists(), "Automatic shutdown not verified")
             done=inspect()
             digests=[hashlib.sha256(ciphertext[i:i+PART]).hexdigest() for i in range(0,len(ciphertext),PART)]
             check(done["file_id"]==first["file_id"] and done["digests"]==digests and done["pending"] is None
@@ -327,7 +330,7 @@ def recover_tus(root, env, origin, run, start, wait_for):
                   "unique_parts":len(remote),"worker_sigkill":True,"cache_lock_fenced":True,
                   "db_lease_fenced":True,"new_worker":True,"sha256":True,"client_decrypt":True,
                   "cleanup":True,"transport":"live" if live else "synthetic",
-                  "dirty_handoff":dirty,"operator_shutdown":dirty}),flush=True)
+                  "dirty_handoff":dirty,"operator_shutdown":dirty and not automatic,"automatic_shutdown":automatic}),flush=True)
         finally:
             (root/"stop").touch()
     finally:

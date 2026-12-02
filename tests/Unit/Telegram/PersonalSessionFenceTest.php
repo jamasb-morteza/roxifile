@@ -237,4 +237,69 @@ final class PersonalSessionFenceTest extends TestCase
         $fence->finish(false);
         $this->assertTrue(PersonalSessionFence::exists($session));
     }
+
+    public function test_dirty_recovery_requires_exclusive_owner_and_confirmed_daemon_exit(): void
+    {
+        $session = $this->session();
+        [$worker, $pipes] = $this->child('
+            (new App\Domains\Telegram\Runtime\PersonalSessionFence($argv[1]))->begin();
+            echo "ready\n"; fflush(STDOUT); fgets(STDIN);
+        ', $session);
+        [$daemon, $daemonPipes] = $this->daemon($session);
+        $next = new PersonalSessionFence($session);
+        try {
+            $next->recoverDirty(fn () => $this->fail('Live owner bypassed.'));
+            $this->fail('Live owner admitted.');
+        } catch (PersonalSessionBusy) {
+            $this->assertTrue(true);
+        }
+        $this->stop($worker, $pipes, true);
+        $activity = new PersonalSessionActivity($next);
+        $this->assertTrue($activity->recoverDirty(function () use ($session, $activity, $daemon, $daemonPipes): void {
+            $this->assertBusy(new PersonalSessionFence($session));
+            try {
+                $activity->enter();
+                $this->fail('Activity entered during recovery.');
+            } catch (PersonalSessionBusy) {
+                $this->assertTrue(true);
+            }
+            $this->stop($daemon, $daemonPipes);
+        }));
+        $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
+        $activity->enter()();
+        $this->assertSame("clean\n", file_get_contents($session.'.roxi-activity'));
+        $this->assertFalse($activity->recoverDirty(fn () => $this->fail('Second shutdown.')));
+    }
+
+    public function test_untracked_daemon_cannot_be_automatically_stopped(): void
+    {
+        $session = $this->session();
+        $this->daemon($session);
+        $this->expectException(PersonalSessionBusy::class);
+        (new PersonalSessionFence($session))->recoverDirty(fn () => $this->fail('Untracked shutdown.'));
+    }
+
+    public function test_failed_shutdown_postcondition_quarantines_and_preserves_marker(): void
+    {
+        $session = $this->session();
+        file_put_contents($session.'.roxi-activity', "active\n");
+        chmod($session.'.roxi-activity', 0600);
+        $this->daemon($session);
+        $activity = new PersonalSessionActivity(new PersonalSessionFence($session));
+        try {
+            $activity->recoverDirty(static fn () => null);
+            $this->fail('Daemon still owns vendor lock.');
+        } catch (PersonalSessionBusy) {
+            $this->assertTrue(true);
+        }
+        try {
+            $activity->recoverDirty(fn () => $this->fail('Quarantine bypass.'));
+            $this->fail('Quarantine not enforced.');
+        } catch (PersonalSessionBusy) {
+            $this->assertTrue(true);
+        }
+        $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
+        $this->expectException(\App\Domains\Telegram\Runtime\RuntimeNotAvailable::class);
+        $activity->enter();
+    }
 }

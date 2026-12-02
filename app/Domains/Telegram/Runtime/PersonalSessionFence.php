@@ -47,7 +47,21 @@ final class PersonalSessionFence
         }
     }
 
-    private function acquire(): void
+    /**
+     * Only an explicitly dirty, previously adopted session may be recovered.
+     * Hold the non-expiring owner lock throughout the callback and vendor-lock
+     * verification. A legacy daemon without a marker is never stopped.
+     */
+    public function recoverDirty(callable $recover): bool
+    {
+        if ($this->owner !== null) {
+            return false;
+        }
+
+        return $this->acquire($recover);
+    }
+
+    private function acquire(?callable $recover = null): bool
     {
         if (isset(self::$owners[$this->session])) {
             throw new PersonalSessionBusy;
@@ -77,11 +91,28 @@ final class PersonalSessionFence
             }
             // First adoption of an existing daemon is also unproven. A
             // previously clean, cooperating owner is the only fast handoff.
+            $recovered = false;
             if ($state !== "clean\n" && ! self::daemonStopped($this->session)) {
-                throw new PersonalSessionBusy;
+                if ($state !== "active\n" || $recover === null) {
+                    throw new PersonalSessionBusy;
+                }
+                // Reserve in-process ownership before the asynchronous
+                // shutdown so another fiber cannot enter during recovery.
+                self::$owners[$this->session] = $this;
+                try {
+                    $recover();
+                    if (! self::daemonStopped($this->session)) {
+                        throw new PersonalSessionBusy;
+                    }
+                    $recovered = true;
+                } finally {
+                    unset(self::$owners[$this->session]);
+                }
             }
             $this->owner = $lock;
             self::$owners[$this->session] = $this;
+
+            return $recovered;
         } catch (Throwable $error) {
             fclose($lock);
             throw $error;

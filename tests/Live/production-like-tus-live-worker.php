@@ -42,6 +42,7 @@ $heartbeat = EventLoop::repeat(1, static function () use ($lock): void {
 });
 $resume = in_array('--resume', $argv, true);
 $dirty = getenv('ROXI_QA_TUS_DIRTY_RECOVERY') === '1';
+$automatic = getenv('ROXI_QA_TUS_AUTO_DIRTY_RECOVERY') === '1';
 try {
     $state = getenv('ROXI_QA_SESSION_ROOT');
     QaMtprotoSession::assertPrivateDirectory($state);
@@ -72,6 +73,25 @@ try {
             $this->qa = $qa;
 
             return $api;
+        }
+
+        public function buildPersonal(array $config, string $session): \danog\MadelineProto\Settings
+        {
+            if ($session !== $this->allowed) {
+                throw new RuntimeException('Unexpected QA session.');
+            }
+            $qa = json_decode(file_get_contents(dirname($session).'/config.json'), true, flags: JSON_THROW_ON_ERROR);
+            if ($qa['account_id'] !== $this->self || ! hash_equals($qa['protected_username_hash'], getenv('ROXI_QA_PROTECTED_USERNAME_HASH'))) {
+                throw new RuntimeException('Unexpected QA identity.');
+            }
+
+            return (new \danog\MadelineProto\Settings)->setConnection(QaMtprotoSession::networkSettings($qa['proxy_port']));
+        }
+
+        public function stopDirtyPersonal(array $config, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, callable $assertOwnership): void
+        {
+            parent::stopDirtyPersonal($config, $session, $expectedSelf, $deadline, $assertOwnership);
+            touch(ProductionLikeIsolation::root().'/automatic-dirty-recovered');
         }
 
         public function qa(): QaMtprotoSession
@@ -173,15 +193,15 @@ try {
     $app->instance(MadelineProtoPartTransport::class, $transport);
     $app->forgetInstance(TelegramQueueConsumer::class);
     $consumer = app(TelegramQueueConsumer::class);
-    $tick = EventLoop::repeat(0.05, static function () use ($consumer, $root, $dirty, $resume): void {
-        if ($dirty && $resume && is_file($root.'/dirty-worker-paused') && ! is_file($root.'/dirty-daemon-stopped')) {
+    $tick = EventLoop::repeat(0.05, static function () use ($consumer, $root, $dirty, $resume, $automatic): void {
+        if ($dirty && ! $automatic && $resume && is_file($root.'/dirty-worker-paused') && ! is_file($root.'/dirty-daemon-stopped')) {
             return;
         }
         $consumer->tick();
     });
     touch($root.($resume ? '/recovery-worker-ready' : '/initial-worker-ready'));
     while (! is_file($root.'/stop')) {
-        if ($dirty && $resume && ! is_file($root.'/dirty-worker-paused') && $consumer->isDrained()) {
+        if ($dirty && ! $automatic && $resume && ! is_file($root.'/dirty-worker-paused') && $consumer->isDrained()) {
             $row = ResumableUpload::query()->sole();
             if ($row->telegram_error === 'session_busy') {
                 if ($row->telegram_state !== 'retrying' || file_get_contents($name.'.roxi-activity') !== "active\n"

@@ -31,7 +31,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
 
     private function activity(string $sessionName): PersonalSessionActivity
     {
-        return $this->activities[$sessionName] ??= (config('resumable-upload.auto_reconnect_enabled') || PersonalSessionFence::exists($sessionName))
+        return $this->activities[$sessionName] ??= (config('resumable-upload.auto_reconnect_enabled') || config('resumable-upload.auto_dirty_recovery_enabled') || PersonalSessionFence::exists($sessionName))
             ? new PersonalSessionActivity(new PersonalSessionFence($sessionName), static function (): void {
                 if (RoxiEventHandler::$stopRequested || RoxiEventHandler::$lock === null || ! RoxiEventHandler::$lock->refresh()) {
                     throw new RuntimeNotAvailable('Personal IPC worker runtime not available.');
@@ -272,6 +272,22 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
         // Publication/reconciliation never initiates a restart or send replay.
         $eligible = $expectedSelf !== null && $expectedSelf > 0 && $deadline !== null
             && config('resumable-upload.auto_reconnect_enabled');
+        $recoveredDirty = false;
+        if ($expectedSelf !== null && $expectedSelf > 0 && $deadline !== null
+            && config('resumable-upload.auto_dirty_recovery_enabled')) {
+            $recoveredDirty = $activity->recoverDirty(function () use ($sessionName, $expectedSelf, $deadline): void {
+                $assertOwnership = static function (): void {
+                    if (RoxiEventHandler::$stopRequested || RoxiEventHandler::$lock === null || ! RoxiEventHandler::$lock->refresh()) {
+                        throw new RuntimeNotAvailable('Personal IPC worker runtime not available.');
+                    }
+                };
+                $config = config('telegram');
+                $config['proxy_config'] = $this->proxies[$sessionName] ?? null;
+                $assertOwnership();
+                $this->factory->stopDirtyPersonal($config, $sessionName, $expectedSelf, $deadline, $assertOwnership);
+                unset($this->sessions[$sessionName], $this->activeProxyHashes[$sessionName]);
+            });
+        }
         if ($eligible && ! RoxiEventHandler::$stopRequested && RoxiEventHandler::$lock !== null) {
             $activity->reconnectIfIdle(function () use ($sessionName, $expectedSelf, $deadline, $activity): void {
                 $assertOwnership = static function (): void {
@@ -287,7 +303,20 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
             throw new PersonalSessionBusy;
         }
         try {
-            $result = $this->withAuthenticatedSession($sessionName, $operation, temporaryPart: $eligible, deadline: $deadline);
+            $result = $this->withAuthenticatedSession($sessionName, function (API $api, PersonalSessionActivity $activity) use ($operation, $recoveredDirty, $sessionName, $expectedSelf, $deadline): mixed {
+                if ($recoveredDirty) {
+                    $config = config('telegram');
+                    $config['proxy_config'] = $this->proxies[$sessionName] ?? null;
+                    try {
+                        $this->factory->verifyRecoveredPersonal($api, $config, $sessionName, $expectedSelf, $deadline, $activity);
+                    } catch (Throwable $error) {
+                        $activity->quarantine();
+                        throw $error;
+                    }
+                }
+
+                return $operation($api, $activity);
+            }, temporaryPart: $eligible, deadline: $deadline);
             if ($eligible && $result) {
                 $activity->recovered();
             }

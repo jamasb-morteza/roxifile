@@ -73,6 +73,51 @@ final class PersonalSessionActivity
         };
     }
 
+    /**
+     * Cross-process recovery is distinct from an in-process reconnect.
+     * No activity may enter while the old daemon is being stopped.
+     */
+    public function recoverDirty(callable $recover): bool
+    {
+        if ($this->fence === null || $this->active !== 0 || $this->exclusive) {
+            return false;
+        }
+        if ($this->quarantined || $this->inhibited) {
+            throw new PersonalSessionBusy;
+        }
+        $this->assertOwnership?->__invoke();
+        $this->exclusive = true;
+        $started = false;
+        try {
+            return $this->fence->recoverDirty(function () use ($recover, &$started): void {
+                $started = true;
+                try {
+                    $recover();
+                    $this->assertOwnership?->__invoke();
+                } catch (Throwable $error) {
+                    // Unknown shutdown outcome: do not repeat it in this worker.
+                    $this->quarantined = true;
+                    $this->inhibitReconnect();
+                    throw $error;
+                }
+            });
+        } catch (Throwable $error) {
+            if ($started) {
+                $this->quarantined = true;
+                $this->inhibitReconnect();
+            }
+            throw $error;
+        } finally {
+            $this->exclusive = false;
+        }
+    }
+
+    public function quarantine(): void
+    {
+        $this->quarantined = true;
+        $this->inhibitReconnect();
+    }
+
     public function requestReconnect(): void
     {
         $this->pending = true;
