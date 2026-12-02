@@ -69,6 +69,7 @@ use App\Domains\Telegram\Http\Controllers\TelegramWorkerStatusController;
 use App\Domains\Telegram\Http\Controllers\UpdateBotCredentialsController;
 use App\Domains\Telegram\Http\Controllers\UpdateTelegramConnectionController;
 use App\Domains\Telegram\Http\Controllers\VerifyTelegramConnectionController;
+use App\Http\Middleware\ProtectSharingResponse;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use App\Http\Middleware\RequireVerifiedSharingAccount;
 use Illuminate\Auth\Middleware\RequirePassword;
@@ -202,7 +203,7 @@ Route::middleware(['auth'])->group(function (): void {
     Route::put('shares/{share}', [FileShareController::class, 'update'])->whereNumber('share')->name('shares.update');
     Route::delete('shares/{share}', [FileShareController::class, 'revoke'])->whereNumber('share')->name('shares.revoke');
     Route::get('shares/{share}/activity', [FileShareController::class, 'activity'])->whereNumber('share')->name('shares.activity');
-    Route::get('files', ListFilesController::class)->name('files.index');
+    Route::get('files', ListFilesController::class)->middleware(ProtectSharingResponse::class)->name('files.index');
     Route::get('saved-file-searches', [SavedFileSearchController::class, 'index'])->name('saved-file-searches.index');
     Route::post('saved-file-searches', [SavedFileSearchController::class, 'store'])->name('saved-file-searches.store');
     Route::put('saved-file-searches/{view}', [SavedFileSearchController::class, 'update'])->whereNumber('view')->name('saved-file-searches.update');
@@ -227,7 +228,7 @@ Route::middleware(['auth'])->group(function (): void {
     Route::get('file-operations', ListFileOperationsController::class)->name('file-operations.index');
     Route::post('files/{file}/copy', CopyFileController::class)->middleware('throttle:20,1')->name('files.copy');
     Route::get('files/{file}/download', DownloadFileController::class)->name('files.download');
-    Route::patch('files/{file}/protected-metadata', UpdateProtectedMetadataController::class)->name('files.protected-metadata');
+    Route::patch('files/{file}/protected-metadata', UpdateProtectedMetadataController::class)->middleware(ProtectSharingResponse::class)->name('files.protected-metadata');
     Route::patch('files/{file}/rename', RenameFileController::class)->name('files.rename');
     Route::patch('files/{file}/move', MoveFileController::class)->name('files.move');
     Route::patch('files/{file}/description', UpdateFileDescriptionController::class)->name('files.description');
@@ -249,14 +250,14 @@ Route::middleware(['auth'])->group(function (): void {
     Route::delete('files/{file}/tags/{tag}', DetachTagController::class)->name('files.tags.detach');
 
     // ── Telegram connections ─────────────────────────────────────────
-    Route::get('telegram/connections', TelegramConnectionsPageController::class)->name('telegram.connections');
+    Route::get('telegram/connections', TelegramConnectionsPageController::class)->middleware(ProtectSharingResponse::class)->name('telegram.connections');
     Route::post('telegram/connections/roxi', StartRoxiProvisioningController::class)->middleware('throttle:6,1')->name('telegram.roxi.start');
     Route::post('telegram/connections/invite', StartInviteConnectionController::class)->middleware('throttle:6,1')->name('telegram.invite.start');
     Route::post('telegram/connections/bot', CreateBotConnectionController::class)->middleware('throttle:6,1')->name('telegram.bot.start');
     Route::post('telegram/connections/personal', CreatePersonalTelegramConnectionController::class)->middleware('throttle:6,1,telegram-personal-login:')->name('telegram.personal.start');
     Route::patch('telegram/connections/{connection}', UpdateTelegramConnectionController::class)->name('telegram.connections.update');
     Route::post('telegram/connections/{connection}/encryption', ConfigureConnectionEncryptionController::class)
-        ->middleware('throttle:6,1')->name('telegram.connections.encryption');
+        ->middleware([ProtectSharingResponse::class, RequirePassword::using('password.confirm', 300), 'throttle:6,1,vault-encryption'])->name('telegram.connections.encryption');
     Route::delete('telegram/connections/{connection}', DeleteTelegramConnectionController::class)->name('telegram.connections.destroy');
     Route::post('telegram/connections/{connection}/provisioning-code', RegenerateProvisioningCodeController::class)
         ->name('telegram.connections.regenerate-code');

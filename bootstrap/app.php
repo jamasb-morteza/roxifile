@@ -3,6 +3,7 @@
 use App\Http\Middleware\HandleAppearance;
 use App\Http\Middleware\HandleInertiaRequests;
 use App\Http\Middleware\ProtectSharingResponse;
+use App\Http\Middleware\ProtectWebShell;
 use App\Http\Middleware\RejectDeletingAccount;
 use App\Http\Middleware\SetLocale;
 use App\Http\Middleware\VerifyOfflineScope;
@@ -29,6 +30,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->encryptCookies(except: ['appearance', 'sidebar_state', 'locale']);
 
         $middleware->web(append: [
+            ProtectWebShell::class,
             SetLocale::class,
             RejectDeletingAccount::class,
             HandleAppearance::class,
@@ -42,6 +44,10 @@ return Application::configure(basePath: dirname(__DIR__))
             'encrypted-grants', 'encrypted-grants/*', 'encrypted-collections', 'encrypted-collections/*',
             'settings/sharing-devices', 'settings/sharing-devices/*', 'settings/trusted-recipients', 'settings/trusted-recipients/*',
         );
+        $vaultSurface = static fn (Request $request): bool => $request->is(
+            'files', 'files/*/protected-metadata', 'telegram/connections', 'telegram/connections/*/encryption',
+        );
+        $sensitiveSurface = static fn (Request $request): bool => $sharingSurface($request) || $vaultSurface($request);
         $sharingApi = static fn (Request $request): bool => $sharingSurface($request)
             && ! ($request->isMethod('GET') && $request->is('encrypted-grants/manage', 'encrypted-collections/manage', 'settings/sharing-devices', 'settings/trusted-recipients'));
         $exceptions->shouldRenderJsonWhen(
@@ -54,25 +60,26 @@ return Application::configure(basePath: dirname(__DIR__))
         // Query/worker exceptions can contain SQL bindings, ciphertext envelopes,
         // operation paths and credentials. Preserve a minimal diagnostic, not raw
         // exception messages or request bodies, for these sensitive endpoints.
-        $exceptions->report(function (Throwable $exception) use ($sharingSurface): ?bool {
+        $exceptions->report(function (Throwable $exception) use ($sensitiveSurface, $sharingSurface): ?bool {
             if (app()->runningInConsole() && ! app()->bound('request')) {
                 return null;
             }
-            if (! $sharingSurface(request())) {
+            if (! $sensitiveSurface(request())) {
                 return null;
             }
-            Log::error('Sharing operation failed.', ['exception_type' => $exception::class]);
+            Log::error($sharingSurface(request()) ? 'Sharing operation failed.' : 'Vault operation failed.', ['exception_type' => $exception::class]);
 
             return false;
         });
-        $exceptions->respond(function (Response $response, Throwable $exception, Request $request) use ($sharingApi, $sharingSurface): Response {
-            if (! $sharingSurface($request)) {
+        $exceptions->respond(function (Response $response, Throwable $exception, Request $request) use ($sharingApi, $sharingSurface, $sensitiveSurface): Response {
+            if (! $sensitiveSurface($request)) {
                 return $response;
             }
             if ($response->getStatusCode() >= 500) {
+                $message = $sharingSurface($request) ? 'Sharing operation failed.' : 'Vault operation failed.';
                 $response = $sharingApi($request) || $request->expectsJson()
-                    ? response()->json(['message' => 'Sharing operation failed.'], $response->getStatusCode())
-                    : response('Sharing operation failed.', $response->getStatusCode(), ['Content-Type' => 'text/plain; charset=UTF-8']);
+                    ? response()->json(['message' => $message], $response->getStatusCode())
+                    : response($message, $response->getStatusCode(), ['Content-Type' => 'text/plain; charset=UTF-8']);
             }
 
             return ProtectSharingResponse::apply($response);

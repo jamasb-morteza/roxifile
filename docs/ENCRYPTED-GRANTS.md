@@ -214,3 +214,113 @@ The workstation is a local development environment (APP_DEBUG=true);
 this was deliberately not changed, and must be disabled in production.
 The primary services were not restarted. No production authorization gate,
 deployment secrets, dependencies or schema were changed.
+
+
+### F.3.9 — P0 security hardening and release preparation (2026-12-02)
+
+**Production release remains NO-GO.** This step implements local hardening;
+it is not an independent security audit or deployment certification.
+
+- All connection encryption writes (first setup, password rewrap and
+  recovery-key replacement) now require Fortify password/passkey confirmation
+  within 300 seconds. A separate account-scoped password confirmation
+  throttle allows six attempts per minute. Server authorization, CSRF,
+  strict previous-envelope compare-and-swap and the upload-mode lock remain
+  mandatory. The UI handles HTTP 423 in place, keeps only pending wrapped
+  material, accepts account-password or passkey confirmation, and clears
+  credentials on completion/reset. Vault password, recovery secret and
+  plaintext master key never form part of either request. A five-minute
+  confirmation is reusable in the current session, not a per-write MFA
+  signature. The account-password path was tested in Chromium; the passkey
+  UI reuses the installed confirmation mechanism, but a real authenticator
+  was not tested in this review.
+- Owner file and Telegram connection pages, protected metadata writes and
+  encryption mutations have no-store and sensitive-error protection.
+  Inertia entry documents and Inertia responses receive no-store and the
+  existing response security baseline. Unexpected vault-route exceptions
+  log exception class only and return generic errors. Appearance cookie
+  values are restricted to the three supported themes and safely JSON-encoded.
+- The built Inertia shell now supports a fresh per-request CSP nonce for
+  Laravel Vite tags and the appearance script. It uses script-src with
+  nonce, strict-dynamic and self fallback, script-src-attr none, default-src
+  none, explicit resource directives and exact extra HTTP/WebSocket origins.
+  Inline styles remain permitted for Vue UI compatibility; trusted scripts
+  and a compromised same-origin server are still inside the trust boundary.
+  Existing guest and ciphertext sandbox CSPs are preserved. Inertia SPA
+  navigation cannot replace the entry document's CSP, so it is applied to
+  the entire app shell, including login. HMR is not permitted in enforce
+  mode. Report-only remains the production default until browser coverage
+  is sufficient; it does not enforce the new script policy or send remote
+  CSP reports.
+- Reverb production defaults to the configured public application hostname
+  instead of accepting arbitrary origins. Set REVERB_ALLOWED_ORIGINS to
+  exact browser hostnames (Reverb checks host, not full URL). Local
+  development retains the previous permissive default unless configured.
+  Secure cookies default to true in production when not overridden;
+  the example environment recommends secure, HttpOnly, SameSite=Lax
+  cookies and encrypted session storage. Existing installations must plan
+  session invalidation when changing session encryption settings.
+
+#### Deployment configuration and preflight
+
+Example production configuration (replace hostnames and ports with the
+actual trusted deployment values; do not copy this into a local development
+environment unreviewed):
+
+```dotenv
+APP_ENV=production
+APP_DEBUG=false
+APP_URL=https://roxifile.example.com
+SESSION_SECURE_COOKIE=true
+SESSION_HTTP_ONLY=true
+SESSION_SAME_SITE=lax
+SESSION_ENCRYPT=true
+TRUSTED_PROXIES=127.0.0.1,::1
+REVERB_SERVER_HOST=127.0.0.1
+REVERB_ALLOWED_ORIGINS=roxifile.example.com
+ROXI_CSP_MODE=report-only
+ROXI_CSP_CONNECT_ORIGINS=wss://roxifile.example.com
+```
+
+Test the actual browser flows against report-only CSP, then explicitly set
+ROXI_CSP_MODE=enforce. Use `php artisan security:preflight` before deployment.
+This command reports configuration checks without printing credentials,
+mutating the database, restarting services or opening the release gate.
+It checks production/debug settings, HTTPS URL, app-key presence, cookie
+and session flags, trusted proxies, built assets, CSP enforcement, loopback
+stream bridge, explicit Reverb origin hosts, closed candidate gate and
+private environment-file permissions. A successful result does not verify
+actual TLS certificates, firewall/listeners, origin reachability, backup
+retention, external logs or independent audit.
+
+On the workstation the preflight deliberately failed six of fifteen
+checks: production environment, disabled debug, explicitly secure cookies,
+session encryption, enforced CSP and explicit Reverb origins. Nine passed.
+No live .env contents or services were changed; the frontend was rebuilt.
+The workstation is still a development installation.
+
+#### Evidence
+
+- Full PHPUnit: 835 tests, 826 passed, 9 skipped, 7443 assertions, exit 0.
+  Final targeted security regression after preflight refactoring: 45 tests,
+  373 assertions, exit 0. Targeted PHPStan and Pint passed.
+- Browser Vault password and recovery rewrap test passed: 423 handling,
+  incorrect account password, successful confirmation, recovery-file
+  retention and exact decryption of existing encrypted bytes.
+- Production frontend build and direct vue-tsc type check passed.
+- Isolated real-service grant-race run: actual built Laravel login page
+  mounted in Chromium with enforced CSP; parser-inserted non-nonced script
+  and inline event handler did not run (probes are added only to a private
+  source copy). The initial privileged DevTools-based inline probe was not
+  a valid parser-injection test; the final test verifies both injected
+  markup and policy header. Real Octane/PostgreSQL/Redis/Reverb/browser
+  grant races passed with one accepted final download across seven
+  requests/two independent sessions, two uploads/two downloads completed,
+  cleanup and persistence checks passed. Telegram transport was synthetic.
+  This is not a full CSP regression of all app pages, preview, offline
+  shell, media playback, real passkeys or Safari.
+
+Independent cryptographic review, external penetration test, deployment TLS
+and reverse-proxy review, CSP enforcement across every user flow, backup/log
+policy, stale-grant retention and remaining lifecycle/load tests are still
+release gates. No production authorization gate was relaxed.

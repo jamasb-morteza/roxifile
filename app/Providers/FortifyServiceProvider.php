@@ -13,6 +13,7 @@ use App\Domains\Identity\Services\AuthenticationMail;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Str;
 use Inertia\Inertia;
@@ -46,6 +47,12 @@ class FortifyServiceProvider extends ServiceProvider
         $this->configureActions();
         $this->configureViews();
         $this->configureRateLimiting();
+
+        // Fortify's password confirmation route is also used for vault step-up.
+        $this->app->booted(function (): void {
+            Route::getRoutes()->refreshNameLookups();
+            Route::getRoutes()->getByName('password.confirm.store')?->middleware('throttle:password-confirmation');
+        });
     }
 
     /**
@@ -104,6 +111,10 @@ class FortifyServiceProvider extends ServiceProvider
             $throttleKey = Str::transliterate(Str::lower($request->input(Fortify::username())).'|'.$request->ip());
 
             return Limit::perMinute(5)->by($throttleKey);
+        });
+
+        RateLimiter::for('password-confirmation', function (Request $request) {
+            return Limit::perMinute(6)->by('confirm:'.($request->user()?->getAuthIdentifier() ?? $request->ip()));
         });
 
         RateLimiter::for('passkeys', function (Request $request) {

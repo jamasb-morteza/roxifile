@@ -1,5 +1,17 @@
 <?php
 
+// Reverb validates the host part of Origin, not a full URL. Production
+// defaults to the public app host; deployments may explicitly list more hosts.
+$defaultOrigins = env('APP_ENV', 'production') === 'production'
+    ? (string) parse_url((string) env('APP_URL', ''), PHP_URL_HOST)
+    : '*';
+$allowedOrigins = array_values(array_filter(array_map(trim(...), explode(',', (string) env('REVERB_ALLOWED_ORIGINS', $defaultOrigins)))));
+foreach ($allowedOrigins as $origin) {
+    if ($origin !== '*' && ! preg_match('~\A(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])\z~D', $origin)) {
+        throw new InvalidArgumentException('REVERB_ALLOWED_ORIGINS must contain exact hostnames or IP addresses.');
+    }
+}
+
 return [
 
     /*
@@ -82,7 +94,7 @@ return [
                     'scheme' => env('REVERB_SCHEME', 'https'),
                     'useTLS' => env('REVERB_SCHEME', 'https') === 'https',
                 ],
-                'allowed_origins' => ['*'],
+                'allowed_origins' => $allowedOrigins,
                 'ping_interval' => env('REVERB_APP_PING_INTERVAL', 60),
                 'activity_timeout' => env('REVERB_APP_ACTIVITY_TIMEOUT', 30),
                 'max_connections' => env('REVERB_APP_MAX_CONNECTIONS'),

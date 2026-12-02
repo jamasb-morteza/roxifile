@@ -91,6 +91,12 @@ try:
     replace("bootstrap/app.php", "return Application::configure", "require_once __DIR__.'/../tests/Live/production-like-autoload.php';\n\nreturn Application::configure")
     replace("app/Http/Middleware/RequireEncryptedGrantCandidate.php", "        abort_unless(app()->environment('testing')", "        abort_unless(app()->environment('testing') && config('encrypted-sharing.test_candidate') === true, 404);\n        \\Tests\\Live\\ProductionLikeIsolation::verify();\n        return;\n        abort_unless(app()->environment('testing')")
     replace("config/encrypted-sharing.php", "'test_candidate' => false", "'test_candidate' => true")
+    if args.grant_race:
+        # Only the disposable Blade copy receives parser-inserted probes.
+        # DevTools Runtime.evaluate is privileged and is not an XSS test.
+        replace("resources/views/app.blade.php", "</body>",
+                '<script id="qa-untrusted-script">window.__qaInlineExecuted=true;</script>'
+                '<button type="button" id="qa-untrusted-handler" onclick="window.__qaHandlerExecuted=true">QA probe</button></body>')
     # Use a loopback-only plaintext Octane listener for this private test.
     caddy = (source/"config/octane-frankenphp.Caddyfile").read_text()
     caddy = caddy.replace("\ttls .frankenphp/localhost.crt .frankenphp/localhost.key\n", "")
@@ -120,6 +126,9 @@ try:
         "TELEGRAM_CONTENTS_ENCRYPTION_ENABLED":"true","TELEGRAM_MAX_CONCURRENT_OPERATIONS":"1","TELEGRAM_MAX_ATTEMPTS":"3","TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS":"75","TELEGRAM_UPLOAD_BRIDGE_URL":"http://127.0.0.1:1",
         "CHROME_BIN":shutil.which("chromium"),"BCRYPT_ROUNDS":"4",
     })
+    if args.grant_race:
+        env.update(ROXI_CSP_MODE="enforce", ROXI_CSP_CONNECT_ORIGINS=f"ws://127.0.0.1:{reverb}",
+                   REVERB_ALLOWED_ORIGINS="127.0.0.1")
     if args.stress:
         env.update(ROXI_QA_STRESS="1", TELEGRAM_MAX_CONCURRENT_OPERATIONS="4", TELEGRAM_UPLOAD_RETRY_MODE="encrypted",
                    TELEGRAM_MAX_USER_BYTES=str(6*131072), TELEGRAM_OPERATION_LEASE_SECONDS="30", REDIS_QUEUE_RETRY_AFTER="45")
@@ -136,6 +145,12 @@ try:
         except OSError:
             return False
     wait_for(http_ready,octane,45,"Octane HTTP")
+    if args.grant_race:
+        with urllib.request.urlopen(f"http://127.0.0.1:{http}/login", timeout=10) as response:
+            policy = response.headers.get("Content-Security-Policy", "")
+            if "'strict-dynamic'" not in policy or "'nonce-" not in policy:
+                raise RuntimeError("Built app CSP enforcement header absent")
+        print("Built app CSP enforcement header verified", flush=True)
     worker = start("worker",["php","tests/Live/production-like-stress-worker.php" if args.stress else "tests/Live/production-like-worker.php"])
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")
     config = json.loads((root/"ready.json").read_text())

@@ -17,10 +17,13 @@ type Props = {
     label?: string;
     loadingLabel?: string;
     separator?: string;
+    stayOnPage?: boolean;
+    disabled?: boolean;
 };
 
 const { t } = useLocalization();
 const props = defineProps<Props>();
+const emit = defineEmits<{ confirmed: [] }>();
 
 const { verify, isLoading, error, isSupported } = usePasskeyVerify({
     ...(props.routes
@@ -32,6 +35,10 @@ const { verify, isLoading, error, isSupported } = usePasskeyVerify({
           }
         : {}),
     onSuccess: (response) => {
+        if (props.stayOnPage) {
+            emit('confirmed');
+            return;
+        }
         router.visit(response.redirect ?? '/dashboard');
     },
 });
@@ -45,7 +52,7 @@ const { verify, isLoading, error, isSupported } = usePasskeyVerify({
                 variant="outline"
                 class="w-full"
                 @click="verify"
-                :disabled="isLoading"
+                :disabled="isLoading || disabled"
             >
                 <Spinner v-if="isLoading" />
                 <KeyRound v-else class="h-4 w-4" />

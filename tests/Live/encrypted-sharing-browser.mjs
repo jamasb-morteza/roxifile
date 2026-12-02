@@ -152,6 +152,39 @@ try {
         targetId,
         flatten: true,
     });
+    let cspVerified = false;
+    if (initial.grantRace) {
+        // Load the real built Laravel/Inertia entry document, not the QA page.
+        // CSP must permit the trusted bundle and deny non-nonced inline code.
+        await cdp('Page.navigate', { url: initial.httpOrigin + '/login' }, sessionId);
+        const until = performance.now() + 20000;
+        while (performance.now() < until) {
+            const ready = await cdp('Runtime.evaluate', {
+                expression: "document.querySelector('[data-test=login-button]') !== null",
+                returnByValue: true,
+            }, sessionId);
+            if (ready.result.value === true) break;
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        const probe = await cdp('Runtime.evaluate', {
+            expression: `(async () => {
+                const script = document.getElementById('qa-untrusted-script');
+                const button = document.getElementById('qa-untrusted-handler');
+                if (!document.querySelector('[data-test=login-button]') || !script || !button) return null;
+                if (script.textContent !== 'window.__qaInlineExecuted=true;' ||
+                    button.getAttribute('onclick') !== 'window.__qaHandlerExecuted=true') return null;
+                button.click();
+                await new Promise(resolve => setTimeout(resolve, 100));
+                return { inlineExecuted: window.__qaInlineExecuted === true, handlerExecuted: window.__qaHandlerExecuted === true };
+            })()`,
+            awaitPromise: true, returnByValue: true,
+        }, sessionId);
+        const report = probe.result.value;
+        if (!report || report.inlineExecuted || report.handlerExecuted) {
+            throw new Error('Built app CSP enforcement probe failed: ' + JSON.stringify(report));
+        }
+        cspVerified = true;
+    }
     await cdp('Page.navigate', { url: origin + page }, sessionId);
     let result;
     const deadline = performance.now() + qaBrowserBudget(initial.live, initial.plaintextSize).browserMs;
@@ -169,6 +202,7 @@ try {
     }
     send({
         type: 'done',
+        ...(initial.grantRace ? { cspVerified } : {}),
         ...(result ?? { passed: false, error: 'Browser QA timed out' }),
     });
 } catch (error) {

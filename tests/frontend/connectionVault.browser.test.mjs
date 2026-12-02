@@ -22,6 +22,9 @@ void test(
             path.join(tmpdir(), 'roxifile-vault-browser-'),
         );
         const requests = [];
+        let confirmed = false;
+        let deniedWrites = 0;
+        let confirmations = 0;
         let envelope;
         const server = await createServer({
             configFile: false,
@@ -32,6 +35,7 @@ void test(
                 include: [
                     'vue',
                     '@inertiajs/vue3',
+                    '@laravel/passkeys/vue',
                     '@vueuse/core',
                     'clsx',
                     'class-variance-authority',
@@ -45,6 +49,17 @@ void test(
         server.middlewares.stack.unshift({
             route: '',
             handle: async (req, res, next) => {
+                if (req.url === '/user/confirm-password' && req.method === 'POST') {
+                    let body = '';
+                    for await (const chunk of req) body += chunk;
+                    const data = JSON.parse(body);
+                    confirmations++;
+                    confirmed = data.password === 'fixture account password';
+                    res.statusCode = confirmed ? 201 : 422;
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end('{}');
+                    return;
+                }
                 if (
                     req.url === '/telegram/connections/19/encryption' &&
                     req.method === 'POST'
@@ -52,6 +67,14 @@ void test(
                     let body = '';
                     for await (const chunk of req) body += chunk;
                     const data = JSON.parse(body);
+                    if (!confirmed) {
+                        deniedWrites++;
+                        res.statusCode = 423;
+                        res.setHeader('Content-Type', 'application/json');
+                        res.end('{}');
+                        return;
+                    }
+                    assert.equal(Object.keys(data).includes('password'), false);
                     requests.push(data);
                     res.setHeader('Content-Type', 'application/json');
                     if (
@@ -250,6 +273,15 @@ void test(
             await fill('vault-unlock-19', 'original vault password');
             await fill('vault-new-password-19', 'replacement vault password');
             await click('Change vault password');
+            await waitFor("document.getElementById('vault-account-password-19') !== null");
+            assert.equal(requests.length, 0);
+            await fill('vault-account-password-19', 'wrong account password');
+            await click('Confirm account');
+            await waitFor("document.body.innerText.includes('Account password confirmation failed')");
+            assert.equal(requests.length, 0);
+            assert.equal(await evaluate("document.getElementById('vault-account-password-19').value"), '');
+            await fill('vault-account-password-19', 'fixture account password');
+            await click('Confirm account');
             await waitFor(
                 `document.body.innerText.includes('Vault password changed')`,
             );
@@ -287,11 +319,19 @@ void test(
             await evaluate(
                 `document.querySelector('input[type="checkbox"]').click()`,
             );
+            confirmed = false;
             await click('Activate replacement recovery key');
+            await waitFor("document.getElementById('vault-account-password-19') !== null");
+            assert.equal(requests.length, 1);
+            await fill('vault-account-password-19', 'fixture account password');
+            await click('Confirm account');
             await waitFor(
                 `document.body.innerText.includes('Vault credentials saved')`,
             );
             assert.equal(requests.length, 2);
+            assert.equal(deniedWrites, 2);
+            assert.equal(confirmations, 3);
+            assert.ok(!JSON.stringify(requests).includes('fixture account password'));
             assert.ok(!JSON.stringify(requests).includes(kit.recoverySecret));
             await open();
             await evaluate(`mountVault(${JSON.stringify(envelope)})`);

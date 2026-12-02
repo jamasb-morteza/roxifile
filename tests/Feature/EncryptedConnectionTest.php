@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Domains\Files\Actions\SearchFiles;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
@@ -28,13 +29,56 @@ class EncryptedConnectionTest extends TestCase
 {
     use RefreshDatabase;
 
+    private function confirmedAs(User $user): self
+    {
+        return $this->actingAs($user)->withSession(['auth.password_confirmed_at' => now()->timestamp]);
+    }
+
+    public function test_vault_writes_require_recent_account_confirmation_and_do_not_accept_wrong_passwords(): void
+    {
+        config(['telegram.contents_encryption_enabled' => true]);
+        $owner = User::factory()->create();
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $owner->id]);
+        $url = '/telegram/connections/'.$connection->id.'/encryption';
+        $original = $this->envelope();
+        $this->actingAs($owner)->postJson($url, ['envelope' => $original])->assertStatus(423)->assertHeader('Cache-Control', 'no-store, private');
+        $this->assertNull($connection->refresh()->vault_envelope);
+        $this->postJson(route('password.confirm.store'), ['password' => 'wrong-password'])->assertUnprocessable();
+        $this->postJson($url, ['envelope' => $original])->assertStatus(423);
+        $this->postJson(route('password.confirm.store'), ['password' => 'password'])->assertCreated();
+        $this->postJson($url, ['envelope' => $original])->assertOk();
+        $replacement = $original;
+        $replacement['password']['ciphertext'] = base64_encode(str_repeat('p', 48));
+        $this->travel(301)->seconds();
+        $this->postJson($url, ['envelope' => $replacement, 'previous_envelope' => $original])->assertStatus(423);
+        $this->assertSame($original, $connection->refresh()->vault_envelope);
+        $this->postJson(route('password.confirm.store'), ['password' => 'password'])->assertCreated();
+        $this->postJson($url, ['envelope' => $replacement, 'previous_envelope' => $original])->assertOk();
+        $this->assertSame($replacement, $connection->refresh()->vault_envelope);
+    }
+
+    public function test_owner_vault_pages_are_not_cacheable_and_unexpected_failures_are_redacted(): void
+    {
+        $this->withoutVite();
+        $this->actingAs(User::factory()->create());
+        foreach (['/files', '/telegram/connections'] as $path) {
+            $this->get($path)->assertOk()->assertHeader('Cache-Control', 'no-store, private')->assertHeader('Referrer-Policy', 'no-referrer');
+        }
+        config(['app.debug' => true]);
+        $secret = 'synthetic-vault-sensitive-data';
+        $this->mock(SearchFiles::class, function ($mock) use ($secret): void {
+            $mock->shouldReceive('handle')->once()->andThrow(new \RuntimeException($secret));
+        });
+        $this->getJson('/files')->assertStatus(500)->assertExactJson(['message' => 'Vault operation failed.'])->assertDontSee($secret);
+    }
+
     public function test_owner_can_configure_only_wrapped_keys_on_an_empty_connection(): void
     {
         config(['telegram.contents_encryption_enabled' => true]);
         $user = User::factory()->create();
         $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
 
-        $this->actingAs($user)->postJson('/telegram/connections/'.$connection->id.'/encryption', ['envelope' => $this->envelope()])
+        $this->confirmedAs($user)->postJson('/telegram/connections/'.$connection->id.'/encryption', ['envelope' => $this->envelope()])
             ->assertOk()->assertJsonPath('encryption_mode', 'contents');
 
         $this->assertDatabaseHas('telegram_connections', ['id' => $connection->id, 'encryption_mode' => 'contents']);
@@ -89,8 +133,8 @@ class EncryptedConnectionTest extends TestCase
         $url = '/telegram/connections/'.$connection->id.'/encryption';
 
         $this->postJson($url, ['envelope' => $this->envelope()])->assertUnauthorized();
-        $this->actingAs($foreign)->postJson($url, ['envelope' => $this->envelope()])->assertForbidden();
-        $this->actingAs($owner)->postJson($url, ['envelope' => $this->envelope()])->assertUnprocessable();
+        $this->confirmedAs($foreign)->postJson($url, ['envelope' => $this->envelope()])->assertForbidden();
+        $this->confirmedAs($owner)->postJson($url, ['envelope' => $this->envelope()])->assertUnprocessable();
         config(['telegram.contents_encryption_enabled' => true]);
         $invalid = $this->envelope();
         $invalid['raw_key'] = 'must never be stored';
@@ -108,7 +152,7 @@ class EncryptedConnectionTest extends TestCase
         Queue::fake();
         $user = User::factory()->create();
         $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
-        $response = $this->actingAs($user)->postJson('/files/upload', [
+        $response = $this->confirmedAs($user)->postJson('/files/upload', [
             'connection_id' => $connection->id, 'file' => UploadedFile::fake()->createWithContent('ordinary.txt', 'ordinary bytes'),
         ])->assertAccepted();
         $this->assertNotNull($connection->refresh()->encryption_locked_at);
@@ -127,7 +171,7 @@ class EncryptedConnectionTest extends TestCase
         $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
         $file = File::factory()->create(['user_id' => $user->id, 'telegram_connection_id' => $connection->id]);
         $file->delete();
-        $this->actingAs($user)->postJson('/telegram/connections/'.$connection->id.'/encryption', ['envelope' => $this->envelope()])->assertUnprocessable();
+        $this->confirmedAs($user)->postJson('/telegram/connections/'.$connection->id.'/encryption', ['envelope' => $this->envelope()])->assertUnprocessable();
         $empty = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
         $url = '/telegram/connections/'.$empty->id.'/encryption';
         $this->postJson($url, ['envelope' => $this->envelope()])->assertOk();
@@ -237,7 +281,7 @@ class EncryptedConnectionTest extends TestCase
         $replacement['password']['ciphertext'] = base64_encode(str_repeat('p', 48));
         $url = '/telegram/connections/'.$connection->id.'/encryption';
 
-        $this->actingAs($user)->postJson($url, ['envelope' => $replacement, 'previous_envelope' => $previous])
+        $this->confirmedAs($user)->postJson($url, ['envelope' => $replacement, 'previous_envelope' => $previous])
             ->assertOk()->assertJsonPath('encryption_mode', 'contents');
         $this->assertSame($replacement, $connection->refresh()->vault_envelope);
         $this->assertEquals($lockedAt, $connection->encryption_locked_at);
@@ -268,8 +312,8 @@ class EncryptedConnectionTest extends TestCase
         $url = '/telegram/connections/'.$connection->id.'/encryption';
         $payload = ['envelope' => $envelope, 'previous_envelope' => $envelope];
         $this->postJson($url, $payload)->assertUnauthorized();
-        $this->actingAs($foreign)->postJson($url, $payload)->assertForbidden();
-        $this->actingAs($user)->postJson($url, ['envelope' => $envelope])->assertUnprocessable();
+        $this->confirmedAs($foreign)->postJson($url, $payload)->assertForbidden();
+        $this->confirmedAs($user)->postJson($url, ['envelope' => $envelope])->assertUnprocessable();
         $this->postJson($url, ['envelope' => $envelope, 'previous_envelope' => []])->assertUnprocessable();
         $bad = $envelope;
         $bad['recovery']['raw_key'] = 'plaintext secret';
@@ -300,7 +344,7 @@ class EncryptedConnectionTest extends TestCase
         } elseif ($case === 'missing-recovery') {
             unset($replacement['recovery']);
         }
-        $this->actingAs($user)->postJson('/telegram/connections/'.$connection->id.'/encryption', [
+        $this->confirmedAs($user)->postJson('/telegram/connections/'.$connection->id.'/encryption', [
             'envelope' => $replacement, 'previous_envelope' => $previous,
         ])->assertUnprocessable();
         $this->assertSame($stored, $connection->refresh()->vault_envelope);
@@ -322,7 +366,7 @@ class EncryptedConnectionTest extends TestCase
         $url = '/telegram/connections/'.$connection->id.'/encryption';
         $replacement = $previous;
         $replacement['password']['ciphertext'] = base64_encode(str_repeat('n', 48));
-        $this->actingAs($owner);
+        $this->confirmedAs($owner);
         $this->postJson($url, ['envelope' => $replacement, 'previous_envelope' => array_fill_keys(array_keys($previous), true)])
             ->assertUnprocessable();
         $stale = $previous;
@@ -342,7 +386,7 @@ class EncryptedConnectionTest extends TestCase
     {
         $owner = User::factory()->create();
         $connection = TelegramConnection::factory()->connected()->create(['user_id' => $owner->id]);
-        $this->actingAs($owner)->from('/telegram/connections')->post('/telegram/connections/'.$connection->id.'/encryption', [
+        $this->confirmedAs($owner)->from('/telegram/connections')->post('/telegram/connections/'.$connection->id.'/encryption', [
             'envelope' => ['raw_key' => 'synthetic-secret'],
             'previous_envelope' => $this->envelope(),
         ])->assertRedirect('/telegram/connections')->assertSessionHasErrors('envelope');
@@ -396,7 +440,7 @@ class EncryptedConnectionTest extends TestCase
         $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
         $url = '/telegram/connections/'.$connection->id.'/encryption';
 
-        $this->actingAs($user)->postJson($url, ['scope' => 'contents_and_metadata', 'envelope' => $this->envelope()])
+        $this->confirmedAs($user)->postJson($url, ['scope' => 'contents_and_metadata', 'envelope' => $this->envelope()])
             ->assertOk()->assertJsonPath('encryption_mode', 'contents_and_metadata');
         $this->assertSame('contents_and_metadata', $connection->refresh()->encryption_mode);
         $this->postJson($url, ['scope' => 'contents', 'previous_envelope' => $this->envelope(), 'envelope' => $this->envelope()])->assertUnprocessable();
@@ -483,7 +527,7 @@ class EncryptedConnectionTest extends TestCase
         });
         $metadata = ['version' => '1', 'salt' => base64_encode(str_repeat('s', 32)), 'iv' => base64_encode(str_repeat('i', 12)), 'ciphertext' => base64_encode(str_repeat('c', 64))];
         $ciphertext = $this->ciphertext($user, $connection, 'private content');
-        $response = $this->actingAs($user)->post('/files/upload', ['connection_id' => $connection->id, 'encrypted' => '1', 'protected_metadata' => $metadata, 'file' => UploadedFile::fake()->createWithContent('opaque-identity', $ciphertext)], ['Accept' => 'application/json'])->assertAccepted();
+        $response = $this->confirmedAs($user)->post('/files/upload', ['connection_id' => $connection->id, 'encrypted' => '1', 'protected_metadata' => $metadata, 'file' => UploadedFile::fake()->createWithContent('opaque-identity', $ciphertext)], ['Accept' => 'application/json'])->assertAccepted();
         $file = File::query()->findOrFail($response->json('file_id'));
 
         $this->assertSame('uploaded', $file->status->value);

@@ -30,4 +30,14 @@ class PasswordConfirmationTest extends TestCase
 
         $response->assertRedirect(route('login'));
     }
+
+    public function test_password_confirmation_is_rate_limited_per_account(): void
+    {
+        $this->actingAs(User::factory()->create());
+        for ($i = 0; $i < 6; $i++) {
+            $this->postJson(route('password.confirm.store'), ['password' => 'wrong'])->assertUnprocessable();
+        }
+        $this->postJson(route('password.confirm.store'), ['password' => 'password'])->assertTooManyRequests();
+        $this->actingAs(User::factory()->create())->postJson(route('password.confirm.store'), ['password' => 'password'])->assertCreated();
+    }
 }

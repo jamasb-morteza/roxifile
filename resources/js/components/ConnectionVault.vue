@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { useHttp } from '@inertiajs/vue3';
 import { LockKeyhole, LockKeyholeOpen } from '@lucide/vue';
 import {
     PopoverContent,
@@ -25,6 +24,12 @@ import {
     onBrowserCopiesChanged,
 } from '@/lib/browserDownloads';
 import { encryption } from '@/routes/telegram/connections';
+import { store as confirmPassword } from '@/routes/password/confirm';
+import {
+    index as confirmOptions,
+    store as confirmStore,
+} from '@/actions/Laravel/Passkeys/Http/Controllers/PasskeyConfirmationController';
+import PasskeyVerify from '@/components/PasskeyVerify.vue';
 
 const props = defineProps<{
     context: VaultContext;
@@ -53,11 +58,17 @@ const unlocked = ref(false);
 const recoverySecret = ref('');
 const recoverySaved = ref(false);
 const pendingEnvelope = ref<VaultEnvelope | null>(null);
-const form = useHttp({
-    envelope: null as VaultEnvelope | null,
-    scope: undefined as 'contents' | 'contents_and_metadata' | undefined,
-    previous_envelope: undefined as VaultEnvelope | undefined,
-});
+const saving = ref(false);
+const confirmationRequired = ref(false);
+const accountPassword = ref('');
+type PendingWrite = {
+    envelope: VaultEnvelope;
+    previous_envelope?: VaultEnvelope;
+    scope?: 'contents' | 'contents_and_metadata';
+    message: string;
+};
+const pendingWrite = ref<PendingWrite | null>(null);
+let requestAbort: AbortController | null = null;
 let generation = 0;
 let logoutEpoch = browserLogoutEpoch(props.context.userId);
 let unsubscribeBrowserCopies: (() => void) | undefined;
@@ -91,11 +102,15 @@ function reset(): void {
     notice.value = '';
     error.value = '';
     previousEnvelope.value = null;
-    form.previous_envelope = undefined;
     recoverySecret.value = '';
     pendingEnvelope.value = null;
-    form.envelope = null;
     recoverySaved.value = false;
+    requestAbort?.abort();
+    requestAbort = null;
+    saving.value = false;
+    confirmationRequired.value = false;
+    accountPassword.value = '';
+    pendingWrite.value = null;
     unlocked.value = false;
     emit('locked', props.context.connectionId);
 }
@@ -178,38 +193,116 @@ function downloadRecovery(): void {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function configure(): Promise<void> {
-    if (!pendingEnvelope.value || !recoverySaved.value || form.processing)
-        return;
-    form.envelope = pendingEnvelope.value;
-    form.scope = props.mode === 'none' ? scope.value : undefined;
-    form.previous_envelope = previousEnvelope.value ?? undefined;
-    const replacement = pendingEnvelope.value;
+function csrf(): string {
+    return decodeURIComponent(
+        document.cookie.split('; ').find((c) => c.startsWith('XSRF-TOKEN='))?.slice(11) ?? '',
+    );
+}
+
+async function postJson(path: string, data: object, signal: AbortSignal): Promise<Response> {
+    return fetch(path, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        signal,
+        headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'X-XSRF-TOKEN': csrf(),
+        },
+        body: JSON.stringify(data),
+    });
+}
+
+async function submitPending(): Promise<void> {
+    const write = pendingWrite.value;
+    if (!write || saving.value) return;
     const current = generation;
+    const controller = new AbortController();
+    requestAbort = controller;
+    saving.value = true;
+    error.value = '';
     try {
-        await form.post(encryption(props.context.connectionId).url, {
-            onSuccess: () => {
-                if (current !== generation) return;
-                activeEnvelope.value = replacement;
-                reset();
-                notice.value =
-                    'Vault credentials saved. Unlock with your current credentials.';
-                emit('configured');
-            },
-            onError: (errors) => {
-                if (current === generation)
-                    error.value = Object.values(errors).join(' ');
-            },
-        });
+        const { message, ...payload } = write;
+        const response = await postJson(encryption(props.context.connectionId).url, payload, controller.signal);
+        if (current !== generation) return;
+        if (response.status === 423) {
+            confirmationRequired.value = true;
+            return;
+        }
+        if (!response.ok) {
+            const result = await response.json().catch(() => ({}));
+            if (current !== generation) return;
+            error.value = response.status === 422
+                ? Object.values(result.errors ?? {}).flat().join(' ') || 'Invalid vault material.'
+                : 'Could not save vault credentials. Check your connection and try again.';
+            return;
+        }
+        activeEnvelope.value = write.envelope;
+        reset();
+        notice.value = message;
+        emit('configured');
     } catch {
         if (current === generation)
-            error.value =
-                'Could not save vault credentials. Check your connection and try again.';
+            error.value = 'Could not save vault credentials. Check your connection and try again.';
+    } finally {
+        if (current === generation) {
+            saving.value = false;
+            requestAbort = null;
+        }
     }
 }
 
+async function confirmAccount(): Promise<void> {
+    if (!confirmationRequired.value || !pendingWrite.value || saving.value || !accountPassword.value) return;
+    const current = generation;
+    const controller = new AbortController();
+    requestAbort = controller;
+    saving.value = true;
+    error.value = '';
+    try {
+        const response = await postJson(confirmPassword().url, { password: accountPassword.value }, controller.signal);
+        if (current !== generation) return;
+        if (!response.ok) {
+            error.value = response.status === 429 ? t('Too many confirmation attempts. Try again later.') : t('Account password confirmation failed.');
+            return;
+        }
+        confirmationRequired.value = false;
+    } catch {
+        if (current === generation) error.value = t('Account password confirmation failed.');
+        return;
+    } finally {
+        if (current === generation) {
+            accountPassword.value = '';
+            saving.value = false;
+            requestAbort = null;
+        }
+    }
+    if (current === generation) await submitPending();
+}
+
+async function confirmedWithPasskey(): Promise<void> {
+    if (!confirmationRequired.value || !pendingWrite.value || saving.value) return;
+    accountPassword.value = '';
+    confirmationRequired.value = false;
+    await submitPending();
+}
+
+async function configure(): Promise<void> {
+    if (!pendingEnvelope.value || !recoverySaved.value || saving.value || confirmationRequired.value)
+        return;
+    pendingWrite.value = {
+        envelope: pendingEnvelope.value,
+        scope: props.mode === 'none' ? scope.value : undefined,
+        previous_envelope: previousEnvelope.value ?? undefined,
+        message: 'Vault credentials saved. Unlock with your current credentials.',
+    };
+    await submitPending();
+}
+
 async function unlock(): Promise<void> {
-    if (!activeEnvelope.value || busy.value || form.processing) return;
+    if (!activeEnvelope.value || busy.value || saving.value || confirmationRequired.value) return;
     busy.value = true;
     const current = generation;
     error.value = '';
@@ -261,7 +354,7 @@ async function importRecovery(event: Event): Promise<void> {
 }
 
 async function prepareRecovery(): Promise<void> {
-    if (!activeEnvelope.value || busy.value || form.processing) return;
+    if (!activeEnvelope.value || busy.value || saving.value || confirmationRequired.value) return;
     const current = generation;
     busy.value = true;
     error.value = '';
@@ -294,7 +387,7 @@ async function prepareRecovery(): Promise<void> {
 }
 
 async function changePassword(): Promise<void> {
-    if (!activeEnvelope.value || busy.value || form.processing) return;
+    if (!activeEnvelope.value || busy.value || saving.value || confirmationRequired.value) return;
     const current = generation;
     busy.value = true;
     error.value = '';
@@ -309,22 +402,12 @@ async function changePassword(): Promise<void> {
             useRecovery.value,
         );
         if (current !== generation) return;
-        form.envelope = replacement;
-        form.previous_envelope = original;
-        await form.post(encryption(props.context.connectionId).url, {
-            onSuccess: () => {
-                if (current !== generation) return;
-                activeEnvelope.value = replacement;
-                reset();
-                notice.value =
-                    'Vault password changed. Existing files and your saved recovery key still work.';
-                emit('configured');
-            },
-            onError: (errors) => {
-                if (current === generation)
-                    error.value = Object.values(errors).join(' ');
-            },
-        });
+        pendingWrite.value = {
+            envelope: replacement,
+            previous_envelope: original,
+            message: 'Vault password changed. Existing files and your saved recovery key still work.',
+        };
+        await submitPending();
     } catch (reason) {
         if (current !== generation) return;
         error.value =
@@ -335,8 +418,6 @@ async function changePassword(): Promise<void> {
         if (current === generation) {
             password.value = '';
             newPassword.value = '';
-            form.envelope = null;
-            form.previous_envelope = undefined;
             busy.value = false;
         }
     }
@@ -483,7 +564,27 @@ async function changePassword(): Promise<void> {
         class="flex w-full max-w-full min-w-0 flex-col gap-3 rounded-lg border p-3 break-words sm:p-4 [&_button]:h-auto [&_button]:min-h-9 [&_button]:whitespace-normal"
         aria-label="Connection encryption"
     >
-        <template v-if="mode === 'none'">
+        <template v-if="confirmationRequired">
+            <p class="font-medium">{{ t('Confirm account identity') }}</p>
+            <p class="text-muted-foreground text-sm">
+                {{ t('Confirm your RoxiFile account to save vault credentials. Your vault password and recovery key stay on this device.') }}
+            </p>
+            <PasskeyVerify
+                :routes="{ options: confirmOptions(), submit: confirmStore() }"
+                :label="t('Confirm with passkey')"
+                :separator="t('Or confirm with password')"
+                :disabled="saving"
+                stay-on-page
+                @confirmed="confirmedWithPasskey"
+            />
+            <form class="space-y-2" @submit.prevent="confirmAccount">
+                <Label :for="`vault-account-password-${context.connectionId}`">{{ t('Account password') }}</Label>
+                <Input :id="`vault-account-password-${context.connectionId}`" v-model="accountPassword" type="password" autocomplete="current-password" :disabled="saving" />
+                <Button type="submit" :disabled="saving || !accountPassword">{{ t('Confirm account') }}</Button>
+            </form>
+            <Button type="button" variant="ghost" :disabled="saving" @click="reset">{{ t('Cancel') }}</Button>
+        </template>
+        <template v-else-if="mode === 'none'">
             <p class="font-medium">Enable device encryption (preview)</p>
             <p class="text-muted-foreground text-sm">
                 Files are encrypted on this device. Contents-only encryption
@@ -543,14 +644,14 @@ async function changePassword(): Promise<void> {
                 >
                 <Button
                     type="button"
-                    :disabled="!recoverySaved || form.processing"
+                    :disabled="!recoverySaved || saving"
                     @click="configure"
                     >Enable encryption</Button
                 >
                 <Button
                     type="button"
                     variant="ghost"
-                    :disabled="form.processing"
+                    :disabled="saving"
                     @click="reset"
                     >Cancel</Button
                 >
@@ -573,7 +674,7 @@ async function changePassword(): Promise<void> {
                 <select
                     :id="`vault-credential-type-${context.connectionId}`"
                     v-model="useRecovery"
-                    :disabled="busy || form.processing"
+                    :disabled="busy || saving"
                     class="bg-background w-full max-w-full min-w-0 rounded-md border p-2 text-sm"
                     @change="password = ''"
                 >
@@ -588,7 +689,7 @@ async function changePassword(): Promise<void> {
                     v-model="password"
                     type="password"
                     autocomplete="off"
-                    :disabled="busy || form.processing"
+                    :disabled="busy || saving"
                     @keydown.enter.prevent="unlock"
                 />
                 <Label :for="`vault-import-${context.connectionId}`"
@@ -598,14 +699,14 @@ async function changePassword(): Promise<void> {
                     :id="`vault-import-${context.connectionId}`"
                     type="file"
                     accept=".json,application/json"
-                    :disabled="busy || form.processing"
+                    :disabled="busy || saving"
                     class="w-full max-w-full min-w-0 text-sm"
                     @change="importRecovery"
                 />
                 <Button
                     v-if="!unlocked"
                     type="button"
-                    :disabled="busy || form.processing"
+                    :disabled="busy || saving"
                     @click="unlock"
                     >{{ busy ? 'Unlocking…' : 'Unlock on this device' }}</Button
                 >
@@ -617,13 +718,13 @@ async function changePassword(): Promise<void> {
                     v-model="newPassword"
                     type="password"
                     autocomplete="new-password"
-                    :disabled="busy || form.processing"
+                    :disabled="busy || saving"
                 />
                 <Button
                     type="button"
                     variant="outline"
                     :disabled="
-                        busy || form.processing || !password || !newPassword
+                        busy || saving || !password || !newPassword
                     "
                     @click="changePassword"
                     >Change vault password</Button
@@ -631,7 +732,7 @@ async function changePassword(): Promise<void> {
                 <Button
                     type="button"
                     variant="outline"
-                    :disabled="busy || form.processing || !password"
+                    :disabled="busy || saving || !password"
                     @click="prepareRecovery"
                     >Prepare replacement recovery key</Button
                 >
@@ -654,14 +755,14 @@ async function changePassword(): Promise<void> {
                 >
                 <Button
                     type="button"
-                    :disabled="!recoverySaved || form.processing"
+                    :disabled="!recoverySaved || saving"
                     @click="configure"
                     >Activate replacement recovery key</Button
                 >
                 <Button
                     type="button"
                     variant="ghost"
-                    :disabled="form.processing"
+                    :disabled="saving"
                     @click="reset"
                     >Cancel</Button
                 >
@@ -676,7 +777,7 @@ async function changePassword(): Promise<void> {
             </p>
             <Button
                 v-if="unlocked"
-                :disabled="form.processing"
+                :disabled="saving"
                 type="button"
                 variant="outline"
                 @click="reset"
