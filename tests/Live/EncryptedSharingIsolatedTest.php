@@ -2,11 +2,14 @@
 
 namespace Tests\Live;
 
+use Amp\DeferredFuture;
+use Amp\TimeoutCancellation;
 use App\Domains\Files\Enums\FileOperationStatus;
 use App\Domains\Files\Enums\FileOperationType;
 use App\Domains\Files\Enums\FileType;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Services\PipelinedUploadSpool;
 use App\Domains\Identity\Models\User;
 use App\Domains\Identity\Services\OfflineScope;
 use App\Domains\Telegram\Contracts\PersonalTelegramSessionClient;
@@ -16,7 +19,9 @@ use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\MadelineProtoFactory;
+use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
+use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
@@ -24,6 +29,8 @@ use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\StorageManager;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use danog\MadelineProto\API;
+use danog\MadelineProto\Ipc\Client;
+use danog\MadelineProto\MTProto\SpecialMethodType;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
@@ -132,6 +139,181 @@ class EncryptedSharingIsolatedTest extends TestCase
             }
         } finally {
             $session?->restoreTransport();
+        }
+    }
+
+    public function test_pipeline_ack_before_ingress_complete(): void
+    {
+        if (getenv('ROXI_QA_PIPELINE') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PERSONAL') !== '1') {
+            $this->markTestSkipped('Explicit disposable-account pipeline QA required.');
+        }
+
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || $state === '' || file_exists($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
+        }
+        $session = new QaMtprotoSession($state);
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $first = random_bytes($part);
+        $remaining = random_bytes($part + 17);
+        $size = strlen($first.$remaining);
+        $spool = PipelinedUploadSpool::create(storage_path('pipeline-qa'), $size);
+        $reader = PipelinedUploadSpool::open(storage_path('pipeline-qa'));
+        $spool->append(0, $first);
+        try {
+            // Use the existing pinned personal QA IPC connection and real
+            // MadelineProto uploadFromCallable. No sendMedia is ever issued:
+            // these are disposable temporary Telegram parts, not a document.
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
+            $api = $session->personalApi();
+            $deadline = new MadelineProtoTransferDeadline(170);
+            $ack = new DeferredFuture;
+            $firstAckSeen = false;
+            $started = hrtime(true);
+            $progress = function (float $percent) use ($ack, &$firstAckSeen, $reader, $started): void {
+                if ($percent > 0 && ! $firstAckSeen) {
+                    $firstAckSeen = true;
+                    $ack->complete(['percent' => $percent, 'offset' => $reader->checkpoint()['offset'],
+                        'seconds' => round((hrtime(true) - $started) / 1e9, 2)]);
+                }
+            };
+            $upload = \Amp\async(fn () => MadelineProtoIpcTransfer::forApi($api)->upload(
+                fn (int $offset, int $length): string => $reader->read($offset, $length, $deadline),
+                $size, 'application/octet-stream', (string) Str::uuid(),
+                $progress, $deadline,
+            ))->ignore();
+            try {
+                $firstAck = $ack->getFuture()->await($deadline);
+                $this->assertSame($part, $firstAck['offset']);
+                $this->assertLessThan(100.0, $firstAck['percent']);
+                $this->assertFalse($upload->isComplete());
+                fwrite(STDERR, 'QA first actual Telegram acknowledgement before ingress completion: '.json_encode($firstAck, JSON_THROW_ON_ERROR).PHP_EOL);
+                $spool->append($part, $remaining);
+                $result = $upload->await($deadline);
+                $this->assertSame(3, $result['parts']);
+                $this->assertSame($size, $reader->checkpoint()['offset']);
+                $this->assertSame(hash('sha256', $first.$remaining), hash_file('sha256', storage_path('pipeline-qa/payload')));
+                fwrite(STDERR, 'QA temporary Telegram upload completed; no message published. elapsed='.round((hrtime(true) - $started) / 1e9, 2).'s'.PHP_EOL);
+            } finally {
+                // Let the bounded transfer terminate before the launcher
+                // removes its source, including on an assertion failure.
+                if (! $upload->isComplete()) {
+                    try {
+                        $upload->await(new TimeoutCancellation($deadline->remainingSeconds() + 6));
+                    } catch (\Throwable) {
+                        // No message publication occurs in this fixture.
+                    }
+                }
+            }
+        } finally {
+            $session->restoreTransport();
+        }
+    }
+
+    public function test_pipeline_low_level_stable_part_ids(): void
+    {
+        $restart = getenv('ROXI_QA_PIPELINE') === '3';
+        if (! in_array(getenv('ROXI_QA_PIPELINE'), ['2', '3'], true) || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PERSONAL') !== '1') {
+            $this->markTestSkipped('Explicit disposable-account part checkpoint QA required.');
+        }
+
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || $state === '' || file_exists($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
+        }
+        $session = new QaMtprotoSession($state);
+        try {
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
+            $api = $session->personalApi();
+            $client = Client::giveInstanceBySession($api->getSessionName());
+            $this->assertInstanceOf(Client::class, $client);
+            $dc = $client->__call('getDataCenterId', []);
+            $this->assertIsInt($dc);
+            $this->assertNotSame(0, $dc);
+            $account = (int) $api->getSelf()['id'];
+            $first = random_bytes(PipelinedUploadSpool::PART_BYTES);
+            $last = random_bytes(17);
+            $deadline = new MadelineProtoTransferDeadline(420);
+            $rpc = static function (string $method, array $args) use ($client, $dc, $deadline): mixed {
+                $deadline->throwIfRequested();
+                $args['cancellation'] = $deadline;
+                $args['timeout'] = min(90, $deadline->remainingSeconds());
+                $args['floodWaitLimit'] = 0;
+                // Pin the logical DC. Vendor FILE_RELATED may select its
+                // media connection. A FileRedirect is not silently retried here.
+                if (str_starts_with($method, 'upload.')) {
+                    $args['specialMethodType'] = SpecialMethodType::FILE_RELATED;
+                }
+
+                return \Amp\async(fn () => $client->__call('methodCallAsyncRead', [$method, $args, $dc]))->ignore()
+                    ->await(new TimeoutCancellation($deadline->remainingSeconds() + 5));
+            };
+            $save = function (QaPipelinePartCheckpoint $checkpoint, int $part, string $bytes) use ($rpc): void {
+                $request = $checkpoint->request($part, $bytes);
+                $started = hrtime(true);
+                $this->assertTrue($rpc($request['method'], $request['args']));
+                $checkpoint->markAcknowledged($part, $bytes);
+                fwrite(STDERR, 'QA '.$request['method'].' part='.$part.' acknowledged in '.round((hrtime(true) - $started) / 1e9, 2).'s'.PHP_EOL);
+            };
+            $path = storage_path('small-part-checkpoint.json');
+            $checkpoint = QaPipelinePartCheckpoint::create($path, $account, $dc, strlen($first.$last));
+            $id = $checkpoint->fileId();
+            $save($checkpoint, 0, $first);
+            unset($checkpoint);
+            if ($restart) {
+                $session->restartPipelineIpc();
+                $this->assertSame($dc, $client->__call('getDataCenterId', []));
+                $this->assertSame($account, (int) $session->personalApi()->getSelf()['id']);
+                fwrite(STDERR, "QA dedicated IPC restarted; account and logical DC verified.\n");
+            }
+            $checkpoint = QaPipelinePartCheckpoint::reopen($path, $account, $dc);
+            $this->assertSame($id, $checkpoint->fileId());
+            $this->assertTrue($checkpoint->acknowledged(0, $first));
+            $this->assertFalse($checkpoint->acknowledged(1, $last));
+            // The restart fixture deliberately skips the acknowledged part.
+            // The non-restart fixture separately exercises identical replay.
+            if (! $restart) {
+                $save($checkpoint, 0, $first);
+            }
+            $save($checkpoint, 1, $last);
+            $this->assertTrue($checkpoint->acknowledged(1, $last));
+            // uploadMedia creates a media reference but sends no chat message.
+            // Verify real server-side reassembly and exact downloaded bytes.
+            $name = (string) Str::uuid();
+            $media = $rpc('messages.uploadMedia', [
+                'peer' => ['_' => 'inputPeerSelf'],
+                'media' => ['_' => 'inputMediaUploadedDocument',
+                    'file' => ['_' => 'inputFile', 'id' => $id, 'parts' => 2, 'name' => $name, 'md5_checksum' => md5($first.$last)],
+                    'mime_type' => 'application/octet-stream',
+                    'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => $name]],
+                ],
+            ]);
+            $this->assertSame('messageMediaDocument', $media['_']);
+            $this->assertSame(strlen($first.$last), $media['document']['size']);
+            $session->download($media, storage_path('pipeline-parts-result'));
+            $this->assertSame(hash('sha256', $first.$last), hash_file('sha256', storage_path('pipeline-parts-result')));
+            fwrite(STDERR, "QA small file reassembled and SHA-256 verified without publication.\n");
+            if ($restart) {
+                fwrite(STDERR, "QA acknowledged first part reused after IPC restart without retransmission.\n");
+
+                return;
+            }
+            // Prove the large-file method separately, without sending a
+            // complete 10+ MiB fixture in this bounded feasibility check.
+            $path = storage_path('big-part-checkpoint.json');
+            $checkpoint = QaPipelinePartCheckpoint::create($path, $account, $dc, 10 * 1024 * 1024 + 17);
+            $id = $checkpoint->fileId();
+            $save($checkpoint, 0, $first);
+            unset($checkpoint);
+            $checkpoint = QaPipelinePartCheckpoint::reopen($path, $account, $dc);
+            $this->assertSame($id, $checkpoint->fileId());
+            $this->assertTrue($checkpoint->acknowledged(0, $first));
+            $save($checkpoint, 0, $first);
+            fwrite(STDERR, "QA big-file first part and identical replay acknowledged; no finalization.\n");
+        } finally {
+            $session->restoreTransport();
         }
     }
 

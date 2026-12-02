@@ -78,6 +78,7 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 | P0 | OFFLINE-06: reconciliation and recovery | Implemented; headless recovery verified; native directory and performance validation pending |
 | P0 | OFFLINE-07: selective offline downloads | Implemented; synthetic catalog benchmark complete; manual pin UI and realistic workload validation pending |
 | P0 | OFFLINE-08: browser local filesystem security and release validation | Code hardening, headless Chromium/Firefox QA, streaming checksums and synthetic 50k benchmarks complete; manual OS picker, Safari and independent review remain release gates |
+| P0 | FILE-10: Pipelined Resumable Upload (tus + MadelineProto worker) | Native spool and live overlap/part-resume PoC verified; benchmark and ingress integration pending |
 | P0 release gate | SHARE-QA-01–03, WORKSPACE-QA-01, REQUEST-QA-01, COPY-QA-01, PLAYLIST-QA-01: browser QA, real Telegram transfers, independent penetration testing | Pending |
 | P1 | SHARE-SEC-01: secure encrypted file/folder sharing | Partial: isolated A–E candidate, Phase F hardening, F.1 remediation and F.2 PostgreSQL transaction checks and F.3 worker integrity hardening implemented; owner live encrypted roundtrip and empty/small/multi-chunk live grant/copy QA passed, including controlled fault/retry/replay/expiry; genuine TCP interruption/recovery remains unverified; release blocked by remaining integration QA and independent review |
 | P1 | SHARE-SEC-02: preview/transfer semantics and recipient disclosure | Pending; existing enforcement in place |
@@ -96,6 +97,32 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 | P3 | AI-assisted organization, version history, duplicate detection and music recommendations (v0.8) | Pending |
 
 ## Feature requests and release validation
+
+### FILE-10 — Pipelined Resumable Upload: tus + MadelineProto (P0)
+
+- [ ] **Status:** in progress. FILE-10A.1–A.3 bounded feasibility verified; A.4 benchmark and B–F integration/release work remain.
+- **Requested date:** 2026-12-02.
+- **Scope:** the existing standalone RoxiFile repository and its current Telegram worker/runtime. No dependency on the new split applications, shared package, or remote gateway architecture. Extend FILE-07 for upload ingress; resumable downloads remain a separate HTTP Range concern.
+- **Goal:** begin forwarding available file ranges to Telegram while the browser is still uploading them, instead of waiting for the entire file to reach RoxiFile. Preserve independently resumable browser-to-server and server-to-Telegram transfers.
+- **Selected ingress direction:** native Laravel tus 1.0 endpoints with tus-js-client, private persistent spool and PostgreSQL durable state; no extra tusd service or new PHP dependency. Source review of arthurpatriot/laravel-tus at d49fdb73f69665a8010ea47e01274ba377d69836 found file-based metadata and separate size-based offset validation/append without an atomic writer lock. The package is compatible in principle but the existing quota/ownership/commit/recovery contract requires a dedicated implementation. Redis is a wake-up/lease mechanism, not the authoritative byte offset. Reverb reports independent progress. Keep the existing upload path as fallback; retain spool until durable finalization or safe retirement.
+- **Dependencies:** existing TelegramQueueConsumer, MadelineProto IPC/personal and Roxi storage drivers, transfer authorization/quotas, F.3.5 bounded retry and integrity foundation, persistent volume and worker lifecycle. Audit installed MadelineProto version and worker session ownership before choosing the API. Existing security/release gates remain in force.
+
+#### Delivery phases
+
+- [ ] **FILE-10A — Feasibility PoC:** bounded single-host native spool and actual MadelineProto overlap/part checkpoint experiments are implemented. [Live QA evidence](ENCRYPTED-TELEGRAM-QA.md#file-10a--native-pipeline-feasibility).
+  - [x] **A.1 — Private spool:** bounded committed range reader, exclusive writer lock, cancellation, offset conflicts and uncommitted-tail recovery.
+  - [x] **A.2 — Real Telegram overlap:** first ACK at 34.4s while ingress held at 524,288 of 1,048,593 bytes; all three parts completed at 73.04s using the existing high-level IPC API.
+  - [x] **A.3 — Low-level feasibility:** stable ID, exact part checksums, small/big part acknowledgement and identical replay, actual dedicated IPC restart with unchanged account/logical DC, small-file reassembly and SHA-256 without resending the acknowledged first part. QA-only checkpoint, not a production worker implementation. Full big-file finalization, expiry and crash/failover behavior remain to be tested.
+  - [ ] **A.4 — Benchmark and architecture review:** representative sizes and controlled ingress rate, sequential vs pipelined timing, peak RSS/spool occupancy, proxy backpressure. Use the high-level API as a baseline/fallback, and evaluate a fenced low-level part coordinator as the preferred resumable transport before production integration.
+- [ ] **FILE-10B — tus ingress:** integrate authenticated creation, HEAD, PATCH and optional termination; authorize each session and destination, reserve per-user/global spool quotas, enforce file size, safe paths and retention; configure proxy streaming/timeouts, persistent spool, expiry, durable commit and restart reconciliation and feature-flagged legacy fallback.
+- [ ] **FILE-10C — Concurrent Telegram forwarding:** consume complete available ranges while ingress continues; configurable starting buffer, legal MTProto part sizing and bounded parallelism; keep file ID, part index, checksums and acknowledged-part checkpoints durable; avoid blocking the AMPHP loop or opening competing owners of a Telegram session.
+- [ ] **FILE-10D — Recovery and finalization:** independent retry/backoff with flood-wait handling, cancellation and controlled proxy reconnect/failover; recover from browser, worker and service restart; revalidate or replay expired/uncertain Telegram parts (or restart the Telegram upload from the retained spool when necessary). Finalize only after full tus receipt, integrity verification and all required Telegram parts; use stable sendMedia random_id and reconciliation to avoid duplicate remote messages or local records. Delete spool only after durable success or safe expiry/cancellation.
+- [ ] **FILE-10E — Transfer UX:** English/Persian UI with independent received and Telegram-acknowledged progress, rates, backlog, waiting/retry/finalizing states, pause/resume and cancel. Resume after reopening the browser requires access to the same source bytes; encrypted uploads must resume the identical ciphertext, not newly generated ciphertext.
+- [ ] **FILE-10F — Security and production QA:** preserve existing client-side encryption and authorization boundaries, including workspace/file-request flows (no silent bypass). Spool ciphertext only for protected uploads; never persist plaintext keys. Test ownership isolation, token expiry, revoked access, quota exhaustion, cleanup, concurrency, corrupted/truncated ranges, real TCP/SOCKS5 cuts in both legs, worker/ingress restart, lost wake-ups, expired MTProto parts and finalization crash windows. Compare sequential vs pipelined timing, peak RAM and disk use on representative large files. Keep feature opt-in until validated.
+
+**Acceptance / Definition of Done:** prove overlap on real Telegram transfers; verify identical end-to-end SHA-256 for plain and encrypted-source transfers as applicable (ciphertext integrity on the server, plaintext verification on the authorized client); successful retry/resume without retransmitting confirmed tus bytes or duplicating finalized messages; bounded memory and quota-accounted spool under slow/failed Telegram; no premature completion, data exposure or source deletion; documented fallback and measured performance. Telegram part retention is finite, so cross-crash partial MTProto resume is best-effort, not a guarantee of zero retransmission. Record implementation commits, automated and live test evidence before checking off any phase.
+
+**References:** [tus specification](https://tus.io/protocols/resumable-upload), [Telegram file API](https://core.telegram.org/api/files), [MadelineProto documentation](https://docs.madelineproto.xyz/).
 
 ### SHARE-SEC-01 — Secure sharing of encrypted files and folders (P1)
 
@@ -459,6 +486,7 @@ Smart folders and collections should reference files rather than duplicate their
 - [ ] **FILE-05:** Add file version history, replacement with conflict handling, comparison, and restore of earlier versions.
 - [ ] **FILE-06:** Support bulk rename, drag-and-drop folder uploads, recursive directory imports, and downloadable ZIP collections.
 - [ ] **FILE-07:** Improve resumable uploads and downloads, transfer priorities, bandwidth controls, and recovery after interrupted sessions.
+- [ ] **FILE-10 (P0):** Pipeline resumable tus ingress into the existing MadelineProto worker, with durable spool/checkpoints, independent retry, dual progress and safe finalization; see the detailed delivery phases above.
 - [ ] **FILE-08:** Add duplicate detection through content checksums, with explicit confirmation before cleanup and correct reference accounting.
 - [ ] **FILE-09:** Improve keyboard navigation, multi-select, context menus, configurable views, and mobile file management.
 

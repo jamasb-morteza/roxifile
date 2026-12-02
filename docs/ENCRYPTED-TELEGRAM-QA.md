@@ -876,3 +876,105 @@ rather than the finished Vue pages. Full deployed lifecycle, TLS/ingress,
 larger real-service files, concurrency/load, visual UI QA, Safari and
 independent security testing are still required. Do not enable the
 production sharing gate based on this result.
+
+
+## FILE-10A — Native pipeline feasibility
+
+The selected direction is native Laravel tus ingress, not a separate
+tusd process. The reviewed Laravel tus package streams its input but
+uses physical file size for offsets and a separate append without an
+atomic offset/append writer lock. It is not adopted. No dependencies
+or production routes were changed.
+
+The new PipelinedUploadSpool is an inactive local single-host primitive:
+private 0700 directory, 0600 files, bounded 4 MiB append, exclusive
+writer lock, independently published committed offset, fsync of payload
+and checkpoint, truncate uncommitted tail on next writer, and 512 KiB
+cancellable cooperative reads. It is not a production quota or
+authorization implementation, nor a proof of power-loss durability
+(the directory rename is not separately fsynced). The spool retains all
+bytes, not a rolling buffer; cleanup/backpressure/PG coordination are
+later integration work.
+
+Run the bounded isolated live experiments sequentially (requires the
+existing pinned dedicated QA account; never use the primary account):
+
+```bash
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-parts
+tests/Live/run-encrypted-sharing-isolated.sh --live --fixture=pipeline-restart
+vendor/bin/phpunit tests/Unit/PipelinedUploadSpoolTest.php \
+  tests/Live/QaPipelinePartCheckpointTest.php \
+  tests/Unit/Telegram/MadelineProtoIpcTransferTest.php
+```
+
+All live tests use the dedicated SOCKS5 route, one media socket and
+one parallel upload chunk. Only random synthetic bytes are transmitted;
+no user data or sendMedia/chat message is sent. Temporary uploaded
+parts and uploadMedia references are subject to Telegram retention.
+Local test sources/checkpoints are removed by the launcher.
+
+### A.2 high-level IPC overlap
+
+The earlier test had an arrow-closure capture bug: the inner callback
+completed the acknowledgement future but the outer first-ACK variable
+remained null. Return the actual ACK observation via DeferredFuture,
+not a captured mutable variable. Also correct the ftruncate offset
+type guard (PHPStan passes). Final live test passed 1/6 assertions:
+1,048,593 total bytes, three parts, first ACK 33.333% at 34.4 seconds
+while only 524,288 bytes committed; final two parts committed only
+after ACK, all parts completed at 73.04 seconds. PHPUnit elapsed
+74.161s, launcher exit 0. The spool's local SHA-256 matched source.
+This is real Telegram transport and actual high-level uploadFromCallable
+IPC, not browser/tus HTTP or end-to-end remote content verification of
+this particular fixture.
+
+### A.3 low-level stable part identifiers
+
+MadelineProto's high-level uploadFromCallable generates a new file_id
+for each invocation and exposes aggregate progress, not durable
+individual part indices. It is suitable for overlapping transfer and
+full-attempt restart, but not stable cross-attempt checkpointing.
+A QA-only local checkpoint binds an integer file ID to account and
+logical DC, file length, part index and exact acknowledged SHA-256.
+Requests use 512 KiB nonfinal parts and the exact short final part,
+saveFilePart through 10 MiB and saveBigFilePart above it (known total
+parts). Both paths use the existing IPC client with the serializable
+deadline. The FILE_RELATED flag may select a media DC; the QA caller
+pins the logical DC and does not explicitly retry FileRedirect. The
+actual media connection and cross-account/DC failover are not certified.
+
+The small-file experiment reopens the checkpoint and replays part 0
+with the same bytes and file ID, sends the final 17 bytes, then uses
+messages.uploadMedia (not sendMedia) and downloads the reassembled
+524,305-byte document to check SHA-256. The big-file experiment uses
+a declared 10 MiB + 17 byte length (21 parts), checks only part 0 and
+its identical replay; it does not upload/finalize all 21 parts.
+The separate restart fixture ACKs part 0, reopens the private checkpoint
+after restarting only the pinned QA IPC daemon, verifies the same
+account and logical DC, skips retransmission of part 0, ACKs part 1
+and verifies the reassembled remote SHA-256. Passed 1/14 assertions,
+21.237 seconds PHPUnit, launcher exit 0. Part 0 ACK 14.74s and part 1
+ACK 0.76s. No chat messages or production state changed.
+
+The initial replay fixture passed 1/17 assertions (84.472s PHPUnit):
+small ACKs 21.92/9.48/0.8s, big ACKs 28.2/16.89s. Its launcher was
+edited while executing and exited 127 after PHPUnit success; rerun
+against the final launcher passed 1/17 assertions, 48.727s PHPUnit,
+49.57s launcher, exit 0. Final small ACKs: 10.54/15.98/0.45s;
+big ACKs: 12.63/5.67s. Targeted non-network tests for spool, checkpoint and existing IPC adapter passed 13 tests,
+51 assertions; targeted PHPStan, Pint and diff checks passed. Full PHPUnit regression passed 848 tests (839 passed, 9 skipped), 7,486 assertions.
+
+For production, checkpoint only after Bool true, retain source and
+immutable per-part digests, fence workers with operation leases, pin
+session/DC/attempt generation, and use monotonic counters rather than
+assuming a progress percentage identifies a part. Telegram part
+retention is finite; replay missing/expired parts or restart a new
+upload generation from retained bytes if affinity cannot be proven.
+Do not assume the proof guarantees zero retransmission after an arbitrary
+restart. Finalize only after full ingress and digest verification,
+all parts acknowledged/reconciled, and existing random_id/uncertain-send
+protection. Full worker crash with PostgreSQL checkpoints, actual
+expiry, proxy/DC migration, full large-file finalization, and
+controlled throughput/resource benchmark remain required. No public
+feature gate was opened.

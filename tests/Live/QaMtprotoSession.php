@@ -486,6 +486,17 @@ final class QaMtprotoSession implements QaMtprotoClient
         return $this->api;
     }
 
+    /** Restart only the pinned QA IPC daemon for the explicit part-resume fixture. */
+    public function restartPipelineIpc(): void
+    {
+        if (getenv('ROXI_QA_PIPELINE') !== '3') {
+            throw new RuntimeException('Explicit pipeline restart fixture required.');
+        }
+        $this->personalApi();
+        $connection = $this->api->getSettings()->getConnection();
+        $this->refreshQaTransport($connection);
+    }
+
     public function armPersonalFault(): void
     {
         $this->personalApi();

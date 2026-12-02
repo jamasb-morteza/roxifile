@@ -271,6 +271,7 @@ Smart folders and collections should reference files rather than duplicate their
 - [ ] Add file version history, replacement with conflict handling, comparison, and restore of earlier versions.
 - [ ] Support bulk rename, drag-and-drop folder uploads, recursive directory imports, and downloadable ZIP collections.
 - [ ] Improve resumable uploads and downloads, transfer priorities, bandwidth controls, and recovery after interrupted sessions.
+- [ ] **P0 — Pipelined Resumable Upload (FILE-10):** stream available tus upload ranges to Telegram through the existing MadelineProto worker before browser upload completion; persistent spool, independent retries, crash recovery, dual progress and verified finalization. See [detailed roadmap](docs/ROADMAP.md#file-10--pipelined-resumable-upload-tus--madelineproto-p0).
 - [ ] Add duplicate detection through content checksums, with explicit confirmation before cleanup and correct reference accounting.
 - [ ] Improve keyboard navigation, multi-select, context menus, configurable views, and mobile file management.
 
