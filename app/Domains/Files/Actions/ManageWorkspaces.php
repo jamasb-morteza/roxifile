@@ -7,6 +7,7 @@ use App\Domains\Files\Models\Directory;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Closure;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -130,14 +131,16 @@ class ManageWorkspaces
             abort_if($workspace === null, 404);
             if ($workspace->archived_at === null) {
                 DB::table('workspaces')->where('id', $id)->update(['archived_at' => now(), 'updated_at' => now()]);
+                DB::table('workspace_invitations')->where('workspace_id', $id)->where('state', 'pending')->update(['state' => 'revoked', 'responded_at' => now(), 'updated_at' => now()]);
                 $this->event($id, $actor->id, 'workspace_archived');
             }
         });
     }
 
-    public function setMember(User $actor, int $id, array $data): void
+    public function setMember(User $actor, int $id, array $data): ?int
     {
-        $this->locked($actor, $id, 'manager', function (object $workspace) use ($actor, $id, $data): void {
+        return $this->locked($actor, $id, 'manager', function (object $workspace) use ($actor, $id, $data): ?int {
+            abort_unless(in_array($data['role'], array_slice(self::ROLES, 0, -1), true), 403);
             $recipient = User::query()->whereRaw('LOWER(email) = ?', [mb_strtolower($data['email'])])
                 ->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->first();
             if ($recipient === null || $recipient->id === (int) $workspace->user_id) {
@@ -145,17 +148,128 @@ class ManageWorkspaces
             }
             $query = DB::table('workspace_members')->where('workspace_id', $id)->where('user_id', $recipient->id);
             $previous = $query->first();
-            abort_if($workspace->role !== 'owner' && ($data['role'] === 'manager' || $previous?->role === 'manager'), 403);
-            if ($previous === null) {
-                if (DB::table('workspace_members')->where('workspace_id', $id)->count() >= 100) {
-                    throw ValidationException::withMessages(['email' => __('This workspace has reached its member limit.')]);
-                }
-                DB::table('workspace_members')->insert(['workspace_id' => $id, 'user_id' => $recipient->id, 'role' => $data['role'], 'last_read_event_id' => (int) DB::table('workspace_events')->where('workspace_id', $id)->max('id'), 'created_at' => now(), 'updated_at' => now()]);
-            } else {
+            $pending = DB::table('workspace_invitations')->where('workspace_id', $id)->where('recipient_id', $recipient->id)->where('state', 'pending');
+            abort_if($workspace->role !== 'owner' && ($data['role'] === 'manager' || $previous?->role === 'manager'
+                || (clone $pending)->where('role', 'manager')->where('expires_at', '>', now())->exists()), 403);
+            if ($previous !== null) {
                 $query->update(['role' => $data['role'], 'updated_at' => now()]);
+                if (! $this->permits($data['role'], 'manager')) {
+                    $this->revokeIssuedInvitations($id, $recipient->id);
+                }
+                $this->event($id, $actor->id, 'member_updated');
+
+                return null;
             }
-            $this->event($id, $actor->id, $previous === null ? 'member_added' : 'member_updated');
+            $existing = (clone $pending)->where('expires_at', '>', now())->first();
+            if ($existing !== null && $existing->role === $data['role'] && (int) $existing->inviter_id === $actor->id) {
+                return (int) $existing->id;
+            }
+            // Reissuing an invitation invalidates the old identifier. A stale
+            // acceptance can never silently accept a changed role.
+            $pending->update(['state' => 'revoked', 'responded_at' => now(), 'updated_at' => now()]);
+            $reserved = DB::table('workspace_members')->where('workspace_id', $id)->count()
+                + DB::table('workspace_invitations')->where('workspace_id', $id)->where('state', 'pending')->where('expires_at', '>', now())->count();
+            if ($reserved >= 100) {
+                throw ValidationException::withMessages(['email' => __('This workspace has reached its member limit.')]);
+            }
+            $invitation = DB::table('workspace_invitations')->insertGetId([
+                'workspace_id' => $id, 'recipient_id' => $recipient->id, 'inviter_id' => $actor->id,
+                'role' => $data['role'], 'state' => 'pending', 'expires_at' => now()->addDays(7),
+                'created_at' => now(), 'updated_at' => now(),
+            ]);
+            $this->event($id, $actor->id, 'invitation_created');
+
+            return $invitation;
         });
+    }
+
+    private function revokeIssuedInvitations(int $workspace, int $inviter): void
+    {
+        DB::table('workspace_invitations')->where('workspace_id', $workspace)->where('inviter_id', $inviter)
+            ->where('state', 'pending')->update(['state' => 'revoked', 'responded_at' => now(), 'updated_at' => now()]);
+    }
+
+    public function respondToInvitation(User $actor, int $invitation, string $decision): void
+    {
+        abort_unless(in_array($decision, ['accept', 'decline'], true), 422);
+        abort_if($actor->email_verified_at === null || $actor->deletion_requested_at !== null, 403);
+        $initial = DB::table('workspace_invitations as i')->join('workspaces as w', 'w.id', '=', 'i.workspace_id')
+            ->where('i.id', $invitation)->where('i.recipient_id', $actor->id)->first(['w.user_id', 'i.workspace_id']);
+        abort_if($initial === null, 404);
+
+        DB::transaction(function () use ($actor, $invitation, $decision, $initial): void {
+            // Same lock order as membership mutations and delegated file operations.
+            User::query()->whereKey($initial->user_id)->whereNull('deletion_requested_at')->lockForUpdate()->firstOrFail();
+            $workspace = DB::table('workspaces')->where('id', $initial->workspace_id)->whereNull('archived_at')->lockForUpdate()->first();
+            abort_if($workspace === null, 404);
+            $this->root($workspace);
+            $row = DB::table('workspace_invitations')->where('id', $invitation)->where('recipient_id', $actor->id)
+                ->where('workspace_id', $workspace->id)->lockForUpdate()->first();
+            abort_if($row === null, 404);
+            abort_unless(User::query()->whereKey($actor->id)->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->exists(), 403);
+            $members = DB::table('workspace_members')->where('workspace_id', $workspace->id);
+            if ($row->state === 'accepted' && $decision === 'accept' && (clone $members)->where('user_id', $actor->id)->exists()) {
+                return;
+            }
+            if ($row->state === 'declined' && $decision === 'decline') {
+                return;
+            }
+            abort_unless($row->state === 'pending' && Carbon::parse($row->expires_at)->isFuture(), 409);
+            if ($decision === 'accept') {
+                $inviter = (clone $members)->where('user_id', $row->inviter_id)->value('role');
+                abort_unless(is_string($inviter) && $this->permits($inviter, 'manager')
+                    && ($row->role !== 'manager' || $inviter === 'owner')
+                    && in_array($row->role, array_slice(self::ROLES, 0, -1), true)
+                    && User::query()->whereKey($row->inviter_id)->whereNotNull('email_verified_at')->whereNull('deletion_requested_at')->exists(), 409);
+                abort_if((clone $members)->where('user_id', $actor->id)->exists() || (clone $members)->count() >= 100, 409);
+                DB::table('workspace_members')->insert([
+                    'workspace_id' => $workspace->id, 'user_id' => $actor->id, 'role' => $row->role,
+                    'last_read_event_id' => (int) DB::table('workspace_events')->where('workspace_id', $workspace->id)->max('id'),
+                    'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
+            DB::table('workspace_invitations')->where('id', $invitation)->update([
+                'state' => $decision === 'accept' ? 'accepted' : 'declined', 'responded_at' => now(), 'updated_at' => now(),
+            ]);
+            $this->event($workspace->id, $actor->id, $decision === 'accept' ? 'invitation_accepted' : 'invitation_declined');
+        }, 3);
+    }
+
+    public function revokeInvitation(User $actor, int $id, int $invitation): void
+    {
+        $this->locked($actor, $id, 'manager', function (object $workspace) use ($actor, $id, $invitation): void {
+            $query = DB::table('workspace_invitations')->where('workspace_id', $id)->where('id', $invitation);
+            $row = $query->first();
+            abort_if($row === null, 404);
+            abort_if($row->role === 'manager' && $workspace->role !== 'owner', 403);
+            if ($row->state === 'revoked') {
+                return;
+            }
+            abort_unless($row->state === 'pending', 409);
+            $query->update(['state' => 'revoked', 'responded_at' => now(), 'updated_at' => now()]);
+            $this->event($id, $actor->id, 'invitation_revoked');
+        });
+    }
+
+    public function receivedInvitations(User $actor): array
+    {
+        return DB::table('workspace_invitations as i')->join('workspaces as w', 'w.id', '=', 'i.workspace_id')
+            ->join('directories as d', 'd.id', '=', 'w.directory_id')->join('users as u', 'u.id', '=', 'w.user_id')
+            ->where('i.recipient_id', $actor->id)->where('i.state', 'pending')->where('i.expires_at', '>', now())
+            ->whereNull('w.archived_at')->whereNull('d.deleted_at')->where('d.purging', false)->whereNull('u.deletion_requested_at')
+            ->orderByDesc('i.id')->limit(100)->get(['i.id', 'w.name as workspace_name', 'u.name as owner_name', 'i.role', 'i.expires_at'])->all();
+    }
+
+    public function pendingInvitations(object $workspace): array
+    {
+        if (! $this->permits($workspace->role, 'manager')) {
+            return [];
+        }
+
+        return DB::table('workspace_invitations as i')->join('users as u', 'u.id', '=', 'i.recipient_id')
+            ->where('i.workspace_id', $workspace->id)->where('i.state', 'pending')->where('i.expires_at', '>', now())
+            ->whereNull('u.deletion_requested_at')->whereNotNull('u.email_verified_at')
+            ->orderByDesc('i.id')->limit(100)->get(['i.id', 'u.name', 'u.email', 'i.role', 'i.expires_at'])->all();
     }
 
     public function removeMember(User $actor, int $id, int $member): void
@@ -166,6 +280,7 @@ class ManageWorkspaces
             abort_if($target === null, 404);
             abort_if($target->role === 'owner' || ($target->role === 'manager' && $workspace->role !== 'owner' && $member !== $actor->id), 403);
             $query->delete();
+            $this->revokeIssuedInvitations($id, $member);
             $this->event($id, $actor->id, 'member_removed');
         });
     }
@@ -204,7 +319,7 @@ class ManageWorkspaces
                 'connection_id' => $row->role === 'owner' ? $row->telegram_connection_id : null,
             ]);
 
-        return ['workspaces' => $workspaces, 'connections' => $this->connections($actor)];
+        return ['workspaces' => $workspaces, 'connections' => $this->connections($actor), 'invitations' => $this->receivedInvitations($actor)];
     }
 
     public function connections(User $actor): array

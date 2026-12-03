@@ -76,7 +76,7 @@ class AccessWorkspace
                     'last_read_event_id' => $workspace->last_read_event_id],
                 'directory' => ['id' => $directory->id, 'name' => $directory->name, 'parent_id' => $directory->id === (int) $workspace->directory_id ? null : $directory->parent_id],
                 'files' => $files, 'folders' => $folders, 'uploads' => $uploads, 'unread_count' => $unread,
-                'members' => $this->workspaces->members($workspace), 'events' => $events,
+                'members' => $this->workspaces->members($workspace), 'invitations' => $this->workspaces->pendingInvitations($workspace), 'events' => $events,
                 'actor_id' => $actor->id, 'connections' => $workspace->role === 'owner' ? $this->workspaces->connections($actor) : [],
             ];
         });
@@ -133,6 +133,44 @@ class AccessWorkspace
         $this->workspaces->locked($actor, $id, 'editor', function (object $workspace) use ($actor, $id, $fileId): void {
             $this->delete->handle($this->file($workspace, $fileId, true));
             $this->workspaces->event($id, $actor->id, 'file_trashed', $fileId);
+        });
+    }
+
+    /** Bounded file discussion; every request rechecks actual ancestry and membership. */
+    public function fileComments(User $actor, int $id, int $fileId, ?int $before): array
+    {
+        return $this->workspaces->locked($actor, $id, 'viewer', function (object $workspace) use ($fileId, $before): array {
+            $file = $this->file($workspace, $fileId, true);
+            $rows = DB::table('workspace_file_comments as c')
+                ->leftJoin('users as u', 'u.id', '=', 'c.actor_id')
+                ->leftJoin('workspace_file_comments as p', fn ($join) => $join
+                    ->on('p.id', '=', 'c.parent_id')->on('p.workspace_id', '=', 'c.workspace_id')->on('p.file_id', '=', 'c.file_id'))
+                ->where('c.workspace_id', $workspace->id)->where('c.file_id', $file->id)
+                ->when($before !== null, fn ($query) => $query->where('c.id', '<', $before))
+                ->orderByDesc('c.id')->limit(51)
+                ->get(['c.id', 'c.parent_id', 'c.body', 'c.created_at', 'u.name as actor', 'p.body as parent_body']);
+            $comments = $rows->take(50)->values();
+
+            return ['comments' => $comments, 'next_before' => $rows->count() > 50 ? (int) $comments->last()->id : null];
+        });
+    }
+
+    public function postFileComment(User $actor, int $id, int $fileId, string $body, ?int $parentId): int
+    {
+        return $this->workspaces->locked($actor, $id, 'viewer', function (object $workspace) use ($actor, $fileId, $body, $parentId): int {
+            $file = $this->file($workspace, $fileId, true);
+            if ($parentId !== null) {
+                abort_unless(DB::table('workspace_file_comments')->where('workspace_id', $workspace->id)
+                    ->where('file_id', $file->id)->where('id', $parentId)->whereNull('parent_id')->exists(), 404);
+            }
+            $comment = DB::table('workspace_file_comments')->insertGetId([
+                'workspace_id' => $workspace->id, 'file_id' => $file->id, 'actor_id' => $actor->id,
+                'parent_id' => $parentId, 'body' => $body, 'created_at' => now(),
+            ]);
+            // Keep the text out of workspace-wide events and unread projections.
+            $this->workspaces->event($workspace->id, $actor->id, 'file_comment_added', $file->id);
+
+            return $comment;
         });
     }
 

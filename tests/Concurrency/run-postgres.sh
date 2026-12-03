@@ -27,7 +27,8 @@ if [[ "$mode" == --http ]]; then
     cp -a bootstrap/app.php bootstrap/providers.php "$root/http/bootstrap/"
     cp -a database/migrations database/factories database/seeders "$root/http/database/"
     ln -s "$source_root/vendor" "$root/http/vendor"
-    if [[ -d "$source_root/public/build" ]]; then ln -s "$source_root/public/build" "$root/http/public/build"; fi
+    # Snapshot generated assets; do not share a mutable build directory with a parallel build.
+    if [[ -d "$source_root/public/build" ]]; then cp -a "$source_root/public/build" "$root/http/public/build"; fi
     touch "$root/http/.env.testing"
     python3 tests/Concurrency/prepare-postgres-http.py "$root"
     cd "$root/http"
@@ -38,7 +39,7 @@ if [[ "$mode" == --http ]]; then
         TELEGRAM_APP_ID= TELEGRAM_API_HASH= TELEGRAM_DB_HOST=test-database-disabled TELEGRAM_DB_DATABASE=qa-disabled TELEGRAM_DB_USERNAME= TELEGRAM_DB_PASSWORD= TELEGRAM_UPLOAD_BRIDGE_URL=http://127.0.0.1:1 \
         ROXI_PG_TEST_ROOT="$root" php -d variables_order=EGPCS vendor/bin/phpunit --configuration "$root/http/phpunit.xml" --do-not-cache-result \
         --filter '^(?!.*test_gate_rejects_a_database_url_and_an_attached_database_even_with_test_configuration)' \
-        tests/Feature/Files/EncryptedGrantTest.php tests/Feature/Settings/SharingDeviceTest.php tests/Feature/Settings/SharingContactTest.php tests/Feature/Files/TusIngressTest.php tests/Feature/Settings/TelegramProxyProbeTest.php tests/Feature/Telegram/PersonalPublicationRecoveryTest.php tests/Feature/Telegram/TelegramWorkerStreamAdmissionTest.php
+        tests/Feature/Files/FileSharingTest.php tests/Feature/Files/SaveSharedFileTest.php tests/Feature/Files/WorkspaceTest.php tests/Feature/Files/EncryptedGrantTest.php tests/Feature/Settings/SharingDeviceTest.php tests/Feature/Settings/SharingContactTest.php tests/Feature/Files/TusIngressTest.php tests/Feature/Settings/TelegramProxyProbeTest.php tests/Feature/Telegram/PersonalPublicationRecoveryTest.php tests/Feature/Telegram/TelegramWorkerStreamAdmissionTest.php
     exit
 fi
 fixture=tests/Concurrency/encrypted-sharing.php

@@ -147,11 +147,13 @@ Route::middleware(['auth'])->group(function (): void {
     Route::prefix('workspaces')->middleware(RequireVerifiedSharingAccount::class)->name('workspaces.')->group(function (): void {
         Route::get('/', [WorkspaceController::class, 'index'])->name('index');
         Route::post('/', [WorkspaceController::class, 'store'])->middleware('throttle:10,1,workspace-create')->name('store');
+        Route::post('invitations/{invitation}/respond', [WorkspaceController::class, 'respondToInvitation'])->whereNumber('invitation')->middleware(['throttle:30,1,workspace-invitation-response', ProtectSharingResponse::class])->name('invitations.respond');
         Route::prefix('{workspace}')->whereNumber('workspace')->group(function (): void {
             Route::get('/', [WorkspaceController::class, 'show'])->name('show');
             Route::put('/', [WorkspaceController::class, 'update'])->name('update');
             Route::delete('/', [WorkspaceController::class, 'archive'])->name('archive');
             Route::post('members', [WorkspaceController::class, 'member'])->middleware('throttle:20,1,workspace-member')->name('members.store');
+            Route::delete('invitations/{invitation}', [WorkspaceController::class, 'revokeInvitation'])->whereNumber('invitation')->middleware(ProtectSharingResponse::class)->name('invitations.destroy');
             Route::delete('members/{member}', [WorkspaceController::class, 'removeMember'])->whereNumber('member')->name('members.destroy');
             Route::post('comments', [WorkspaceController::class, 'comment'])->middleware('throttle:30,1,workspace-comment')->name('comments.store');
             Route::post('read', [WorkspaceController::class, 'read'])->name('read');
@@ -159,6 +161,8 @@ Route::middleware(['auth'])->group(function (): void {
             Route::post('files', [WorkspaceController::class, 'upload'])->middleware('throttle:20,1,workspace-upload')->name('files.upload');
             Route::patch('files/{file}', [WorkspaceController::class, 'edit'])->whereNumber('file')->name('files.update');
             Route::delete('files/{file}', [WorkspaceController::class, 'trash'])->whereNumber('file')->name('files.destroy');
+            Route::get('files/{file}/comments', [WorkspaceController::class, 'fileComments'])->whereNumber('file')->middleware(['throttle:60,1,workspace-file-comments', ProtectSharingResponse::class])->name('files.comments.index');
+            Route::post('files/{file}/comments', [WorkspaceController::class, 'postFileComment'])->whereNumber('file')->middleware(['throttle:30,1,workspace-file-comment', ProtectSharingResponse::class])->name('files.comments.store');
             Route::post('files/{file}/prepare', [WorkspaceController::class, 'prepare'])->whereNumber('file')->middleware('throttle:20,1,workspace-prepare')->name('files.prepare');
             Route::get('files/{file}/status', [WorkspaceController::class, 'status'])->whereNumber('file')->middleware('throttle:120,1,workspace-status')->name('files.status');
             Route::post('files/{file}/download', [WorkspaceController::class, 'download'])->whereNumber('file')->middleware('throttle:30,1,workspace-download')->name('files.download');

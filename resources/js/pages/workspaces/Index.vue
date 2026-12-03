@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Head, Link, router, usePage, usePoll } from '@inertiajs/vue3';
-import { Archive, Bell, FolderOpen, Plus, Users } from '@lucide/vue';
+import { Archive, Bell, FolderOpen, Mail, Plus, Users } from '@lucide/vue';
 import { onMounted, ref } from 'vue';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -8,12 +8,13 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } f
 import WorkspaceSettingsDialog from '@/components/WorkspaceSettingsDialog.vue';
 import { useLocalization } from '@/composables/useLocalization';
 import * as routes from '@/routes/workspaces';
-import { workspaceRequest, type Workspace, type WorkspaceConnection, type WorkspacePage } from '@/lib/workspaces';
+import { respond as respondInvitation } from '@/routes/workspaces/invitations';
+import { workspaceRequest, type Workspace, type WorkspaceConnection, type WorkspacePage, type ReceivedWorkspaceInvitation } from '@/lib/workspaces';
 
-const props = defineProps<{ workspaces: WorkspacePage<Workspace>; connections: WorkspaceConnection[] }>();
-const { t } = useLocalization();
+const props = defineProps<{ workspaces: WorkspacePage<Workspace>; connections: WorkspaceConnection[]; invitations: ReceivedWorkspaceInvitation[] }>();
+const { t, locale } = useLocalization();
 const page = usePage();
-usePoll(20000, {only:['workspaces']});
+usePoll(20000, {only:['workspaces','invitations']});
 const createOpen = ref(false);
 const selectedDirectory = ref<number|null>(null);
 const archiveTarget = ref<Workspace|null>(null);
@@ -25,6 +26,17 @@ onMounted(() => {
 });
 function created(id: number): void { router.get(routes.show.url(id)); }
 function changePage(next: number): void { router.get(routes.index.url(), {page: next}, {preserveScroll: true}); }
+async function respond(id:number, decision:'accept'|'decline'): Promise<void> {
+    if (busy.value) return;
+    busy.value = true; error.value = '';
+    try {
+        await workspaceRequest(respondInvitation.url(id), 'POST', {decision});
+        router.reload({only:['workspaces','invitations']});
+    } catch (reason) {
+        error.value = reason instanceof Error ? reason.message : t('Could not save your change.');
+        router.reload({only:['workspaces','invitations']});
+    } finally { busy.value = false; }
+}
 async function archive(): Promise<void> {
     if (!archiveTarget.value || busy.value) return;
     busy.value = true; error.value = '';
@@ -40,6 +52,16 @@ async function archive(): Promise<void> {
             <div><h1 class="flex items-center gap-2 text-xl font-semibold"><Users class="size-5 text-primary" />{{ t('Workspaces') }}</h1><p class="text-sm text-muted-foreground">{{ t('Shared folders, members and collaboration in one place.') }}</p></div>
             <Button @click="selectedDirectory = null; createOpen = true"><Plus class="size-4" />{{ t('New workspace') }}</Button>
         </header>
+        <p v-if="error && !archiveTarget" role="alert" class="text-sm text-destructive">{{ error }}</p>
+        <section v-if="invitations.length" class="space-y-2 rounded-xl border bg-card p-3" data-test="workspace-invitations">
+            <h2 class="flex items-center gap-2 text-sm font-semibold"><Mail class="size-4" />{{ t('Workspace invitations') }} <Badge variant="secondary">{{ invitations.length }}</Badge></h2>
+            <div v-for="invitation in invitations" :key="invitation.id" class="flex flex-wrap items-center gap-3 border-t pt-3">
+                <div class="min-w-0 flex-1"><p class="break-words text-sm font-medium">{{ invitation.workspace_name }}</p><p class="text-xs text-muted-foreground">{{ invitation.owner_name }} · {{ t(invitation.role) }} · {{ t('Expires at') }} {{ new Date(invitation.expires_at).toLocaleDateString(locale) }}</p></div>
+                <Button size="sm" :disabled="busy" @click="respond(invitation.id,'accept')">{{ t('Accept invitation') }}</Button>
+                <Button size="sm" variant="outline" :disabled="busy" @click="respond(invitation.id,'decline')">{{ t('Decline invitation') }}</Button>
+            </div>
+            <p class="text-xs text-muted-foreground">{{ t('Accept to join the workspace with the displayed role.') }}</p>
+        </section>
         <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             <div v-for="workspace in props.workspaces.data" :key="workspace.id" class="space-y-3 rounded-xl border bg-card p-4">
                 <div class="flex items-start gap-3">

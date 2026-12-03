@@ -1,26 +1,28 @@
 <script setup lang="ts">
 import { Head, Link, router, usePoll } from '@inertiajs/vue3';
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Archive, Copy, ArrowLeft, Bell, Download, Eye, File, Folder, FolderPlus, History, MessageSquare, Pencil, Settings, Trash2, Upload, Users, UserPlus } from '@lucide/vue';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog';
 import SaveSharedFileDialog from '@/components/SaveSharedFileDialog.vue';
+import WorkspaceFileCommentsDialog from '@/components/WorkspaceFileCommentsDialog.vue';
 import WorkspaceSettingsDialog from '@/components/WorkspaceSettingsDialog.vue';
 import { useLocalization } from '@/composables/useLocalization';
 import * as routes from '@/routes/workspaces';
 import * as filesRoutes from '@/routes/workspaces/files';
 import * as membersRoutes from '@/routes/workspaces/members';
+import { destroy as revokeInvitation } from '@/routes/workspaces/invitations';
 import { store as createFolder } from '@/routes/workspaces/folders';
 import { store as createComment } from '@/routes/workspaces/comments';
-import { workspaceRequest, roles, permitsWorkspace, type Workspace, type WorkspaceRole, type WorkspaceMember, type WorkspaceEvent, type WorkspaceFolder, type WorkspaceFile, type WorkspaceConnection, type WorkspacePage } from '@/lib/workspaces';
+import { workspaceRequest, roles, permitsWorkspace, type Workspace, type WorkspaceRole, type WorkspaceMember, type WorkspaceEvent, type WorkspaceFolder, type WorkspaceFile, type WorkspaceConnection, type WorkspacePage, type PendingWorkspaceInvitation } from '@/lib/workspaces';
 
 const props = defineProps<{
     workspace: Pick<Workspace,'id'|'name'|'description'|'role'|'connection_id'> & {root_id:number;last_read_event_id:number};
     directory: WorkspaceFolder & {parent_id:number|null}; files: WorkspacePage<WorkspaceFile>; folders: WorkspacePage<WorkspaceFolder>;
     uploads: {id:number;name:string|null;status:string;progress:number}[]; unread_count:number;
-    members: WorkspaceMember[]; events: WorkspaceEvent[]; actor_id:number; connections:WorkspaceConnection[]; csrf:string;
+    members: WorkspaceMember[]; invitations: PendingWorkspaceInvitation[]; events: WorkspaceEvent[]; actor_id:number; connections:WorkspaceConnection[]; csrf:string;
 }>();
 const { t, locale } = useLocalization();
 const tab = ref<'files'|'members'|'activity'>('files');
@@ -29,6 +31,15 @@ const error = ref('');
 const notice = ref('');
 const settingsOpen = ref(false);
 const saveOpen=ref(false);
+const discussionOpen = ref(false);
+const discussionFile = ref<WorkspaceFile | null>(null);
+watch(() => props.files.data, files => {
+    if (discussionFile.value && !files.some(file => file.id === discussionFile.value?.id)) {
+        discussionOpen.value = false;
+        discussionFile.value = null;
+    }
+});
+
 const saveTarget=ref<WorkspaceFile|null>(null);
 const dialog = ref<'folder'|'edit'|'trash'|'member'|'remove'|'archive'|null>(null);
 const selected = ref<WorkspaceFile|null>(null);
@@ -50,8 +61,8 @@ const canManage = computed(() => permitsWorkspace(props.workspace.role,'manager'
 const inviteRoles = computed(() => roles.filter(value => value !== 'owner' && (props.workspace.role === 'owner' || value !== 'manager')) as Exclude<WorkspaceRole,'owner'>[]);
 const unread = computed(() => props.unread_count);
 const latest = computed(() => props.events[0]?.id ?? 0);
-function refresh(): void { router.reload({only:['workspace','directory','files','folders','members','events','connections','uploads','unread_count']}); }
-usePoll(15000, {only:['workspace','directory','files','folders','members','events','connections','uploads','unread_count']});
+function refresh(): void { router.reload({only:['workspace','directory','files','folders','members','invitations','events','connections','uploads','unread_count']}); }
+usePoll(15000, {only:['workspace','directory','files','folders','members','invitations','events','connections','uploads','unread_count']});
 onBeforeUnmount(() => controller?.abort());
 function navigate(id: number|null, page = 1, foldersPage = 1): void {
     router.get(routes.show.url(props.workspace.id), {directory_id:id ?? undefined,page,folders_page:foldersPage}, {preserveState:false,preserveScroll:true});
@@ -154,6 +165,7 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
                     <File class="size-5 shrink-0 text-muted-foreground" />
                     <div class="min-w-0 flex-1"><p class="break-all text-sm font-medium" dir="auto">{{ file.name }}</p><p class="text-xs text-muted-foreground">{{ (file.size/1024).toLocaleString(locale,{maximumFractionDigits:1}) }} KiB · {{ file.mime_type }}</p><p v-if="file.description" class="line-clamp-2 text-xs text-muted-foreground">{{ file.description }}</p></div>
                     <div class="flex gap-1">
+                        <Button size="icon" variant="ghost" :title="t('File discussion')" :aria-label="t('File discussion')" @click="discussionFile=file;discussionOpen=true"><MessageSquare class="size-4" /></Button>
                         <Button v-if="file.can_preview" size="icon" variant="ghost" :disabled="transferBusy" :title="t('Preview')" :aria-label="t('Preview')" @click="prepare(file,true)"><Eye class="size-4" /></Button>
                         <Button v-if="canDownload" size="icon" variant="ghost" :disabled="transferBusy" :title="t('Download')" :aria-label="t('Download')" @click="prepare(file,false)"><Download class="size-4" /></Button>
                         <Button v-if="canDownload" size="icon" variant="ghost" :title="t('Save to my library')" :aria-label="t('Save to my library')" @click="saveTarget=file;saveOpen=true"><Copy class="size-4"/></Button>
@@ -175,6 +187,14 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
                     <Button v-if="manageMember(item)" variant="ghost" size="sm" class="text-destructive" @click="member=item;dialog='remove';error=''">{{ item.id === actor_id ? t('Leave workspace') : t('Remove member') }}</Button>
                 </div>
             </div>
+            <section v-if="canManage && invitations.length" class="space-y-2 rounded-lg border p-3" data-test="pending-workspace-invitations">
+                <h3 class="text-sm font-medium">{{ t('Pending invitations') }}</h3>
+                <div v-for="invitation in invitations" :key="invitation.id" class="flex flex-wrap items-center gap-2 border-t pt-2">
+                    <div class="min-w-0 flex-1"><p class="break-words text-sm">{{ invitation.name }}</p><p class="break-all text-xs text-muted-foreground">{{ invitation.email }} · {{ t('Expires at') }} {{ new Date(invitation.expires_at).toLocaleDateString(locale) }}</p></div>
+                    <Badge variant="outline">{{ t(invitation.role) }}</Badge>
+                    <Button v-if="workspace.role === 'owner' || invitation.role !== 'manager'" variant="ghost" size="sm" class="text-destructive" :disabled="pending" @click="mutate(revokeInvitation.url([workspace.id,invitation.id]),'DELETE')">{{ t('Revoke invitation') }}</Button>
+                </div>
+            </section>
             <p class="text-xs text-muted-foreground">{{ t('Roles are cumulative: viewer, downloader, uploader, editor, manager and owner. Only the owner manages managers and workspace settings.') }}</p>
         </section>
         <section v-else class="space-y-3">
@@ -185,6 +205,7 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
             </div>
             <p class="text-xs text-muted-foreground">{{ t('Showing the latest 100 workspace events.') }}</p>
         </section>
+        <WorkspaceFileCommentsDialog v-model:open="discussionOpen" :workspace="workspace.id" :file="discussionFile" @posted="refresh" />
         <SaveSharedFileDialog v-model:open="saveOpen" :workspace="workspace.id" :file="saveTarget" @saved="refresh"/>
         <WorkspaceSettingsDialog v-model:open="settingsOpen" :editing="workspace" :connections="connections" @saved="refresh" />
         <Dialog :open="dialog !== null" @update:open="value => !value && !pending && (dialog=null)">
@@ -192,7 +213,7 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
                 <form class="space-y-3" @submit.prevent="saveDialog">
                     <template v-if="dialog === 'folder' || dialog === 'edit'"><label class="grid gap-1 text-sm">{{ t('Name') }}<Input v-model="name" required :maxlength="dialog === 'folder' ? 128 : 255" /></label></template>
                     <template v-if="dialog === 'edit'"><label class="grid gap-1 text-sm">{{ t('Description') }}<textarea v-model="description" maxlength="2000" class="min-h-20 rounded-md border bg-background p-2" /></label><label class="grid gap-1 text-sm">{{ t('Move to folder') }}<select v-model="destination" class="h-9 rounded-md border bg-background px-2"><option :value="directory.id">{{ directory.name }}</option><option v-if="directory.parent_id !== null" :value="directory.parent_id">{{ t('Parent folder') }}</option><option v-if="workspace.root_id !== directory.id && workspace.root_id !== directory.parent_id" :value="workspace.root_id">{{ t('Workspace folder') }}</option><option v-for="folder in folders.data" :key="folder.id" :value="folder.id">{{ folder.name }}</option></select></label></template>
-                    <template v-if="dialog === 'member'"><label class="grid gap-1 text-sm">{{ t('Recipient email') }}<Input v-model="email" type="email" required :readonly="!!member" /></label><label class="grid gap-1 text-sm">{{ t('Role') }}<select v-model="role" class="h-9 rounded-md border bg-background px-2"><option v-for="item in inviteRoles" :key="item" :value="item">{{ t(item) }}</option></select></label><p class="text-xs text-muted-foreground">{{ t('Invitations grant immediate access to an existing verified account.') }}</p></template>
+                    <template v-if="dialog === 'member'"><label class="grid gap-1 text-sm">{{ t('Recipient email') }}<Input v-model="email" type="email" required :readonly="!!member" /></label><label class="grid gap-1 text-sm">{{ t('Role') }}<select v-model="role" class="h-9 rounded-md border bg-background px-2"><option v-for="item in inviteRoles" :key="item" :value="item">{{ t(item) }}</option></select></label><p class="text-xs text-muted-foreground">{{ t(member ? 'Role changes take effect immediately for existing members.' : 'The recipient must accept the invitation before gaining access. Invitations expire after seven days.') }}</p></template>
                     <p v-if="dialog === 'trash'" class="text-sm">{{ selected?.name }} — {{ t('The owner can restore the file from Trash.') }}</p>
                     <p v-if="dialog === 'remove'" class="text-sm">{{ member?.name }} — {{ t('This member will lose future workspace access.') }}</p>
                     <p v-if="dialog === 'archive'" class="text-sm">{{ t('Archiving revokes workspace access but does not delete the original files or folder.') }}</p>

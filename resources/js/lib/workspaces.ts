@@ -5,8 +5,13 @@ export type Workspace = { id: number; name: string; description: string | null; 
 export type WorkspaceMember = { id: number; name: string; email?: string; role: WorkspaceRole };
 export type WorkspaceFile = { id: number; name: string; description: string | null; mime_type: string; size: number; can_preview: boolean };
 export type WorkspaceFolder = { id: number; name: string };
-export type WorkspaceEvent = { id: number; event: 'workspace_created'|'workspace_updated'|'workspace_archived'|'member_added'|'member_updated'|'member_removed'|'comment'|'folder_created'|'upload_requested'|'file_updated'|'file_trashed'|'file_previewed'|'file_downloaded'|'file_save_requested'; body: string | null; actor: string | null; created_at: string };
+export type WorkspaceEvent = { id: number; event: 'workspace_created'|'workspace_updated'|'workspace_archived'|'member_added'|'member_updated'|'member_removed'|'comment'|'folder_created'|'upload_requested'|'file_updated'|'file_trashed'|'file_previewed'|'file_downloaded'|'file_save_requested'|'file_comment_added'|'invitation_created'|'invitation_accepted'|'invitation_declined'|'invitation_revoked'; body: string | null; actor: string | null; created_at: string };
 export type WorkspacePage<T> = { data: T[]; current_page: number; last_page: number; total: number };
+export type WorkspaceFileComment = { id: number; parent_id: number | null; body: string; created_at: string; actor: string | null; parent_body: string | null };
+export type WorkspaceCommentPage = { comments: WorkspaceFileComment[]; next_before: number | null };
+export type WorkspaceInvitation = { id: number; role: Exclude<WorkspaceRole,'owner'>; expires_at: string };
+export type ReceivedWorkspaceInvitation = WorkspaceInvitation & { workspace_name: string; owner_name: string };
+export type PendingWorkspaceInvitation = WorkspaceInvitation & { name: string; email: string };
 export type WorkspaceConnection = { id: number; name: string };
 
 export async function workspaceRequest<T = unknown>(url: string, method = 'GET', data?: object | FormData, signal?: AbortSignal): Promise<T> {

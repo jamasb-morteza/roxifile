@@ -181,7 +181,8 @@ class SaveSharedFileTest extends TestCase
         $this->file->update(['directory_id' => $folder->id]);
         $workspace = $this->actingAs($this->owner)->postJson('/workspaces', ['name' => 'Team', 'directory_id' => $folder->id, 'connection_id' => $this->source->id])->assertCreated()->json('id');
         $members = '/workspaces/'.$workspace.'/members';
-        $this->postJson($members, ['email' => $this->recipient->email, 'role' => 'viewer'])->assertNoContent();
+        $invitation = $this->postJson($members, ['email' => $this->recipient->email, 'role' => 'viewer'])->assertAccepted()->json('id');
+        $this->actingAs($this->recipient)->postJson('/workspaces/invitations/'.$invitation.'/respond', ['decision' => 'accept'])->assertNoContent();
         $path = '/workspaces/'.$workspace.'/files/'.$this->file->id.'/save';
         $this->actingAs($this->recipient)->postJson($path, $this->payload())->assertForbidden();
         $this->actingAs($this->owner)->postJson($members, ['email' => $this->recipient->email, 'role' => 'downloader'])->assertNoContent();

@@ -6,6 +6,7 @@ use App\Domains\Files\Actions\AccessFileShare;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
 use App\Domains\Files\Actions\ManageFileShares;
 use App\Domains\Files\Actions\ManageResumableUpload;
+use App\Domains\Files\Actions\ManageWorkspaces;
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
 use App\Domains\Files\Actions\SaveSharedFile;
 use App\Domains\Files\Data\CreateResumableUploadData;
@@ -109,6 +110,11 @@ function runOperation(array $job): array
             }
 
             return ['status' => $claim === null ? 409 : 200];
+        }
+        if ($job['kind'] === 'workspace-invite-accept') {
+            app(ManageWorkspaces::class)->respondToInvitation(User::findOrFail($job['recipient']), $job['invitation'], 'accept');
+
+            return ['status' => 204];
         }
         if ($job['kind'] === 'plain-share-transfer') {
             $request = Request::create('/', 'POST');
@@ -317,6 +323,21 @@ check((int) DB::table('file_shares')->where('id', $plainShare['id'])->value('dow
     && DB::table('file_share_events')->where('file_share_id', $plainShare['id'])->whereIn('event', ['preview', 'download', 'save_requested'])->count() === 1,
     'Plain share permit or audit count differs.');
 pass('plain share last permit: preview, download and accepted copy race atomically, one charge and audit');
+
+$workspaces = app(ManageWorkspaces::class);
+$workspace = $workspaces->create($plainOwner, ['name' => 'Invite race', 'connection_id' => $plainSource->id]);
+$invite = $workspaces->setMember($plainOwner, $workspace, ['email' => $plainRecipient->email, 'role' => 'viewer']);
+$job = ['kind' => 'workspace-invite-accept', 'recipient' => $plainRecipient->id, 'invitation' => $invite];
+check(race([$job, $job], fn () => User::query()->whereKey($plainOwner->id)->lockForUpdate()->first()) === [204, 204], 'Concurrent acceptance not idempotent.');
+check(DB::table('workspace_members')->where('workspace_id', $workspace)->where('user_id', $plainRecipient->id)->count() === 1
+    && DB::table('workspace_events')->where('workspace_id', $workspace)->where('event', 'invitation_accepted')->count() === 1,
+    'Concurrent invitation acceptance duplicated membership or audit.');
+$workspaces->removeMember($plainOwner, $workspace, $plainRecipient->id);
+$next = $workspaces->setMember($plainOwner, $workspace, ['email' => $plainRecipient->email, 'role' => 'editor']);
+check(race([[...$job, 'invitation' => $next]], fn () => $workspaces->revokeInvitation($plainOwner, $workspace, $next)) === [409], 'Waiting accept bypassed revocation.');
+check(! DB::table('workspace_members')->where('workspace_id', $workspace)->where('user_id', $plainRecipient->id)->exists(),
+    'Revoked invitation restored membership.');
+pass('workspace invitation: duplicate acceptance is idempotent; committed revocation fences a waiting accept');
 
 $owner = User::factory()->create();
 $recipient = User::factory()->create();

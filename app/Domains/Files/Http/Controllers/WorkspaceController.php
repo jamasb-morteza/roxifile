@@ -16,7 +16,7 @@ class WorkspaceController
 
     public function index(Request $request): Response
     {
-        return Inertia::render('workspaces/Index', $this->workspaces->index($request->user()))->toResponse($request);
+        return Inertia::render('workspaces/Index', $this->workspaces->index($request->user()))->toResponse($request)->header('Cache-Control', 'private, no-store');
     }
 
     public function show(WorkspaceRequest $request, int $workspace): Response
@@ -45,7 +45,21 @@ class WorkspaceController
 
     public function member(WorkspaceRequest $request, int $workspace): Response
     {
-        $this->workspaces->setMember($request->user(), $workspace, $request->validated());
+        $invitation = $this->workspaces->setMember($request->user(), $workspace, $request->validated());
+
+        return $invitation === null ? response()->noContent() : response()->json(['id' => $invitation, 'state' => 'pending'], 202, ['Cache-Control' => 'private, no-store']);
+    }
+
+    public function respondToInvitation(WorkspaceRequest $request, int $invitation): Response
+    {
+        $this->workspaces->respondToInvitation($request->user(), $invitation, $request->validated('decision'));
+
+        return response()->noContent();
+    }
+
+    public function revokeInvitation(Request $request, int $workspace, int $invitation): Response
+    {
+        $this->workspaces->revokeInvitation($request->user(), $workspace, $invitation);
 
         return response()->noContent();
     }
@@ -97,6 +111,17 @@ class WorkspaceController
         $this->validatedOperation(fn () => $this->access->trash($request->user(), $workspace, $file));
 
         return response()->noContent();
+    }
+
+    public function fileComments(WorkspaceRequest $request, int $workspace, int $file): Response
+    {
+        return response()->json($this->access->fileComments($request->user(), $workspace, $file, $request->integer('before') ?: null), 200, ['Cache-Control' => 'private, no-store']);
+    }
+
+    public function postFileComment(WorkspaceRequest $request, int $workspace, int $file): Response
+    {
+        return response()->json(['id' => $this->access->postFileComment($request->user(), $workspace, $file,
+            $request->validated('body'), $request->integer('parent_id') ?: null)], 201, ['Cache-Control' => 'private, no-store']);
     }
 
     public function prepare(WorkspaceRequest $request, int $workspace, int $file): Response

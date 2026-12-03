@@ -50,7 +50,10 @@ class WorkspaceTest extends TestCase
     private function member(string $role): User
     {
         $user = User::factory()->create();
-        $this->actingAs($this->owner)->postJson($this->url('/members'), ['email' => $user->email, 'role' => $role])->assertNoContent();
+        $invitation = $this->actingAs($this->owner)->postJson($this->url('/members'), ['email' => $user->email, 'role' => $role])->assertAccepted()->json('id');
+        $this->actingAs($user)->postJson('/workspaces/invitations/'.$invitation.'/respond', ['decision' => 'accept'])->assertNoContent();
+        $this->actingAs($this->owner);
+        $this->postJson($this->url('/read'), ['through' => (int) DB::table('workspace_events')->where('workspace_id', $this->workspace)->max('id')])->assertNoContent();
 
         return $user;
     }
@@ -62,6 +65,64 @@ class WorkspaceTest extends TestCase
             'telegram_connection_id' => $this->connection->id, 'telegram_account_id' => $this->connection->telegram_account_id,
             'name' => 'report.pdf', 'mime_type' => 'application/pdf', 'size' => 7, ...$attributes,
         ]);
+    }
+
+    public function test_invitation_requires_recipient_acceptance_and_replay_cannot_restore_revoked_membership(): void
+    {
+        $recipient = User::factory()->create();
+        $file = $this->file();
+        $payload = ['email' => $recipient->email, 'role' => 'viewer'];
+        $id = $this->postJson($this->url('/members'), $payload)->assertAccepted()->assertJsonPath('state', 'pending')->json('id');
+        $this->postJson($this->url('/members'), $payload)->assertAccepted()->assertJsonPath('id', $id);
+        $respond = '/workspaces/invitations/'.$id.'/respond';
+        $this->assertDatabaseMissing('workspace_members', ['workspace_id' => $this->workspace, 'user_id' => $recipient->id]);
+        $this->get($this->url())->assertInertia(fn (AssertableInertia $page) => $page->has('invitations', 1)->where('invitations.0.id', $id)->etc());
+        $this->actingAs(User::factory()->create())->postJson($respond, ['decision' => 'accept'])->assertNotFound();
+        $this->get('/workspaces')->assertInertia(fn (AssertableInertia $page) => $page->has('invitations', 0)->etc());
+        $this->actingAs($recipient)->get('/workspaces')->assertInertia(fn (AssertableInertia $page) => $page->has('workspaces.data', 0)
+            ->has('invitations', 1)->where('invitations.0.id', $id)->missing('invitations.0.email')->missing('invitations.0.workspace_id')->etc());
+        $this->get($this->url())->assertNotFound();
+        $this->getJson($this->url('/files/'.$file->id.'/comments'))->assertNotFound();
+        $this->postJson($respond, ['decision' => 'accept', 'role' => 'owner'])->assertNoContent();
+        $this->postJson($respond, ['decision' => 'accept'])->assertNoContent();
+        $this->assertDatabaseHas('workspace_members', ['workspace_id' => $this->workspace, 'user_id' => $recipient->id, 'role' => 'viewer']);
+        $this->assertSame(1, DB::table('workspace_events')->where('workspace_id', $this->workspace)->where('event', 'invitation_accepted')->count());
+        $this->get($this->url())->assertInertia(fn (AssertableInertia $page) => $page->where('workspace.role', 'viewer')->has('invitations', 0)->etc());
+        $this->actingAs($this->owner)->deleteJson($this->url('/members/'.$recipient->id))->assertNoContent();
+        $this->actingAs($recipient)->postJson($respond, ['decision' => 'accept'])->assertConflict();
+        $this->get($this->url())->assertNotFound();
+    }
+
+    public function test_invitation_decline_expiry_reissue_and_manager_boundaries(): void
+    {
+        $manager = $this->member('manager');
+        $recipient = User::factory()->create();
+        $payload = ['email' => $recipient->email, 'role' => 'viewer'];
+        $id = $this->actingAs($manager)->postJson($this->url('/members'), $payload)->assertAccepted()->json('id');
+        $this->actingAs($recipient)->postJson('/workspaces/invitations/'.$id.'/respond', ['decision' => 'decline'])->assertNoContent();
+        $this->postJson('/workspaces/invitations/'.$id.'/respond', ['decision' => 'decline'])->assertNoContent();
+        $this->postJson('/workspaces/invitations/'.$id.'/respond', ['decision' => 'accept'])->assertConflict();
+        $this->assertDatabaseHas('workspace_invitations', ['id' => $id, 'state' => 'declined']);
+        $expired = $this->actingAs($manager)->postJson($this->url('/members'), $payload)->assertAccepted()->json('id');
+        $this->travel(8)->days();
+        $this->actingAs($recipient)->postJson('/workspaces/invitations/'.$expired.'/respond', ['decision' => 'accept'])->assertConflict();
+        $new = $this->actingAs($this->owner)->postJson($this->url('/members'), [...$payload, 'role' => 'manager'])->assertAccepted()->json('id');
+        $this->actingAs($manager)->postJson($this->url('/members'), $payload)->assertForbidden();
+        $this->deleteJson($this->url('/invitations/'.$new))->assertForbidden();
+        $replacement = $this->actingAs($this->owner)->postJson($this->url('/members'), [...$payload, 'role' => 'editor'])->assertAccepted()->json('id');
+        $this->assertNotSame($new, $replacement);
+        $this->actingAs($recipient)->postJson('/workspaces/invitations/'.$new.'/respond', ['decision' => 'accept'])->assertConflict();
+        $this->actingAs($this->owner)->deleteJson($this->url('/invitations/'.$replacement))->assertNoContent();
+        $this->actingAs($recipient)->postJson('/workspaces/invitations/'.$replacement.'/respond', ['decision' => 'accept'])->assertConflict();
+        $issued = $this->actingAs($manager)->postJson($this->url('/members'), $payload)->assertAccepted()->json('id');
+        $this->actingAs($this->owner)->postJson($this->url('/members'), ['email' => $manager->email, 'role' => 'viewer'])->assertNoContent();
+        $this->assertDatabaseHas('workspace_invitations', ['id' => $issued, 'state' => 'revoked']);
+        $this->actingAs($recipient)->postJson('/workspaces/invitations/'.$issued.'/respond', ['decision' => 'accept'])->assertConflict();
+        $last = $this->actingAs($this->owner)->postJson($this->url('/members'), $payload)->assertAccepted()->json('id');
+        $this->deleteJson($this->url())->assertNoContent();
+        $this->assertDatabaseHas('workspace_invitations', ['id' => $last, 'state' => 'revoked']);
+        $this->actingAs($recipient)->postJson('/workspaces/invitations/'.$last.'/respond', ['decision' => 'accept'])->assertNotFound();
+        $this->assertDatabaseMissing('workspace_members', ['workspace_id' => $this->workspace, 'user_id' => $recipient->id]);
     }
 
     public function test_workspace_browsing_is_member_scoped_and_never_exposes_connection_secrets(): void
@@ -176,6 +237,76 @@ class WorkspaceTest extends TestCase
         $this->postJson($this->url('/read'), ['through' => 0])->assertNoContent();
         $this->get('/workspaces')->assertInertia(fn (AssertableInertia $page) => $page->where('workspaces.data.0.unread', 0)->etc());
         $this->actingAs(User::factory()->create())->postJson($this->url('/comments'), ['body' => 'Unauthorized'])->assertNotFound();
+    }
+
+    public function test_file_discussion_threads_are_scoped_to_workspace_and_current_file_access(): void
+    {
+        $viewer = $this->member('viewer');
+        $file = $this->file();
+        $second = $this->file(['name' => 'second.pdf']);
+        $protected = $this->file(['name' => 'protected.pdf', 'encryption_header' => 'ROXIF001']);
+        $outside = Directory::factory()->create(['user_id' => $this->owner->id, 'name' => 'Outside', 'path' => 'Team/Forged']);
+        $foreign = $this->file(['directory_id' => $outside->id]);
+        $path = $this->url('/files/'.$file->id.'/comments');
+        $this->actingAs($viewer)->getJson($path)->assertOk()->assertExactJson(['comments' => [], 'next_before' => null])->assertHeader('Cache-Control', 'no-store, private');
+        $root = $this->postJson($path, ['body' => '<script>private thread</script>'])->assertCreated()->json('id');
+        $this->actingAs($this->owner);
+        $reply = $this->postJson($path, ['body' => 'Reviewed', 'parent_id' => $root])->assertCreated()->json('id');
+        $this->getJson($path)->assertOk()->assertJsonCount(2, 'comments')
+            ->assertJsonPath('comments.0.id', $reply)->assertJsonPath('comments.0.parent_id', $root)
+            ->assertJsonPath('comments.0.parent_body', '<script>private thread</script>')
+            ->assertJsonPath('comments.1.actor', $viewer->name)->assertJsonMissingPath('comments.1.actor_id')->assertJsonMissingPath('comments.1.email');
+        $this->postJson($path, ['body' => 'Too deep', 'parent_id' => $reply])->assertNotFound();
+        $this->postJson($this->url('/files/'.$second->id.'/comments'), ['body' => 'Wrong file', 'parent_id' => $root])->assertNotFound();
+        $this->postJson($path, ['body' => str_repeat('x', 2001)])->assertUnprocessable();
+        $this->postJson($path, ['body' => '   '])->assertUnprocessable();
+        $this->getJson($path.'?before='.$root)->assertExactJson(['comments' => [], 'next_before' => null]);
+        foreach ([$protected, $foreign] as $denied) {
+            $url = $this->url('/files/'.$denied->id.'/comments');
+            $this->getJson($url)->assertNotFound();
+            $this->postJson($url, ['body' => 'Forbidden'])->assertNotFound();
+        }
+        $this->get($this->url())->assertInertia(fn (AssertableInertia $page) => $page->where('events.0.event', 'file_comment_added')->where('events.0.body', null)->etc());
+        $this->assertDatabaseCount('workspace_file_comments', 2);
+        $this->assertSame(2, DB::table('workspace_events')->where('workspace_id', $this->workspace)->where('event', 'file_comment_added')->whereNull('body')->count());
+        $this->actingAs(User::factory()->create())->getJson($path)->assertNotFound()->assertJsonMissingPath('comments');
+        $this->postJson($path, ['body' => 'No access'])->assertNotFound();
+        $file->update(['directory_id' => $outside->id]);
+        $this->actingAs($viewer)->getJson($path)->assertNotFound();
+        $this->postJson($path, ['body' => 'Moved'])->assertNotFound();
+        $file->update(['directory_id' => $this->root->id]);
+        $this->getJson($path)->assertOk()->assertJsonCount(2, 'comments');
+        $this->actingAs($this->owner)->deleteJson($this->url('/members/'.$viewer->id))->assertNoContent();
+        $this->actingAs($viewer)->getJson($path)->assertNotFound()->assertHeader('Cache-Control', 'no-store, private');
+        $this->postJson($path, ['body' => 'Revoked'])->assertNotFound();
+        $this->assertDatabaseCount('workspace_file_comments', 2);
+    }
+
+    public function test_file_discussion_pagination_and_cross_workspace_parent_isolation(): void
+    {
+        $file = $this->file();
+        $path = $this->url('/files/'.$file->id.'/comments');
+        $first = $this->postJson($path, ['body' => 'Root comment'])->assertCreated()->json('id');
+        $rows = [];
+        for ($i = 1; $i <= 51; $i++) {
+            $rows[] = ['workspace_id' => $this->workspace, 'file_id' => $file->id, 'actor_id' => $this->owner->id,
+                'parent_id' => $first, 'body' => 'Reply '.$i, 'created_at' => now()];
+        }
+        DB::table('workspace_file_comments')->insert($rows);
+        $page = $this->getJson($path)->assertOk()->assertJsonCount(50, 'comments')->assertJsonPath('comments.0.body', 'Reply 51')->json();
+        $this->getJson($path.'?before='.$page['next_before'])->assertOk()->assertJsonCount(2, 'comments')
+            ->assertJsonPath('comments.0.body', 'Reply 1')->assertJsonPath('comments.1.id', $first)->assertJsonPath('next_before', null);
+        $this->getJson($path.'?before=-1')->assertUnprocessable();
+        // Another workspace rooted at a parent of the same file must not see the first workspace's discussion.
+        $outer = Directory::factory()->create(['user_id' => $this->owner->id, 'name' => 'Outer', 'path' => 'Outer']);
+        $this->root->update(['parent_id' => $outer->id, 'path' => 'Outer/Team']);
+        $other = $this->postJson('/workspaces', ['name' => 'Outer', 'directory_id' => $outer->id, 'connection_id' => $this->connection->id])->assertCreated()->json('id');
+        $otherPath = '/workspaces/'.$other.'/files/'.$file->id.'/comments';
+        $this->getJson($otherPath)->assertExactJson(['comments' => [], 'next_before' => null]);
+        $this->postJson($otherPath, ['body' => 'Wrong scope', 'parent_id' => $first])->assertNotFound();
+        $this->postJson($otherPath, ['body' => 'Independent'])->assertCreated();
+        $this->getJson($otherPath)->assertJsonCount(1, 'comments')->assertJsonPath('comments.0.body', 'Independent');
+        $this->assertDatabaseCount('workspace_file_comments', 53);
     }
 
     public function test_deleted_root_revokes_access_and_owner_can_archive_stale_workspace(): void
