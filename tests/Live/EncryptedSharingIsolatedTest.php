@@ -1034,9 +1034,10 @@ class EncryptedSharingIsolatedTest extends TestCase
         if (! is_string($state) || $state === '' || file_exists($state.'/pending.json')) {
             throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
         }
+        $plain = getenv('ROXI_QA_PLAIN') === '1';
         $this->artisan('migrate', ['--force' => true])->assertSuccessful();
-        config(['resumable-upload.enabled' => true, 'resumable-upload.allow_encrypted' => true,
-            'resumable-upload.allow_plaintext' => false, 'resumable-upload.forward_enabled' => true,
+        config(['resumable-upload.enabled' => true, 'resumable-upload.allow_encrypted' => ! $plain,
+            'resumable-upload.allow_plaintext' => $plain, 'resumable-upload.forward_enabled' => true,
             'resumable-upload.part_timeout_seconds' => 180]);
         $session = new QaMtprotoSession($state);
         $changeRoute = getenv('ROXI_QA_ROUTE_CHANGE') === '1';
@@ -1064,7 +1065,7 @@ class EncryptedSharingIsolatedTest extends TestCase
             $account = TelegramAccount::factory()->forUser($owner)->create(['status' => TelegramAccountStatus::Connected]);
             $connection = TelegramConnection::factory()->connected()->create([
                 'user_id' => $owner->id, 'telegram_account_id' => $account->id,
-                'method' => TelegramMethod::Personal, 'chat_id' => $self, 'encryption_mode' => 'contents',
+                'method' => TelegramMethod::Personal, 'chat_id' => $self, 'encryption_mode' => $plain ? 'none' : 'contents',
             ]);
             $sessionName = app(PersonalTelegramRuntimeManager::class)->sessionNameFor($account);
             $factory = new class($api, $sessionName) extends MadelineProtoFactory
@@ -1096,17 +1097,22 @@ class EncryptedSharingIsolatedTest extends TestCase
             $this->app->forgetInstance(TelegramQueueConsumer::class);
 
             $part = PipelinedUploadSpool::PART_BYTES;
-            $plaintext = random_bytes($part + 17 - 80);
-            $salt = random_bytes(32);
-            $header = 'ROXIF001'.$salt.pack('JJNN', strlen($plaintext), $connection->id, 1048576, 0);
-            $key = hash_hkdf('sha256', random_bytes(32), 32, "roxifile:vault:1:{$owner->id}:{$connection->id}:contents:1", $salt);
-            $encrypted = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 12), $tag, $header.pack('N', 0));
-            $this->assertIsString($encrypted);
-            $bytes = $header.$encrypted.$tag;
+            $header = null;
+            if ($plain) {
+                $bytes = random_bytes($part + 17);
+            } else {
+                $plaintext = random_bytes($part + 17 - 80);
+                $salt = random_bytes(32);
+                $header = 'ROXIF001'.$salt.pack('JJNN', strlen($plaintext), $connection->id, 1048576, 0);
+                $key = hash_hkdf('sha256', random_bytes(32), 32, "roxifile:vault:1:{$owner->id}:{$connection->id}:contents:1", $salt);
+                $encrypted = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, str_repeat("\0", 12), $tag, $header.pack('N', 0));
+                $this->assertIsString($encrypted);
+                $bytes = $header.$encrypted.$tag;
+            }
             $this->assertSame($part + 17, strlen($bytes));
             $ingress = app(ManageResumableUpload::class);
             $upload = $ingress->create($owner, new CreateResumableUploadData(
-                strlen($bytes), $connection->id, null, (string) Str::uuid(), '', base64_encode($header), hash('sha256', $bytes),
+                strlen($bytes), $connection->id, null, (string) Str::uuid(), '', $header === null ? null : base64_encode($header), $plain ? null : hash('sha256', $bytes),
             ));
             $ingress->append($owner, $upload->id, 0, substr($bytes, 0, $part));
             $worker = app(TelegramQueueConsumer::class);
@@ -1316,11 +1322,12 @@ class EncryptedSharingIsolatedTest extends TestCase
             $this->assertSame('messageMediaDocument', $media['_']);
             $session->download($media, storage_path('worker-pipeline-result'));
             $this->assertSame(hash('sha256', $bytes), hash_file('sha256', storage_path('worker-pipeline-result')));
+            $this->assertSame(hash('sha256', $bytes), $upload->fresh()->checksum);
             $this->assertDatabaseCount('files', 0);
             $this->assertDatabaseCount('file_operations', 0);
             $ingress->terminate($owner, $upload->id);
             $this->assertDatabaseCount('resumable_uploads', 0);
-            fwrite(STDERR, "QA worker checkpoint and remote SHA-256 verified; no publication.\n");
+            fwrite(STDERR, 'QA worker checkpoint and remote SHA-256 verified; '.($plain ? 'plaintext' : 'ciphertext')."; no publication.\n");
         } finally {
             try {
                 $session->restoreTransport();

@@ -193,9 +193,31 @@ try {
             }
 
             return parent::sendWindow($connection, function ($self, $dc, $route, $rpc, $activity = null) use ($operation, $deadline) {
-                return $operation($self, $dc, $route, function ($method, $args, $target) use ($rpc, $deadline) {
+                $adaptive = getenv('ROXI_QA_TUS_ADAPTIVE_RECOVERY') === '1';
+                if ($adaptive && (! $activity instanceof PersonalSessionActivity
+                    || ! config('resumable-upload.music_aware_adaptive_enabled')
+                    || ! config('resumable-upload.music_latency_adaptive_enabled')
+                    || ! config('resumable-upload.music_resilient_adaptive_enabled'))) {
+                    throw new RuntimeException('Expected actual V3 admission on a tracked personal session.');
+                }
+                $pressure = $activity?->musicPressure() ?? false;
+                $cap = $activity?->musicWidthCap() ?? 1;
+
+                return $operation($self, $dc, $route, function ($method, $args, $target) use ($rpc, $deadline, $adaptive, $pressure, $cap) {
                     $index = $args['file_part'];
                     $started = hrtime(true);
+                    if ($adaptive && ! $this->resume && $index === 1) {
+                        $row = ResumableUpload::query()->sole();
+                        $admitted = DB::table('resumable_upload_parts')->where('upload_id', $row->id)
+                            ->where('generation', $row->telegram_generation)->count();
+                        if ($admitted < 1 || $admitted > 2 || ($pressure && $admitted > $cap)
+                            || (getenv('ROXI_QA_TUS_CONCURRENT_MUSIC') === '1' && ! $pressure)) {
+                            throw new RuntimeException('Invalid adaptive music admission.');
+                        }
+                        file_put_contents($this->root.'/adaptive-admission.json', json_encode([
+                            'policy_version' => 3, 'admitted' => $admitted, 'music_pressure' => $pressure, 'cap' => $cap,
+                        ], JSON_THROW_ON_ERROR), LOCK_EX);
+                    }
                     if (! $this->resume && $index > 0 && getenv('ROXI_QA_TUS_CONCURRENT_MUSIC') === '1') {
                         touch($this->root.'/music-part-'.$index.'-dispatched');
                     }
@@ -226,7 +248,8 @@ try {
                                 || is_file($this->root.'/music-range-mixed.json');
                             $browserMeasured = getenv('ROXI_QA_TUS_BROWSER_MUSIC') !== '1'
                                 || is_file($this->root.'/browser-mixed-playing');
-                            if ($laterAck && $musicMeasured && $browserMeasured) {
+                            $single = $adaptive && (json_decode(file_get_contents($this->root.'/adaptive-admission.json'), true, flags: JSON_THROW_ON_ERROR)['admitted'] === 1);
+                            if (($laterAck || $single) && $musicMeasured && $browserMeasured) {
                                 break;
                             }
                             \Amp\delay(0.02, cancellation: $deadline);
@@ -376,7 +399,7 @@ try {
         }
         if ($music && ! $resume && getenv('ROXI_QA_TUS_PARALLEL_RECOVERY') === '1'
             && $mixedMusicFuture === null && is_file($root.'/music-part-1-dispatched')
-            && is_file($root.'/music-part-2-dispatched')) {
+            && (getenv('ROXI_QA_TUS_ADAPTIVE_RECOVERY') === '1' || is_file($root.'/music-part-2-dispatched'))) {
             $mixedMusicFuture = \Amp\async(function () use ($manager, $connection, $root): void {
                 $media = unserialize(file_get_contents($root.'/qa-audio-media.serialized'), ['allowed_classes' => false]);
                 QaConcurrentMusicRange::measure($manager, $connection->account, $media, $root, 'mixed');

@@ -163,11 +163,12 @@ test('live Telegram audio in MediaPlayback survives worker replacement with expl
         await mark('browser-playing');
         if (process.env.ROXI_QA_TUS_PARALLEL_RECOVERY === '1') {
             await marker('music-part-1-dispatched');
-            await marker('music-part-2-dispatched');
+            if (process.env.ROXI_QA_TUS_ADAPTIVE_RECOVERY !== '1') await marker('music-part-2-dispatched');
             const started = await evaluate('document.querySelector("audio").currentTime');
+            await evaluate(`(() => { const a=document.querySelector('audio'); window.qaPlayback={waiting:0,stall:0,waitingMs:0,since:null}; a.addEventListener('waiting',()=>{window.qaPlayback.waiting++; window.qaPlayback.since ??= performance.now()}); a.addEventListener('stalled',()=>window.qaPlayback.stall++); a.addEventListener('playing',()=>{if(window.qaPlayback.since!==null){window.qaPlayback.waitingMs+=performance.now()-window.qaPlayback.since;window.qaPlayback.since=null}}); })()`);
             await waitFor('!document.querySelector("audio").paused && document.querySelector("audio").currentTime > ' + (started + 0.25));
             const ended = await evaluate('document.querySelector("audio").currentTime');
-            await writeFile(path.join(fixture, 'browser-mixed-metrics.json'), JSON.stringify({started, ended, advanced_seconds: ended - started}));
+            await writeFile(path.join(fixture, 'browser-mixed-metrics.json'), JSON.stringify({started, ended, advanced_seconds: ended - started, ...await evaluate('window.qaPlayback')}));
             await mark('browser-mixed-playing');
         }
 

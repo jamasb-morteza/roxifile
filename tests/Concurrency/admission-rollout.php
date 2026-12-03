@@ -124,8 +124,25 @@ check($restored->query($exactRows)->fetchColumn() === DB::connection()->getPdo()
 
 check(DB::table('resumable_uploads')->orderBy('id')->get()->toJson() === $backupRows
     && DB::table('resumable_upload_capacity')->first() == $backupGate, 'Backup mutated original database.');
+// All writers are quiescent in this isolated rehearsal. Pair the logical
+// database snapshot with an exact copy of the corresponding private spool.
+$spoolBackup = $root.'/spool-backup';
+$spoolRestore = $root.'/spool-restore';
+foreach ([$spoolBackup, $spoolRestore] as $copyRoot) {
+    check(mkdir($copyRoot, 0700), 'Cannot create private spool snapshot root.');
+    $source = $copyRoot === $spoolBackup ? $spool : $spoolBackup;
+    foreach (['payload', 'checkpoint', 'writer.lock'] as $entry) {
+        check(copy($source.'/'.$entry, $copyRoot.'/'.$entry) && chmod($copyRoot.'/'.$entry, 0600), 'Cannot copy private spool entry.');
+    }
+}
+$snapshot = $restored->query('SELECT length, "offset", checksum FROM resumable_uploads')->fetch(PDO::FETCH_ASSOC);
+$restoredSpool = PipelinedUploadSpool::open($spoolRestore);
+check($restoredSpool->checkpoint() === ['length' => (int) $snapshot['length'], 'offset' => (int) $snapshot['offset']]
+    && hash_file('sha256', $spoolRestore.'/payload') === $snapshot['checksum']
+    && file_get_contents($spoolRestore.'/payload') === $bytes, 'Restored spool does not match restored database.');
+check(file_get_contents($spool.'/payload') === $bytes && $admission->paused(), 'Original source or gate changed during restore.');
 $restored = null;
-pass('private logical backup/restore preserves pause and uncertain publication identity; original data unchanged');
+pass('paired quiescent database and private spool snapshot restored byte-exact; uncertain publication identity preserved');
 
 // Synthetic fixture only: model completed review using an actual confirmed
 // receipt shape. No remote call, no manual production reconciliation.

@@ -23,7 +23,7 @@ final class TusUploadController
         // Do not serialize the model or any transport/cryptographic internals.
         $query = ResumableUpload::query()->where('user_id', $user->id)
             ->where(function ($query): void {
-                $query->where('expires_at', '>', now())->orWhereNotNull('publication_started_at');
+                $query->where('expires_at', '>', now())->orWhere(fn ($pending) => $pending->whereNotNull('publication_started_at')->where('state', '!=', 'cleaned'));
             })
             ->where(function ($query): void {
                 $query->where('encryption_mode', 'none')->whereRaw(config('resumable-upload.allow_plaintext') ? '1=1' : '1=0')
@@ -37,6 +37,8 @@ final class TusUploadController
                     ->whereColumn('telegram_connections.telegram_account_id', 'resumable_uploads.telegram_account_id')
                     ->whereColumn('telegram_connections.chat_id', 'resumable_uploads.telegram_chat_id')
                     ->whereColumn('telegram_connections.encryption_mode', 'resumable_uploads.encryption_mode')
+                    ->whereNull('telegram_connections.deleted_at')
+                    ->where('telegram_connections.method', '!=', 'bot')
                     ->where('telegram_connections.status', 'connected');
             })
             ->where(fn ($query) => $query->whereNull('directory_id')->orWhereExists(fn ($directory) => $directory

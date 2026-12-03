@@ -119,6 +119,59 @@ final class PipelinedUploadSpoolTest extends TestCase
         $reader->read(0, 4, new TimeoutCancellation(0.05));
     }
 
+    public function test_hardlinked_spool_payload_is_rejected_without_changing_original_bytes(): void
+    {
+        $writer = PipelinedUploadSpool::create($this->path, 8);
+        $writer->append(0, 'abcd');
+        $alias = $this->path.'/fixture-alias';
+        link($this->path.'/payload', $alias);
+        try {
+            foreach ([
+                fn () => PipelinedUploadSpool::open($this->path),
+                fn () => $writer->append(4, 'efgh'),
+                fn () => $writer->read(0, 4, new TimeoutCancellation(1)),
+            ] as $operation) {
+                try {
+                    $operation();
+                    $this->fail('Hardlinked payload accepted.');
+                } catch (RuntimeException $error) {
+                    $this->assertSame('Unsafe spool file.', $error->getMessage());
+                }
+            }
+            $this->assertSame('abcd', file_get_contents($alias));
+            $this->assertSame(4, $writer->checkpoint()['offset']);
+        } finally {
+            unlink($alias);
+        }
+        $this->assertSame(8, $writer->append(4, 'efgh'));
+    }
+
+    public function test_replaced_symlink_and_insecure_checkpoint_are_rejected_after_open(): void
+    {
+        $writer = PipelinedUploadSpool::create($this->path, 8);
+        $writer->append(0, 'abcd');
+        rename($this->path.'/payload', $this->path.'/fixture-original');
+        symlink($this->path.'/fixture-original', $this->path.'/payload');
+        try {
+            $writer->append(4, 'efgh');
+            $this->fail('Symlink accepted.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('Unsafe spool file.', $error->getMessage());
+        }
+        $this->assertSame('abcd', file_get_contents($this->path.'/fixture-original'));
+        chmod($this->path.'/checkpoint', 0644);
+        $this->expectExceptionMessage('Unsafe spool file.');
+        $writer->checkpoint();
+    }
+
+    public function test_oversized_checkpoint_is_rejected(): void
+    {
+        $writer = PipelinedUploadSpool::create($this->path, 8);
+        file_put_contents($this->path.'/checkpoint', str_repeat(' ', 257), FILE_APPEND);
+        $this->expectExceptionMessage('Invalid spool checkpoint.');
+        $writer->checkpoint();
+    }
+
     public function test_missing_committed_range_fails_closed(): void
     {
         $writer = PipelinedUploadSpool::create($this->path, 4);

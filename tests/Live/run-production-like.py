@@ -25,6 +25,7 @@ parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--tus-live-recovery", action="store_true")
 parser.add_argument("--tus-live-publication", action="store_true")
 parser.add_argument("--tus-parallel-recovery", action="store_true")
+parser.add_argument("--tus-adaptive-recovery", action="store_true", help="Live V3 recovery with actual admitted-width checkpoint")
 parser.add_argument("--tus-stuck-recovery", action="store_true")
 parser.add_argument("--tus-dirty-recovery", action="store_true")
 parser.add_argument("--tus-auto-dirty-recovery", action="store_true")
@@ -39,6 +40,10 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_adaptive_recovery:
+    if args.tus_stuck_recovery or args.tus_live_publication or args.tus_publication or args.tus_cleanup or args.tus_drain or args.tus_rollout or args.tus_generation:
+        parser.error("Adaptive recovery is a separate live part fixture")
+    args.tus_parallel_recovery = True
 if args.tus_rollout:
     args.tus_drain = True
 if args.tus_drain:
@@ -234,6 +239,11 @@ try:
             env.update(ROXI_QA_TUS_DIRTY_RECOVERY="1")
         if args.tus_parallel_recovery:
             env.update(ROXI_QA_TUS_PARALLEL_RECOVERY="1", ROXI_TUS_PARALLEL_PARTS="2")
+        if args.tus_adaptive_recovery:
+            env.update(ROXI_QA_TUS_ADAPTIVE_RECOVERY="1", ROXI_TUS_MUSIC_AWARE_ADAPTIVE_ENABLED="true",
+                       ROXI_TUS_MUSIC_LATENCY_ADAPTIVE_ENABLED="true", ROXI_TUS_MUSIC_RESILIENT_ADAPTIVE_ENABLED="true",
+                       ROXI_TUS_PROFILE_PARTS="true")
+
         if args.tus_stuck_recovery:
             env.update(ROXI_QA_TUS_STUCK_RECOVERY="1", ROXI_TUS_AUTO_STUCK_RECOVERY_ENABLED="true",
                        ROXI_TUS_IPC_DRAIN_MAX_SECONDS="5", TELEGRAM_DRAIN_SECONDS="10")

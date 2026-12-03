@@ -79,8 +79,15 @@ final class PipelinedUploadSpool
     /** @return array{length: int, offset: int} */
     public function checkpoint(): array
     {
-        $path = $this->directory.'/checkpoint';
-        $raw = file_get_contents($path, length: 256);
+        $file = $this->openPrivateFile('checkpoint', 'rb', allowCheckpointReplacement: true);
+        try {
+            $raw = stream_get_contents($file, 257);
+        } finally {
+            fclose($file);
+        }
+        if (! is_string($raw) || strlen($raw) > 256) {
+            throw new RuntimeException('Invalid spool checkpoint.');
+        }
         $state = is_string($raw) ? json_decode($raw, true) : null;
         if (! is_array($state) || ! is_int($state['length'] ?? null) || ! is_int($state['offset'] ?? null)
             || $state['length'] <= 0 || $state['offset'] < 0 || $state['offset'] > $state['length']) {
@@ -116,10 +123,7 @@ final class PipelinedUploadSpool
         if ($count === 0 || $count > self::MAX_CHUNK_BYTES) {
             throw new InvalidArgumentException('Invalid spool chunk size.');
         }
-        $lock = fopen($this->directory.'/writer.lock', 'r+b');
-        if ($lock === false) {
-            throw new RuntimeException('Cannot open spool lock.');
-        }
+        $lock = $this->openPrivateFile('writer.lock', 'r+b');
         try {
             if (! flock($lock, LOCK_EX | LOCK_NB)) {
                 throw new RuntimeException('Spool writer is busy.');
@@ -131,10 +135,7 @@ final class PipelinedUploadSpool
             if ($count > $state['length'] - $offset) {
                 throw new InvalidArgumentException('Chunk exceeds declared length.');
             }
-            $payload = fopen($this->directory.'/payload', 'r+b');
-            if ($payload === false) {
-                throw new RuntimeException('Cannot open spool payload.');
-            }
+            $payload = $this->openPrivateFile('payload', 'r+b');
             try {
                 $stat = fstat($payload);
                 if ($stat === false || $stat['size'] < $offset || ! ftruncate($payload, $offset)
@@ -178,10 +179,7 @@ final class PipelinedUploadSpool
             $state = $this->checkpoint();
         }
         $cancellation->throwIfRequested();
-        $payload = fopen($this->directory.'/payload', 'rb');
-        if ($payload === false) {
-            throw new RuntimeException('Cannot read spool payload.');
-        }
+        $payload = $this->openPrivateFile('payload', 'rb');
         try {
             if (fseek($payload, $offset) !== 0) {
                 throw new RuntimeException('Cannot seek spool payload.');
@@ -245,9 +243,43 @@ final class PipelinedUploadSpool
     {
         $path = $this->directory.'/'.$name;
         clearstatcache(true, $path);
-        if (! is_file($path) || is_link($path) || fileowner($path) !== posix_geteuid()
-            || (fileperms($path) & 0777) !== 0600) {
+        $stat = @lstat($path);
+        if (! is_array($stat) || ! $this->privateStat($stat)) {
             throw new RuntimeException('Unsafe spool file.');
         }
+    }
+
+    private function privateStat(array $stat): bool
+    {
+        return ($stat['mode'] & 0177777) === 0100600
+            && $stat['uid'] === posix_geteuid() && $stat['nlink'] === 1;
+    }
+
+    /** @return resource */
+    private function openPrivateFile(string $name, string $mode, bool $allowCheckpointReplacement = false)
+    {
+        $path = $this->directory.'/'.$name;
+        // A checkpoint is replaced atomically by the writer; tolerate an
+        // inode change by reopening, never by trusting the replacement.
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            $this->assertPrivateFile($name);
+            $file = @fopen($path, $mode);
+            if ($file === false) {
+                throw new RuntimeException('Cannot open spool file.');
+            }
+            $stat = fstat($file);
+            clearstatcache(true, $path);
+            $current = @lstat($path);
+            if (is_array($stat) && is_array($current) && $this->privateStat($stat)
+                && $this->privateStat($current) && $stat['ino'] === $current['ino'] && $stat['dev'] === $current['dev']) {
+                return $file;
+            }
+            fclose($file);
+            if (! $allowCheckpointReplacement || ! is_array($current) || ! $this->privateStat($current)) {
+                break;
+            }
+        }
+
+        throw new RuntimeException('Unsafe spool file.');
     }
 }

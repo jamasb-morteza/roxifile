@@ -26,6 +26,8 @@ def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
     music = live and env.get("ROXI_QA_TUS_CONCURRENT_MUSIC") == "1"
     automatic = dirty and env.get("ROXI_QA_TUS_AUTO_DIRTY_RECOVERY") == "1"
     parallel = live and env.get("ROXI_QA_TUS_PARALLEL_RECOVERY") == "1"
+    adaptive = live and env.get("ROXI_QA_TUS_ADAPTIVE_RECOVERY") == "1"
+    check(not adaptive or parallel, "Adaptive recovery requires the ledger fixture")
     check(not parallel or automatic, "Parallel recovery requires verified dirty handoff")
     stuck = parallel and env.get("ROXI_QA_TUS_STUCK_RECOVERY") == "1"
     check(env.get("ROXI_QA_TUS_RECOVERY") == "1"
@@ -424,16 +426,23 @@ def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
             (root/"browser-worker-crashed").touch()
             wait_for(lambda:(root/"browser-observed-crash").is_file(),browser,20,"Chromium crash observation")
         crashed=inspect()
+        admission_evidence = json.loads((root/"adaptive-admission.json").read_text()) if adaptive else None
+        single = adaptive and admission_evidence["admitted"] == 1
+        if adaptive:
+            check(admission_evidence["policy_version"]==3 and 1<=admission_evidence["admitted"]<=2
+                  and (not music or admission_evidence["music_pressure"] and admission_evidence["admitted"]<=admission_evidence["cap"]),
+                  "Adaptive admission proof invalid")
+            print("Live adaptive admission:",json.dumps(admission_evidence),flush=True)
         if parallel:
             check(crashed["acked"]==PART and crashed["offset"]==len(ciphertext)
                   and crashed["telegram_state"]=="forwarding" and crashed["pending"] is None
                   and crashed["file_id"]==first["file_id"] and crashed["lease"] and crashed["attempts"]==1,
                   "Parallel crash checkpoint mismatch")
-            check(crashed["ledger"]==[
-                {"part":1,"digest":hashlib.sha256(ciphertext[PART:2*PART]).hexdigest(),"acknowledged":False,"attempts":1},
-                {"part":2,"digest":hashlib.sha256(ciphertext[2*PART:]).hexdigest(),"acknowledged":True,"attempts":1}],
-                "Out-of-order ACK was not durably committed")
-            print("Parallel crash checkpoint: part 1 uncertain, part 2 durably ACKed",flush=True)
+            expected = [{"part":1,"digest":hashlib.sha256(ciphertext[PART:2*PART]).hexdigest(),"acknowledged":False,"attempts":1}]
+            if not single:
+                expected.append({"part":2,"digest":hashlib.sha256(ciphertext[2*PART:]).hexdigest(),"acknowledged":True,"attempts":1})
+            check(crashed["ledger"]==expected,"Adaptive/parallel durable ledger differs")
+            print("Parallel crash checkpoint: part 1 uncertain; part 2 "+("not admitted" if single else "durably ACKed"),flush=True)
         else:
             check(crashed["acked"]==PART and crashed["offset"]==2*PART and crashed["telegram_state"]=="forwarding"
                   and crashed["pending"]==hashlib.sha256(ciphertext[PART:2*PART]).hexdigest()
@@ -455,13 +464,15 @@ def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
         check(req(foreign,"DELETE",path)[0]==404,"Cross-user retirement accepted")
         check(head()==(len(ciphertext),PART,"forwarding"),"Unexpected cursor during worker outage")
         calls_before=(root/"remote-calls.jsonl").read_text().splitlines()
-        check(len(calls_before)==(3 if parallel else 2),"Unexpected remote calls before restart")
+        check(len(calls_before)==(3 if parallel and not single else 2),"Unexpected remote calls before restart")
         if parallel:
             accepted = {c["part"]:c for c in map(json.loads,calls_before)}
-            check(set(accepted)=={0,1,2},"Missing real parallel ACK")
-            overlap=min(accepted[1]["accepted_ns"],accepted[2]["accepted_ns"])-max(accepted[1]["started_ns"],accepted[2]["started_ns"])
-            check(overlap>0,"No actual overlap at the IPC call boundary")
-            print("Real IPC call overlap ms:",round(overlap/1e6,3),flush=True)
+            check(set(accepted)==({0,1} if single else {0,1,2}),"Missing real ACK")
+            overlap=None
+            if not single:
+                overlap=min(accepted[1]["accepted_ns"],accepted[2]["accepted_ns"])-max(accepted[1]["started_ns"],accepted[2]["started_ns"])
+                check(overlap>0,"No actual overlap at the IPC call boundary")
+                print("Real IPC call overlap ms:",round(overlap/1e6,3),flush=True)
             if music:
                 baseline=json.loads((root/"music-range-baseline.json").read_text())
                 mixed=json.loads((root/"music-range-mixed.json").read_text())
@@ -469,12 +480,15 @@ def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
                       and baseline["bytes"]==mixed["bytes"]==65536,"Concurrent audio integrity differs")
                 # Actual overlap at local call boundary, not a held response
                 # or a claim that physical packets moved simultaneously.
-                music_overlap=min(mixed["ended_ns"],accepted[1]["accepted_ns"],accepted[2]["accepted_ns"])-max(
-                    mixed["started_ns"],accepted[1]["started_ns"],accepted[2]["started_ns"])
-                check(music_overlap>0,"Audio range did not overlap both IPC calls")
+                indexes=[1] if single else [1,2]
+                music_overlap=min([mixed["ended_ns"]]+[accepted[i]["accepted_ns"] for i in indexes])-max(
+                    [mixed["started_ns"]]+[accepted[i]["started_ns"] for i in indexes])
+                if not adaptive:
+                    check(music_overlap>0,"Audio range did not overlap both IPC calls")
                 print("Concurrent audio measured:",json.dumps({"baseline_ttfb_ms":baseline["ttfb_ms"],
                     "mixed_ttfb_ms":mixed["ttfb_ms"],"baseline_total_ms":baseline["total_ms"],
-                    "mixed_total_ms":mixed["total_ms"],"triple_overlap_ms":round(music_overlap/1e6,3),
+                    "mixed_total_ms":mixed["total_ms"],"ipc_overlap_ms":round(max(0,music_overlap)/1e6,3),
+                    **({"triple_overlap_ms":round(music_overlap/1e6,3)} if not single else {}),
                     "bytes":mixed["bytes"],"caller_rss_bytes":mixed["caller_rss_bytes"]}),flush=True)
                 if browser_music:
                     browser_metrics=json.loads((root/"browser-mixed-metrics.json").read_text())
@@ -520,12 +534,15 @@ def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
                   "Recovered durable checkpoint differs")
             calls=[json.loads(line) for line in (root/"remote-calls.jsonl").read_text().splitlines()]
             if parallel:
-                check([c["part"] for c in calls if c["pid"]==replacement.pid]==[1],
-                      "Replacement replayed a durable ACK or missed the uncertain part")
+                replacement_calls=[c for c in calls if c["pid"]==replacement.pid]
+                check(sorted(c["part"] for c in replacement_calls)==([1,2] if single else [1]),
+                      "Replacement replayed a durable ACK or missed a needed part")
                 check(len(calls)==4 and done["ledger"]==[],"Parallel ledger not folded after recovery")
-                replay=calls[-1]
+                replay=next(c for c in replacement_calls if c["part"]==1)
                 check(replay["digest"]==accepted[1]["digest"] and replay["pid"]!=accepted[1]["pid"],
                       "Parallel retry identity differs")
+                if single:
+                    check(next(c for c in replacement_calls if c["part"]==2)["digest"]==digests[2],"Previously unadmitted part differs")
             else:
                 check([c["part"] for c in calls]==[0,1,1,2],"Committed part replayed or pending replay missing")
                 check(calls[1]["digest"]==calls[2]["digest"] and calls[1]["pid"]!=calls[2]["pid"],"Replay not identical across processes")
@@ -573,7 +590,7 @@ def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
                   "unique_parts":len(remote),"worker_sigkill":not stuck,"controlled_recovery_exit":stuck,"supervisor_replacement":stuck,"cache_lock_fenced":True,
                   "db_lease_fenced":True,"new_worker":True,"sha256":True,"client_decrypt":True,
                   "cleanup":True,"transport":"live" if live else "synthetic",
-                  "dirty_handoff":dirty,"operator_shutdown":dirty and not automatic,"automatic_shutdown":automatic,"concurrent_music":music,"parallel_recovery":parallel,"ipc_overlap_ms":round(overlap/1e6,3) if parallel else None}),flush=True)
+                  "dirty_handoff":dirty,"operator_shutdown":dirty and not automatic,"automatic_shutdown":automatic,"concurrent_music":music,"parallel_recovery":parallel,"adaptive_recovery":adaptive,"admission":admission_evidence,"ipc_overlap_ms":round(overlap/1e6,3) if parallel and overlap is not None else None}),flush=True)
         finally:
             (root/"stop").touch()
     finally:
