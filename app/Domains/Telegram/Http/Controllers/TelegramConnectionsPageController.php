@@ -6,6 +6,7 @@ use App\Domains\Telegram\Actions\EnsureRoxiAccount;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
+use App\Domains\Telegram\Runtime\MediaDcObservation;
 use App\Domains\Telegram\Runtime\TelegramErrors;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -23,6 +24,8 @@ class TelegramConnectionsPageController
             ->orderBy('name')
             ->get();
 
+        $observations = MediaDcObservation::snapshots($connections);
+
         return Inertia::render('telegram/Connections', [
             'roxi_sharing_available' => $request->user()->isSuperAdmin() || $roxi->allowsSharedConnections(),
             'proxy_options' => $request->user()->isSuperAdmin() ? TelegramProxy::query()->orderBy('name')->get(['id', 'name', 'type']) : [],
@@ -32,6 +35,7 @@ class TelegramConnectionsPageController
             'contents_encryption_enabled' => (bool) config('telegram.contents_encryption_enabled'),
             'connections' => $connections->map(fn (TelegramConnection $c): array => [
                 'id' => $c->id,
+                'dc_observation' => $observations[$c->id] ?? null,
                 'encryption_mode' => $c->encryption_mode,
                 'vault_envelope' => $c->vault_envelope,
                 'encryption_locked' => $c->encryption_locked_at !== null,

@@ -30,11 +30,11 @@ class MadelineProtoPartTransport
         }
         if ($connection->method === TelegramMethod::Personal && $account->method === TelegramMethod::Personal
             && ! $account->is_system && $account->user_id === $connection->user_id) {
-            return $this->personal->partOperation($account, fn (API $api, PersonalSessionActivity $activity): bool => $this->sendViaApi($api, $prepare, $deadline, $connection->chat_id, activity: $activity), $connection->chat_id, $deadline);
+            return $this->personal->partOperation($account, fn (API $api, PersonalSessionActivity $activity): bool => $this->sendViaApi($api, $prepare, $deadline, $connection->chat_id, activity: $activity, connection: $connection), $connection->chat_id, $deadline);
         }
         if (in_array($connection->method, [TelegramMethod::Roxi, TelegramMethod::Invite], true)
             && $account->method === TelegramMethod::Roxi && $account->is_system) {
-            return $this->sendViaNative($this->runtime->client(), $prepare, $deadline);
+            return $this->sendViaNative($this->runtime->client(), $prepare, $deadline, connection: $connection);
         }
 
         throw new RuntimeException('Unsupported part transport account.');
@@ -44,7 +44,7 @@ class MadelineProtoPartTransport
      * A window verifies the authenticated route once, then exposes only
      * temporary-part RPCs. The caller must settle every fiber before return.
      *
-     * @param  callable(int, int, string, callable): bool  $operation
+     * @param  callable(int, int, string, callable, ?PersonalSessionActivity=): bool  $operation
      */
     public function sendWindow(TelegramConnection $connection, callable $operation, MadelineProtoTransferDeadline $deadline): bool
     {
@@ -73,14 +73,16 @@ class MadelineProtoPartTransport
                         throw new RuntimeException('Personal transfer identity mismatch.');
                     }
                     $authorized = $timing->measure('authorized_dc_rpc', fn () => self::resolveIpcMediaDc($call, $deadline));
-                    $dc = self::selectMediaDc($authorized, config('telegram.transfer_media_dc'));
+                    $policy = MediaDcPolicy::configured();
+                    $dc = $policy->initial($authorized);
+                    MediaDcObservation::record($connection, $authorized);
                     $settings = $timing->measure('settings_ipc', fn () => $call('getSettings', []));
-                    $route = $this->route($settings->getConnection(), $api->getSessionName(), $authorized, $dc);
+                    $route = $this->route($settings->getConnection(), $api->getSessionName(), $authorized, $dc, $policy);
                     $result = $operation($self['id'], $dc, $route,
                         fn (string $method, array $args, int $target): bool => $timing->measureSample(
                             'part_rpc_ipc',
-                            fn () => $call('methodCallAsyncRead', [$method, $this->arguments($method, $args, $deadline), self::checkedPartTarget($target, $dc, config('telegram.transfer_media_dc'))]),
-                        ) === true);
+                            fn () => $call('methodCallAsyncRead', [$method, $this->arguments($method, $args, $deadline), $policy->check($target, $dc)]),
+                        ) === true, $activity);
                     $successful = $result;
 
                     return $result;
@@ -100,14 +102,16 @@ class MadelineProtoPartTransport
                 throw new RuntimeException('Expected an authorized media DC.');
             }
 
-            $dc = self::selectMediaDc(-$logical, config('telegram.transfer_media_dc'));
+            $policy = MediaDcPolicy::configured();
+            $dc = $policy->initial(-$logical);
+            MediaDcObservation::record($connection, -$logical);
             if (! $api->datacenter->has($dc)) {
                 throw new RuntimeException('Selected Telegram DC is unavailable.');
             }
 
-            return $operation($self['id'], $dc, $this->route($api->getSettings()->getConnection(), 'roxi', -$logical, $dc),
-                function (string $method, array $args, int $target) use ($api, $deadline, $dc): bool {
-                    $target = self::checkedPartTarget($target, $dc, config('telegram.transfer_media_dc'));
+            return $operation($self['id'], $dc, $this->route($api->getSettings()->getConnection(), 'roxi', -$logical, $dc, $policy),
+                function (string $method, array $args, int $target) use ($api, $deadline, $dc, $policy): bool {
+                    $target = $policy->check($target, $dc);
                     if (! $api->datacenter->has($target)) {
                         throw new RuntimeException('Selected Telegram DC is unavailable.');
                     }
@@ -128,18 +132,18 @@ class MadelineProtoPartTransport
         }
         if ($connection->method === TelegramMethod::Personal && $account->method === TelegramMethod::Personal
             && ! $account->is_system && $account->user_id === $connection->user_id) {
-            return $this->personal->partOperation($account, fn (API $api, PersonalSessionActivity $activity): bool => $this->sendViaApi($api, $operation, $deadline, $connection->chat_id, true, $activity), expectedSelf: $connection->chat_id, deadline: $deadline, allowTemporaryReconnect: false);
+            return $this->personal->partOperation($account, fn (API $api, PersonalSessionActivity $activity): bool => $this->sendViaApi($api, $operation, $deadline, $connection->chat_id, true, $activity, $connection), expectedSelf: $connection->chat_id, deadline: $deadline, allowTemporaryReconnect: false);
         }
         if (in_array($connection->method, [TelegramMethod::Roxi, TelegramMethod::Invite], true)
             && $account->method === TelegramMethod::Roxi && $account->is_system) {
-            return $this->sendViaNative($this->runtime->client(), $operation, $deadline, true);
+            return $this->sendViaNative($this->runtime->client(), $operation, $deadline, true, $connection);
         }
 
         throw new RuntimeException('Unsupported publication account.');
     }
 
     /** @param callable(int, int, string, callable): mixed $prepare */
-    public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf, bool $publication = false, ?PersonalSessionActivity $activity = null): bool
+    public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf, bool $publication = false, ?PersonalSessionActivity $activity = null, ?TelegramConnection $connection = null): bool
     {
         if (! $api->isIpc()) {
             throw new RuntimeException('Expected an existing personal IPC session.');
@@ -160,15 +164,19 @@ class MadelineProtoPartTransport
                 throw new RuntimeException('Personal transfer identity mismatch.');
             }
             $authorized = $timing->measure('authorized_dc_rpc', fn () => self::resolveIpcMediaDc($call, $deadline));
-            $dc = self::selectMediaDc($authorized, config('telegram.transfer_media_dc'));
+            $policy = MediaDcPolicy::configured();
+            $dc = $policy->initial($authorized);
+            if ($connection !== null) {
+                MediaDcObservation::record($connection, $authorized);
+            }
             $settings = $timing->measure('settings_ipc', fn () => $call('getSettings', []));
-            $route = $this->route($settings->getConnection(), $api->getSessionName(), $authorized, $dc);
+            $route = $this->route($settings->getConnection(), $api->getSessionName(), $authorized, $dc, $policy);
             if ($publication) {
-                return $prepare($self['id'], $dc, $route, fn (string $method, array $args, int $target): mixed => $call('methodCallAsyncRead', [$method, $this->publicationArguments($method, $args, $deadline), $method === 'messages.uploadMedia' ? abs(self::checkedPartTarget(-abs($target), $dc, config('telegram.transfer_media_dc'))) : self::partDc($target)])) === true;
+                return $prepare($self['id'], $dc, $route, fn (string $method, array $args, int $target): mixed => $call('methodCallAsyncRead', [$method, $this->publicationArguments($method, $args, $deadline), $method === 'messages.uploadMedia' ? abs($policy->check(-abs($target), $dc)) : self::partDc($target)])) === true;
             }
             $request = $timing->measure('durable_prepare', fn () => $prepare($self['id'], $dc, $route, static fn (): never => throw new RuntimeException('Publication unavailable in part mode.')));
             $args = $this->arguments($request['method'], $request['args'], $deadline);
-            $selected = self::checkedPartTarget($request['dc'] ?? $dc, $dc, config('telegram.transfer_media_dc'));
+            $selected = $policy->check($request['dc'] ?? $dc, $dc);
             $result = $timing->measureSample('payload_rpc_ipc', fn () => $call('methodCallAsyncRead', [$request['method'], $args, $selected]));
             $deadline->throwIfRequested();
 
@@ -181,7 +189,7 @@ class MadelineProtoPartTransport
     }
 
     /** @param callable(int, int, string, callable): mixed $prepare */
-    private function sendViaNative(MTProto $api, callable $prepare, MadelineProtoTransferDeadline $deadline, bool $publication = false): bool
+    private function sendViaNative(MTProto $api, callable $prepare, MadelineProtoTransferDeadline $deadline, bool $publication = false, ?TelegramConnection $connection = null): bool
     {
         $self = $api->getSelf();
         $login = $api->loginState->getState();
@@ -190,15 +198,19 @@ class MadelineProtoPartTransport
             || $self['id'] <= 0) {
             throw new RuntimeException('Expected an authorized media DC.');
         }
-        $dc = self::selectMediaDc(-$logical, config('telegram.transfer_media_dc'));
+        $policy = MediaDcPolicy::configured();
+        $dc = $policy->initial(-$logical);
+        if ($connection !== null) {
+            MediaDcObservation::record($connection, -$logical);
+        }
         if (! $api->datacenter->has($dc)) {
             throw new RuntimeException('Selected Telegram DC is unavailable.');
         }
-        $route = $this->route($api->getSettings()->getConnection(), 'roxi', -$logical, $dc);
+        $route = $this->route($api->getSettings()->getConnection(), 'roxi', -$logical, $dc, $policy);
         if ($publication) {
-            return $prepare($self['id'], $dc, $route, function (string $method, array $args, int $target) use ($api, $deadline, $dc): mixed {
+            return $prepare($self['id'], $dc, $route, function (string $method, array $args, int $target) use ($api, $deadline, $dc, $policy): mixed {
                 $target = $method === 'messages.uploadMedia'
-                    ? abs(self::checkedPartTarget(-abs($target), $dc, config('telegram.transfer_media_dc')))
+                    ? abs($policy->check(-abs($target), $dc))
                     : self::partDc($target);
                 if (! $api->datacenter->has($target)) {
                     throw new RuntimeException('Selected Telegram DC is unavailable.');
@@ -208,7 +220,7 @@ class MadelineProtoPartTransport
             }) === true;
         }
         $request = $prepare($self['id'], $dc, $route, static fn (): never => throw new RuntimeException('Publication unavailable in part mode.'));
-        $selected = self::checkedPartTarget($request['dc'] ?? $dc, $dc, config('telegram.transfer_media_dc'));
+        $selected = $policy->check($request['dc'] ?? $dc, $dc);
         if (! $api->datacenter->has($selected)) {
             throw new RuntimeException('Selected Telegram DC is unavailable.');
         }
@@ -341,15 +353,18 @@ class MadelineProtoPartTransport
         return $args;
     }
 
-    private function route(Connection $settings, string $session, int $authorized, int $selected): string
+    private function route(Connection $settings, string $session, int $authorized, int $selected, MediaDcPolicy $policy): string
     {
         $identity = [$session, $settings->getProxies(), $settings->getRetry(),
             $settings->getProtocol(), $settings->getTransport(), $settings->getIpv6(), $settings->getTestMode(),
             $settings->getObfuscated()];
         // Preserve existing generation fingerprints in auto mode. With an
         // explicit pin, also fence changes to the underlying login DC.
-        if (config('telegram.transfer_media_dc') !== null && config('telegram.transfer_media_dc') !== '') {
+        if ($policy->mode === 'strict') {
+            // Preserve legacy strict-pin fingerprints.
             $identity[] = ['media_dc_pin' => $selected, 'authorized_media_dc' => $authorized];
+        } elseif ($policy->mode === 'preferred') {
+            $identity[] = ['media_dc_preferred' => $selected, 'authorized_media_dc' => $authorized];
         }
 
         return hash_hmac('sha256', serialize($identity), (string) config('app.key'));

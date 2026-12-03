@@ -8,6 +8,7 @@ use App\Domains\Files\Actions\SearchFiles;
 use App\Domains\Files\Http\Requests\ListFilesRequest;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
+use App\Domains\Files\Services\ResumableUploadAdmission;
 use App\Domains\Telegram\Actions\ListStorageConnectionOptions;
 use App\Domains\Telegram\Models\TelegramWorkerStatus;
 use App\Domains\Telegram\Runtime\TelegramErrors;
@@ -132,16 +133,19 @@ class ListFilesController
 
         $options = $connectionOptions->handle($user);
 
+        $admissionPaused = (bool) config('resumable-upload.enabled') && app(ResumableUploadAdmission::class)->paused();
+
         return Inertia::render('files/Index', [
             'saved_views' => fn () => $savedSearches->list($user),
             'active_saved_view' => $activeView,
             'saved_view_unavailable' => $unavailable,
             'tus_transfers_enabled' => (bool) config('resumable-upload.enabled'),
+            'tus_admission_paused' => $admissionPaused,
             // New UI uploads require the whole pipeline, not merely monitoring.
             'tus_upload_modes' => [
-                'plaintext' => (bool) (config('resumable-upload.enabled') && config('resumable-upload.forward_enabled')
+                'plaintext' => (bool) (! $admissionPaused && config('resumable-upload.enabled') && config('resumable-upload.forward_enabled')
                     && config('resumable-upload.publication_enabled') && config('resumable-upload.allow_plaintext')),
-                'encrypted' => (bool) (config('resumable-upload.enabled') && config('resumable-upload.forward_enabled')
+                'encrypted' => (bool) (! $admissionPaused && config('resumable-upload.enabled') && config('resumable-upload.forward_enabled')
                     && config('resumable-upload.publication_enabled') && config('resumable-upload.allow_encrypted')),
             ],
             'max_upload_bytes' => (int) config('telegram.storage.max_upload_kib', 204800) * 1024,

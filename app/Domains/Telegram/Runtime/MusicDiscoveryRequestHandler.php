@@ -79,7 +79,7 @@ class MusicDiscoveryRequestHandler
                     return $api->{$namespace}->{$name}(...$args);
                 },
                 $api->getId(...),
-                static fn ($media, $request, $size, $mime, $name) => $activity->isFenced()
+                static fn ($media, $request, $size, $mime, $name) => ($activity->isFenced() || config('resumable-upload.music_aware_adaptive_enabled'))
                     ? TrackedPersonalMusicStream::response($api, $media, $request, $size, $mime, $name, $activity)
                     : $api->downloadToResponse($media, $request, null, $size, $mime, $name),
             );

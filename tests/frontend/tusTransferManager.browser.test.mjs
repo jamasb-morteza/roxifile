@@ -204,6 +204,14 @@ test('TUS manager displays server progress, protected names and refresh failures
         assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('[role=progressbar]'), e => e.getAttribute('aria-valuenow'))"),['75','50']);
         assert.equal(await evaluate("document.querySelector('[data-test=tus-parallel-metrics]').innerText.includes('2/4')"),true);
         assert.equal(await evaluate("!!document.querySelector('[data-test=tus-retry-countdown]')"),true);
+        await evaluate("window.transfer.media_dc=2;window.transfer.redirect_dc=4;document.querySelector('[data-test=tus-transfer-manager] button[aria-label]').click()");
+        await waitFor("document.querySelector('[data-test=tus-media-route]')?.innerText.includes('DC4')");
+        assert.equal(await evaluate("document.querySelector('[data-test=tus-media-route]').innerText.includes('دیتاسنتر نسل انتقال تلگرام')"),true);
+        assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"),true);
+        await evaluate("window.transfer.media_dc=4;window.transfer.redirect_dc=null;window.transfer.generation++;document.querySelector('[data-test=tus-transfer-manager] button[aria-label]').click()");
+        await waitFor("document.querySelector('[data-test=tus-media-route]')?.innerText.includes('DC4') && !document.querySelector('[data-test=tus-media-route]').innerText.includes('DC2')");
+        assert.equal(await evaluate("document.querySelector('[data-test=tus-media-route]').innerText.includes('تغییر مسیر دیتاسنتر در انتظار')"),false);
+
     } finally {
         socket?.close();
         if (chrome && chrome.exitCode === null) {

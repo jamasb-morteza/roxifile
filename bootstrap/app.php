@@ -79,6 +79,7 @@ return Application::configure(basePath: dirname(__DIR__))
             if ($tusSurface($request)) {
                 $response = response('', $response->getStatusCode(), array_filter([
                     'Retry-After' => $response->headers->get('Retry-After'),
+                    'Roxi-Tus-Admission' => $response->getStatusCode() === 503 && $response->headers->get('Roxi-Tus-Admission') === 'paused' ? 'paused' : null,
                 ]));
                 $response->headers->set('Tus-Resumable', '1.0.0');
                 $response->headers->set('Tus-Version', '1.0.0');
@@ -98,7 +99,10 @@ return Application::configure(basePath: dirname(__DIR__))
         // Domain-level validation failures (duplicate sibling names, moving a
         // directory into its own subtree, invalid provisioning codes, ...)
         // surface as validation errors, not server faults.
-        $exceptions->render(function (InvalidArgumentException $e, Request $request) use ($sharingApi, $neverFlash) {
+        $exceptions->render(function (InvalidArgumentException $e, Request $request) use ($sharingApi, $neverFlash, $tusSurface) {
+            if ($tusSurface($request)) {
+                return response('', 422);
+            }
             if ($sharingApi($request)) {
                 return response()->json(['message' => 'Invalid sharing operation.'], 422);
             }

@@ -75,9 +75,18 @@ final class QaMtprotoSession implements QaMtprotoClient
         chmod($lockPath, 0600);
     }
 
+    public static function profileRoot(string $home, string $profile): string
+    {
+        return $home.'/.local/share/'.match ($profile) {
+            'default' => 'roxifile-sharing-qa',
+            'dc2' => 'roxifile-sharing-qa-dc2',
+            default => throw new RuntimeException('QA profile is invalid.'),
+        };
+    }
+
     public static function assertPrivateDirectory(string $root): void
     {
-        if (! str_ends_with($root, '/.local/share/roxifile-sharing-qa')
+        if ((! str_ends_with($root, '/.local/share/roxifile-sharing-qa') && ! str_ends_with($root, '/.local/share/roxifile-sharing-qa-dc2'))
             || realpath($root) !== $root || ! is_dir($root)
             || fileowner($root) !== posix_geteuid() || (fileperms($root) & 0777) !== 0700) {
             throw new RuntimeException('Dedicated private QA directory required.');
@@ -212,6 +221,19 @@ final class QaMtprotoSession implements QaMtprotoClient
         }
         if ($c['account_id'] !== null && $c['account_id'] !== (int) $self['id']) {
             throw new RuntimeException('QA account does not match the previously authorized identity.');
+        }
+        if (str_ends_with($this->root, '/roxifile-sharing-qa-dc2')) {
+            $oldRoot = dirname($this->root).'/roxifile-sharing-qa';
+            self::assertPrivateDirectory($oldRoot);
+            $oldConfig = $oldRoot.'/'.self::CONFIG;
+            if (! is_file($oldConfig) || is_link($oldConfig) || fileowner($oldConfig) !== posix_geteuid()
+                || (fileperms($oldConfig) & 0777) !== 0600) {
+                throw new RuntimeException('QA original identity configuration cannot be verified.');
+            }
+            $oldId = json_decode(file_get_contents($oldConfig), true, flags: JSON_THROW_ON_ERROR)['account_id'] ?? null;
+            if (! is_int($oldId) || $oldId <= 0 || $oldId === (int) $self['id']) {
+                throw new RuntimeException('QA DC2 profile requires an account distinct from the original QA identity.');
+            }
         }
         if ($interactive && $c['account_id'] === null) {
             $this->configuration['account_id'] = (int) $self['id'];

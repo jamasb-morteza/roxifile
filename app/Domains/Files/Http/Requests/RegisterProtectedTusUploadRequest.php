@@ -10,8 +10,26 @@ class RegisterProtectedTusUploadRequest extends FormRequest
     protected function prepareForValidation(): void
     {
         abort_unless(config('resumable-upload.enabled') && config('resumable-upload.allow_encrypted'), 404);
+        abort_unless($this->header('Tus-Resumable') === '1.0.0', 412);
         abort_unless($this->isJson(), 415);
-        abort_if(strlen($this->getContent()) > 128 * 1024, 413);
+        abort_if($this->header('Content-Encoding') !== null || $this->header('Upload-Defer-Length') !== null
+            || $this->header('Upload-Concat') !== null, 400);
+        $length = $this->header('Content-Length');
+        if ($length !== null) {
+            abort_unless(preg_match('/^(0|[1-9][0-9]{0,18})$/D', $length) && (string) (int) $length === $length, 400);
+            abort_if((int) $length > 128 * 1024, 413);
+        }
+        $bytes = $this->getContent();
+        abort_if(strlen($bytes) > 128 * 1024, 413);
+        abort_if($length !== null && strlen($bytes) !== (int) $length, 400);
+        // Reject malformed JSON or a top-level list before field validation.
+        try {
+            $decoded = json_decode($bytes, false, 32, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            abort(400);
+        }
+        abort_unless($decoded instanceof \stdClass, 400);
+
         abort_if($this->query->count() !== 0 || array_diff(array_keys($this->json()->all()), [
             'length', 'connection_id', 'directory_id', 'filename', 'encryption_header', 'expected_sha256', 'protected_metadata', 'plaintext_mime',
         ]) !== [], 400);

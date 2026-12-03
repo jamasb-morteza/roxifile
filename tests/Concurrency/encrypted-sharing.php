@@ -9,6 +9,7 @@ use App\Domains\Files\Data\CreateResumableUploadData;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\EncryptedGrantTransactions;
+use App\Domains\Files\Services\ResumableUploadAdmission;
 use App\Domains\Identity\Actions\ManageSharingContacts;
 use App\Domains\Identity\Actions\ManageSharingDevices;
 use App\Domains\Identity\Data\SharingContactCardData;
@@ -492,6 +493,12 @@ for ($i = 0; $i < 2; $i++) {
     $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
     $tusJobs[] = ['kind' => 'tus-create', 'user' => $user->id, 'connection' => $connection->id];
 }
+$admission = app(ResumableUploadAdmission::class);
+check(race($tusJobs, fn () => $admission->setPaused(true)) === [503, 503], 'Waiting registrations passed a committed pause.');
+check($admission->status()['drained'] && ResumableUpload::query()->count() === 0, 'Paused registration created capacity.');
+$admission->setPaused(false);
+check(! $admission->paused(), 'Explicit resume did not reopen admission.');
+pass('durable TUS admission: committed pause fences waiting independent registrations, resume reopens');
 check(race($tusJobs, fn () => DB::table('resumable_upload_capacity')->where('id', 1)->lockForUpdate()->first()) === [201, 507], 'Global tus reservation oversubscribed.');
 $upload = ResumableUpload::query()->sole();
 check($upload->length === 8 && $upload->offset === 0, 'Unexpected reserved length.');

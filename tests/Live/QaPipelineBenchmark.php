@@ -25,6 +25,14 @@ final class QaPipelineBenchmark
         ];
     }
 
+    /** Require the explicit TUS media endpoint; auth may remain on another DC. */
+    public static function requireSelectedMediaDc(int $authorized, int $selected, int $expected = 2): void
+    {
+        if ($expected !== 2 || $authorized >= 0 || $authorized < -5 || $selected !== -$expected) {
+            throw new \RuntimeException('QA media DC selection refused: file-part target must match the explicit QA DC.');
+        }
+    }
+
     /** A paired legacy/TUS run must use the same authorized media DC. */
     public static function requirePairedDc(int $authorized, int $selected, int $expected = 2): void
     {

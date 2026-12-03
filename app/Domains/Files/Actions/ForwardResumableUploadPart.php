@@ -23,8 +23,10 @@ use App\Domains\Telegram\Runtime\ErrorClassifier;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\MediaDcPinConflict;
+use App\Domains\Telegram\Runtime\MediaDcPolicy;
 use App\Domains\Telegram\Runtime\NativeIpcRecoveryRequired;
 use App\Domains\Telegram\Runtime\PartTiming;
+use App\Domains\Telegram\Runtime\PersonalSessionActivity;
 use App\Domains\Telegram\Runtime\PersonalSessionBusy;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\FileRedirect;
@@ -296,8 +298,17 @@ final class ForwardResumableUploadPart
     private function forwardWindow(array $claim, TelegramConnection $connection, int $width): void
     {
         $deadline = $claim['deadline'];
-        $result = $this->transport->sendWindow($connection, function (int $self, int $dc, string $route, callable $rpc) use ($claim, $deadline, $width): bool {
+        $result = $this->transport->sendWindow($connection, function (int $self, int $dc, string $route, callable $rpc, ?PersonalSessionActivity $activity = null) use ($claim, $deadline, $width): bool {
             $deadline->throwIfRequested();
+            $v2 = (bool) config('resumable-upload.music_latency_adaptive_enabled');
+            $v3 = $v2 && (bool) config('resumable-upload.music_resilient_adaptive_enabled');
+            $policy = config('resumable-upload.music_aware_adaptive_enabled') ? $activity?->adaptiveWindow($route, min(4, $this->configuredWidth()), $v2, $v3) : null;
+            $musicCap = $v2 ? ($activity?->musicWidthCap() ?? 1) : 1;
+            $width = $policy?->admit($width, $activity->musicPressure(), $musicCap) ?? $width;
+            $musicEpoch = $policy !== null ? $activity->musicEpoch() : 0;
+            $started = hrtime(true);
+            $maxRpcSeconds = 0.0;
+            $ackBytes = 0;
             $requests = $this->withOwned($claim, function (ResumableUpload $upload) use ($self, $dc, $route, $width): array {
                 $this->prepareGeneration($upload, $self, $dc, $route);
 
@@ -305,7 +316,7 @@ final class ForwardResumableUploadPart
             });
             $futures = [];
             foreach ($requests as $request) {
-                $futures[] = \Amp\async(function () use ($claim, $request, $deadline, $rpc): void {
+                $futures[] = \Amp\async(function () use ($claim, $request, $deadline, $rpc, &$maxRpcSeconds, &$ackBytes): void {
                     $deadline->throwIfRequested();
                     // Recheck the parent lease and destination immediately
                     // before dispatch, including cancellation/revocation.
@@ -315,16 +326,43 @@ final class ForwardResumableUploadPart
                             throw new RuntimeException('Parallel generation changed.');
                         }
                     });
-                    if ($rpc($request['method'], $request['args'], $request['dc']) !== true) {
-                        throw new RuntimeException('Telegram part temporarily unavailable.');
+                    $rpcStarted = hrtime(true);
+                    try {
+                        if ($rpc($request['method'], $request['args'], $request['dc']) !== true) {
+                            throw new RuntimeException('Telegram part temporarily unavailable.');
+                        }
+                    } finally {
+                        $maxRpcSeconds = max($maxRpcSeconds, (hrtime(true) - $rpcStarted) / 1e9);
                     }
                     $deadline->throwIfRequested();
                     $this->withOwned($claim, fn (ResumableUpload $upload) => $this->ledger->acknowledge($upload, $request));
+                    $ackBytes += strlen($request['args']['bytes']);
                 });
             }
             // Never use fail-fast await: retain ownership until every
             // in-flight RPC has settled, even after an individual failure.
             [$errors] = \Amp\Future\awaitAll($futures);
+            if ($policy !== null) {
+                $elapsed = (hrtime(true) - $started) / 1e9;
+                $music = $activity->musicPressure() || $activity->musicEpoch() !== $musicEpoch;
+                $nextMusicCap = $v2 ? $activity->musicWidthCap() : 1;
+                $policy->observe($width, count($requests), $ackBytes, $ackBytes === count($requests) * PipelinedUploadSpool::PART_BYTES,
+                    $elapsed, $maxRpcSeconds, $errors === [], $music, $nextMusicCap);
+                if (config('resumable-upload.profile_parts')) {
+                    try {
+                        Log::debug('TUS adaptive window', [
+                            'width' => $width, 'parts' => count($requests), 'ack_bytes' => $ackBytes,
+                            'elapsed_ms' => round($elapsed * 1000, 3), 'max_rpc_ms' => round($maxRpcSeconds * 1000, 3),
+                            'music_pressure' => $music, 'success' => $errors === [],
+                            'policy_version' => $v3 ? 3 : ($v2 ? 2 : 1), 'music_cap_at_admission' => $musicCap,
+                            'music_cap_next' => $nextMusicCap,
+                            'next_width' => (clone $policy)->admit(min(4, $this->configuredWidth()), $activity->musicPressure(), $nextMusicCap),
+                        ]);
+                    } catch (Throwable) {
+                        // Diagnostics must not change the durable result.
+                    }
+                }
+            }
             if ($errors !== []) {
                 // Prefer permanent security/integrity errors; otherwise
                 // preserve the largest required backoff across this window.
@@ -463,8 +501,8 @@ final class ForwardResumableUploadPart
                         || ! isset($document['file_reference']) || ($document['size'] ?? null) !== $prepared['length']) {
                         throw new RuntimeException('Telegram document preflight not confirmed.');
                     }
-                    $pin = config('telegram.transfer_media_dc');
-                    if ($pin !== null && $pin !== '') {
+                    $policy = MediaDcPolicy::configured();
+                    if ($policy->mode !== 'auto') {
                         // uploadMedia is not FILE_RELATED: the vendor may follow
                         // a server migration internally. Check the actual
                         // document DC before committing the send marker.
@@ -472,7 +510,12 @@ final class ForwardResumableUploadPart
                         if (! is_int($documentDc) || $documentDc < 1 || $documentDc > 5) {
                             throw new RuntimeException('Telegram document media DC not confirmed.');
                         }
-                        MadelineProtoPartTransport::checkedPartTarget(-$documentDc, $dc, $pin);
+                        $policy->check(-$documentDc, $dc);
+                        if ($policy->mode === 'preferred' && $documentDc !== $prepared['dc']) {
+                            // A vendor-internal migration during uploadMedia must
+                            // not publish a document on an uncheckpointed route.
+                            throw new FileRedirect(-$documentDc);
+                        }
                     }
                     $deadline->throwIfRequested();
                     // Durable point of no return. A crash after this commit
@@ -856,8 +899,11 @@ final class ForwardResumableUploadPart
 
     private function applyMediaDcPin(Throwable $error): Throwable
     {
-        $configured = config('telegram.transfer_media_dc');
-        if (! $error instanceof FileRedirect || ! $this->validDc($error->dc) || $configured === null || $configured === '') {
+        if (! $error instanceof FileRedirect || ! $this->validDc($error->dc)) {
+            return $error;
+        }
+        $configured = MediaDcPolicy::configured()->strictPin();
+        if ($configured === null) {
             return $error;
         }
         try {

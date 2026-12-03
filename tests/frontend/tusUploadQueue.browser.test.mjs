@@ -16,14 +16,14 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
     const root=path.resolve(import.meta.dirname,'../..');
     const directory=await mkdtemp(path.join(tmpdir(),'roxifile-tus-queue-'));
     const scope={instance:'a'.repeat(64),account:'b'.repeat(64)};
-    let mode='plain';
+    let mode='plain', admissionPaused=false;
     const rows=new Map();
     const requests=[];
     let holdName='one.txt', holdProtected=false;
     const chunk=1024*1024;
     const props=()=>({
         auth:{user:{id:7,name:'Owner',email:'owner@example.test'}},errors:{},locale:'en',offlineScope:scope,
-        tus_transfers_enabled:true,tus_upload_modes:{plaintext:mode==='plain',encrypted:mode==='protected'},
+        tus_transfers_enabled:true,tus_admission_paused:admissionPaused,tus_upload_modes:{plaintext:!admissionPaused&&mode==='plain',encrypted:!admissionPaused&&mode==='protected'},
         max_upload_bytes:64*chunk,directory:{id:9,name:'Folder',path:'/Folder'},directories:[],breadcrumbs:[],
         operations:[],workerStatus:null,
         connections:[{id:19,name:'Storage',method:'personal',encryption_mode:mode==='protected'?'contents_and_metadata':'none',vault_envelope:null}],
@@ -101,6 +101,11 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
                 res.end(JSON.stringify({transfers:[...rows.values()].map(({bytes,meta,...row})=>row),truncated:false}));return;
             }
             if(method==='POST'&&['/files/tus','/files/tus/register'].includes(req.url)){
+                if(admissionPaused){
+                    requests.push({method:'ADMISSION_DENIED'});
+                    res.statusCode=503;res.setHeader('Roxi-Tus-Admission','paused');res.end();return;
+                }
+
                 const encrypted=req.url.endsWith('/register');
                 const meta=encrypted?JSON.parse(body):Object.fromEntries(req.headers['upload-metadata'].split(',').map(pair=>{const [key,value]=pair.split(' ');return [key,Buffer.from(value,'base64').toString()];}));
                 const id=randomUUID(); const length=encrypted?meta.length:Number(req.headers['upload-length']);
@@ -249,7 +254,17 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
         await waitNode(()=>byName('lost.txt')?.received===chunk);
         const lost=byName('lost.txt');
         await waitFor('document.body.innerText.includes("Browser upload interrupted")');
+        admissionPaused=true;
+        const legacyBeforeDrain=requests.filter(r=>r.method==='LEGACY').length;
+        await evaluate("window.selectFiles([['stale-page.txt',3,41]])");
+        await waitNode(()=>requests.filter(r=>r.method==='ADMISSION_DENIED').length===1);
+        await waitFor('document.body.innerText.includes("New resumable uploads are paused. Refresh before selecting a new file.")');
+        assert.equal(requests.filter(r=>r.method==='LEGACY').length,legacyBeforeDrain);
+        assert.equal(byName('stale-page.txt'),undefined);
         await open();
+        await waitFor("!!document.querySelector('[data-test=tus-admission-paused]')");
+        await waitFor("!!document.querySelector('[data-test=tus-transfer-manager]')");
+
         await evaluate("document.querySelector('[data-test=tus-transfer-manager] button[aria-expanded]').click()");
         const input=selector(lost.id)+' input[type=file]';
         await waitFor('!!document.querySelector('+JSON.stringify(input)+')');
@@ -259,6 +274,13 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
         await waitNode(()=>lost.received===lost.length);
         assert.deepEqual(lost.bytes,Buffer.alloc(lost.length,43));
         assert.equal(requests.filter(r=>r.method==='POST'&&r.id===lost.id).length,1);
+        const registrationsBeforeDrain=requests.filter(r=>r.method==='POST').length;
+        await evaluate("window.selectFiles([['drain-legacy.txt',3,42]])");
+        await waitNode(()=>requests.filter(r=>r.method==='LEGACY').length===legacyBeforeDrain+1);
+        assert.equal(requests.filter(r=>r.method==='POST').length,registrationsBeforeDrain);
+        admissionPaused=false;
+        await open();
+        await waitFor("document.querySelector('[data-test=tus-admission-paused]')===null");
 
         holdName='cancel.txt';
         await evaluate("window.selectFiles([['cancel.txt',1048599,45]])");
@@ -346,8 +368,9 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
 
         mode='legacy';await open();
         const count=requests.filter(r=>r.method==='POST').length;
+        const legacyCount=requests.filter(r=>r.method==='LEGACY').length;
         await evaluate("window.selectFiles([['legacy.txt',3,47]])");
-        await waitNode(()=>requests.some(r=>r.method==='LEGACY'));
+        await waitNode(()=>requests.filter(r=>r.method==='LEGACY').length===legacyCount+1);
         assert.equal(requests.filter(r=>r.method==='POST').length,count);
         // A logout fence invalidates the manager before the account changes.
         await evaluate("localStorage.setItem('roxifile.browser-logout-pending.7','fixture'); window.dispatchEvent(new Event('roxifile-browser-copies'))");

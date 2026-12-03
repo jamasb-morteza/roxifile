@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 source_root="$PWD"
 mode="${1:-}"
-if [[ $# -gt 1 || ( -n "$mode" && "$mode" != --http ) ]]; then echo "Usage: $0 [--http]" >&2; exit 2; fi
+if [[ $# -gt 1 || ( -n "$mode" && "$mode" != --http && "$mode" != --admission-rollout ) ]]; then echo "Usage: $0 [--http|--admission-rollout]" >&2; exit 2; fi
 for binary in initdb pg_ctl createdb php python3; do
     command -v "$binary" >/dev/null
 done
@@ -41,4 +41,9 @@ if [[ "$mode" == --http ]]; then
         tests/Feature/Files/EncryptedGrantTest.php tests/Feature/Settings/SharingDeviceTest.php tests/Feature/Settings/SharingContactTest.php tests/Feature/Files/TusIngressTest.php tests/Feature/Settings/TelegramProxyProbeTest.php tests/Feature/Telegram/PersonalPublicationRecoveryTest.php tests/Feature/Telegram/TelegramWorkerStreamAdmissionTest.php
     exit
 fi
-env -i PATH="$PATH" HOME="$HOME" APP_ENV=testing APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')" APP_DEBUG=false APP_CONFIG_CACHE="$root/config.php" APP_ROUTES_CACHE="$root/routes.php" APP_EVENTS_CACHE="$root/events.php" APP_PACKAGES_CACHE="$root/packages.php" APP_SERVICES_CACHE="$root/services.php" DB_CONNECTION=pgsql DB_DATABASE=roxi_concurrency DB_URL= DB_HOST="$root/socket" DB_PORT=55432 DB_USERNAME=roxi_test DB_PASSWORD= CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync BROADCAST_CONNECTION=null MAIL_MAILER=array LOG_CHANNEL=stderr BCRYPT_ROUNDS=4 ROXI_PG_TEST_ROOT="$root" php tests/Concurrency/encrypted-sharing.php
+fixture=tests/Concurrency/encrypted-sharing.php
+if [[ "$mode" == --admission-rollout ]]; then
+    for binary in pg_dump pg_restore; do command -v "$binary" >/dev/null; done
+    fixture=tests/Concurrency/admission-rollout.php
+fi
+env -i PATH="$PATH" HOME="$HOME" APP_ENV=testing APP_KEY="base64:$(php -r 'echo base64_encode(random_bytes(32));')" APP_DEBUG=false APP_CONFIG_CACHE="$root/config.php" APP_ROUTES_CACHE="$root/routes.php" APP_EVENTS_CACHE="$root/events.php" APP_PACKAGES_CACHE="$root/packages.php" APP_SERVICES_CACHE="$root/services.php" DB_CONNECTION=pgsql DB_DATABASE=roxi_concurrency DB_URL= DB_HOST="$root/socket" DB_PORT=55432 DB_USERNAME=roxi_test DB_PASSWORD= CACHE_STORE=array SESSION_DRIVER=array QUEUE_CONNECTION=sync BROADCAST_CONNECTION=null MAIL_MAILER=array LOG_CHANNEL=stderr BCRYPT_ROUNDS=4 ROXI_PG_TEST_ROOT="$root" php "$fixture"

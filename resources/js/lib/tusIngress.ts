@@ -54,9 +54,11 @@ export async function withTusReceiptLock<T>(scope: string, id: string, signal: A
 
 export class TusIngressError extends Error {
     readonly status: number;
-    constructor(status: number) {
+    readonly admissionPaused: boolean;
+    constructor(status: number, admissionPaused = false) {
         super('Resumable upload request failed (' + status + ')');
         this.status = status;
+        this.admissionPaused = admissionPaused;
     }
 }
 
@@ -168,7 +170,7 @@ export function createTusIngress(context: Context) {
             }
             // Never replay an ambiguous creation POST: there is no server
             // idempotency key and a lost response may have reserved capacity.
-            if (response.status !== 201) throw new TusIngressError(response.status);
+            if (response.status !== 201) throw new TusIngressError(response.status, response.status === 503 && response.headers.get('Roxi-Tus-Admission') === 'paused');
             const location = response.headers.get('Location') ?? '';
             const id = location.slice('/files/tus/'.length);
             if (location !== receiptPath(id) || response.headers.get('Tus-Resumable') !== '1.0.0' || numericHeader(response,'Upload-Offset') !== 0) throw new Error('Invalid upload registration');

@@ -192,7 +192,7 @@ try {
                 throw new RuntimeException('Unexpected parallel live recovery window.');
             }
 
-            return parent::sendWindow($connection, function ($self, $dc, $route, $rpc) use ($operation, $deadline) {
+            return parent::sendWindow($connection, function ($self, $dc, $route, $rpc, $activity = null) use ($operation, $deadline) {
                 return $operation($self, $dc, $route, function ($method, $args, $target) use ($rpc, $deadline) {
                     $index = $args['file_part'];
                     $started = hrtime(true);
@@ -235,7 +235,7 @@ try {
                     }
 
                     return true;
-                });
+                }, $activity);
             }, $deadline);
         }
 
@@ -252,13 +252,13 @@ try {
         }
 
         public function sendViaApi(API $api, callable $prepare, MadelineProtoTransferDeadline $deadline, ?int $expectedSelf,
-            bool $publication = false, ?PersonalSessionActivity $activity = null): bool
+            bool $publication = false, ?PersonalSessionActivity $activity = null, ?TelegramConnection $connection = null): bool
         {
             if ($api->getSessionName() !== $this->name || $activity === null || ! $activity->isFenced()) {
                 throw new RuntimeException('Expected real fenced IPC session.');
             }
             if ($publication) {
-                return parent::sendViaApi($api, $prepare, $deadline, $expectedSelf, true, $activity);
+                return parent::sendViaApi($api, $prepare, $deadline, $expectedSelf, true, $activity, $connection);
             }
             $record = null;
             $ok = parent::sendViaApi($api, function (...$args) use ($prepare, &$record) {
@@ -267,7 +267,7 @@ try {
                 $record = ['id' => (string) $part['file_id'], 'part' => $part['file_part'], 'digest' => hash('sha256', $part['bytes']), 'pid' => getmypid()];
 
                 return $request;
-            }, $deadline, $expectedSelf, false, $activity);
+            }, $deadline, $expectedSelf, false, $activity, $connection);
             if (! $ok || $record === null) {
                 return false;
             }

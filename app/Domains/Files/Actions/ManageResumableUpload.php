@@ -8,6 +8,7 @@ use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\EncryptedFileFormat;
 use App\Domains\Files\Services\PipelinedUploadSpool;
 use App\Domains\Files\Services\ResumableForwardCapacity;
+use App\Domains\Files\Services\ResumableUploadAdmission;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
@@ -20,7 +21,7 @@ use RuntimeException;
 
 final class ManageResumableUpload
 {
-    public function __construct(private readonly EnsureStorageCapacity $capacity, private readonly EncryptedFileFormat $format, private readonly ResumableForwardCapacity $forwardCapacity) {}
+    public function __construct(private readonly EnsureStorageCapacity $capacity, private readonly EncryptedFileFormat $format, private readonly ResumableForwardCapacity $forwardCapacity, private readonly ResumableUploadAdmission $admission) {}
 
     public function maxSize(): int
     {
@@ -39,6 +40,7 @@ final class ManageResumableUpload
             if ($gate === null) {
                 throw new RuntimeException('Upload capacity lock missing.');
             }
+            $this->admission->assertOpen($gate);
             try {
                 $this->capacity->handle($user, $data->length, $data->length);
             } catch (InvalidArgumentException) {

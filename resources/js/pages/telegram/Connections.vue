@@ -56,6 +56,7 @@ import { workerStatus as workerStatusRoute } from '@/routes/telegram';
 
 type Connection = {
     id: number;
+    dc_observation?: { dc: number; observed_at: string } | null;
     name: string;
     description: string | null;
     method: string;
@@ -1398,6 +1399,9 @@ const { t } = useLocalization();
                             <div class="font-medium break-words">
                                 {{ connection.name }}
                             </div>
+                            <p v-if="connection.dc_observation" class="text-muted-foreground text-xs" :title="formatDate(connection.dc_observation.observed_at)" data-test="connection-dc-observation">
+                                {{ t('Last observed authorized DC') }}: <span dir="ltr">DC{{ connection.dc_observation.dc }}</span>
+                            </p>
                             <p
                                 v-if="connection.description"
                                 class="text-muted-foreground line-clamp-2 text-xs break-words whitespace-pre-wrap"

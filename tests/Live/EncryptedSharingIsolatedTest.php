@@ -40,6 +40,7 @@ use App\Domains\Telegram\Runtime\WorkerLock;
 use App\Domains\Telegram\StorageManager;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use danog\MadelineProto\API;
+use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\Ipc\Client;
 use danog\MadelineProto\MTProto\SpecialMethodType;
 use danog\MadelineProto\Stream\MTProtoTransport\AbridgedStream;
@@ -431,6 +432,47 @@ class EncryptedSharingIsolatedTest extends TestCase
         $this->assertSame(1, $effective->getFiles()->getDownloadParallelChunks());
         $this->assertFileDoesNotExist($state.'/pending.json');
         fwrite(STDERR, "QA baseline transport verified after dedicated IPC restart. No file or message sent.\n");
+        if (getenv('ROXI_QA_DC_DIAGNOSTIC') === '1') {
+            $deadline = new MadelineProtoTransferDeadline(45);
+            $current = $client->__call('getDataCenterId', []);
+            $nearest = $client->__call('methodCallAsyncRead', ['help.getNearestDc', [
+                'specialMethodType' => SpecialMethodType::USER_RELATED,
+                'cancellation' => $deadline,
+                'timeout' => max(0.001, $deadline->remainingSeconds()),
+                'floodWaitLimit' => 0,
+            ], null]);
+            $this->assertIsArray($nearest);
+            $this->assertSame(abs($authorized), $nearest['this_dc']);
+            $this->assertContains($nearest['nearest_dc'], [1, 2, 3, 4, 5]);
+            fwrite(STDERR, 'QA DC DIAGNOSTIC '.json_encode([
+                'current_datacenter' => $current,
+                'user_related_this_dc' => $nearest['this_dc'],
+                'nearest_dc' => $nearest['nearest_dc'],
+                'selected_media_dc' => abs($partDc),
+            ], JSON_THROW_ON_ERROR).PHP_EOL);
+            if (str_ends_with($state, '/roxifile-sharing-qa-dc2')) {
+                // One random temporary part only; never publish, finalize, or
+                // follow a redirect. The library manages normal DC authorization.
+                $deadline = new MadelineProtoTransferDeadline(45);
+                $outcome = ['target_dc' => 2, 'bytes' => 4096];
+                try {
+                    $ack = $client->__call('methodCallAsyncRead', ['upload.saveFilePart', [
+                        'file_id' => random_int(1, PHP_INT_MAX), 'file_part' => 0,
+                        'bytes' => random_bytes(4096), 'specialMethodType' => SpecialMethodType::FILE_RELATED,
+                        'cancellation' => $deadline, 'timeout' => max(0.001, $deadline->remainingSeconds()),
+                        'floodWaitLimit' => 0,
+                    ], -2]);
+                    $outcome['acknowledged'] = $ack === true;
+                } catch (FileRedirect $error) {
+                    $outcome['acknowledged'] = false;
+                    $outcome['redirect_dc'] = abs($error->dc);
+                }
+                fwrite(STDERR, 'QA DC2 TEMPORARY PART '.json_encode($outcome, JSON_THROW_ON_ERROR).PHP_EOL);
+            }
+            $this->assertFileDoesNotExist($state.'/pending.json');
+
+            return;
+        }
         if (getenv('ROXI_QA_REQUIRE_PAIRED_DC') === '1') {
             QaPipelineBenchmark::requirePairedDc($authorized, $partDc, (int) (getenv('ROXI_QA_EXPECTED_DC') ?: '2'));
             fwrite(STDERR, "QA PAIRED DC PREFLIGHT PASSED (authorization only; no payload sent).\n");
@@ -555,6 +597,17 @@ class EncryptedSharingIsolatedTest extends TestCase
         $parallel = (int) (getenv('ROXI_QA_PARALLEL_PARTS') ?: 1);
         $this->assertContains($parallel, [1, 2, 4, 8]);
         $this->assertTrue($parallel === 1 || in_array($mib, [2, 10], true) || (in_array($mib, [50, 100], true) && $parallel === 4));
+        $qosMode = getenv('ROXI_QA_QOS_MODE') ?: '';
+        $qosLoad = getenv('ROXI_QA_QOS_LOAD') ?: '';
+        $qos = $qosMode !== '';
+        if ($qos) {
+            $this->assertContains($qosMode, ['sequential', 'fixed', 'adaptive', 'adaptive-v2']);
+            $this->assertContains($qosLoad, ['idle', 'music']);
+            $this->assertSame(10, $mib);
+            $this->assertSame($qosMode === 'sequential' ? 1 : 4, $parallel);
+            $this->assertSame('1', getenv('ROXI_QA_REQUIRE_PAIRED_DC'));
+            $this->assertMatchesRegularExpression('/^[a-f0-9]{64}$/D', getenv('ROXI_QA_BENCHMARK_SEED') ?: '');
+        }
         $size = $mib * 1024 * 1024;
         $part = PipelinedUploadSpool::PART_BYTES;
         $state = getenv('ROXI_QA_SESSION_ROOT');
@@ -565,7 +618,9 @@ class EncryptedSharingIsolatedTest extends TestCase
         config(['resumable-upload.enabled' => true, 'resumable-upload.allow_encrypted' => true,
             'resumable-upload.forward_enabled' => true, 'resumable-upload.publication_enabled' => false,
             'resumable-upload.part_timeout_seconds' => 180, 'resumable-upload.profile_parts' => $mib === 2 || getenv('ROXI_QA_PART_TIMING') === '1',
-            'resumable-upload.parallel_parts' => $parallel]);
+            'resumable-upload.parallel_parts' => $parallel,
+            'resumable-upload.music_aware_adaptive_enabled' => in_array($qosMode, ['adaptive', 'adaptive-v2'], true),
+            'resumable-upload.music_latency_adaptive_enabled' => $qosMode === 'adaptive-v2']);
         $session = new QaMtprotoSession($state);
         try {
             // Keep the existing generic QA size guard. This fixture uses
@@ -579,7 +634,7 @@ class EncryptedSharingIsolatedTest extends TestCase
                 new MadelineProtoTransferDeadline(30),
             );
             $pin = getenv('ROXI_QA_MEDIA_DC') ?: null;
-            config(['telegram.transfer_media_dc' => $pin]);
+            config(['telegram.transfer_media_dc' => $pin, 'telegram.transfer_media_dc_mode' => getenv('ROXI_QA_AUTO_DC') === '1' ? 'auto' : null]);
             $partDc = MadelineProtoPartTransport::selectMediaDc($authorized, $pin);
             fwrite(STDERR, 'QA DC ROUTING '.json_encode([
                 'authorized_session_dc' => abs($authorized), 'file_part_dc' => abs($partDc),
@@ -686,6 +741,26 @@ class EncryptedSharingIsolatedTest extends TestCase
             $upload = $ingress->create($owner, new CreateResumableUploadData(
                 $size, $connection->id, null, (string) Str::uuid(), '', base64_encode($header), $digest,
             ));
+            $qosTransport = null;
+            $music = null;
+            $musicFuture = null;
+            $audioSamples = ['baseline' => [], 'mixed' => [], 'recovered' => []];
+            $manager = app(PersonalTelegramRuntimeManager::class);
+            $audioRoot = storage_path();
+            $offsets = [512 * 1024, 1536 * 1024, 2560 * 1024];
+            if ($qos) {
+                $qosTransport = new QaQosPartTransport(app(RoxiRuntime::class), $manager);
+                $this->app->instance(MadelineProtoPartTransport::class, $qosTransport);
+                if ($qosLoad === 'music') {
+                    $music = QaConcurrentMusicRange::prepare($api, $audioRoot, distinctRegions: true, targetDc: getenv('ROXI_QA_AUTO_DC') === '1' ? null : abs($partDc));
+                    $this->assertSame(abs($partDc), $music['document']['dc_id']);
+                    foreach ($offsets as $rangeOffset) {
+                        $audioSamples['baseline'][] = QaConcurrentMusicRange::sample($manager, $account, $music, $audioRoot, $rangeOffset);
+                    }
+                    // Both policies begin with an equally quiet session.
+                    \Amp\delay(10.1);
+                }
+            }
             $worker = app(TelegramQueueConsumer::class);
             $started = hrtime(true);
             $peakRss = QaPipelineBenchmark::rssBytes();
@@ -729,6 +804,11 @@ class EncryptedSharingIsolatedTest extends TestCase
                     $bytes = file_get_contents($source, offset: $offset, length: $part);
                     $this->assertIsString($bytes);
                     $ingress->append($owner, $upload->id, $offset, $bytes);
+                    if ($qos) {
+                        // Start both workloads from a completely committed source.
+                        // Existing pipelined benchmarks remain unchanged.
+                        continue;
+                    }
                     $forwardStarted ??= hrtime(true);
                     $worker->tick();
                     \Amp\delay(0.05, cancellation: $deadline);
@@ -749,6 +829,21 @@ class EncryptedSharingIsolatedTest extends TestCase
                     }
                 }
                 $ingressSeconds = (hrtime(true) - $started) / 1e9;
+                if ($qos) {
+                    $peakBacklogBytes = $size;
+                    $forwardStarted = hrtime(true);
+                    $worker->tick();
+                    if ($music !== null) {
+                        $musicFuture = \Amp\async(static function () use ($manager, $account, $music, $audioRoot, $offsets): array {
+                            $samples = [];
+                            foreach ($offsets as $rangeOffset) {
+                                $samples[] = QaConcurrentMusicRange::sample($manager, $account, $music, $audioRoot, $rangeOffset);
+                            }
+
+                            return $samples;
+                        });
+                    }
+                }
                 $lastReported = 0;
                 $lastGeneration = $upload->telegram_generation;
                 $generationAge = max(60, min(3600, (int) config('resumable-upload.generation_max_age_seconds', 3600)));
@@ -820,6 +915,9 @@ class EncryptedSharingIsolatedTest extends TestCase
                 if ($daemonSampler !== null) {
                     EventLoop::cancel($daemonSampler);
                 }
+                if ($musicFuture !== null) {
+                    $audioSamples['mixed'] = $musicFuture->await();
+                }
             }
             $seconds = ($forwardEnded - ($forwardStarted ?? $started)) / 1e9;
             $endToEndSeconds = ($forwardEnded - $started) / 1e9;
@@ -836,6 +934,11 @@ class EncryptedSharingIsolatedTest extends TestCase
             $this->assertSame('parts_ready', $upload->telegram_state, $upload->telegram_error ?? 'Large forwarding failed.');
             if ($pin !== null) {
                 $this->assertSame($partDc, $upload->telegram_dc, 'TUS file parts did not stay on the selected media DC.');
+            }
+            if ($qosLoad === 'music') {
+                foreach ($offsets as $rangeOffset) {
+                    $audioSamples['recovered'][] = QaConcurrentMusicRange::sample($manager, $account, $music, $audioRoot, $rangeOffset);
+                }
             }
             $this->assertSame($size, $upload->telegram_acked_bytes);
             $this->assertSame($digest, $upload->checksum);
@@ -903,6 +1006,15 @@ class EncryptedSharingIsolatedTest extends TestCase
             $this->assertDatabaseCount('resumable_uploads', 0);
             $this->assertDatabaseCount('resumable_upload_parts', 0);
             fwrite(STDERR, 'QA LARGE VERIFIED '.json_encode(['bytes' => $size, 'download_and_verify_seconds' => round((hrtime(true) - $downloadStarted) / 1e9, 3), 'sha256' => true, 'decrypt' => true, 'cleanup' => true], JSON_THROW_ON_ERROR).PHP_EOL);
+            if ($qos) {
+                fwrite(STDERR, 'QA MUSIC QOS '.json_encode([
+                    'mode' => $qosMode, 'load' => $qosLoad, 'source_sha256' => $digest,
+                    'windows' => $qosTransport->windows, 'ranges' => $audioSamples,
+                    'forward_started_ns' => $forwardStarted, 'forward_ended_ns' => $forwardEnded,
+                    'audio_document_dc' => $music['document']['dc_id'] ?? null,
+                    'audio_pattern' => $music === null ? null : 'distinct-pcm-v2',
+                ], JSON_THROW_ON_ERROR).PHP_EOL);
+            }
         } catch (\Throwable $error) {
             $session->probeNetwork('failure');
             throw $error;

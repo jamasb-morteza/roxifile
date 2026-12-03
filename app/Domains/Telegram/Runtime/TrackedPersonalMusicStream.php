@@ -9,6 +9,7 @@ use Amp\Http\Server\Request;
 use Amp\Http\Server\Response;
 use danog\MadelineProto\API;
 use danog\MadelineProto\MTProtoTools\ResponseInfo;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 use function Amp\async;
@@ -29,23 +30,28 @@ final class TrackedPersonalMusicStream
 
         return self::produce($range->getCode(), $range->getHeaders(), $activity, static function (WritableStream $sink) use ($api, $info, $start, $end): void {
             $api->downloadToStream($info, $sink, null, $start, $end);
-        });
+        }, (bool) config('resumable-upload.music_aware_adaptive_enabled') && (bool) config('resumable-upload.music_latency_adaptive_enabled'), (bool) config('resumable-upload.profile_parts'));
     }
 
     /** @param array<non-empty-string, string|list<string>> $headers
      * @param  callable(WritableStream): void  $download
      */
-    public static function produce(int $status, array $headers, PersonalSessionActivity $activity, callable $download): Response
+    public static function produce(int $status, array $headers, PersonalSessionActivity $activity, callable $download, bool $measureLatency = false, bool $profileLatency = false): Response
     {
         $pipe = new Pipe(1024 * 1024);
         $source = $pipe->getSource();
         $sink = $pipe->getSink();
         $response = new Response($status, $headers, $source);
         $response->onDispose($source->close(...));
-        $release = $activity->retain();
-        async(static function () use ($sink, $download, $release, $activity): void {
+        $release = $activity->retainMusic();
+        $signal = $measureLatency ? $activity->musicLatency() : null;
+        $sample = $signal?->begin($activity->musicBaselineEligible(), $activity->nativeEpoch());
+        $producer = $signal === null ? $sink : new FirstByteMusicSink($sink, static fn () => $signal->firstByte($sample));
+        async(static function () use ($sink, $producer, $download, $release, $activity, $signal, $sample, $profileLatency): void {
+            $success = false;
             try {
-                $download($sink);
+                $download($producer);
+                $success = true;
             } catch (Throwable $error) {
                 $decision = ErrorClassifier::classify($error);
                 if ($error instanceof CancelledException || ($decision->retryable && in_array($decision->kind, ['timeout', 'network'], true))) {
@@ -55,7 +61,26 @@ final class TrackedPersonalMusicStream
                 try {
                     $sink->close();
                 } finally {
-                    $release();
+                    $diagnostics = null;
+                    try {
+                        if ($signal !== null) {
+                            $epoch = $activity->nativeEpoch();
+                            $details = $profileLatency ? $signal->sampleDiagnostics($sample, $epoch) : [];
+                            $signal->finish($sample, $success, $epoch);
+                            if ($profileLatency) {
+                                $diagnostics = [...$details, ...$signal->diagnostics(), 'success' => $success];
+                            }
+                        }
+                    } finally {
+                        $release();
+                    }
+                    if ($diagnostics !== null) {
+                        try {
+                            Log::debug('TUS music latency signal', $diagnostics);
+                        } catch (Throwable) {
+                            // QoS diagnostics must not interfere with stream completion.
+                        }
+                    }
                 }
             }
         })->ignore();

@@ -38,6 +38,14 @@ final class QaMtprotoRuntimeTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_dc2_profile_has_a_distinct_fixed_private_root(): void
+    {
+        $this->assertSame('/home/test/.local/share/roxifile-sharing-qa', QaMtprotoSession::profileRoot('/home/test', 'default'));
+        $this->assertSame('/home/test/.local/share/roxifile-sharing-qa-dc2', QaMtprotoSession::profileRoot('/home/test', 'dc2'));
+        $this->expectException(RuntimeException::class);
+        QaMtprotoSession::profileRoot('/home/test', '../default');
+    }
+
     private function runtime(QaMtprotoClient $client): QaMtprotoRuntime
     {
         return new QaMtprotoRuntime($client, [self::SENDER, self::RECIPIENT], $this->root.'/pending.json', $this->root);

@@ -121,6 +121,18 @@ test('server rejection and failed registration never downgrade or replay creatio
     assert.equal(calls,1);
 });
 
+test('explicit admission pause is distinct from ambiguous registration and never retries creation', async t=>{
+    const methods=[];
+    t.mock.method(globalThis,'fetch',async(path,o)=>{
+        methods.push([path,o.method]);
+        return response(503,{'Roxi-Tus-Admission':'paused'});
+    });
+    await assert.rejects(client().create(new Blob(['hello']),destination,signal()),e=>e instanceof TusIngressError && e.status===503 && e.admissionPaused===true);
+    assert.deepEqual(methods,[['/files/tus','POST']]);
+    globalThis.fetch.mock.mockImplementation(async()=>response(503,{}));
+    await assert.rejects(client().create(new Blob(['hello']),destination,signal()),e=>e instanceof TusIngressError && !e.admissionPaused);
+});
+
 test('pause aborts only browser ingress and a new signal resumes from HEAD', async t => {
     const source=new Blob([Buffer.alloc(TUS_CHUNK_BYTES+10,7)]);
     const receipt={id,scope,encrypted:false,...await identifyTusSource(source,()=>{})};

@@ -4,6 +4,7 @@ namespace Tests\Feature\Files;
 
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\PipelinedUploadSpool;
+use App\Domains\Files\Services\ResumableUploadAdmission;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -56,6 +57,21 @@ class TusTransferPresentationTest extends TestCase
         $this->assertArrayNotHasKey('digest', $actual);
     }
 
+    public function test_media_route_projection_exposes_only_numeric_generation_and_redirect_dc(): void
+    {
+        $row = $this->fixture();
+        $row->forceFill(['telegram_dc' => -2, 'telegram_redirect_dc' => -4,
+            'telegram_route' => str_repeat('a', 64), 'telegram_file_id' => 741])->save();
+        $actual = $this->listRow();
+        $this->assertSame(2, $actual['media_dc']);
+        $this->assertSame(4, $actual['redirect_dc']);
+        $this->assertArrayNotHasKey('telegram_route', $actual);
+        $this->assertArrayNotHasKey('telegram_file_id', $actual);
+        $row->forceFill(['telegram_dc' => 999, 'telegram_redirect_dc' => null])->save();
+        $this->assertNull($this->listRow()['media_dc']);
+        $this->assertNull($this->listRow()['redirect_dc']);
+    }
+
     public function test_retry_schedule_and_actions_are_server_derived(): void
     {
         $row = $this->fixture(['offset' => 4]);
@@ -73,9 +89,11 @@ class TusTransferPresentationTest extends TestCase
     {
         $row = $this->fixture();
         $url = '/files/tus/'.$row->id;
-        $this->deleteJson($url, [], ['Tus-Resumable' => '1.0.0', 'Roxi-Transfer-Action' => 'clear'])->assertConflict();
+        // DELETE is bodyless on the wire; deleteJson() encodes [] as a body.
+        $this->deleteJson($url, [], ['Tus-Resumable' => '1.0.0', 'Roxi-Transfer-Action' => 'clear'])->assertBadRequest();
+        $this->call('DELETE', $url, [], [], [], ['HTTP_TUS_RESUMABLE' => '1.0.0', 'HTTP_ROXI_TRANSFER_ACTION' => 'clear'], '')->assertConflict();
         $this->assertDatabaseHas('resumable_uploads', ['id' => $row->id, 'state' => 'receiving']);
-        $this->deleteJson($url, [], ['Tus-Resumable' => '1.0.0', 'Roxi-Transfer-Action' => 'cancel'])
+        $this->call('DELETE', $url, [], [], [], ['HTTP_TUS_RESUMABLE' => '1.0.0', 'HTTP_ROXI_TRANSFER_ACTION' => 'cancel'], '')
             ->assertNoContent()->assertHeader('Roxi-Transfer-Outcome', 'cancelled');
         $this->assertDatabaseMissing('resumable_uploads', ['id' => $row->id]);
     }
@@ -85,7 +103,14 @@ class TusTransferPresentationTest extends TestCase
         $row = $this->fixture();
         config(['resumable-upload.allow_encrypted' => false]);
         $this->get(route('files.index'))->assertInertia(fn ($page) => $page->where('tus_upload_modes.plaintext', true)->where('tus_upload_modes.encrypted', false));
+        $admission = app(ResumableUploadAdmission::class);
+        $admission->setPaused(true);
+        $this->get(route('files.index'))->assertInertia(fn ($page) => $page->where('tus_admission_paused', true)
+            ->where('tus_transfers_enabled', true)->where('tus_upload_modes.plaintext', false)->where('tus_upload_modes.encrypted', false));
+        $this->assertSame($row->id, $this->listRow()['id']);
+        $admission->setPaused(false);
+        $this->get(route('files.index'))->assertInertia(fn ($page) => $page->where('tus_admission_paused', false)->where('tus_upload_modes.plaintext', true));
         config(['resumable-upload.publication_enabled' => false]);
-        $this->get(route('files.index'))->assertInertia(fn ($page) => $page->where('tus_upload_modes.plaintext', false)->where('tus_upload_modes.encrypted',false));
+        $this->get(route('files.index'))->assertInertia(fn ($page) => $page->where('tus_upload_modes.plaintext', false)->where('tus_upload_modes.encrypted', false));
     }
 }

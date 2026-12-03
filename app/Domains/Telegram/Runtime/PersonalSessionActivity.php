@@ -12,6 +12,28 @@ final class PersonalSessionActivity
 
     private int $nativeCalls = 0;
 
+    private int $nativeEpoch = 0;
+
+    private int $lastNativeAt = 0;
+
+    private ?MusicLatencySignal $musicLatency = null;
+
+    private bool $adaptiveV2 = false;
+
+    private bool $adaptiveV3 = false;
+
+    private int $musicStreams = 0;
+
+    private int $musicUntil = 0;
+
+    private int $musicEpoch = 0;
+
+    private int $adaptiveMaximum = 0;
+
+    private ?string $adaptiveRoute = null;
+
+    private ?AdaptivePartWindow $adaptiveWindow = null;
+
     private bool $exclusive = false;
 
     private bool $pending = false;
@@ -51,6 +73,8 @@ final class PersonalSessionActivity
     {
         $release = $this->retain();
         $this->nativeCalls++;
+        $this->nativeEpoch++;
+        $this->lastNativeAt = hrtime(true);
         $released = false;
 
         return function () use ($release, &$released): void {
@@ -62,8 +86,92 @@ final class PersonalSessionActivity
                 $release();
             } finally {
                 $this->nativeCalls--;
+                $this->lastNativeAt = hrtime(true);
             }
         };
+    }
+
+    /** Retain the producer, not the HTTP response or browser playback state.
+     * @return Closure(): void
+     */
+    public function retainMusic(): Closure
+    {
+        $release = $this->retain();
+        $this->musicStreams++;
+        $this->musicEpoch++;
+        $released = false;
+
+        return function () use ($release, &$released): void {
+            if ($released) {
+                return;
+            }
+            $released = true;
+            try {
+                $release();
+            } finally {
+                $this->musicStreams--;
+                // Cover gaps between adjacent HTTP Range requests.
+                $this->musicUntil = hrtime(true) + 10_000_000_000;
+            }
+        };
+    }
+
+    public function musicPressure(): bool
+    {
+        return $this->musicStreams > 0 || hrtime(true) < $this->musicUntil;
+    }
+
+    public function musicEpoch(): int
+    {
+        return $this->musicEpoch;
+    }
+
+    public function nativeEpoch(): int
+    {
+        return $this->nativeEpoch;
+    }
+
+    public function musicBaselineEligible(): bool
+    {
+        return ! $this->hasNativeCalls() && ($this->lastNativeAt === 0 || hrtime(true) - $this->lastNativeAt >= 10_000_000_000);
+    }
+
+    public function musicLatency(): MusicLatencySignal
+    {
+        return $this->musicLatency ??= new MusicLatencySignal;
+    }
+
+    public function musicWidthCap(): int
+    {
+        return $this->musicLatency?->cap() ?? 1;
+    }
+
+    private function resetAdaptiveEvidence(): void
+    {
+        $this->musicLatency = null;
+        $this->adaptiveWindow = null;
+    }
+
+    private function resetAfterRecovery(): void
+    {
+        $this->musicLatency = null;
+        $this->adaptiveWindow?->resetAfterRecovery();
+    }
+
+    public function adaptiveWindow(string $route, int $maximum = 4, bool $v2 = false, bool $v3 = false): AdaptivePartWindow
+    {
+        if ($this->adaptiveRoute !== null && $route !== $this->adaptiveRoute) {
+            $this->resetAdaptiveEvidence();
+        }
+        if ($this->adaptiveWindow === null || $maximum !== $this->adaptiveMaximum || $v2 !== $this->adaptiveV2 || $v3 !== $this->adaptiveV3) {
+            $this->adaptiveRoute = $route;
+            $this->adaptiveMaximum = $maximum;
+            $this->adaptiveV2 = $v2;
+            $this->adaptiveV3 = $v3;
+            $this->adaptiveWindow = new AdaptivePartWindow($maximum, $v2, $v3);
+        }
+
+        return $this->adaptiveWindow;
     }
 
     public function hasNativeCalls(): bool
@@ -118,7 +226,7 @@ final class PersonalSessionActivity
         $this->exclusive = true;
         $started = false;
         try {
-            return $this->fence->recoverDirty(function () use ($recover, &$started): void {
+            $recovered = $this->fence->recoverDirty(function () use ($recover, &$started): void {
                 $started = true;
                 try {
                     $recover();
@@ -130,6 +238,11 @@ final class PersonalSessionActivity
                     throw $error;
                 }
             });
+            if ($recovered) {
+                $this->resetAfterRecovery();
+            }
+
+            return $recovered;
         } catch (Throwable $error) {
             if ($started) {
                 $this->quarantined = true;
@@ -180,6 +293,7 @@ final class PersonalSessionActivity
         $this->nextRestartAt = hrtime(true) + 30_000_000_000;
         try {
             $restart();
+            $this->resetAfterRecovery();
             $this->recovered();
 
             return true;

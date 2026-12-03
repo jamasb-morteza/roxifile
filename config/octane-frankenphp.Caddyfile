@@ -32,6 +32,7 @@
 				request>headers>Cookie delete
 				request>headers>X-Xsrf-Token delete
 				request>headers>X-Csrf-Token delete
+				request>headers>X-Roxifile-Offline-Scope delete
 				request>headers>Upload-Checksum delete
 				request>headers>Upload-Metadata delete
 				resp_headers>Upload-Metadata delete

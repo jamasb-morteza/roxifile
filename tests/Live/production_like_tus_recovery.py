@@ -17,7 +17,7 @@ from production_like_stress import Client, HttpMetrics, check
 PART = 512 * 1024
 
 
-def recover_tus(root, env, origin, run, start, wait_for):
+def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
     live = env.get("ROXI_QA_TUS_LIVE_RECOVERY") == "1"
     live_publication = live and env.get("ROXI_QA_TUS_LIVE_PUBLICATION") == "1"
     dirty = live and env.get("ROXI_QA_TUS_DIRTY_RECOVERY") == "1"
@@ -31,6 +31,12 @@ def recover_tus(root, env, origin, run, start, wait_for):
     check(env.get("ROXI_QA_TUS_RECOVERY") == "1"
           and env.get("ROXI_QA_TRANSPORT") == ("live" if live else "synthetic")
           and env.get("DB_HOST") == str(root/"pg-socket"), "Private synthetic recovery required")
+    drain = env.get("ROXI_QA_TUS_DRAIN") == "1"
+    check(not drain or (not live and env.get("ROXI_QA_TUS_CLEANUP") == "1"), "Isolated synthetic drain required")
+    def admission(action="status"):
+        result = run(["php","artisan","files:tus-admission",action,"--json","--no-interaction"],
+                     capture_output=True,text=True,timeout=15)
+        return json.loads(result.stdout)
     begin = time.monotonic()
     def invoke(cmd, data=None):
         result = run(cmd, input=json.dumps(data) if data is not None else None,
@@ -55,8 +61,10 @@ def recover_tus(root, env, origin, run, start, wait_for):
     check(PART*2 < len(ciphertext) < PART*3, "Expected exactly three source parts")
     (root/"remote-parts").mkdir(mode=0o700)
 
-    def req(client, method, path, body=None, headers=None):
+    def req(client, method, path, body=None, headers=None, csrf=True):
         h = {**client.headers,"Tus-Resumable":"1.0.0",**(headers or {})}
+        if not csrf:
+            h.pop("X-XSRF-TOKEN", None)
         request = urllib.request.Request(origin+path,data=body,headers=h,method=method)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
@@ -89,12 +97,85 @@ def recover_tus(root, env, origin, run, start, wait_for):
         check(status==204,f"HEAD rejected: {status}")
         return int(headers["upload-offset"]),int(headers["roxi-telegram-offset"]),headers["roxi-telegram-state"]
 
-    status,headers = req(owner,"POST","/files/tus/register",json.dumps(material["registration"]).encode(),
-                         {"Content-Type":"application/json"})
+    registration = json.dumps(material["registration"]).encode()
+    json_header = {"Content-Type":"application/json"}
+    if not live:
+        check(req(owner,"POST","/files/tus/register",registration,json_header,csrf=False)[0]==419,
+              "Protected registration bypassed CSRF")
+        check(req(owner,"POST","/files/tus/register",registration,{**json_header,"Tus-Resumable":"0.2.0"})[0]==412,
+              "Unsupported protected registration protocol accepted")
+        check(req(owner,"POST","/files/tus/register",registration,{**json_header,"Content-Encoding":"gzip"})[0]==400,
+              "Encoded protected registration accepted")
+        check(req(foreign,"POST","/files/tus/register",registration,json_header)[0]==404,
+              "Foreign protected registration accepted")
+    status,headers = req(owner,"POST","/files/tus/register",registration,json_header)
     check(status==201,"Protected registration failed")
     path=headers["location"]
     check(path.startswith("/files/tus/"),"Unexpected upload location")
+    if not live:
+        _, foreign_scope = foreign.request("scope", "/offline/scope")
+        scope = {"X-Roxifile-Offline-Scope":json.loads(foreign_scope)["account"]}
+        patch_headers = {"Content-Type":"application/offset+octet-stream","Upload-Offset":"0"}
+        for method, target, body, extra in [
+            ("GET","/files/tus",None,{}), ("HEAD",path,None,{}),
+            ("POST","/files/tus/register",registration,json_header),
+            ("PATCH",path,ciphertext[:64],patch_headers),
+            ("POST",path+"/retry",b"",{}), ("DELETE",path,None,{})
+        ]:
+            status, response_headers = req(owner,method,target,body,{**scope,**extra})
+            check(status==409 and "no-store" in response_headers.get("cache-control",""), "Stale account scope accepted")
+        for method,target,body,extra in [
+            ("PATCH",path,ciphertext[:64],patch_headers),
+            ("POST",path+"/retry",b"",{}), ("DELETE",path,None,{})
+        ]:
+            check(req(owner,method,target,body,extra,csrf=False)[0]==419,"TUS mutation bypassed CSRF")
+            check(req(foreign,method,target,body,extra)[0]==404,"Cross-owner TUS mutation accepted")
+        check(req(owner,"DELETE",path,b"unexpected")[0]==400,"Nonempty cancellation accepted")
+        check(head()==(0,0,"waiting"),"Rejected request changed initial reservation")
+        check(inspect()["offset"]==0,"Rejected requests mutated durable offset")
+        print("Native TUS wire security: CSRF, owner isolation, stale browser scope, protocol and control body guards PASSED",flush=True)
     check(patch(path,0,ciphertext[:PART])[0]==204,"First PATCH failed")
+    if drain:
+        check(admission()["admission_paused"] is False, "Unexpected initial admission state")
+        paused = admission("pause")
+        check(paused["admission_paused"] and not paused["drained"] and paused["pending"]==paused["receiving"]==1,
+              "Pause did not retain existing reservation")
+        code, h = req(owner,"POST","/files/tus/register",registration,json_header)
+        check(code==503 and h.get("roxi-tus-admission")=="paused","New protected reservation admitted during drain")
+        plain_metadata = "connection_id "+base64.b64encode(str(foreign.identity["connectionId"]).encode()).decode()+",filename Zml4dHVyZS5iaW4="
+        code, h = req(foreign,"POST","/files/tus",b"",{"Upload-Length":"8","Upload-Metadata":plain_metadata})
+        check(code==503 and h.get("roxi-tus-admission")=="paused","New plaintext reservation admitted during drain")
+        check(head()==(PART,0,"waiting") and admission()["pending"]==1,"Pause changed ingress checkpoint")
+        print("TUS drain: CLI pause visible to running HTTP workers; existing partial reservation retained",flush=True)
+        if restart_web is not None:
+            restart_web()
+            check(admission()["admission_paused"] and head()==(PART,0,"waiting"),"Paused admission or committed offset lost across web restart")
+            code, h = req(owner,"POST","/files/tus/register",registration,json_header)
+            check(code==503 and h.get("roxi-tus-admission")=="paused","Restarted cached web bypassed pause")
+            check(admission()["pending"]==1,"Restarted worker created a reservation")
+            print("TUS rollout: cached Octane restart preserves durable pause and exact committed offset",flush=True)
+            _, scope_response = owner.request("scope", "/offline/scope")
+            scope_value = json.loads(scope_response)["account"]
+            marker = "roxi-qa-redaction-" + os.urandom(8).hex()
+            check(req(owner,"HEAD",path,headers={"X-Roxifile-Offline-Scope":scope_value,"User-Agent":marker})[0]==204,
+                  "Scoped probe rejected")
+            log_file = root/"storage/logs/octane-resumed.log"
+            def redacted_probe():
+                text = log_file.read_text(errors="replace")
+                for line in text.splitlines():
+                    if marker not in line or '"handled request"' not in line:
+                        continue
+                    row = json.loads(line)
+                    header_names = {k.lower() for k in row.get("request",{}).get("headers",{})}
+                    check(row.get("request",{}).get("uri")=="REDACTED" and scope_value not in line
+                          and not header_names.intersection({"x-roxifile-offline-scope","cookie","x-xsrf-token","authorization"}),
+                          "Sensitive scope or credential leaked into access log")
+                    return True
+                return False
+            wait_for(redacted_probe,None,10,"Redacted TUS access log")
+
+
+
     command=["php","tests/Live/production-like-tus-live-worker.php" if live else "tests/Live/production-like-tus-recovery-worker.php"]
     worker=start("tus-worker-initial",command)
     wait_for(lambda:(root/"initial-worker-ready").is_file(),worker,180 if live else 15,"Initial native worker")
@@ -141,6 +222,11 @@ def recover_tus(root, env, origin, run, start, wait_for):
                 check([json.loads(c)["method"] for c in before_calls]==["messages.uploadMedia","messages.sendMedia"],
                       "Unexpected RPCs before publication crash")
             check(req(owner,"DELETE",path)[0]==409,"Uncertain publication could be retired")
+            if drain:
+                snapshot = admission()
+                check(snapshot["admission_paused"] and not snapshot["drained"] and snapshot["uncertain"]==1
+                      and snapshot["active_leases"]==1,"Uncertain publication not counted as pending drain")
+
             if env.get("ROXI_QA_TUS_CLEANUP") == "1":
                 run(["php","artisan","files:cleanup-resumable-uploads","--no-interaction"])
                 check(inspect()["random_id"]==crashed["random_id"],"Cleanup removed uncertain send checkpoint")
@@ -203,7 +289,7 @@ def recover_tus(root, env, origin, run, start, wait_for):
                     registration=json.dumps(material["registration"]).encode()
                     def register():
                         return req(owner,"POST","/files/tus/register",registration,{"Content-Type":"application/json"})
-                    check(register()[0]==409,"Admission exceeded retained active/temp quota")
+                    check(register()[0]==(503 if drain else 409),"Admission exceeded retained active/temp quota")
                     command_cleanup=["php","artisan","files:cleanup-resumable-uploads","--no-interaction"]
                     sentinel=root/"cleanup-sentinel"
                     sentinel.write_bytes(b"keep")
@@ -241,6 +327,15 @@ def recover_tus(root, env, origin, run, start, wait_for):
                           and stored["metadata"]==done["protected_metadata"] and stored["header"]==done["encryption_header"]
                           and stored["status"]=="uploaded" and stored["operation"]=="completed",
                           "Cleanup damaged registered file metadata")
+                    if drain:
+                        snapshot = admission()
+                        check(snapshot["admission_paused"] and snapshot["drained"] and snapshot["receipts"]==1
+                              and snapshot["pending"]==snapshot["uncertain"]==snapshot["active_leases"]==0,
+                              "Drain failed or retained receipt counted as pending work")
+                        check(register()[0]==503,"Cleaned receipt implicitly reopened admission")
+                        opened = admission("resume")
+                        check(not opened["admission_paused"] and not opened["drained"],"Explicit resume failed")
+                        print("TUS drain: existing publication reconciled exactly once, cleanup completed with admission closed; explicit resume verified",flush=True)
                     code,headers=register()
                     check(code==201,"Cleaned receipt still consumes admission quota")
                     check(req(owner,"DELETE",headers["location"])[0]==204,"New empty reservation cleanup failed")

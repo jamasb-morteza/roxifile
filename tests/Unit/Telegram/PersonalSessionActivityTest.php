@@ -108,11 +108,13 @@ final class PersonalSessionActivityTest extends TestCase
         $this->assertSame(206, $response->getStatus());
         $this->assertSame('bytes 0-2/10', $response->getHeader('content-range'));
         $this->assertSame('abc', $response->getBody()->read());
+        $this->assertTrue($activity->musicPressure());
         $this->assertFalse($activity->reconnectIfIdle(fn () => $this->fail('Stream producer active.')));
         $response->getBody()->close();
         unset($response);
         delay(0.01);
         $this->assertFalse($activity->reconnectIfIdle(fn () => $this->fail('Browser closed but RPC active.')));
+        $this->assertTrue($activity->musicPressure());
         $producer->complete();
         delay(0.01);
         $this->assertTrue($activity->reconnectIfIdle(static fn () => null));
@@ -128,6 +130,31 @@ final class PersonalSessionActivityTest extends TestCase
         $this->assertNull($response->getBody()->read());
         $activity->requestReconnect();
         $this->assertTrue($activity->reconnectIfIdle(static fn () => null));
+    }
+
+    public function test_measured_music_pipe_preserves_bytes_and_only_nonempty_first_write_trains_health(): void
+    {
+        $activity = new PersonalSessionActivity;
+        for ($i = 0; $i < 2; $i++) {
+            $response = TrackedPersonalMusicStream::produce(206, ['Content-Length' => '3'], $activity,
+                static function (WritableStream $sink): void {
+                    $sink->write('');
+                    $sink->write('ab');
+                    $sink->write('c');
+                }, true);
+            $result = '';
+            while (($chunk = $response->getBody()->read()) !== null) {
+                $result .= $chunk;
+            }
+            $this->assertSame('abc', $result);
+        }
+        $this->assertSame(2, $activity->musicWidthCap());
+        $response = TrackedPersonalMusicStream::produce(206, ['Content-Length' => '0'], $activity,
+            static fn (WritableStream $sink) => $sink->write(''), true);
+        while ($response->getBody()->read() !== null) {
+            // Empty writes are not first-byte evidence.
+        }
+        $this->assertSame(1, $activity->musicWidthCap());
     }
 
     public function test_detached_native_rpc_keeps_session_busy_after_local_timeout(): void

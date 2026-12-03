@@ -11,6 +11,12 @@ return [
     'ipc_drain_max_seconds' => (int) env('ROXI_TUS_IPC_DRAIN_MAX_SECONDS', 60),
     'forward_enabled' => (bool) env('ROXI_TUS_FORWARD_ENABLED', false),
     'parallel_parts' => (int) env('ROXI_TUS_PARALLEL_PARTS', 1),
+    // Experimental personal-session admission; never expands a parent lease.
+    'music_aware_adaptive_enabled' => (bool) env('ROXI_TUS_MUSIC_AWARE_ADAPTIVE_ENABLED', false),
+    // V2 requires the parent adaptive flag; V1 remains the default policy.
+    'music_latency_adaptive_enabled' => (bool) env('ROXI_TUS_MUSIC_LATENCY_ADAPTIVE_ENABLED', false),
+    // V3 requires both earlier flags; tolerate isolated slow successful windows.
+    'music_resilient_adaptive_enabled' => (bool) env('ROXI_TUS_MUSIC_RESILIENT_ADAPTIVE_ENABLED', false),
     // Weighted TUS coordinator leases across all workers. Reserve headroom
     // for other traffic; this is not a vendor socket or music admission cap.
     'max_global_parts' => (int) env('ROXI_TUS_MAX_GLOBAL_PARTS', 16),

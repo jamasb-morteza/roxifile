@@ -28,6 +28,8 @@ type Transfer = {
     state: string;
     telegram_state: string;
     generation: number;
+    media_dc?: number | null;
+    redirect_dc?: number | null;
     expires_at: string;
 };
 
@@ -353,6 +355,10 @@ onBeforeUnmount(() => {
                 <div class="text-muted-foreground flex flex-wrap justify-between gap-2 text-xs">
                     <span>{{ t('Pending Telegram bytes') }}: <span dir="ltr">{{ bytes(metrics.get(item.id)?.backlog ?? 0) }}</span></span>
                     <span :title="t('Estimated time for remaining Telegram bytes only')">{{ t('Telegram ETA') }}: <span dir="ltr">{{ eta(metrics.get(item.id)?.etaSeconds) }}</span></span>
+                </div>
+                <div v-if="item.media_dc != null || item.redirect_dc != null" class="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs" data-test="tus-media-route">
+                    <span v-if="item.media_dc != null">{{ t('Telegram generation DC') }}: <span dir="ltr">DC{{ item.media_dc }}</span></span>
+                    <span v-if="item.redirect_dc != null">{{ t('Pending DC redirect') }}: <span dir="ltr">DC{{ item.redirect_dc }}</span></span>
                 </div>
                 <div v-if="item.parallel" class="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs" data-test="tus-parallel-metrics">
                     <span>{{ t('Contiguous ACK') }}: <span dir="ltr">{{ percent(item.acknowledged,item.length) }}%</span></span>

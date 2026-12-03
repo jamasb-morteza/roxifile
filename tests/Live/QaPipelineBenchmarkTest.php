@@ -30,6 +30,20 @@ final class QaPipelineBenchmarkTest extends TestCase
         }
     }
 
+    public function test_selected_media_dc_can_differ_from_authorized_session_dc(): void
+    {
+        QaPipelineBenchmark::requireSelectedMediaDc(-4, -2, 2);
+        QaPipelineBenchmark::requireSelectedMediaDc(-2, -2, 2);
+        foreach ([[-4, -4, 2], [-2, -4, 2], [4, -2, 2], [-6, -2, 2], [-4, -2, 4]] as [$authorized, $selected, $expected]) {
+            try {
+                QaPipelineBenchmark::requireSelectedMediaDc($authorized, $selected, $expected);
+                $this->fail('Invalid media DC selection accepted.');
+            } catch (\RuntimeException $error) {
+                $this->assertStringContainsString('QA media DC selection refused', $error->getMessage());
+            }
+        }
+    }
+
     public function test_seeded_fixture_bytes_are_reproducible_and_label_scoped(): void
     {
         $previous = getenv('ROXI_QA_BENCHMARK_SEED');

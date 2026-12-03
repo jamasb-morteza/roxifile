@@ -20,6 +20,9 @@ return [
 
     // Optional explicit media DC for native resumable uploads only.
     // Never override the login DC, auth keys, or the legacy uploader.
+    'transfer_media_dc_mode' => env('ROXI_TUS_MEDIA_DC_MODE'),
+    'transfer_media_dc_preference' => env('MTPROTO_SERVER_DC'),
+    // Backward compatibility: the old flag remains a strict pin unless an explicit mode is set.
     'transfer_media_dc' => env('ROXI_TUS_PIN_MEDIA_DC', false) ? (env('MTPROTO_SERVER_DC') ?: 'invalid') : null,
 
     /*

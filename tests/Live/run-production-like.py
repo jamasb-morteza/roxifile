@@ -33,10 +33,21 @@ parser.add_argument("--tus-browser-music", action="store_true")
 parser.add_argument("--tus-generation", action="store_true")
 parser.add_argument("--tus-publication", action="store_true")
 parser.add_argument("--tus-cleanup", action="store_true")
+parser.add_argument("--tus-drain", action="store_true")
+parser.add_argument("--tus-rollout", action="store_true", help="Cached-config service restart and drain rehearsal")
 parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_rollout:
+    args.tus_drain = True
+if args.tus_drain:
+    if any((args.live, args.tus_live_recovery, args.tus_live_publication, args.tus_parallel_recovery,
+            args.tus_stuck_recovery, args.tus_dirty_recovery, args.tus_auto_dirty_recovery,
+            args.tus_concurrent_music, args.tus_browser_music, args.tus_generation, args.tus_publication)):
+        parser.error("Drain is a separate synthetic publication/cleanup fixture")
+    args.tus_cleanup = True
+
 if args.tus_stuck_recovery:
     if args.tus_concurrent_music or args.tus_browser_music or args.interrupt_upload:
         parser.error("Stuck reply recovery is a separate fixture")
@@ -242,6 +253,8 @@ try:
             env.update(ROXI_QA_TUS_LIVE_PUBLICATION="1", ROXI_QA_TUS_PUBLICATION="1", ROXI_TUS_PUBLICATION_ENABLED="true")
         if args.tus_publication:
             env.update(ROXI_QA_TUS_PUBLICATION="1", ROXI_TUS_PUBLICATION_ENABLED="true")
+        if args.tus_drain:
+            env.update(ROXI_QA_TUS_DRAIN="1")
         if args.tus_cleanup:
             env.update(ROXI_QA_TUS_CLEANUP="1", ROXI_TUS_MAX_GLOBAL_BYTES="1048689",
                        TELEGRAM_MAX_USER_BYTES="2097378", TELEGRAM_MAX_TEMP_USER_BYTES="1048689",
@@ -249,9 +262,18 @@ try:
     run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify();'])
     run(["php","artisan","migrate","--force","--no-interaction"],stdout=subprocess.DEVNULL)
     print("Private PostgreSQL migrated",flush=True)
+    if args.tus_rollout:
+        for command in ("config:cache","route:cache"):
+            run(["php","artisan",command,"--no-interaction"],capture_output=True,timeout=30)
+        run(["php", "-r", r'require "tests/Live/production-like-autoload.php"; $app = require "bootstrap/app.php"; $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap(); \Tests\Live\ProductionLikeIsolation::verify(); if (!$app->configurationIsCached() || !$app->routesAreCached()) exit(1);'])
+        schedule = run(["php","artisan","schedule:list","--no-interaction"],capture_output=True,text=True,timeout=20).stdout
+        if "files:cleanup-resumable-uploads" not in schedule:
+            raise RuntimeError("Resumable cleanup missing from cached scheduler")
+        print("Private cached configuration, routes and cleanup schedule verified",flush=True)
+
     rev = start("reverb",["php","artisan","reverb:start","--host=127.0.0.1",f"--port={reverb}","--no-interaction"])
     wait_for(lambda:listening(reverb),rev,20,"Reverb")
-    octane_command = ["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race or args.tus_ingress) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"] + (["--log-level=INFO"] if (args.backup_recovery or args.tus_ingress) else [])
+    octane_command = ["php","artisan","octane:start","--server=frankenphp","--host=127.0.0.1",f"--port={http}",f"--admin-port={admin}","--workers=4" if (args.stress or args.grant_race or args.tus_ingress) else "--workers=2","--caddyfile=config/qa.Caddyfile","--no-interaction"] + (["--log-level=INFO"] if (args.backup_recovery or args.tus_ingress or args.tus_rollout) else [])
     octane = start("octane", octane_command)
     def http_ready():
         try:
@@ -299,8 +321,7 @@ try:
             if response.headers.get("X-Frame-Options") != "DENY" or response.headers.get("Content-Security-Policy") != "frame-ancestors 'none'":
                 raise RuntimeError("Static offline entry framing protection absent")
         print("Built app and static offline CSP headers verified", flush=True)
-    if args.tus_ingress:
-        from production_like_tus import run_tus
+    if args.tus_ingress or args.tus_rollout:
         def restart_tus_web():
             state_file = root/"storage/logs/octane-server-state.json"
             if state_file.is_symlink() or state_file.resolve().parent != root/"storage/logs":
@@ -312,13 +333,16 @@ try:
             octane.wait(timeout=20)
             replacement = start("octane-resumed",octane_command)
             wait_for(http_ready,replacement,45,"Restarted private Octane")
+    if args.tus_ingress:
+        from production_like_tus import run_tus
         run_tus(root, env, f"http://127.0.0.1:{http}", run, restart_tus_web)
         success = True
         print("Real-service native tus ingress PASSED", flush=True)
         raise SystemExit(0)
     if args.tus_recovery:
         from production_like_tus_recovery import recover_tus
-        recover_tus(root, env, f"http://127.0.0.1:{http}", run, start, wait_for)
+        recover_tus(root, env, f"http://127.0.0.1:{http}", run, start, wait_for,
+                    restart_web=restart_tus_web if args.tus_rollout else None)
         success = True
         print("Real-service native tus worker recovery PASSED", flush=True)
         raise SystemExit(0)

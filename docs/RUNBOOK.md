@@ -33,6 +33,83 @@ The Telegram worker must run on **exactly one machine** (per lock name
 
 ---
 
+## 1a. Native TUS rollout and rollback
+
+Native resumable transfer is still a gated candidate. See
+[FILE-10F release checklist](FILE-10F-RELEASE-CHECKLIST.md) before enabling it.
+Do not interpret a passing local rehearsal as production release approval.
+
+### Upgrade order (operator-approved maintenance window)
+
+1. Record the deployed revision, intended revision, feature flags, service
+   topology and migration status. Check installed PHP extensions with
+   `composer check-platform-reqs --no-dev`. Build from the reviewed lockfiles
+   using the supported Node/Composer toolchain.
+2. Keep the existing feature flags unchanged. Before an upgrade involving old
+   reservation writers, isolate ingress at the deployment boundary; an old
+   writer does not enforce the new database admission flag. Stop scheduling
+   new work and allow active jobs to finish. Do not force-release an IPC/DB
+   lease or stop the only recovery worker while an uncertain send is unresolved.
+3. Quiesce web, scheduler, queue and Telegram writers for the consistent backup
+   and schema change. Back up the application PostgreSQL database and the exact
+   corresponding private spool, persistent application configuration/APP_KEY,
+   and the separate Madeline state database/session store under access controls.
+   A database-only restore cannot recover missing spool bytes or roll back
+   Telegram messages. Never restore an old publication marker and blindly
+   replay a remote send.
+4. Apply the reviewed migrations with `php artisan migrate --force` as part of
+   the coordinated deployment; verify `php artisan migrate:status`. The new
+   admission column is additive and defaults open. If admission must remain
+   closed, run `php artisan files:tus-admission pause` before exposing any new
+   reservation writer. Do not serve new code against the old schema.
+5. Refresh configuration/routes and start compatible services from the same
+   revision. Verify `config:cache`, `route:cache`, the /up endpoint, Redis
+   coordination, scheduler registration for `files:cleanup-resumable-uploads`,
+   Reverb, Telegram authorization/heartbeat, owner isolation, and private
+   storage ownership. Use service-specific stop/start commands from the actual
+   deployment, not hardcoded paths from the example systemd units.
+6. Confirm `php artisan files:tus-admission status --json`, validate a small
+   isolated transfer and retained receipts. Reopen intake only after readiness
+   checks pass and an operator approves. Keep V1–V3 and other experimental
+   flags disabled unless their separate gates have passed.
+
+### Drain, rollback and recovery
+
+- `php artisan files:tus-admission pause` closes new native TUS reservations
+  without changing existing ingress/retry/publication/recovery. It does not
+  block legacy uploads. Refreshing the file manager can select the legacy path
+  for new files; an already submitted TUS request is never silently replayed.
+- Keep compatible workers and cleanup running while inspecting
+  `php artisan files:tus-admission status --json`. A successful drain needs
+  admission closed and no unresolved reservations, active leases or ambiguous
+  publications. The aggregate counts overlap. A retained cleaned receipt
+  does not prevent drain. Investigate `needs_review` and use the read-only
+  reconciliation command rather than clearing checkpoints.
+- Prefer rollback of feature activation over schema rollback. Do not start
+  older code that cannot interpret existing generations/part ledgers.
+  For a reviewed downgrade, first isolate all ingress and quiesce all writers
+  and workers, verify backup and resolution of pending/uncertain work, and
+  only then reopen the admission flag *while ingress remains isolated* if
+  the reviewed migration downgrade requires it. Do not reopen public intake
+  as a way to satisfy a rollback guard. Use the exact reviewed migration
+  target; never run a broad batch rollback blindly.
+- The admission migration refuses rollback if its singleton is missing,
+  admission is paused, an uncleaned reservation exists, a lease is active,
+  or publication remains uncertain. This guard is not a substitute for
+  quiescing incompatible writers. After downgrade or restore, verify schema,
+  receipts and external publication evidence before restarting compatible
+  services. No automatic resend from restored data.
+
+Local reproducible checks (private temporary services only):
+```bash
+tests/Concurrency/run-postgres.sh --admission-rollout
+python3 tests/Live/run-production-like.py --tus-rollout
+```
+The second uses actual local PostgreSQL/Redis/Reverb/Octane and a synthetic
+Telegram transport; it is not a production deployment or real Telegram test.
+
+---
+
 ## 2. Roxi first-time login (one time, ever)
 
 Roxi is the single shared MTProto identity all users store through (spec Rule 2 —

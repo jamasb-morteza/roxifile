@@ -15,7 +15,7 @@ final class TusTransferPresentation
         $query->select([
             'id', 'filename', 'encryption_mode', 'length', 'offset', 'state', 'telegram_state',
             'telegram_acked_bytes', 'telegram_generation', 'expires_at', 'telegram_available_at',
-            'telegram_error', 'telegram_lease_token', 'telegram_lease_expires_at',
+            'telegram_dc', 'telegram_redirect_dc', 'telegram_error', 'telegram_lease_token', 'telegram_lease_expires_at',
             'publication_started_at', 'publication_random_id', 'publication_document_id',
             'publication_candidate_message_id', 'publication_mime', 'publication_file_id', 'publication_message_id',
         ]);
@@ -40,6 +40,11 @@ final class TusTransferPresentation
             ->selectSub((clone $parts)->where('acknowledged', false)->where('lease_expires_at', '>', now())
                 ->where('resumable_uploads.telegram_lease_expires_at', '>', now())
                 ->where('resumable_uploads.telegram_state', 'forwarding')->selectRaw('count(*)'), 'leased_parts');
+    }
+
+    private static function displayDc(?int $dc): ?int
+    {
+        return $dc !== null && abs($dc) >= 1 && abs($dc) <= 5 ? abs($dc) : null;
     }
 
     /** @return array<string,mixed> */
@@ -91,6 +96,8 @@ final class TusTransferPresentation
             'state' => $upload->state,
             'telegram_state' => $upload->telegram_state,
             'generation' => $upload->telegram_generation,
+            'media_dc' => self::displayDc($upload->telegram_dc),
+            'redirect_dc' => self::displayDc($upload->telegram_redirect_dc),
             'expires_at' => $upload->expires_at->toIso8601String(),
             'retry_at' => $upload->telegram_available_at?->isFuture() ? $upload->telegram_available_at->toIso8601String() : null,
             // Snapshot hints; the mutation revalidates the locked row and spool.

@@ -12,6 +12,9 @@ personal=0
 pipeline=0
 large_mib=0
 parallel_parts=1
+qos_mode=
+qos_load=
+dc_diagnostic=0
 qa_session=
 primary_hash=
 time_limit=240s
@@ -57,6 +60,14 @@ case "${1:-}" in
                 --fixture=pipeline-crash) pipeline=7; personal=1; filter_args=(--filter test_pipeline_real_part_process_crash) ;;
                 --fixture=pipeline-publication) pipeline=6; personal=1; filter_args=(--filter 'test_pipeline_worker_reconciles_real_publication') ;;
                 --fixture=pipeline-publication-interrupted) pipeline=6; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_reconciles_real_publication') ;;
+                --fixture=pipeline-qos-sequential-idle|--fixture=pipeline-qos-sequential-music|--fixture=pipeline-qos-fixed-idle|--fixture=pipeline-qos-fixed-music|--fixture=pipeline-qos-adaptive-idle|--fixture=pipeline-qos-adaptive-music|--fixture=pipeline-qos-adaptive-v2-idle|--fixture=pipeline-qos-adaptive-v2-music)
+                    pipeline=8; personal=1; large_mib=10; qos_load=${2##*-}
+                    qos_mode=${2#--fixture=pipeline-qos-}; qos_mode=${qos_mode%-*}
+                    if [[ "$qos_mode" != sequential ]]; then parallel_parts=4; fi
+                    if [[ "${ROXI_QA_REQUIRE_PAIRED_DC:-0}" != 1 || ! "${ROXI_QA_BENCHMARK_SEED:-}" =~ ^[a-f0-9]{64}$ || ( "${ROXI_QA_MEDIA_DC:-}" != "DC ${ROXI_QA_EXPECTED_DC:-2}" && "${ROXI_QA_AUTO_DC:-0}" != 1 ) ]]; then
+                        echo "QoS requires deterministic seed and explicit paired DC guard." >&2; exit 2
+                    fi
+                    filter_args=(--filter test_pipeline_large_file_performance) ;;
                 --fixture=pipeline-ab) pipeline=8; personal=1; large_mib=2; filter_args=(--filter test_pipeline_large_file_performance) ;;
                 --fixture=pipeline-50-parallel-4|--fixture=pipeline-100-parallel-4) pipeline=8; personal=1; large_mib=${2#--fixture=pipeline-}; large_mib=${large_mib%%-*}; parallel_parts=4; filter_args=(--filter test_pipeline_large_file_performance) ;;
                 --fixture=pipeline-10-parallel-1|--fixture=pipeline-10-parallel-2|--fixture=pipeline-10-parallel-4|--fixture=pipeline-10-parallel-8) pipeline=8; personal=1; large_mib=10; parallel_parts=${2##*-}; filter_args=(--filter test_pipeline_large_file_performance) ;;
@@ -69,6 +80,7 @@ case "${1:-}" in
                 --fixture=pipeline-worker-interrupted) pipeline=5; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-worker) pipeline=5; personal=1; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-benchmark) pipeline=4; personal=1; filter_args=(--filter 'test_pipeline_live_benchmark') ;;
+                --fixture=qa-dc-diagnose) pipeline=9; personal=1; dc_diagnostic=1; filter_args=(--filter test_dedicated_qa_baseline_transport_restored) ;;
                 --fixture=qa-transport-verify) pipeline=9; personal=1; filter_args=(--filter test_dedicated_qa_baseline_transport_restored) ;;
                 --fixture=pipeline-restart) pipeline=3; personal=1; filter_args=(--filter 'test_pipeline_low_level_stable_part_ids') ;;
                 --fixture=pipeline-parts) pipeline=2; personal=1; filter_args=(--filter 'test_pipeline_low_level_stable_part_ids') ;;
@@ -80,10 +92,24 @@ case "${1:-}" in
                 *) echo "Invalid fixture; choose empty, small, multi-chunk, large, interrupted-download, interrupted-upload, personal-interrupted-upload, personal-interrupted-download, personal-cleanup, pipeline, pipeline-parts, pipeline-restart, pipeline-benchmark, pipeline-worker, pipeline-worker-interrupted, pipeline-worker-repeated, pipeline-worker-outage, pipeline-worker-expiry, pipeline-worker-route-change, pipeline-publication, pipeline-publication-interrupted or pipeline-crash." >&2; exit 2 ;;
             esac
         fi
-        qa_session="$(php -r 'echo posix_getpwuid(posix_geteuid())["dir"];')/.local/share/roxifile-sharing-qa"
+        if [[ "${ROXI_QA_AUTO_DC:-0}" == 1 ]]; then
+            if [[ "${ROXI_QA_PROFILE:-default}" != default || -n "${ROXI_QA_MEDIA_DC:-}" || ( "$pipeline" != 8 && "$pipeline" != 9 ) || "$dc_diagnostic" == 1 ]]; then
+                echo "Auto DC QA requires the default isolated profile and no media pin." >&2; exit 2
+            fi
+        fi
+        case "${ROXI_QA_PROFILE:-default}" in
+            default) qa_profile_dir=roxifile-sharing-qa ;;
+            dc2)
+                if [[ "${ROXI_QA_EXPECTED_DC:-2}" != 2 || "${ROXI_QA_MEDIA_DC:-}" != 'DC 2' || "${ROXI_QA_REQUIRE_PAIRED_DC:-0}" != 1 || ( "$pipeline" != 8 && "$pipeline" != 9 ) ]]; then
+                    echo "DC2 QA profile requires an explicit paired DC2 benchmark fixture." >&2; exit 2
+                fi
+                qa_profile_dir=roxifile-sharing-qa-dc2 ;;
+            *) echo "Invalid QA profile." >&2; exit 2 ;;
+        esac
+        qa_session="$(php -r 'echo posix_getpwuid(posix_geteuid())["dir"];')/.local/share/$qa_profile_dir"
         if [[ ! -f "$qa_session/config.json" || ! -f "$qa_session/session/safe.php" || ( -e "$qa_session/pending.json" && "$personal" != cleanup ) ]]; then
             echo "Live QA refused: dedicated session not configured or prior cleanup unresolved." >&2
-            echo "Run php tests/Live/setup-qa-mtproto.php in your own private terminal." >&2
+            echo "Run php tests/Live/setup-qa-mtproto.php (add --profile=dc2 for DC2) in your own private terminal." >&2
             exit 1
         fi
         primary_hash=$(php tests/Live/qa-primary-username-hash.php)
@@ -92,7 +118,8 @@ case "${1:-}" in
         if [[ ${#filter_args[@]} -gt 0 ]]; then time_limit=1200s; fi
         if [[ "${2:-}" == --fixture=large ]]; then time_limit=2800s; fi
         if (( large_mib > 0 )); then time_limit=7800s; fi
-        if [[ "${2:-}" == --fixture=qa-transport-verify ]]; then
+        if [[ -n "$qos_mode" || "${ROXI_QA_PROFILE:-default}" == dc2 ]]; then time_limit=900s; fi
+        if [[ "${2:-}" == --fixture=qa-transport-verify || "${2:-}" == --fixture=qa-dc-diagnose ]]; then
             if [[ "$framing" != abridged || "$media_socket_limit" != 1 || -n "$comparison" ]]; then exit 2; fi
             time_limit=180s
         fi
@@ -122,6 +149,7 @@ env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root/tmp" \
     APP_BASE_PATH="$root" LARAVEL_STORAGE_PATH="$root/storage" \
     APP_ENV=testing APP_KEY="base64:$key" APP_DEBUG=false APP_URL=http://127.0.0.1 \
     ROXIFILE_OFFLINE_INSTANCE_ID="$instance" ROXI_SHARING_QA_ROOT="$root" \
+    ROXI_QA_AUTO_DC="${ROXI_QA_AUTO_DC:-0}" ROXI_QA_DC_DIAGNOSTIC="$dc_diagnostic" ROXI_QA_QOS_MODE="$qos_mode" ROXI_QA_QOS_LOAD="$qos_load" \
     ROXI_QA_MEDIA_SOCKET_LIMIT="$media_socket_limit" ROXI_QA_PARALLEL_PARTS="$parallel_parts" ROXI_QA_LARGE_MIB="$large_mib" \
     ROXI_QA_MEDIA_DC="${ROXI_QA_MEDIA_DC:-}" ROXI_QA_REQUIRE_PAIRED_DC="${ROXI_QA_REQUIRE_PAIRED_DC:-0}" ROXI_QA_EXPECTED_DC="${ROXI_QA_EXPECTED_DC:-2}" ROXI_QA_PART_TIMING="${ROXI_QA_PART_TIMING:-0}" ROXI_QA_PART_TIMING_OUTPUT="${ROXI_QA_PART_TIMING_OUTPUT:-0}" ROXI_QA_BENCHMARK_SEED="${ROXI_QA_BENCHMARK_SEED:-}" ROXI_QA_EXPIRY="$([[ "${2:-}" == --fixture=pipeline-worker-expiry ]] && echo 1 || echo 0)" ROXI_QA_ROUTE_CHANGE="$([[ "${2:-}" == --fixture=pipeline-worker-route-change ]] && echo 1 || echo 0)" ROXI_QA_OUTAGE="$([[ "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_REPEATED="$([[ "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_WORKER_INTERRUPT="$([[ "${2:-}" == --fixture=pipeline-worker-interrupted || "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_TRANSPORT="$mode" ROXI_QA_PIPELINE="$pipeline" ROXI_QA_PERSONAL="$personal" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_COMPARE_PROXY_PORT="$comparison" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
     APP_CONFIG_CACHE="$root/bootstrap/cache/config.testing.php" \

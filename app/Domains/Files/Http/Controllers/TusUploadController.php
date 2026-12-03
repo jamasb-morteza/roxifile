@@ -100,7 +100,7 @@ final class TusUploadController
 
     public function destroy(TusUploadRequest $request, string $upload): Response
     {
-        $request->requireProtocol();
+        $request->requireEmptyBody();
         $intent = $request->header('Roxi-Transfer-Action');
         abort_unless($intent === null || in_array($intent, ['cancel', 'clear'], true), 400);
         $outcome = $this->uploads->terminate($request->user(), $upload, $intent);

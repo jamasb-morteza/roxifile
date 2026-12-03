@@ -213,6 +213,7 @@ type Props = {
         avatar_url: string | null;
     }[];
     tus_transfers_enabled?: boolean;
+    tus_admission_paused?: boolean;
     tus_upload_modes?: TusUploadModes;
     operations: {
         operation_id: number;
@@ -1412,6 +1413,7 @@ async function runTusCard(card: UploadCard): Promise<void> {
         let row = receiptId ? localTus.get(receiptId) : undefined;
         if (receiptId && !row) throw new Error('Missing local transfer');
         if (!row) {
+            if (props.tus_admission_paused) throw new TusIngressError(503, true);
             const connection = props.connections.find(item => item.id === card.connectionId);
             if (!connection || connection.encryption_mode !== card.encryptionMode ||
                 !useTusUpload(props.tus_upload_modes,connection,uploadScope,card.file.size))
@@ -1527,7 +1529,9 @@ async function runTusCard(card: UploadCard): Promise<void> {
             tusRevision.value++;
             if (!paused && !reconnect && !uploadDisposed && !uploadScopeRevoked.value) toast.error(t('Browser transfer needs attention'));
         } else if (!signal.aborted) {
-            card.error = registrationStarted ? t('Upload registration not confirmed. Check Transfer Manager before starting again.')
+            card.error = error instanceof TusIngressError && error.admissionPaused
+                ? t('New resumable uploads are paused. Refresh before selecting a new file.')
+                : registrationStarted ? t('Upload registration not confirmed. Check Transfer Manager before starting again.')
                 : t('Upload destination changed. Select the file again.');
         }
     } finally {
@@ -3641,6 +3645,10 @@ const { t } = useLocalization();
                 {{ t('Trash') }}
             </Button>
         </div>
+
+        <p v-if="props.tus_transfers_enabled && props.tus_admission_paused && !filters.trash" class="text-muted-foreground text-xs px-2 py-1" role="status" data-test="tus-admission-paused">
+            {{ t('New resumable uploads are paused. New selections use standard uploads; existing transfers can continue.') }}
+        </p>
 
         <TusTransferManager
             v-if="props.tus_transfers_enabled && !filters.trash && uploadScopeReady && !uploadScopeRevoked"

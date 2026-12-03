@@ -28,7 +28,8 @@ class TusUploadRequest extends FormRequest
     public function toDto(): CreateResumableUploadData
     {
         $this->requireProtocol();
-        abort_if($this->header('Upload-Defer-Length') !== null || $this->header('Upload-Concat') !== null, 400);
+        abort_if($this->header('Upload-Defer-Length') !== null || $this->header('Upload-Concat') !== null
+            || $this->header('Content-Encoding') !== null, 400);
         abort_if($this->boundedBody(0) !== '', 400);
         $length = $this->unsigned($this->header('Upload-Length'));
         abort_if($length === 0, 400, 'A nonempty file is required.');
@@ -55,6 +56,7 @@ class TusUploadRequest extends FormRequest
     public function requireEmptyBody(): void
     {
         $this->requireProtocol();
+        abort_if($this->header('Content-Encoding') !== null, 400);
         $this->boundedBody(0);
     }
 
