@@ -1294,5 +1294,11 @@
   "no_reply": "no_reply",
   "unavailable": "unavailable",
   "TCP retransmissions": "TCP retransmissions",
-  "Host-wide counter delta during this probe, not proxy-specific loss. Gateway ICMP may be blocked.": "Host-wide counter delta during this probe, not proxy-specific loss. Gateway ICMP may be blocked."
+  "Host-wide counter delta during this probe, not proxy-specific loss. Gateway ICMP may be blocked.": "Host-wide counter delta during this probe, not proxy-specific loss. Gateway ICMP may be blocked.",
+  "Refresh remaining transfers": "Refresh remaining transfers",
+  "Could not refresh the transfer limit. Try again.": "Could not refresh the transfer limit. Try again.",
+  "Transfer limit reached.": "Transfer limit reached.",
+  "Transfer requested. Refresh the remaining limit after delivery.": "Transfer requested. Refresh the remaining limit after delivery.",
+  "Preparation and status checks are free. A transfer is counted when delivery is authorized or a library copy is accepted, even if delivery later fails or is interrupted.": "Preparation and status checks are free. A transfer is counted when delivery is authorized or a library copy is accepted, even if delivery later fails or is interrupted.",
+  "Preview is not copy protection. Recipients can retain received content. Revocation does not recall existing copies or interrupt an already authorized response.": "Preview is not copy protection. Recipients can retain received content. Revocation does not recall existing copies or interrupt an already authorized response."
 }

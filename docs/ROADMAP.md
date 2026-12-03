@@ -83,7 +83,7 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 | P0 — release gate | FILE-10F: Security and production QA | Internal QA complete in documented scope. Independent review, target deployment/backup and remaining representative live acceptance open. |
 | P0 release gate | SHARE-QA-01–03, WORKSPACE-QA-01, REQUEST-QA-01, COPY-QA-01, PLAYLIST-QA-01: browser QA, real Telegram transfers, independent penetration testing | Pending |
 | P1 | SHARE-SEC-01: secure encrypted file/folder sharing | Partial: isolated A–E candidate, Phase F hardening, F.1 remediation and F.2 PostgreSQL transaction checks and F.3 worker integrity hardening implemented; owner live encrypted roundtrip and empty/small/multi-chunk live grant/copy QA passed, including controlled fault/retry/replay/expiry; genuine TCP interruption/recovery remains unverified; release blocked by remaining integration QA and independent review |
-| P1 | SHARE-SEC-02: preview/transfer semantics and recipient disclosure | Pending; existing enforcement in place |
+| P1 | SHARE-SEC-02: preview/transfer semantics and recipient disclosure | Implemented; targeted PHP and PostgreSQL concurrency QA passed; manual browser acceptance remains open |
 | P1 | SHARE-03 / SHARE-08: workspace role and membership foundation | Implemented (278a344); release QA pending |
 | P1 | SHARE-09: upload-only public file request links | Implemented (31a7d06); release QA pending |
 | P1 | SHARE-10: authorized save-to-library | Implemented (3c29b87); release QA pending |
@@ -337,7 +337,7 @@ The explicitly requested high-priority browser filesystem milestone remains P0. 
 
 ### SHARE-SEC-02 — Preview semantics and transfer-limit UX (P1)
 
-- [ ] **Status:** follow-up; current preview accounting is implemented in `06d7aea`.
+- [x] **Implementation status (2026-12-04):** owner and recipient disclosure, authorized read-only quota snapshot, refresh on return from delivery, explicit exhausted/revoked UI state and library-copy quota refresh. Existing accounting unchanged. PHP 13 tests/237 assertions, 29 independent PostgreSQL checks including three concurrent preview/download/copy contenders for the final permit (one charge/audit), TypeScript and build passed. Manual browser acceptance remains open. Separate quotas deferred; delivery authorization is charged even if a subsequent response is interrupted, and accepted copy requests remain charged. No DRM claim.
 - **Current behavior / inherent limitation:** preview and download each consume one transfer; preparation and status checks do not. Preview-only access is limited to supported safe formats, but recipients can save bytes they receive, capture the screen, or otherwise retain displayed content. There is no absolute prevention of copying.
 - **Scope:** make the limitation clear in owner and recipient UI, improve remaining-limit feedback, review failed/partial transfer accounting and concurrency, and evaluate separate preview/download quotas only if the product needs them. Do not promise DRM or impossible anti-copy guarantees.
 - **Acceptance:** accurate preview/download descriptions, consistent quota accounting under concurrent requests, safe format allowlist, no secret or owner API exposure, no count increment for preparation/polling, and explicit documentation of revocation/copy limitations.

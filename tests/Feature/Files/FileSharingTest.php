@@ -88,6 +88,48 @@ class FileSharingTest extends TestCase
         $this->postJson($path.'/download')->assertNotFound();
     }
 
+    public function test_quota_snapshot_requires_access_and_tracks_actual_authorized_transfers_only(): void
+    {
+        $this->withoutMiddleware(ThrottleRequests::class);
+        $owner = User::factory()->create();
+        $recipient = User::factory()->create();
+        $file = $this->file($owner, ['mime_type' => 'text/plain']);
+        $share = $this->actingAs($owner)->postJson('/shares', $this->payload($file, [
+            'audience' => 'recipient', 'recipient_email' => $recipient->email,
+            'password' => 'strong-password', 'download_limit' => 2,
+        ]))->assertCreated()->json('share');
+        $url = $share['url'];
+        $path = $url.'/files/'.$file->id;
+        $this->guest();
+        $this->getJson($url.'/quota')->assertForbidden()->assertHeader('Cache-Control', 'no-store, private')->assertJsonMissingPath('remaining');
+        $this->actingAs($recipient)->getJson($url.'/quota')->assertForbidden()->assertJsonMissingPath('remaining');
+        $this->postJson($url.'/unlock', ['password' => 'strong-password'])->assertOk();
+        $this->get($url)->assertOk()->assertSee('Refresh remaining transfers')->assertSee('Preview is not copy protection');
+        $this->getJson($url.'/quota')->assertOk()->assertExactJson(['remaining' => 2])->assertHeader('Cache-Control', 'no-store, private')->assertHeader('Referrer-Policy', 'no-referrer');
+        $this->postJson($path.'/download')->assertConflict();
+        $this->getJson($url.'/quota')->assertExactJson(['remaining' => 2]);
+        $this->prepared($file);
+        $this->postJson($path.'/prepare', ['preview' => true])->assertAccepted();
+        $this->getJson($path.'/status?preview=1')->assertOk()->assertJsonPath('ready', true);
+        $this->getJson($url.'/quota')->assertExactJson(['remaining' => 2]);
+        $this->post($path.'/download', ['preview' => 1])->assertOk();
+        $this->getJson($url.'/quota')->assertExactJson(['remaining' => 1]);
+        $this->post($path.'/download')->assertOk();
+        $this->getJson($url.'/quota')->assertExactJson(['remaining' => 0]);
+        $this->postJson($path.'/download')->assertForbidden();
+        $this->assertSame(2, (int) DB::table('file_shares')->where('id', $share['id'])->value('download_count'));
+        $this->assertSame(2, DB::table('file_share_events')->where('file_share_id', $share['id'])->whereIn('event', ['preview', 'download'])->count());
+        $this->actingAs($owner)->putJson('/shares/'.$share['id'], [
+            'name' => 'Updated', 'audience' => 'recipient', 'recipient_email' => $recipient->email,
+            'permission' => 'downloader', 'download_limit' => null, 'password' => 'new-password',
+        ])->assertOk();
+        $this->actingAs($recipient)->getJson($url.'/quota')->assertForbidden()->assertJsonMissingPath('remaining');
+        $this->postJson($url.'/unlock', ['password' => 'new-password'])->assertOk();
+        $this->getJson($url.'/quota')->assertExactJson(['remaining' => null]);
+        $this->actingAs($owner)->deleteJson('/shares/'.$share['id'])->assertNoContent();
+        $this->actingAs($recipient)->getJson($url.'/quota')->assertNotFound()->assertJsonMissingPath('remaining');
+    }
+
     public function test_folder_links_recheck_live_nested_membership_and_exclude_encrypted_files(): void
     {
         $this->withoutMiddleware(ThrottleRequests::class);

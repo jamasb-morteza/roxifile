@@ -35,7 +35,11 @@
         <section class="card">
             <h1 dir="auto">{{ $shareName }}</h1>
             <p>{{ $permission === 'viewer' ? __('Preview access') : __('Preview and download access') }}</p>
-            @if ($remaining !== null)<p>{{ __('Remaining transfers') }}: {{ $remaining }}</p>@endif
+            <div class="actions">
+                <p role="status" aria-live="polite">{{ __('Remaining transfers') }}: <strong id="remaining-transfers">{{ $remaining ?? __('Unlimited') }}</strong></p>
+                <button type="button" id="refresh-quota">{{ __('Refresh remaining transfers') }}</button>
+            </div>
+            <p id="quota-message" class="muted" role="status" aria-live="polite"></p>
             @if ($directory)
                 <nav aria-label="{{ __('Shared folder') }}">
                     <a href="{{ route('public-shares.show', $token) }}">{{ __('Shared folder') }}</a>
@@ -75,6 +79,8 @@
             @endif
             @if ($files->isEmpty() && count($folders) === 0)<p>{{ __('No available files.') }}</p>@endif
             <p class="notice">{{ __('Each preview, download or accepted library copy consumes one transfer. Access may be revoked at any time.') }}</p>
+            <p class="notice">{{ __('Preparation and status checks are free. A transfer is counted when delivery is authorized or a library copy is accepted, even if delivery later fails or is interrupted.') }}</p>
+            <p class="notice">{{ __('Preview is not copy protection. Recipients can retain received content. Revocation does not recall existing copies or interrupt an already authorized response.') }}</p>
         </section>
     @endif
     @if ($canSave)
@@ -104,6 +110,46 @@
         if (!response.ok) throw new Error(response.status === 429 ? {{ Illuminate\Support\Js::from(__('Too many requests. Try again later.')) }} : {{ Illuminate\Support\Js::from(__('Access denied or file unavailable.')) }});
         return response.json();
     }
+    @if ($authorized)
+    let remainingTransfers = {{ Illuminate\Support\Js::from($remaining) }};
+    let quotaBusy = false, transferBusy = false, accessLost = false;
+    const quotaMessage = document.getElementById('quota-message');
+    const refreshButton = document.getElementById('refresh-quota');
+    const exhausted = () => accessLost || remainingTransfers === 0;
+    function syncQuotaButtons() {
+        document.querySelectorAll('[data-transfer]').forEach(button => button.disabled = exhausted() || transferBusy);
+        document.querySelectorAll('[data-save-url], [data-prepared-submit]').forEach(button => button.disabled = exhausted() || button.dataset.submitted === '1');
+    }
+    async function refreshQuota() {
+        if (quotaBusy) return;
+        quotaBusy = true; refreshButton.disabled = true;
+        try {
+            const response = await fetch({{ Illuminate\Support\Js::from(route('public-shares.quota', $token)) }}, {credentials:'same-origin', cache:'no-store', headers:{Accept:'application/json'}});
+            if (response.status === 403 || response.status === 404) {
+                accessLost = true;
+                document.getElementById('remaining-transfers').textContent = '—';
+                throw new Error({{ Illuminate\Support\Js::from(__('Access denied or file unavailable.')) }});
+            }
+            if (!response.ok) throw new Error({{ Illuminate\Support\Js::from(__('Could not refresh the transfer limit. Try again.')) }});
+            const data = await response.json();
+            if (!(data.remaining === null || Number.isSafeInteger(data.remaining) && data.remaining >= 0)) throw new Error({{ Illuminate\Support\Js::from(__('Could not refresh the transfer limit. Try again.')) }});
+            accessLost = false;
+            remainingTransfers = data.remaining;
+            document.getElementById('remaining-transfers').textContent = remainingTransfers === null ? {{ Illuminate\Support\Js::from(__('Unlimited')) }} : String(remainingTransfers);
+            quotaMessage.textContent = exhausted() ? {{ Illuminate\Support\Js::from(__('Transfer limit reached.')) }} : '';
+        } catch(error) {
+            quotaMessage.textContent = error.message;
+        } finally {
+            quotaBusy = false; refreshButton.disabled = false;
+            syncQuotaButtons();
+        }
+    }
+    refreshButton.addEventListener('click', refreshQuota);
+    // Refresh on return to the share after opening a prepared file. The
+    // snapshot is advisory; the server always rechecks quota at dispatch.
+    let transferRequested = false;
+    window.addEventListener('focus', () => { if (transferRequested) { transferRequested = false; refreshQuota(); } });
+    @endif
     @if ($canSave)
     const savePanel = document.getElementById('save-panel');
     const saveForm = document.getElementById('save-form');
@@ -121,7 +167,7 @@
         return body;
     }
     document.querySelectorAll('[data-save-url]').forEach(button=>button.addEventListener('click',async()=>{
-        if(saveBusy)return;
+        if(saveBusy||exhausted())return;
         const generation=++saveGeneration;
         saveUrl=button.dataset.saveUrl; saveName.value=button.dataset.name; requestId='';
         savePanel.hidden=false; saveForm.hidden=false; saveLibrary.hidden=true;
@@ -142,12 +188,14 @@
     document.getElementById('save-cancel').addEventListener('click',()=>{if(!saveBusy){++saveGeneration;savePanel.hidden=true;}});
     saveForm.addEventListener('submit',async event=>{
         event.preventDefault();
+        // An already opened form must permit idempotent retry of an ambiguous copy request. The server rechecks authorization and quota for new copies.
         if(saveBusy||!requestId||!saveConnection.value)return;
         saveBusy=true; saveSubmit.disabled=true;
         let accepted=false;
         try{
             const result=await saveJson(saveUrl,'POST',{request_id:requestId,name:saveName.value,directory_id:saveFolder.value?Number(saveFolder.value):null,connection_id:Number(saveConnection.value)});
             accepted=true;
+            void refreshQuota();
             saveForm.hidden=true;saveLibrary.hidden=false;
             saveMessage.textContent={{ Illuminate\Support\Js::from(__('Copy accepted. Track progress in File Manager.')) }};
             const operationsUrl={{ Illuminate\Support\Js::from(route('file-operations.index')) }};
@@ -171,11 +219,11 @@
         try { await json(event.target.action, 'POST', {password: document.getElementById('password').value}); location.reload(); }
         catch { message.textContent = {{ Illuminate\Support\Js::from(__('Incorrect password or access unavailable.')) }}; button.disabled = false; }
     });
+    @if ($authorized)
     document.querySelectorAll('[data-transfer]').forEach(button => button.addEventListener('click', async () => {
-        if (button.disabled) return;
+        if (button.disabled || exhausted()) return;
         const preview = button.dataset.preview === '1';
-        const buttons = [...document.querySelectorAll('[data-transfer]')].filter(item => !item.disabled);
-        buttons.forEach(item => item.disabled = true);
+        transferBusy = true; syncQuotaButtons();
         message.textContent = {{ Illuminate\Support\Js::from(__('Preparing file…')) }};
         try {
             await json(button.dataset.prepare, 'POST', {preview});
@@ -194,13 +242,22 @@
                 const input = document.createElement('input'); input.type='hidden'; input.name=name; input.value=value; form.append(input);
             }
             const submit = document.createElement('button'); submit.type='submit'; submit.className='primary'; submit.textContent = {{ Illuminate\Support\Js::from(__('Open prepared file')) }};
+            submit.dataset.preparedSubmit = '1';
+            submit.disabled = exhausted();
             form.append(submit);
             message.textContent = {{ Illuminate\Support\Js::from(__('File ready.')) }} + ' ';
             message.append(form);
-            form.addEventListener('submit', () => { setTimeout(() => { message.textContent = {{ Illuminate\Support\Js::from(__('Transfer requested. Refresh to see the remaining limit.')) }}; }, 0); });
+            form.addEventListener('submit', event => {
+                if (exhausted() || submit.disabled) { event.preventDefault(); return; }
+                submit.dataset.submitted = '1';
+                submit.disabled = true;
+                transferRequested = true;
+                setTimeout(() => { message.textContent = {{ Illuminate\Support\Js::from(__('Transfer requested. Refresh the remaining limit after delivery.')) }}; }, 0);
+            });
         } catch(error) { message.textContent = error.message; }
-        finally { buttons.forEach(item => item.disabled = false); }
+        finally { transferBusy = false; syncQuotaButtons(); }
     }));
+    @endif
 </script>
 </body>
 </html>

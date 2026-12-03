@@ -84,7 +84,9 @@ class SaveSharedFileTest extends TestCase
         $this->actingAs($this->recipient)->get($share['url'])->assertOk()->assertSee('Save to my library');
         $options = $this->getJson('/shared-copy-options')->assertOk()->assertJsonCount(1, 'connections')->assertJsonPath('connections.0.id', $this->destination->id)->assertJsonCount(1, 'directories')->json();
         $data = $this->payload(['directory_id' => $folder->id, 'request_id' => $options['request_id'], 'name' => 'saved.txt']);
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 1]);
         $copy = $this->postJson($path, $data)->assertAccepted()->json();
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 0]);
         $this->postJson($path, $data)->assertAccepted()->assertExactJson($copy);
         $this->postJson($path, [...$data, 'name' => 'different.txt'])->assertConflict();
         $this->postJson($path, $this->payload(['name' => 'second.txt']))->assertForbidden();
@@ -201,8 +203,8 @@ class SaveSharedFileTest extends TestCase
         $this->file->update(['directory_id' => $root->id]);
         $copy = $this->postJson($path, $this->payload())->assertAccepted()->json();
         $this->sourceDriver->contents[71] = 'changed';
-        $this->assertSame('failed',$this->runCopy($copy['operation_id'])->status->value);
-        $this->assertSame([],$this->destinationDriver->calls);
-        $this->assertSame(0,FileOperation::query()->findOrFail($copy['operation_id'])->reserved_temp_bytes);
+        $this->assertSame('failed', $this->runCopy($copy['operation_id'])->status->value);
+        $this->assertSame([], $this->destinationDriver->calls);
+        $this->assertSame(0, FileOperation::query()->findOrFail($copy['operation_id'])->reserved_temp_bytes);
     }
 }

@@ -41,6 +41,14 @@ class PublicFileShareController
         return response()->json(['unlocked' => true]);
     }
 
+    public function quota(Request $request, string $token, AccessFileShare $access): Response
+    {
+        return response()->json($access->quota($token, $request), 200, [
+            'Cache-Control' => 'private, no-store', 'Referrer-Policy' => 'no-referrer',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
     public function prepare(Request $request, string $token, int $file, AccessFileShare $access): Response
     {
         $access->prepare($token, $request, $file, $request->boolean('preview'));

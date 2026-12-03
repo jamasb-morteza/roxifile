@@ -72,7 +72,7 @@ function changePage(page: number): void {
                 <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-2"><strong class="truncate text-sm">{{ share.name }}</strong><Badge variant="outline">{{ t(shareStatus(share)) }}</Badge><Lock v-if="share.password_protected" class="size-3.5 text-muted-foreground" /></div>
                     <p class="text-xs text-muted-foreground">{{ share.audience === 'recipient' ? share.recipient_email || t('Specific RoxiFile user') : t('Anyone with the link') }} · {{ share.permission === 'viewer' ? t('Preview access') : t('Preview and download access') }}</p>
-                    <p class="text-xs text-muted-foreground">{{ share.download_count }} / {{ share.download_limit ?? '∞' }} {{ t('Transfers') }} · {{ share.expires_at ? new Date(share.expires_at).toLocaleString() : t('No expiration') }}</p>
+                    <p class="text-xs text-muted-foreground">{{ share.download_count }} / {{ share.download_limit ?? '∞' }} {{ t('Transfers') }} · {{ t('Remaining transfers') }}: {{ share.download_limit === null ? t('Unlimited') : Math.max(0, share.download_limit - share.download_count) }} · {{ share.expires_at ? new Date(share.expires_at).toLocaleString() : t('No expiration') }}</p>
                 </div>
                 <div class="flex items-center gap-1">
                     <Button v-if="share.url" variant="ghost" size="icon" as-child><a :href="share.url" target="_blank" rel="noopener noreferrer" :aria-label="t('Open share')"><ExternalLink class="size-4" /></a></Button>

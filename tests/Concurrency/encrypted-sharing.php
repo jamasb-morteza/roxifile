@@ -2,11 +2,17 @@
 
 declare(strict_types=1);
 
+use App\Domains\Files\Actions\AccessFileShare;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
+use App\Domains\Files\Actions\ManageFileShares;
 use App\Domains\Files\Actions\ManageResumableUpload;
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
+use App\Domains\Files\Actions\SaveSharedFile;
 use App\Domains\Files\Data\CreateResumableUploadData;
+use App\Domains\Files\Data\FileShareData;
+use App\Domains\Files\Data\SaveSharedFileData;
 use App\Domains\Files\Models\File;
+use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\EncryptedGrantTransactions;
 use App\Domains\Files\Services\ResumableUploadAdmission;
@@ -19,10 +25,12 @@ use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
@@ -101,6 +109,18 @@ function runOperation(array $job): array
             }
 
             return ['status' => $claim === null ? 409 : 200];
+        }
+        if ($job['kind'] === 'plain-share-transfer') {
+            $request = Request::create('/', 'POST');
+            if ($job['mode'] === 'copy') {
+                $request->setUserResolver(fn () => User::findOrFail($job['recipient']));
+                app(SaveSharedFile::class)->fromLink($request, $job['token'], $job['file'],
+                    new SaveSharedFileData($job['destination'], null, 'copy.txt', $job['request']));
+            } else {
+                app(AccessFileShare::class)->download($job['token'], $request, $job['file'], $job['mode'] === 'preview');
+            }
+
+            return ['status' => 200];
         }
         if ($job['kind'] === 'tus-retry') {
             config(['resumable-upload.enabled' => true, 'resumable-upload.allow_plaintext' => true,
@@ -272,6 +292,31 @@ pass('unmodified candidate gate rejects PostgreSQL even in testing');
 config(['encrypted-sharing.test_candidate' => false]);
 check(Artisan::call('migrate', ['--force' => true]) === 0, 'Migration failed: '.Artisan::output());
 pass('complete application migrations on fresh private cluster');
+
+// Plain link preview, download and accepted copy compete for the same final
+// permit through the actual production actions in separate PostgreSQL sessions.
+$plainOwner = User::factory()->create();
+$plainRecipient = User::factory()->create();
+$plainSource = TelegramConnection::factory()->connected()->create(['user_id' => $plainOwner->id, 'encryption_mode' => 'none']);
+$plainDestination = TelegramConnection::factory()->connected()->create(['user_id' => $plainRecipient->id, 'encryption_mode' => 'none']);
+$plainFile = File::factory()->uploaded()->create(['user_id' => $plainOwner->id, 'telegram_connection_id' => $plainSource->id,
+    'telegram_account_id' => $plainSource->telegram_account_id, 'name' => 'fixture.txt', 'mime_type' => 'text/plain',
+    'file_type' => 'text', 'size' => 7, 'checksum' => hash('sha256', 'content')]);
+$plainPath = 'telegram-download/plain-race-fixture';
+check(Storage::disk('local')->put($plainPath, 'content'), 'Could not create isolated ready file.');
+FileOperation::factory()->create(['user_id' => $plainOwner->id, 'file_id' => $plainFile->id,
+    'operation' => 'download', 'status' => 'completed', 'metadata' => ['downloaded_path' => $plainPath, 'expires_at' => now()->addMinutes(15)->toIso8601String()]]);
+$plainShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData([
+    'name' => 'race', 'audience' => 'link', 'permission' => 'downloader', 'kind' => 'files', 'file_ids' => [$plainFile->id], 'download_limit' => 1,
+]));
+$plainJob = ['kind' => 'plain-share-transfer', 'token' => basename($plainShare['url']), 'file' => $plainFile->id,
+    'recipient' => $plainRecipient->id, 'destination' => $plainDestination->id, 'request' => uuid()];
+check(race(array_map(fn ($mode) => [...$plainJob, 'mode' => $mode], ['preview', 'download', 'copy']),
+    fn () => User::query()->whereKey($plainOwner->id)->lockForUpdate()->first()) === [200, 403, 403], 'Plain share transfer race exceeded quota.');
+check((int) DB::table('file_shares')->where('id', $plainShare['id'])->value('download_count') === 1
+    && DB::table('file_share_events')->where('file_share_id', $plainShare['id'])->whereIn('event', ['preview', 'download', 'save_requested'])->count() === 1,
+    'Plain share permit or audit count differs.');
+pass('plain share last permit: preview, download and accepted copy race atomically, one charge and audit');
 
 $owner = User::factory()->create();
 $recipient = User::factory()->create();
@@ -485,7 +530,7 @@ pass('real device revocation blocks waiting contact rotation');
 // Real action races with independent PostgreSQL sessions; no HTTP or Telegram.
 config(['resumable-upload.allow_plaintext' => true, 'resumable-upload.max_global_bytes' => 10]);
 $private = $root.'/storage/app/private';
-check(mkdir($private, 0700, true), 'Cannot create private fixture spool root.');
+check(is_dir($private) || mkdir($private, 0700, true), 'Cannot create private fixture spool root.');
 check(config('filesystems.disks.local.root') === $private, 'Unexpected local storage path.');
 $tusJobs = [];
 for ($i = 0; $i < 2; $i++) {

@@ -1294,5 +1294,11 @@
   "no_reply": "بدون پاسخ",
   "unavailable": "در دسترس نیست",
   "TCP retransmissions": "ارسال مجدد TCP",
-  "Host-wide counter delta during this probe, not proxy-specific loss. Gateway ICMP may be blocked.": "تغییر شمارنده کل میزبان در طول آزمایش؛ نه اتلاف بسته مختص پروکسی. ممکن است ICMP دروازه مسدود باشد."
+  "Host-wide counter delta during this probe, not proxy-specific loss. Gateway ICMP may be blocked.": "تغییر شمارنده کل میزبان در طول آزمایش؛ نه اتلاف بسته مختص پروکسی. ممکن است ICMP دروازه مسدود باشد.",
+  "Refresh remaining transfers": "تازه‌سازی تعداد انتقال‌های باقی‌مانده",
+  "Could not refresh the transfer limit. Try again.": "تازه‌سازی محدودیت انتقال ممکن نبود. دوباره تلاش کنید.",
+  "Transfer limit reached.": "سهمیه انتقال به پایان رسیده است.",
+  "Transfer requested. Refresh the remaining limit after delivery.": "درخواست انتقال ثبت شد. پس از دریافت، سهمیه باقی‌مانده را تازه‌سازی کنید.",
+  "Preparation and status checks are free. A transfer is counted when delivery is authorized or a library copy is accepted, even if delivery later fails or is interrupted.": "آماده‌سازی و بررسی وضعیت از سهمیه کم نمی‌کنند. هنگام تأیید تحویل یا پذیرش کپی در کتابخانه، یک انتقال محاسبه می‌شود؛ حتی اگر دریافت بعداً ناموفق یا قطع شود.",
+  "Preview is not copy protection. Recipients can retain received content. Revocation does not recall existing copies or interrupt an already authorized response.": "پیش‌نمایش مانع کپی نیست. گیرندگان می‌توانند محتوای دریافت‌شده را نگه دارند. لغو دسترسی نسخه‌های قبلی را بازپس نمی‌گیرد و پاسخ تأییدشده را متوقف نمی‌کند."
 }

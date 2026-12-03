@@ -89,6 +89,8 @@ async function copy(): Promise<void> {
                     <label class="grid gap-1 text-sm">{{ t('Transfer limit') }}<Input :model-value="form.download_limit ?? ''" type="number" min="1" max="100000" :placeholder="t('Unlimited')" @update:model-value="value => form.download_limit = value === '' ? null : Number(value)" /></label>
                 </div>
                 <p class="text-muted-foreground text-xs">{{ t('Leave expiration or transfer limit empty for no limit. Previews count as transfers.') }}</p>
+                <p class="text-muted-foreground text-xs">{{ t('Preparation and status checks are free. A transfer is counted when delivery is authorized or a library copy is accepted, even if delivery later fails or is interrupted.') }}</p>
+                <p class="text-muted-foreground text-xs">{{ t('Preview is not copy protection. Recipients can retain received content. Revocation does not recall existing copies or interrupt an already authorized response.') }}</p>
                 <label class="grid gap-1 text-sm">{{ t('Password') }}<Input v-model="form.password" type="password" minlength="8" maxlength="72" autocomplete="new-password" :placeholder="editing?.password_protected ? t('Keep existing password') : t('Optional password')" :disabled="form.clear_password" /></label>
                 <label v-if="editing?.password_protected" class="flex gap-2 text-sm"><input v-model="form.clear_password" type="checkbox" @change="form.password = ''" />{{ t('Remove password') }}</label>
                 <p v-if="form.hasErrors" role="alert" class="text-sm text-destructive">{{ Object.values(form.errors).join(' ') }}</p>

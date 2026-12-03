@@ -132,6 +132,15 @@ class AccessFileShare
         return ['files' => $files, 'folders' => $folders, 'directory' => $directory, 'root_id' => $share->directory_id];
     }
 
+    /** A read-only snapshot, including exhausted shares. Never reserves a transfer. */
+    public function quota(string $token, Request $request): array
+    {
+        $share = $this->resolve($token);
+        abort_unless($this->authorized($share, $request), 403);
+
+        return ['remaining' => $share->download_limit === null ? null : max(0, $share->download_limit - $share->download_count)];
+    }
+
     public function status(string $token, Request $request, int $id): array
     {
         $share = $this->resolve($token);
