@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createTusIngress, identifyTusSource, sameTusScope, TUS_CHUNK_BYTES, TusIngressError } from '../../resources/js/lib/tusIngress.ts';
+import { createTusIngress, identifyTusSource, sameTusScope, TUS_CHUNK_BYTES, TusIngressError, takeRegisteredTusSource } from '../../resources/js/lib/tusIngress.ts';
 
 const id = '4a8292cc-7ff8-4a46-9550-a97d408942e7';
 const scope = {instance:'a'.repeat(64),account:'b'.repeat(64)};
@@ -155,4 +155,20 @@ test('capacity retry honors a bounded delay, reconciles HEAD and never repeats r
     await client().resume(receipt,source,signal(),()=>{},until=>waits.push(until));
     assert.deepEqual(calls,['HEAD','PATCH','HEAD','PATCH']);
     assert.equal(typeof waits[0],'number');assert.equal(waits[1],null);
+});
+
+test('registered source proof is exact, scoped and one-use; no proof for arbitrary blobs or failed registration', async t=>{
+    const bytes=Buffer.alloc(80,19);bytes.write('ROXIF001');
+    bytes.writeBigUInt64BE(0n,40);bytes.writeBigUInt64BE(7n,48);bytes.writeUInt32BE(TUS_CHUNK_BYTES,56);bytes.writeUInt32BE(0,60);
+    const source=new Blob([bytes]);
+    t.mock.method(globalThis,'fetch',async()=>response(201,{Location:'/files/tus/'+id,'Upload-Offset':'0'}));
+    const receipt=await client().create(source,{...destination,mode:'contents'},signal());
+    assert.equal(takeRegisteredTusSource(receipt,new Blob([bytes])),false);
+    assert.equal(takeRegisteredTusSource({...receipt,scope:{...scope,account:'c'.repeat(64)}},source),false);
+    assert.equal(takeRegisteredTusSource({...receipt,sha256:'c'.repeat(64)},source),false);
+    assert.equal(takeRegisteredTusSource(receipt,source),true);
+    assert.equal(takeRegisteredTusSource(receipt,source),false);
+    globalThis.fetch.mock.mockImplementation(async()=>response(503,{}));
+    await assert.rejects(client().create(source,{...destination,mode:'contents'},signal()));
+    assert.equal(takeRegisteredTusSource(receipt,source),false);
 });

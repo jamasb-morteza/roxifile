@@ -126,6 +126,8 @@ for(const [kind,binary] of [['chromium',process.env.CHROME_BIN],['firefox',proce
             const a=await browser.tab();
             const call=(evaluate,name,...args)=>evaluate("(async()=>{const f=await import('/tests/frontend/tusAuditFixture.mjs');return await f["+JSON.stringify(name)+"]("+args.map(arg=>JSON.stringify(arg)).join(',')+");})()");
             await call(a,'initializeAccount').then(()=>{});
+            const checksum=await call(a,'checksumAudit',createHash('sha256').update(Buffer.alloc(8*MiB,91)).digest('hex'));
+            assert.deepEqual(checksum,{created:3,terminated:3,abort:true,scopeRevocation:true,fallback:true});
             const evidence=[];
             for(const size of sizes){
                 const hash=createHash('sha256');const chunk=Buffer.alloc(MiB,97);
@@ -138,6 +140,7 @@ for(const [kind,binary] of [['chromium',process.env.CHROME_BIN],['firefox',proce
                 peak=Math.max(peak,browserRss(browser.pid));
                 assert.equal(result.shaVerified,true);
                 assert.equal(result.storage,size>32?'OPFS':'IndexedDB');
+                assert.equal(result.usesPersistedSnapshot,size>32);
                 assert.equal(result.offset,result.ciphertextBytes);
                 assert.ok(result.maxChunk<=MiB);
                 evidence.push({...result,baselineRssMiB:before,peakRssMiB:peak,rssDeltaMiB:peak-before});

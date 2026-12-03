@@ -300,6 +300,24 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
         assert.equal(protectedRow.bytes.subarray(0,64).toString('base64'),protectedRow.meta.encryption_header);
         assert.equal(requests.filter(r=>r.method==='POST'&&r.id===protectedRow.id).length,1);
 
+        // Large protected upload adopts the verified recovery snapshot and
+        // releases its duplicate staging file before the first PATCH.
+        holdProtected=true;
+        const knownProtected=new Set([...rows.keys()]);
+        const stagingNames="(async()=>{const root=await navigator.storage.getDirectory();const names=[];for await(const entry of root.values())if(entry.name.startsWith('roxifile-transfer-'))names.push(entry.name);return names.sort();})()";
+        const previousStaging=await evaluate(stagingNames);
+        await evaluate("window.selectFiles([['large-private.bin',34603009,49]])");
+        await waitNode(()=>[...rows.values()].some(r=>r.encrypted&&!knownProtected.has(r.id)&&r.received===chunk));
+        const largeRow=[...rows.values()].find(r=>r.encrypted&&!knownProtected.has(r.id));
+        await click(largeRow.id,'Pause browser upload');
+        // A prior abrupt navigation may leave old generic staging files.
+        // This upload must not retain an additional duplicate.
+        assert.deepEqual(await evaluate(stagingNames),previousStaging);
+        assert.equal(await evaluate("(async()=>{const root=await navigator.storage.getDirectory();const dir=await (await root.getDirectoryHandle('roxifile-tus-recovery-v1')).getDirectoryHandle("+JSON.stringify(scope.instance+'-'+scope.account)+");const names=[];for await(const entry of dir.values())names.push(entry.name);return names.filter(name=>name.startsWith("+JSON.stringify(largeRow.id+'-')+")).length;})()"),1);
+        await click(largeRow.id,'Cancel transfer');await click(largeRow.id,'Confirm cancellation');
+        await waitNode(()=>!rows.has(largeRow.id));
+        holdProtected=false;
+
         mode='legacy';await open();
         const count=requests.filter(r=>r.method==='POST').length;
         await evaluate("window.selectFiles([['legacy.txt',3,47]])");

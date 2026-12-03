@@ -1,5 +1,5 @@
 import { validScope, type OfflineScope } from './browserStorageAccount.ts';
-import { sha256OfflineFile } from './offlineSha256.ts';
+import { sha256TusFile } from './tusChecksum.ts';
 import { encryptedSize, type MetadataEnvelope } from './contentsEncryption.ts';
 
 export const TUS_CHUNK_BYTES = 1024 * 1024;
@@ -21,6 +21,18 @@ export type TusReceipt = TusSource & {
     scope: TusScope;
     expiresAt?: string;
 };
+// A one-use, in-memory proof for the exact immutable Blob snapshot whose
+// complete digest was accepted by encrypted registration. No persisted cache,
+// filenames, or size/mtime shortcuts; resume always verifies the full source.
+const registeredSources = new WeakMap<Blob,TusReceipt>();
+export function takeRegisteredTusSource(receipt: TusReceipt, source: Blob): boolean {
+    const known = registeredSources.get(source);
+    if (!known || !receipt.encrypted || known.id !== receipt.id ||
+        known.length !== receipt.length || known.sha256 !== receipt.sha256 ||
+        !sameTusScope(known.scope,receipt.scope)) return false;
+    registeredSources.delete(source);
+    return true;
+}
 type Context = {
     scope: TusScope;
     cookie: () => string;
@@ -77,16 +89,16 @@ export function validTusReceipt(value: unknown): value is TusReceipt {
         (r.expiresAt === undefined || (typeof r.expiresAt === 'string' && Number.isFinite(Date.parse(r.expiresAt))));
 }
 
-export async function identifyTusSource(source: Blob, check: () => void): Promise<TusSource> {
+export async function identifyTusSource(source: Blob, check: () => void, signal?: AbortSignal): Promise<TusSource> {
     if (!Number.isSafeInteger(source.size) || source.size <= 0) throw new Error('A nonempty upload source is required');
-    return { length: source.size, sha256: await sha256OfflineFile(source, check) };
+    return { length: source.size, sha256: await sha256TusFile(source, check, signal) };
 }
 
 // Always hash the complete selected source. Names, timestamps and size alone
 // cannot establish identity; for protected uploads this is the ciphertext.
-export async function verifyTusSource(receipt: TusSource, source: Blob, check: () => void): Promise<void> {
+export async function verifyTusSource(receipt: TusSource, source: Blob, check: () => void, signal?: AbortSignal): Promise<void> {
     if (source.size !== receipt.length || !digest.test(receipt.sha256)) throw new Error('Upload source does not match');
-    const actual = await identifyTusSource(source, check);
+    const actual = await identifyTusSource(source, check, signal);
     if (actual.sha256 !== receipt.sha256) throw new Error('Upload source does not match');
 }
 
@@ -135,7 +147,7 @@ export function createTusIngress(context: Context) {
         if (running) throw new Error('Upload client is busy');
         running = true;
         try {
-            const identity = await identifyTusSource(source, () => check(signal));
+            const identity = await identifyTusSource(source, () => check(signal), signal);
             const encrypted = destination.mode !== 'none';
             let response: Response;
             if (encrypted) {
@@ -162,7 +174,9 @@ export function createTusIngress(context: Context) {
             if (location !== receiptPath(id) || response.headers.get('Tus-Resumable') !== '1.0.0' || numericHeader(response,'Upload-Offset') !== 0) throw new Error('Invalid upload registration');
             const expires = response.headers.get('Upload-Expires');
             const expiresAt = expires && Number.isFinite(Date.parse(expires)) ? new Date(expires).toISOString() : undefined;
-            return { ...identity, id, encrypted, scope: { ...scope }, ...(expiresAt ? {expiresAt} : {}) };
+            const receipt: TusReceipt = { ...identity, id, encrypted, scope: { ...scope }, ...(expiresAt ? {expiresAt} : {}) };
+            if (encrypted) registeredSources.set(source,{...receipt,scope:{...scope}});
+            return receipt;
         } finally { running = false; }
     }
     async function resume(receipt: TusReceipt, source: Blob, signal: AbortSignal, progress: (offset: number) => void = () => {}, waiting?: (until: number | null) => void): Promise<void> {
@@ -171,7 +185,7 @@ export function createTusIngress(context: Context) {
         running = true;
         try {
             if (receipt.encrypted) await tusCiphertextHeader(source);
-            await verifyTusSource(receipt, source, () => check(signal));
+            await verifyTusSource(receipt, source, () => check(signal), signal);
             let offset = await head(receipt, signal);
             progress(offset);
             let conflicts = 0;

@@ -1,5 +1,5 @@
 import { validScope, verifyAuthenticatedScope, type OfflineScope } from './browserStorageAccount.ts';
-import { sameTusScope, tusCiphertextHeader, validTusReceipt, verifyTusSource, type TusReceipt } from './tusIngress.ts';
+import { sameTusScope, takeRegisteredTusSource, tusCiphertextHeader, validTusReceipt, verifyTusSource, type TusReceipt } from './tusIngress.ts';
 
 const database = 'roxifile-tus-recovery-v1';
 const key = (scope: OfflineScope, id: string) => scope.instance + ':' + scope.account + ':' + id;
@@ -87,7 +87,12 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
             if (ciphertext) {
                 if (!receipt.encrypted) throw new Error('Plaintext source persistence is not allowed');
                 await tusCiphertextHeader(ciphertext);
-                await verifyTusSource(receipt,ciphertext,() => guard(signal));
+                if (ciphertext.size !== receipt.length) throw new Error('Upload source does not match');
+                // Only an exact, just-registered immutable ciphertext Blob
+                // may reuse its already-completed pre-copy verification.
+                // All other sources are fully verified before persistence.
+                if (ciphertext.size <= OPFS_THRESHOLD || !takeRegisteredTusSource(receipt,ciphertext))
+                    await verifyTusSource(receipt,ciphertext,() => guard(signal),signal);
             }
             const previous = await read(receipt,signal);
             // Do not overwrite another tab's retained exact ciphertext with a
@@ -97,6 +102,7 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
             if (previous && !ciphertext) return;
             const safe = projectReceipt(receipt,bound);
             const row: Stored = { key:key(bound,receipt.id), receipt:safe };
+            let persistedSource: Blob | undefined;
             if (ciphertext && ciphertext.size > OPFS_THRESHOLD) {
                 // Large ciphertext uses a new private file, then an atomic IDB
                 // pointer. No large ArrayBuffer and no plaintext persistence.
@@ -117,14 +123,19 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
                         guard(signal);
                         await writer.close();
                     } catch (error) { await writer.abort().catch(()=>{}); throw error; }
-                    await verifyTusSource(receipt,await handle.getFile(),() => guard(signal));
+                    const snapshot = await handle.getFile();
+                    await tusCiphertextHeader(snapshot);
+                    await verifyTusSource(receipt,snapshot,() => guard(signal),signal);
+                    persistedSource = snapshot;
                     row.privateFile = name;
                 } catch (error) { await removePrivate(name); throw error; }
-            } else if (ciphertext) row.ciphertext = ciphertext;
+            } else if (ciphertext) { row.ciphertext = ciphertext; persistedSource = ciphertext; }
             // Do not remove a newly written file on an ambiguous transaction
             // outcome: it may be referenced. A later scoped orphan sweep handles it.
             await transaction('readwrite',store => store.put(row),signal);
             if (belongsTo(previous?.privateFile,receipt.id)) await removePrivate(previous.privateFile);
+            guard(signal);
+            return persistedSource;
         },signal);
     }
     async function list(): Promise<TusReceipt[]> {
@@ -161,7 +172,7 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
             }
             if (!ciphertext) return undefined;
             await tusCiphertextHeader(ciphertext);
-            await verifyTusSource(receipt,ciphertext,() => guard(signal));
+            await verifyTusSource(receipt,ciphertext,() => guard(signal),signal);
             guard(signal);
             return ciphertext;
         },signal);

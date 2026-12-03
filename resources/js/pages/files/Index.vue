@@ -1450,7 +1450,18 @@ async function runTusCard(card: UploadCard): Promise<void> {
                 // ciphertext copy. Exact source reselection remains required
                 // if that copy cannot be committed.
                 await recovery.save(receipt);
-                if (receipt.encrypted) await recovery.save(receipt,source,signal);
+                if (receipt.encrypted) {
+                    const persisted = await recovery.save(receipt,source,signal);
+                    if (persisted && persisted !== source) {
+                        // Only switch after the verified OPFS pointer commits.
+                        // Release the duplicate staging file before network upload.
+                        checkUploadScope(uploadScope!);
+                        const oldStage = row.staged;
+                        row = {...row,source:persisted,staged:undefined};
+                        patchLocalTus(receiptId,{source:persisted,staged:undefined});
+                        await oldStage?.dispose();
+                    }
+                }
             } catch {
                 if (!signal.aborted) {
                     patchLocalTus(receiptId,{error:'Browser upload recovery storage unavailable'});

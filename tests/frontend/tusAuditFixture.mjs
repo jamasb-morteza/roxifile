@@ -2,6 +2,8 @@
 import { createTusRecovery } from '../../resources/js/lib/tusRecovery.ts';
 import { createTusIngress, identifyTusSource, withTusReceiptLock, TusIngressError } from '../../resources/js/lib/tusIngress.ts';
 import { encryptFile, decryptFileStream } from '../../resources/js/lib/contentsEncryption.ts';
+import { sha256TusFile } from '../../resources/js/lib/tusChecksum.ts';
+import { sha256OfflineFile } from '../../resources/js/lib/offlineSha256.ts';
 import { claimTusNotice } from '../../resources/js/lib/tusNotifications.ts';
 
 const MiB = 1024 * 1024;
@@ -86,10 +88,26 @@ export async function benchmark(sizeMiB,expectedHash) {
         await writer.close();
         const source=await handle.getFile();
         staged=await measure('encryptMs',()=>encryptFile(source,key,ctx));
-        const identity=await measure('hashMs',()=>identifyTusSource(staged.file,check));
-        receipt={id:crypto.randomUUID(),scope,encrypted:true,...identity};
+        const baseline=await measure('mainThreadHashMs',()=>sha256OfflineFile(staged.file,check));
+        const id=crypto.randomUUID();
+        const originalFetch=globalThis.fetch;
+        // Real registration client with an isolated, synthetic server reply.
+        // This exercises the same one-use source proof as the File Manager.
+        globalThis.fetch=async (url,options)=>{
+            ok(url==='/files/tus/register'&&options.method==='POST','unexpected registration');
+            const body=JSON.parse(options.body);
+            ok(body.expected_sha256===baseline&&body.length===staged.file.size,'registration identity mismatch');
+            return new Response(null,{status:201,headers:{'Tus-Resumable':'1.0.0','Location':'/files/tus/'+id,'Upload-Offset':'0'}});
+        };
+        try {
+            receipt=await measure('hashMs',()=>createTusIngress({scope,cookie:()=>'',check}).create(staged.file,
+                {connectionId:ctx.connectionId,directoryId:null,filename:'fixture.bin',mode:'contents'},new AbortController().signal));
+        } finally {globalThis.fetch=originalFetch;}
+        ok(receipt.sha256===baseline,'worker and main-thread digests differ');
         const recovery=store();
-        await measure('saveMs',async()=>{await recovery.save(receipt);await recovery.save(receipt,staged.file);});
+        const persisted=await measure('saveMs',async()=>{await recovery.save(receipt);return recovery.save(receipt,staged.file);});
+        ok(persisted&&persisted.size===receipt.length,'missing verified saved snapshot');
+        results.usesPersistedSnapshot=persisted!==staged.file;
         const row=(await rawRows()).find(row=>row.receipt.id===receipt.id);
         ok(row&&!('secret' in row.receipt),'invalid recovery row');
         results.storage=row.privateFile?'OPFS':'IndexedDB';
@@ -167,6 +185,11 @@ export async function seedSecurity() {
         try {await rejects(()=>store().save(large,big.file),e=>String(e).includes('quota'));}
         finally {Object.defineProperty(navigator.storage,'estimate',{configurable:true,value:originalEstimate});}
         ok(!!await store().source(large),'quota failure lost previous source');
+        // A structurally valid but wrong candidate must not replace the
+        // original receipt after the provisional OPFS copy is written.
+        const bad=new Blob([big.file.slice(0,100),new Uint8Array([0,1,2,3]),big.file.slice(104)]);
+        await rejects(()=>store().save(large,bad),e=>String(e).includes('does not match'));
+        ok(!!await store().source(large),'bad candidate lost prior source');
         // Interrupt waiting for the storage lock, preserving the original row.
         const cancel=new AbortController();
         await navigator.locks.request(lockName,async()=>{
@@ -243,4 +266,33 @@ export async function cleanup(receipt){
     const files=[];for await(const file of dir.values())files.push(file.name);
     ok(files.length===0,'private recovery files left');
     return true;
+}
+
+export async function checksumAudit(expected){
+    const original=globalThis.Worker;
+    let created=0,terminated=0;
+    class CountingWorker extends original {
+        constructor(...args){super(...args);created++;}
+        terminate(){terminated++;super.terminate();}
+    }
+    const source=new Blob([new Uint8Array(8*MiB).fill(91)]);
+    globalThis.Worker=CountingWorker;
+    try {
+        ok(await sha256TusFile(source,check)===expected,'worker digest mismatch');
+        ok(created===1&&terminated===1,'worker was not used/terminated');
+        const abort=new AbortController();
+        const pending=sha256TusFile(source,check,abort.signal);
+        abort.abort();
+        await rejects(()=>pending,e=>e.name==='AbortError');
+        let guards=0;
+        await rejects(()=>sha256TusFile(source,()=>{if(++guards===4)throw Error('scope revoked');}),e=>String(e).includes('scope revoked'));
+        ok(created===3&&terminated===3,'worker leak after abort or scope change');
+        // No worker: fallback must still hash all bytes.
+        globalThis.Worker=undefined;
+        ok(await sha256TusFile(source,check)===expected,'fallback digest mismatch');
+        // Constructor rejection also falls back without weakening verification.
+        globalThis.Worker=class {constructor(){throw Error('worker blocked');}};
+        ok(await sha256TusFile(source,check)===expected,'blocked worker fallback mismatch');
+        return {created,terminated,abort:true,scopeRevocation:true,fallback:true};
+    } finally {globalThis.Worker=original;}
 }
