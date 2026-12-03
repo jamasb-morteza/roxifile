@@ -28,3 +28,14 @@ test('retry and finalization do not promise a completion time', () => {
         assert.equal(metrics.etaSeconds, null);
     }
 });
+
+test('out-of-order ACK rates use unique total bytes, not cursor jumps',()=>{
+    const tracker=createTusTransferMetrics();
+    tracker.update([{...row,total_acknowledged:1500}],1000);
+    const later=tracker.update([{...row,received:5000,acknowledged:1000,total_acknowledged:3000}],6000).get('a');
+    assert.equal(later.telegramRate,300);assert.equal(later.backlog,2000);
+    // Folding already-acknowledged parts must not count them a second time.
+    const folded=tracker.update([{...row,received:5000,acknowledged:3000,total_acknowledged:3000}],11000).get('a');
+    assert.equal(folded.telegramRate,150);
+    assert.equal(tracker.update([{...row,generation:2,total_acknowledged:0,acknowledged:0}],16000).get('a').telegramRate,null);
+});

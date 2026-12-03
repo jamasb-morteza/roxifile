@@ -141,3 +141,18 @@ test('pause aborts only browser ingress and a new signal resumes from HEAD', asy
     assert.deepEqual(calls,['HEAD','PATCH','HEAD','PATCH']);
     assert.equal(committed,source.size);
 });
+
+test('capacity retry honors a bounded delay, reconciles HEAD and never repeats registration', async t=>{
+    const source=new Blob(['hello']);
+    const receipt={id,scope,encrypted:false,...await identifyTusSource(source,()=>{})};
+    let patch=0,committed=0;const calls=[],waits=[];
+    t.mock.method(globalThis,'fetch',async(_,o)=>{
+        calls.push(o.method);
+        if(o.method==='HEAD')return response(204,{'Upload-Length':'5','Upload-Offset':String(committed)});
+        if(++patch===1)return response(503,{'Retry-After':'0'});
+        committed=5;return response(204,{'Upload-Offset':'5'});
+    });
+    await client().resume(receipt,source,signal(),()=>{},until=>waits.push(until));
+    assert.deepEqual(calls,['HEAD','PATCH','HEAD','PATCH']);
+    assert.equal(typeof waits[0],'number');assert.equal(waits[1],null);
+});

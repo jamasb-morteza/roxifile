@@ -164,22 +164,31 @@ final class ManageResumableUpload
         });
     }
 
-    public function terminate(User $user, string $id): void
+    public function terminate(User $user, string $id, ?string $intent = null): string
     {
-        DB::transaction(function () use ($user, $id): void {
+        $outcome = DB::transaction(function () use ($user, $id, $intent): string {
             $this->lockUser($user);
             $upload = ResumableUpload::query()->where('user_id', $user->id)->lockForUpdate()->findOrFail($id);
             if ($upload->hasConfirmedPublication()) {
-                // DELETE terminates the tus receipt, never the published file.
+                // A stale cancel must not clear an already-published receipt.
+                abort_if($intent === 'cancel', 409, 'Transfer already published.');
                 abort_if($upload->telegram_lease_expires_at?->gt(now()), 409, 'Publication lease is still active.');
                 $this->purgeLocked($upload, forgetReceipt: true);
 
-                return;
+                return 'cleared';
             }
-            abort_if($upload->publication_started_at !== null, 409, 'Publication requires reconciliation.');
+            abort_if($intent === 'clear' || $upload->publication_started_at !== null, 409, 'Publication requires reconciliation.');
             $upload->update(['state' => 'retiring']);
+
+            return 'cancelled';
         });
-        $this->purge($id);
+        if ($outcome === 'cancelled') {
+            $this->purge($id);
+        }
+
+        // Logical cancellation is committed, even if an active worker lease
+        // defers physical spool retirement. No publication can now start.
+        return $outcome;
     }
 
     /** Retire abandoned reservations and release successful spools, even with ingress disabled. */

@@ -8,7 +8,7 @@ import path from 'node:path';
 
 test('TUS recovery retains exact ciphertext across reload and isolates account and server scope', {
     skip: !process.env.CHROME_BIN,
-    timeout: 60000,
+    timeout: 120000,
 }, async () => {
     const { createServer } = await import('vite');
     const root = path.resolve(import.meta.dirname, '../..');
@@ -24,7 +24,7 @@ test('TUS recovery retains exact ciphertext across reload and isolates account a
                     res.setHeader('Content-Type','text/html');
                     res.end(await server.transformIndexHtml(req.url,`<!doctype html><html><body><script type="module">
                         import { createTusRecovery } from '/resources/js/lib/tusRecovery.ts';
-                        import { createTusIngress, identifyTusSource } from '/resources/js/lib/tusIngress.ts';
+                        import { createTusIngress, identifyTusSource, withTusReceiptLock, TusIngressError } from '/resources/js/lib/tusIngress.ts';
                         import { encryptFile, decryptFile } from '/resources/js/lib/contentsEncryption.ts';
                         const scope={instance:'a'.repeat(64),account:'b'.repeat(64)};
                         const other={instance:scope.instance,account:'c'.repeat(64)};
@@ -97,6 +97,26 @@ test('TUS recovery retains exact ciphertext across reload and isolates account a
                             await recovery().remove(receipt);
                             return {rejected,count,foreign,serverCount,plaintextRejected,remaining:(await recovery().list()).length};
                         };
+                        window.largeRecovery=async()=>{
+                            const staged=await encryptFile(new Blob([new Uint8Array(33*1024*1024).fill(27)]),key,ctx);
+                            const receipt={id,scope,encrypted:true,...await identifyTusSource(staged.file,()=>{})};
+                            const store=recovery();
+                            await store.save(receipt,staged.file);
+                            await staged.dispose();
+                            const dir=await (await (await navigator.storage.getDirectory()).getDirectoryHandle('roxifile-tus-recovery-v1')).getDirectoryHandle(scope.instance+'-'+scope.account);
+                            const files=[];for await(const entry of dir.values())files.push(entry.name);
+                            const bytes=await store.source(receipt);
+                            const verified=(await identifyTusSource(bytes,()=>{})).sha256===receipt.sha256;
+                            await store.save(receipt); // metadata-only save must not overwrite exact source
+                            const retained=!!await store.source(receipt);
+                            let collision=false;
+                            await withTusReceiptLock(scope.account,id,new AbortController().signal,async()=>{
+                                try {await withTusReceiptLock(scope.account,id,new AbortController().signal,async()=>{});}catch(e){collision=e instanceof TusIngressError&&e.status===423;}
+                            });
+                            await store.remove(receipt);
+                            const after=[];for await(const entry of dir.values())after.push(entry.name);
+                            return {files:files.length,verified,retained,collision,remaining:after.length};
+                        };
                         window.ready=true;
                     </script></body></html>`));
                 });
@@ -132,7 +152,7 @@ test('TUS recovery retains exact ciphertext across reload and isolates account a
         function send(method, params = {}, sessionId) {
             return new Promise((resolve, reject) => {
                 const id = ++sequence;
-                const timer = setTimeout(() => { pending.delete(id); reject(new Error(method + ' timed out')); }, 10000);
+                const timer = setTimeout(() => { pending.delete(id); reject(new Error(method + ' timed out')); }, 45000);
                 pending.set(id, response => {
                     clearTimeout(timer);
                     if (response.error) reject(new Error(response.error.message));
@@ -160,8 +180,9 @@ test('TUS recovery retains exact ciphertext across reload and isolates account a
         await send('Page.navigate',{url},sessionId);
         await waitFor('window.ready === true');
         assert.equal(await evaluate('window.seed()'),2);
+        const beforeReload = await evaluate('performance.timeOrigin');
         await send('Page.reload',{},sessionId);
-        await waitFor('window.ready === true');
+        await waitFor('performance.timeOrigin !== ' + beforeReload + ' && typeof window.recover === "function" && window.ready === true');
         const result=await evaluate('window.recover()');
         assert.equal(result.text,'private original bytes');
         assert.equal(result.rows,2);
@@ -170,6 +191,7 @@ test('TUS recovery retains exact ciphertext across reload and isolates account a
         assert.deepEqual(result.methods,['HEAD','PATCH']);
         assert.equal(result.plainSource,false);
         assert.deepEqual(await evaluate('window.isolation()'),{rejected:true,count:0,foreign:true,serverCount:0,plaintextRejected:true,remaining:1});
+        assert.deepEqual(await evaluate('window.largeRecovery()'),{files:1,verified:true,retained:true,collision:true,remaining:0});
     } finally {
         socket?.close();
         if (chrome && chrome.exitCode === null) {

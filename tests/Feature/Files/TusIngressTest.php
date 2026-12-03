@@ -165,6 +165,63 @@ class TusIngressTest extends TestCase
         $this->terminate($url)->assertNoContent();
     }
 
+    public function test_transfer_list_is_owner_scoped_redacted_and_feature_gated(): void
+    {
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcd')->assertNoContent();
+        $row = ResumableUpload::query()->sole();
+        $list = fn () => $this->getJson('/files/tus', ['Tus-Resumable' => '1.0.0']);
+        $list()->assertOk()->assertHeader('Cache-Control', 'no-store, private')
+            ->assertExactJson(['transfers' => [[
+                'id' => $row->id, 'name' => 'fixture.bin', 'encrypted' => false,
+                'length' => 8, 'received' => 4, 'acknowledged' => 0,
+                'total_acknowledged' => 0, 'parallel' => null, 'publication_confirmed' => false,
+                'retry_at' => null, 'actions' => ['retry' => false, 'cancel' => true, 'clear' => false],
+                'state' => 'receiving', 'telegram_state' => 'waiting', 'generation' => 1,
+                'expires_at' => $row->expires_at->toIso8601String(),
+            ]], 'truncated' => false]);
+        $this->actingAs(User::factory()->create());
+        $list()->assertOk()->assertExactJson(['transfers' => [], 'truncated' => false]);
+        $this->actingAs($this->owner);
+        config(['resumable-upload.enabled' => false]);
+        $list()->assertNotFound();
+        config(['resumable-upload.enabled' => true, 'resumable-upload.allow_plaintext' => false]);
+        $list()->assertOk()->assertJsonCount(0, 'transfers');
+        config(['resumable-upload.allow_plaintext' => true]);
+        $chat = $this->connection->chat_id;
+        $this->connection->update(['chat_id' => $chat + 1]);
+        $list()->assertOk()->assertJsonCount(0, 'transfers');
+        $this->connection->update(['chat_id' => $chat]);
+        $expiry = $row->expires_at;
+        $row->forceFill(['expires_at' => now()->subSecond()])->save();
+        $list()->assertOk()->assertJsonCount(0, 'transfers');
+        $row->forceFill(['expires_at' => $expiry])->save();
+        $this->getJson('/files/tus')->assertStatus(412);
+        $this->terminate($url)->assertNoContent();
+    }
+
+    public function test_transfer_list_never_returns_protected_metadata_or_transport_secrets(): void
+    {
+        config(['resumable-upload.allow_encrypted' => true]);
+        $this->connection->forceFill(['encryption_mode' => 'contents_and_metadata'])->save();
+        $row = ResumableUpload::factory()->create([
+            'telegram_connection_id' => $this->connection->id,
+            'filename' => 'sensitive-name', 'encryption_mode' => 'contents_and_metadata',
+            'upload_metadata' => 'secret', 'encryption_header' => 'secret-header',
+            'expected_sha256' => str_repeat('a', 64),
+        ]);
+        $row->forceFill(['telegram_file_id' => 12345, 'telegram_lease_token' => (string) Str::uuid()])->save();
+        $this->getJson('/files/tus', ['Tus-Resumable' => '1.0.0'])->assertOk()
+            ->assertExactJson(['transfers' => [[
+                'id' => $row->id, 'name' => null, 'encrypted' => true,
+                'length' => 1024, 'received' => 0, 'acknowledged' => 0,
+                'total_acknowledged' => 0, 'parallel' => null, 'publication_confirmed' => false,
+                'retry_at' => null, 'actions' => ['retry' => false, 'cancel' => true, 'clear' => false],
+                'state' => 'receiving', 'telegram_state' => 'waiting', 'generation' => 1,
+                'expires_at' => $row->expires_at->toIso8601String(),
+            ]], 'truncated' => false]);
+    }
+
     public function test_create_head_patch_resume_and_terminate(): void
     {
         $this->call('OPTIONS', '/files/tus')->assertNoContent()->assertHeader('Tus-Version', '1.0.0');

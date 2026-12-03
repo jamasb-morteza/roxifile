@@ -222,6 +222,7 @@ Route::middleware(['auth'])->group(function (): void {
 
     // ── Files ────────────────────────────────────────────────────────
     Route::prefix('files/tus')->name('files.tus.')->group(function (): void {
+        Route::get('/', [TusUploadController::class, 'index'])->middleware('throttle:30,1,tus-list')->name('index');
         Route::options('/', [TusUploadController::class, 'options'])->name('options');
         Route::options('{upload}', [TusUploadController::class, 'options'])->whereUuid('upload')->name('resource-options');
         Route::post('register', [TusUploadController::class, 'register'])->middleware('throttle:20,1,tus-create')->name('register');

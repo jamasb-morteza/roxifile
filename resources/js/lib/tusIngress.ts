@@ -19,12 +19,26 @@ export type TusReceipt = TusSource & {
     id: string;
     encrypted: boolean;
     scope: TusScope;
+    expiresAt?: string;
 };
 type Context = {
     scope: TusScope;
     cookie: () => string;
     check: () => void;
 };
+
+// Scope-bound, exclusive per-receipt ownership across tabs. The server's
+// HEAD and offset checks remain authoritative even for non-browser clients.
+export async function withTusReceiptLock<T>(scope: string, id: string, signal: AbortSignal, callback: () => Promise<T>): Promise<T> {
+    if (!/^[0-9a-f]{64}$/.test(scope) || !uuid.test(id)) throw new Error('Invalid transfer scope');
+    signal.throwIfAborted();
+    if (!globalThis.navigator?.locks) throw new Error('Transfer coordination unavailable');
+    return navigator.locks.request('roxifile-tus:' + scope + ':' + id, {ifAvailable:true}, async lock => {
+        signal.throwIfAborted();
+        if (!lock) throw new TusIngressError(423);
+        return callback();
+    });
+}
 
 export class TusIngressError extends Error {
     readonly status: number;
@@ -59,7 +73,8 @@ export function validTusReceipt(value: unknown): value is TusReceipt {
     return typeof r.id === 'string' && uuid.test(r.id) &&
         Number.isSafeInteger(r.length) && r.length > 0 &&
         typeof r.sha256 === 'string' && digest.test(r.sha256) &&
-        typeof r.encrypted === 'boolean' && validScope(r.scope);
+        typeof r.encrypted === 'boolean' && validScope(r.scope) &&
+        (r.expiresAt === undefined || (typeof r.expiresAt === 'string' && Number.isFinite(Date.parse(r.expiresAt))));
 }
 
 export async function identifyTusSource(source: Blob, check: () => void): Promise<TusSource> {
@@ -145,10 +160,12 @@ export function createTusIngress(context: Context) {
             const location = response.headers.get('Location') ?? '';
             const id = location.slice('/files/tus/'.length);
             if (location !== receiptPath(id) || response.headers.get('Tus-Resumable') !== '1.0.0' || numericHeader(response,'Upload-Offset') !== 0) throw new Error('Invalid upload registration');
-            return { ...identity, id, encrypted, scope: { ...scope } };
+            const expires = response.headers.get('Upload-Expires');
+            const expiresAt = expires && Number.isFinite(Date.parse(expires)) ? new Date(expires).toISOString() : undefined;
+            return { ...identity, id, encrypted, scope: { ...scope }, ...(expiresAt ? {expiresAt} : {}) };
         } finally { running = false; }
     }
-    async function resume(receipt: TusReceipt, source: Blob, signal: AbortSignal, progress: (offset: number) => void = () => {}): Promise<void> {
+    async function resume(receipt: TusReceipt, source: Blob, signal: AbortSignal, progress: (offset: number) => void = () => {}, waiting?: (until: number | null) => void): Promise<void> {
         if (running) throw new Error('Upload client is busy');
         if (!validTusReceipt(receipt) || !sameTusScope(receipt.scope, scope)) throw new Error('Upload account scope changed');
         running = true;
@@ -158,6 +175,7 @@ export function createTusIngress(context: Context) {
             let offset = await head(receipt, signal);
             progress(offset);
             let conflicts = 0;
+            let capacityRetries = 0;
             while (offset < receipt.length) {
                 check(signal);
                 const end = Math.min(offset + TUS_CHUNK_BYTES, receipt.length);
@@ -175,10 +193,31 @@ export function createTusIngress(context: Context) {
                     progress(offset);
                     continue;
                 }
+                if ((response.status === 503 || response.status === 429) && waiting && capacityRetries++ < 10) {
+                    const retry = response.headers.get('Retry-After');
+                    const seconds = retry && /^\d+$/.test(retry) ? Number(retry) : 3;
+                    const delay = Math.max(1000, Math.min(30000, seconds * 1000));
+                    waiting(Date.now() + delay);
+                    try {
+                        await new Promise<void>((resolve, reject) => {
+                            const abort = () => { clearTimeout(timer); signal.removeEventListener('abort',abort); reject(signal.reason); };
+                            const timer = setTimeout(() => { signal.removeEventListener('abort',abort); resolve(); },delay);
+                            signal.addEventListener('abort',abort,{once:true});
+                            if (signal.aborted) abort();
+                        });
+                        check(signal);
+                        const actual = await head(receipt,signal);
+                        if (actual < offset) throw new Error('Upload offset moved backwards');
+                        offset = actual;
+                        progress(offset);
+                    } finally { waiting(null); }
+                    continue;
+                }
                 if (response.status !== 204) throw new TusIngressError(response.status);
                 if (response.headers.get('Tus-Resumable') !== '1.0.0' || numericHeader(response,'Upload-Offset') !== end) throw new Error('Invalid upload acknowledgement');
                 offset = end;
                 conflicts = 0;
+                capacityRetries = 0;
                 progress(offset);
             }
             check(signal);

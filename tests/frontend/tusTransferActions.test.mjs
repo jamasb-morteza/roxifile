@@ -37,3 +37,14 @@ test('owner endpoints use empty requests, CSRF, same origin and require 204', as
     await assert.rejects(requestTusAction('../unsafe','retry','',signal));
     assert.equal(calls.length,2);
 });
+
+test('server action capabilities override stale client hints; DELETE intent/outcome are explicit',async t=>{
+    assert.deepEqual(tusActions({...row,actions:{retry:false,cancel:false,clear:false}}),[]);
+    assert.deepEqual(tusActions({...row,actions:{retry:true,cancel:false,clear:false}}),['retry']);
+    t.mock.method(globalThis,'fetch',async (_,options)=>{
+        assert.equal(options.headers['Roxi-Transfer-Action'],'cancel');
+        assert.equal(options.headers['X-Roxifile-Offline-Scope'],'a'.repeat(64));
+        return new Response(null,{status:204,headers:{'Roxi-Transfer-Outcome':'cancelled'}});
+    });
+    assert.equal(await requestTusAction(row.id,'cancel','',new AbortController().signal,'a'.repeat(64)),'cancelled');
+});

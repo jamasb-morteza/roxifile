@@ -136,6 +136,14 @@ class ListFilesController
             'saved_views' => fn () => $savedSearches->list($user),
             'active_saved_view' => $activeView,
             'saved_view_unavailable' => $unavailable,
+            'tus_transfers_enabled' => (bool) config('resumable-upload.enabled'),
+            // New UI uploads require the whole pipeline, not merely monitoring.
+            'tus_upload_modes' => [
+                'plaintext' => (bool) (config('resumable-upload.enabled') && config('resumable-upload.forward_enabled')
+                    && config('resumable-upload.publication_enabled') && config('resumable-upload.allow_plaintext')),
+                'encrypted' => (bool) (config('resumable-upload.enabled') && config('resumable-upload.forward_enabled')
+                    && config('resumable-upload.publication_enabled') && config('resumable-upload.allow_encrypted')),
+            ],
             'max_upload_bytes' => (int) config('telegram.storage.max_upload_kib', 204800) * 1024,
             'directory' => $directory ? [
                 'id' => $directory->id,

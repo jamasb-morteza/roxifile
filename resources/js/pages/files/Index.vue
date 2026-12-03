@@ -40,6 +40,10 @@ import {
 } from 'vue';
 import ConnectionVault from '@/components/ConnectionVault.vue';
 import TusTransferManager from '@/components/TusTransferManager.vue';
+import { createTusIngress, withTusReceiptLock, sameTusScope, tusCiphertextHeader, TusIngressError, type TusReceipt } from '@/lib/tusIngress';
+import { createTusRecovery } from '@/lib/tusRecovery';
+import { validScope, requireOfflineWrite, browserAccountScope, type OfflineScope } from '@/lib/browserStorageAccount';
+import { useTusUpload, tusModeEnabled, browserTransferError, type TusBrowserRow, type TusUploadMode, type TusUploadModes } from '@/lib/tusUploadQueue';
 import BrowserDownloads from '@/components/BrowserDownloads.vue';
 import LanguageSelector from '@/components/LanguageSelector.vue';
 import {
@@ -208,6 +212,7 @@ type Props = {
         avatar_url: string | null;
     }[];
     tus_transfers_enabled?: boolean;
+    tus_upload_modes?: TusUploadModes;
     operations: {
         operation_id: number;
         file_id: number | null;
@@ -638,8 +643,24 @@ type UploadCard = {
     status: 'uploading' | 'processing' | 'done' | 'failed';
     error?: string;
     file: globalThis.File;
+    encryptionMode?: string;
+    tus?: boolean;
+    tusId?: string;
 };
 
+type LocalTus = TusBrowserRow & {
+    receipt: TusReceipt;
+    source?: Blob;
+    staged?: StagedFile;
+    connectionId?: number;
+    reconnect?: boolean;
+};
+const localTus = shallowReactive(new Map<string, LocalTus>());
+const tusRevision = ref(0);
+const tusBrowserRows = computed(() => Object.fromEntries(
+    Array.from(localTus, ([id, row]) => [id, { phase: row.phase, error: row.error, retryAt: row.retryAt }]),
+));
+const visibleUploadCards = computed(() => uploadCards.value.filter(card => !card.tusId));
 const uploadCards = ref<UploadCard[]>([]);
 const uploadTracker = createUploadTracker();
 let uploadKey = 0;
@@ -672,6 +693,46 @@ const selectedConnection = computed(() =>
 const vaultUserId = Number(usePage().props.auth.user.id);
 let logoutEpoch = browserLogoutEpoch(vaultUserId);
 const sessionUserId = computed(() => Number(usePage().props.auth.user?.id));
+const uploadPage = usePage();
+const uploadScope = validScope(uploadPage.props.offlineScope) ? { ...uploadPage.props.offlineScope } : null;
+let uploadDisposed = false;
+let tusTask: Promise<void> | null = null;
+let uploadEpoch = browserAccount() === vaultUserId ? browserLogoutEpoch(vaultUserId) : null;
+const uploadScopeRevoked = ref(false);
+function checkUploadScope(scope: OfflineScope) {
+    if (uploadDisposed || uploadScopeRevoked.value || sessionUserId.value !== vaultUserId ||
+        !sameTusScope(scope, uploadPage.props.offlineScope)) throw new Error('Upload account scope changed');
+    requireOfflineWrite(vaultUserId);
+    if (browserAccountScope(vaultUserId) !== scope.account) throw new Error('Upload account scope changed');
+    const epoch = browserLogoutEpoch(vaultUserId);
+    if (uploadEpoch === null && epoch !== null) uploadEpoch = epoch;
+    if (epoch === null || epoch !== uploadEpoch) throw new Error('Upload account scope changed');
+}
+function scopedTus() {
+    if (!uploadScope) throw new Error('Upload account scope unavailable');
+    const scope = uploadScope;
+    const check = () => checkUploadScope(scope);
+    check();
+    return {
+        client: createTusIngress({scope, cookie: () => document.cookie, check}),
+        recovery: createTusRecovery(scope, check),
+    };
+}
+function patchLocalTus(id: string, patch: Partial<LocalTus>) {
+    const row = localTus.get(id);
+    if (row) localTus.set(id, {...row, ...patch});
+}
+function stopScopedUploads() {
+    uploadScopeRevoked.value = true;
+    for (const card of uploadCards.value) card.abort.abort();
+    uploadForm.cancel();
+    uploadForm.file = null;
+    uploadForm.protected_metadata = null;
+    for (const row of localTus.values()) void row.staged?.dispose();
+    localTus.clear();
+    uploadCards.value = [];
+    pendingUploadFiles.value = [];
+}
 const vaultKeys = shallowReactive(new Map<number, CryptoKey>());
 const vaultGenerations = new Map<number, number>();
 const downloadAborts = new Set<AbortController>();
@@ -996,6 +1057,7 @@ async function saveProtectedMetadata(
 
 function lockVault(id: number): void {
     vaultKeys.delete(id);
+    for (const [receiptId,row] of localTus) if (row.connectionId === id) void pauseTus(receiptId);
     if (previewFile.value?.connection_id === id) previewOpen.value = false;
     if (
         availableConnections.value.find((item) => item.id === id)
@@ -1050,6 +1112,10 @@ function lockVault(id: number): void {
 }
 
 onBeforeUnmount(() => {
+    uploadDisposed = true;
+    window.removeEventListener('online', reconnectTusUploads);
+    window.removeEventListener('offline', disconnectTusUploads);
+    stopScopedUploads();
     for (const id of vaultKeys.keys()) lockVault(id);
     for (const abort of downloadAborts) abort.abort();
     for (const card of uploadCards.value) card.abort.abort();
@@ -1058,14 +1124,16 @@ onBeforeUnmount(() => {
     catalogGeneration++;
 });
 watch(
-    () => usePage().props.auth.user?.id,
-    (id) => {
-        if (Number(id) !== vaultUserId) {
+    [() => usePage().props.auth.user?.id, () => uploadPage.props.offlineScope],
+    ([id, scope]) => {
+        if (Number(id) !== vaultUserId || (uploadScope && !sameTusScope(uploadScope, scope))) {
+            stopScopedUploads();
             previewOpen.value = false;
             for (const abort of downloadAborts) abort.abort();
             for (const key of vaultKeys.keys()) lockVault(key);
         }
     },
+    { flush: 'sync' },
 );
 
 const canUpload = computed(
@@ -1170,9 +1238,15 @@ function enqueueUploads(
             );
             continue;
         }
+        if (tusModeEnabled(props.tus_upload_modes, selectedConnection.value, file.size)) {
+            try { if (!uploadScope) throw new Error('Missing scope'); checkUploadScope(uploadScope); }
+            catch { toast.error(t('Browser upload recovery storage unavailable')); continue; }
+        }
         uploadCards.value.push({
             connectionId: connectionId.value,
             directoryId: props.directory?.id ?? null,
+            encryptionMode: selectedConnection.value?.encryption_mode,
+            tus: useTusUpload(props.tus_upload_modes, selectedConnection.value, uploadScope, file.size),
             abort: new AbortController(),
             key: ++uploadKey,
             name: file.name,
@@ -1197,7 +1271,7 @@ const uploadForm = useHttp({
 
 let activeUpload: number | null = null;
 async function processUploadQueue(): Promise<void> {
-    if (sessionUserId.value !== vaultUserId) return;
+    if (uploadDisposed || uploadScopeRevoked.value || sessionUserId.value !== vaultUserId) return;
     const next = uploadCards.value.find((c) => c.status === 'uploading');
 
     if (!next || uploading) {
@@ -1206,6 +1280,18 @@ async function processUploadQueue(): Promise<void> {
 
     uploading = true;
     activeUpload = next.key;
+    if (next.tus) {
+        const task = runTusCard(next);
+        tusTask = task;
+        try { await task; }
+        finally {
+            if (tusTask === task) tusTask = null;
+            activeUpload = null;
+            uploading = false;
+            if (!uploadDisposed) void processUploadQueue();
+        }
+        return;
+    }
     let staged: StagedFile | undefined;
     const connection = props.connections.find(
         (item) => item.id === next.connectionId,
@@ -1220,6 +1306,8 @@ async function processUploadQueue(): Promise<void> {
     try {
         if (!connection)
             throw new Error('The selected connection is no longer available.');
+        if (next.encryptionMode !== connection.encryption_mode)
+            throw new Error(t('Upload destination changed. Select the file again.'));
         if (encrypted) {
             const key = vaultKeys.get(next.connectionId);
             if (!key)
@@ -1304,7 +1392,220 @@ async function processUploadQueue(): Promise<void> {
     });
 }
 
+async function runTusCard(card: UploadCard): Promise<void> {
+    let staged: StagedFile | undefined;
+    let registrationStarted = false;
+    const signal = card.abort.signal;
+    let receiptId = card.tusId;
+    try {
+        const {client,recovery} = scopedTus();
+        let row = receiptId ? localTus.get(receiptId) : undefined;
+        if (receiptId && !row) throw new Error('Missing local transfer');
+        if (!row) {
+            const connection = props.connections.find(item => item.id === card.connectionId);
+            if (!connection || connection.encryption_mode !== card.encryptionMode ||
+                !useTusUpload(props.tus_upload_modes,connection,uploadScope,card.file.size))
+                throw new Error(t('Upload destination changed. Select the file again.'));
+            const mode = connection.encryption_mode as TusUploadMode;
+            const protectedMetadata = mode === 'contents_and_metadata';
+            const name = protectedMetadata ? crypto.randomUUID() : card.file.name;
+            let metadata: MetadataEnvelope | null = null;
+            if (mode !== 'none') {
+                const key = vaultKeys.get(connection.id);
+                if (!key) throw new Error(t('Upload destination changed. Select the file again.'));
+                if (protectedMetadata) metadata = await encryptMetadata({
+                    name:card.file.name, mime:card.file.type || 'application/octet-stream', tags:[], description:'',
+                },key,{userId:vaultUserId,connectionId:connection.id},name);
+                staged = await encryptFile(card.file,key,{userId:vaultUserId,connectionId:connection.id},signal);
+            }
+            signal.throwIfAborted();
+            const source = staged?.file ?? card.file;
+            registrationStarted = true;
+            const receipt = await client.create(source,{
+                connectionId:connection.id, directoryId:card.directoryId, filename:name, mode,
+                metadata, plaintextMime:mode === 'contents' ? card.file.type || 'application/octet-stream' : null,
+            },signal);
+            receiptId = receipt.id;
+            card.tusId = receiptId;
+            row = {receipt,source,staged,connectionId:connection.id,phase:'uploading'};
+            localTus.set(receiptId,row);
+            staged = undefined;
+            // Do not retain the plaintext File once encrypted registration is done.
+            if (receipt.encrypted) {
+                card.file = new File([], 'protected');
+                card.name = '';
+            }
+            tusRevision.value++;
+            try {
+                await recovery.save(receipt, receipt.encrypted ? source : undefined);
+            } catch {
+                if (!signal.aborted) {
+                    patchLocalTus(receiptId,{error:'Browser upload recovery storage unavailable'});
+                    toast.warning(t('Browser upload recovery storage unavailable'));
+                }
+            }
+        }
+        if (!receiptId || !row) throw new Error('Missing local transfer');
+        if (!uploadScope) throw new Error('Missing scope');
+        checkUploadScope(uploadScope);
+        let source = row.source;
+        if (!source && row.receipt.encrypted) {
+            patchLocalTus(receiptId,{phase:'checking'});
+            source = await recovery.source(row.receipt);
+        }
+        signal.throwIfAborted();
+        if (!source) {
+            patchLocalTus(receiptId,{phase:'source_required'});
+            card.status = 'failed';
+            return;
+        }
+        if (row.receipt.encrypted) {
+            const header = await tusCiphertextHeader(source);
+            const id = Number(new DataView(header.buffer,header.byteOffset,header.byteLength).getBigUint64(48));
+            card.connectionId = id;
+            patchLocalTus(receiptId,{connectionId:id});
+            if (!vaultKeys.has(id)) {
+                patchLocalTus(receiptId,{phase:'paused',error:'Unlock the selected connection before resuming.'});
+                card.status = 'failed';
+                return;
+            }
+        }
+        signal.throwIfAborted();
+        patchLocalTus(receiptId,{source,phase:'uploading',reconnect:false});
+        await withTusReceiptLock(uploadScope.account,receiptId,signal,() =>
+            client.resume(row!.receipt,source!,signal,offset => {
+                card.progress = Math.floor(offset / row!.receipt.length * 100);
+            }, until => patchLocalTus(receiptId!,{phase:until ? 'backpressure' : 'uploading',retryAt:until ?? undefined})),
+        );
+        // Only browser ingress completed. Telegram status stays server-owned.
+        card.status = 'done';
+        await releaseTus(receiptId);
+        tusRevision.value++;
+        if (!uploadDisposed && !uploadScopeRevoked.value) toast.success(t('Browser upload complete; waiting for Telegram'));
+    } catch (error) {
+        card.status = 'failed';
+        if (receiptId && localTus.has(receiptId)) {
+            const current = localTus.get(receiptId)!;
+            const paused = signal.aborted;
+            const reconnect = current.reconnect || (!paused && error instanceof TypeError && !navigator.onLine);
+            patchLocalTus(receiptId,{
+                phase:paused || reconnect ? 'paused' : 'failed', reconnect,
+                ...(error instanceof Error && error.message === 'Upload source does not match' ? {source:undefined} : {}),
+                error:paused ? undefined : error instanceof Error && error.message === 'Upload source does not match'
+                    ? 'Upload source does not match the original file.'
+                    : browserTransferError(error instanceof TusIngressError ? error.status : undefined),
+            });
+            tusRevision.value++;
+            if (!paused && !reconnect && !uploadDisposed && !uploadScopeRevoked.value) toast.error(t('Browser transfer needs attention'));
+        } else if (!signal.aborted) {
+            card.error = registrationStarted ? t('Upload registration not confirmed. Check Transfer Manager before starting again.')
+                : t('Upload destination changed. Select the file again.');
+        }
+    } finally {
+        await staged?.dispose();
+        if (card.tusId) {
+            uploadCards.value = uploadCards.value.filter(item => item.key !== card.key);
+            // The online event may arrive before the previous abort settles.
+            if (localTus.get(card.tusId)?.reconnect && navigator.onLine) resumeTus(card.tusId);
+        }
+    }
+}
+async function releaseTus(id: string) {
+    const row = localTus.get(id);
+    if (!row) return;
+    localTus.delete(id);
+    await row.staged?.dispose();
+    try { await scopedTus().recovery.remove(row.receipt); }
+    catch {
+        if (!uploadDisposed) toast.warning(t('Browser upload recovery storage unavailable'));
+    }
+}
+let checkingRecovery = false;
+let lastRecoverySweep = 0;
+async function sweepTusRecovery(rows: {id:string}[], truncated: boolean) {
+    if (checkingRecovery || truncated || !uploadScope || uploadDisposed || uploadScopeRevoked.value || Date.now() - lastRecoverySweep < 60000) return;
+    checkingRecovery = true;
+    lastRecoverySweep = Date.now();
+    const seen = new Set(rows.map(row => row.id));
+    const abort = new AbortController();
+    try {
+        const {client} = scopedTus();
+        // Bound each sweep. HEAD 410 explicitly retires the receipt.
+        // A 404 can also mean the feature was disabled; only discard such
+        // a receipt after its server-issued expiry. Other conflicts retain it.
+        for (const [id,row] of [...localTus].filter(([id]) => !seen.has(id) && !uploadCards.value.some(card => card.tusId === id)).slice(0,8)) {
+            try {
+                await withTusReceiptLock(uploadScope.account,id,abort.signal,async () => {
+                    try {
+                        if (await client.head(row.receipt,abort.signal) === row.receipt.length) await releaseTus(id);
+                    } catch (error) {
+                        if (error instanceof TusIngressError && (error.status === 410 ||
+                            (error.status === 404 && row.receipt.expiresAt && Date.parse(row.receipt.expiresAt) <= Date.now()))) await releaseTus(id);
+                    }
+                });
+            } catch { /* another tab or scope change: leave recovery alone */ }
+        }
+    } finally { checkingRecovery = false; }
+}
+async function restoreTus() {
+    if (!props.tus_transfers_enabled || !uploadScope || uploadScopeRevoked.value) return;
+    try {
+        for (const receipt of await scopedTus().recovery.list()) {
+            checkUploadScope(uploadScope);
+            if (!localTus.has(receipt.id)) localTus.set(receipt.id,{
+                receipt,phase:receipt.encrypted ? 'paused' : 'source_required',
+            });
+        }
+    } catch {
+        // Monitoring remains usable without local recovery storage.
+    }
+}
+function resumeTus(id: string, source?: File) {
+    const row = localTus.get(id);
+    if (!row || uploadDisposed || !uploadScope ||
+        ['queued','uploading','checking','backpressure'].includes(row.phase) ||
+        uploadCards.value.some(card => card.tusId === id)) return;
+    try { checkUploadScope(uploadScope); } catch { return; }
+    patchLocalTus(id,{...(source ? {source} : {}),phase:'queued',error:undefined,reconnect:false});
+    uploadCards.value.push({
+        connectionId:row.connectionId ?? 0,directoryId:null,abort:new AbortController(),
+        key:++uploadKey,name:'',progress:0,status:'uploading',file:new File([], 'resume'),
+        tus:true,tusId:id,
+    });
+    void processUploadQueue();
+}
+async function pauseTus(id: string, reconnect = false) {
+    const card = uploadCards.value.find(item => item.tusId === id);
+    if (!card || !localTus.has(id)) return;
+    patchLocalTus(id,{phase:'paused',reconnect,error:undefined,retryAt:undefined});
+    card.abort.abort();
+    if (activeUpload === card.key) await tusTask;
+    else uploadCards.value = uploadCards.value.filter(item => item.key !== card.key);
+}
+function disconnectTusUploads() {
+    for (const [id,row] of localTus) if (['uploading','checking','backpressure'].includes(row.phase)) void pauseTus(id,true);
+}
+function reconnectTusUploads() {
+    for (const [id,row] of localTus) if (row.reconnect && row.phase === 'paused') resumeTus(id);
+}
+function onTusSnapshot(rows: {id:string; received:number; length:number; encrypted:boolean}[], truncated: boolean) {
+    for (const item of rows) {
+        const row = localTus.get(item.id);
+        if (row && item.received === item.length && item.length === row.receipt.length &&
+            item.encrypted === row.receipt.encrypted &&
+            !uploadCards.value.some(card => card.tusId === item.id)) void releaseTus(item.id);
+    }
+    void sweepTusRecovery(rows,truncated).catch(() => {});
+}
+onMounted(() => {
+    void restoreTus();
+    window.addEventListener('online',reconnectTusUploads);
+    window.addEventListener('offline',disconnectTusUploads);
+});
+
 function retryUpload(card: UploadCard): void {
+    // Registration has no idempotency key: never replay an uncertain POST.
+    if (card.tus) return;
     const retryMode = uploadRetryMode(card);
     if (retryMode === 'blocked') return;
     if (retryMode === 'operation' && card.operationId !== undefined) {
@@ -1316,6 +1617,7 @@ function retryUpload(card: UploadCard): void {
 }
 
 function uploadAgainFromBrowser(card: UploadCard): void {
+    if (card.tus) return;
     card.operationId = undefined;
     card.canRetryOperation = undefined;
     card.needsReview = false;
@@ -1327,6 +1629,7 @@ function uploadAgainFromBrowser(card: UploadCard): void {
 }
 
 function dismissUpload(card: UploadCard): void {
+    if (card.tus && (card.tusId || activeUpload === card.key)) return;
     card.abort.abort();
     if (activeUpload === card.key) uploadForm.cancel();
     if (card.operationId !== undefined && card.status === 'processing')
@@ -2104,11 +2407,16 @@ onMounted(() => {
             browserAccount() !== vaultUserId ||
             currentLogoutEpoch !== logoutEpoch
         ) {
+            if (uploadEpoch !== null && (currentLogoutEpoch !== uploadEpoch || browserAccount() !== vaultUserId)) stopScopedUploads();
             logoutEpoch = currentLogoutEpoch;
             previewOpen.value = false;
             bulkOfflineRequest.value?.abort();
             for (const request of browserSaves.values()) request.abort();
             for (const id of vaultKeys.keys()) lockVault(id);
+        }
+        if (!uploadScopeRevoked.value && uploadEpoch === null && browserAccount() === vaultUserId && currentLogoutEpoch !== null) {
+            uploadEpoch = currentLogoutEpoch;
+            void restoreTus();
         }
         void refreshBrowserCopyIds();
     });
@@ -3283,18 +3591,29 @@ const { t } = useLocalization();
             </Button>
         </div>
 
-        <TusTransferManager v-if="props.tus_transfers_enabled && !filters.trash" :key="String(usePage().props.auth.user.id)" />
+        <TusTransferManager
+            v-if="props.tus_transfers_enabled && !filters.trash && !uploadScopeRevoked"
+            :key="String(usePage().props.auth.user.id) + ':' + (uploadScope?.account ?? '')"
+            :scope="uploadScope?.account"
+            :browser-rows="tusBrowserRows"
+            :revision="tusRevision"
+            :before-cancel="pauseTus"
+            :after-action="(id, action) => action !== 'retry' ? releaseTus(id) : undefined"
+            @resume-browser="resumeTus"
+            @pause-browser="pauseTus"
+            @snapshot="onTusSnapshot"
+        />
 
         <!-- Upload cards -->
         <Teleport to="body">
             <div
-                v-if="uploadCards.length"
+                v-if="visibleUploadCards.length"
                 class="fixed right-4 bottom-4 left-4 z-40 flex max-h-[50dvh] flex-col gap-2 overflow-y-auto sm:left-auto sm:w-96"
                 role="region"
                 aria-label="File uploads"
             >
                 <div
-                    v-for="card in uploadCards"
+                    v-for="card in visibleUploadCards"
                     :key="card.key"
                     :data-test="`upload-card-${card.status}`"
                     class="bg-card flex shrink-0 items-center gap-3 rounded-lg border p-3 shadow-lg"
@@ -3322,7 +3641,7 @@ const { t } = useLocalization();
                     <Badge
                         v-if="card.status === 'uploading'"
                         variant="secondary"
-                        >{{ card.progress }}%</Badge
+                        >{{ card.tus ? t('Preparing resumable upload') : card.progress + '%' }}</Badge
                     >
                     <Badge
                         v-else-if="card.status === 'processing'"
@@ -3333,9 +3652,9 @@ const { t } = useLocalization();
                         >Done</Badge
                     >
                     <span
-                        v-else-if="card.needsReview"
+                        v-else-if="card.needsReview || card.tus"
                         class="text-muted-foreground text-xs"
-                        >Review before retrying</span
+                        >{{ card.tus ? t('Transfer status unavailable') : 'Review before retrying' }}</span
                     >
                     <Button
                         v-else
@@ -3353,6 +3672,7 @@ const { t } = useLocalization();
                         variant="ghost"
                         size="icon"
                         class="size-7"
+                        :disabled="card.tus && activeUpload === card.key"
                         @click="dismissUpload(card)"
                     >
                         <X class="size-3.5" />

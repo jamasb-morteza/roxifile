@@ -6,11 +6,48 @@ use App\Domains\Files\Actions\ManageResumableUpload;
 use App\Domains\Files\Http\Requests\RegisterProtectedTusUploadRequest;
 use App\Domains\Files\Http\Requests\TusUploadRequest;
 use App\Domains\Files\Models\ResumableUpload;
+use App\Domains\Files\Services\TusTransferPresentation;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Response;
 
 final class TusUploadController
 {
     public function __construct(private readonly ManageResumableUpload $uploads) {}
+
+    public function index(TusUploadRequest $request, TusTransferPresentation $presentation): JsonResponse
+    {
+        $request->requireProtocol();
+        $user = $request->user();
+        abort_if($user->deletion_requested_at !== null, 403);
+        // Only owner reservations with a currently authorized destination.
+        // Do not serialize the model or any transport/cryptographic internals.
+        $query = ResumableUpload::query()->where('user_id', $user->id)
+            ->where(function ($query): void {
+                $query->where('expires_at', '>', now())->orWhereNotNull('publication_started_at');
+            })
+            ->where(function ($query): void {
+                $query->where('encryption_mode', 'none')->whereRaw(config('resumable-upload.allow_plaintext') ? '1=1' : '1=0')
+                    ->orWhere(fn ($encrypted) => $encrypted->where('encryption_mode', '!=', 'none')
+                        ->whereRaw(config('resumable-upload.allow_encrypted') ? '1=1' : '1=0'));
+            })
+            ->whereExists(function ($query) use ($user): void {
+                $query->selectRaw('1')->from('telegram_connections')
+                    ->whereColumn('telegram_connections.id', 'resumable_uploads.telegram_connection_id')
+                    ->where('telegram_connections.user_id', $user->id)
+                    ->whereColumn('telegram_connections.telegram_account_id', 'resumable_uploads.telegram_account_id')
+                    ->whereColumn('telegram_connections.chat_id', 'resumable_uploads.telegram_chat_id')
+                    ->whereColumn('telegram_connections.encryption_mode', 'resumable_uploads.encryption_mode')
+                    ->where('telegram_connections.status', 'connected');
+            })
+            ->where(fn ($query) => $query->whereNull('directory_id')->orWhereExists(fn ($directory) => $directory
+                ->selectRaw('1')->from('directories')->whereColumn('directories.id', 'resumable_uploads.directory_id')
+                ->where('directories.user_id', $user->id)->whereNull('directories.deleted_at')))
+            ->orderByDesc('updated_at')->orderBy('id')->limit(101);
+        $rows = $presentation->select($query)->get();
+
+        return response()->json(['transfers' => $rows->take(100)->map($presentation->serialize(...))->values(),
+            'truncated' => $rows->count() > 100])->header('Cache-Control', 'private, no-store');
+    }
 
     public function options(): Response
     {
@@ -64,9 +101,12 @@ final class TusUploadController
     public function destroy(TusUploadRequest $request, string $upload): Response
     {
         $request->requireProtocol();
-        $this->uploads->terminate($request->user(), $upload);
+        $intent = $request->header('Roxi-Transfer-Action');
+        abort_unless($intent === null || in_array($intent, ['cancel', 'clear'], true), 400);
+        $outcome = $this->uploads->terminate($request->user(), $upload, $intent);
 
-        return response('', 204, ['Tus-Resumable' => '1.0.0', 'Cache-Control' => 'private, no-store']);
+        return response('', 204, ['Tus-Resumable' => '1.0.0', 'Cache-Control' => 'private, no-store',
+            'Roxi-Transfer-Outcome' => $outcome]);
     }
 
     /** @return array<string,string> */

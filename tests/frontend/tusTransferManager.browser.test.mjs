@@ -44,7 +44,7 @@ test('TUS manager displays server progress, protected names and refresh failures
                                     else window.removed = true;
                                     return new Response(null, {status:204});
                                 }
-                                return new Response(JSON.stringify({transfers:window.removed ? [] : [window.transfer], truncated:false}), {status:window.failTransfer ? 503 : 200});
+                                return new Response(JSON.stringify({transfers:window.removed ? [] : [window.transfer,...(window.extraTransfers ?? [])], truncated:!!window.truncatedTransfers}), {status:window.failTransfer ? 503 : 200});
                             };
                             createApp({ render: () => h(TusTransferManager) }).mount('#app');
                             window.ready = true;
@@ -175,6 +175,35 @@ test('TUS manager displays server progress, protected names and refresh failures
         await waitFor("document.body.innerText.includes('تأیید لغو')");
         assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"),true);
         assert.equal(await evaluate("window.actionCalls.length"),4);
+        // Group filters remain stable across snapshots and distinguish
+        // actual cancellation from retirement and 100% ingress.
+        await evaluate(`window.extraTransfers = [
+            {...window.transfer,id:'4a8292cc-7ff8-4a46-9550-a97d408942e8',state:'cleaned',telegram_state:'published',received:1024,acknowledged:1024,name:'Completed example'},
+            {...window.transfer,id:'4a8292cc-7ff8-4a46-9550-a97d408942e9',state:'retiring',telegram_state:'waiting',name:'Retiring example'},
+            {...window.transfer,id:'4a8292cc-7ff8-4a46-9550-a97d408942ea',state:'cancelled',telegram_state:'cancelled',name:null}
+        ]; window.truncatedTransfers=true; document.querySelector('[data-test=tus-transfer-manager] button[aria-label]').click()`);
+        await waitFor("document.querySelector('[data-test=tus-group-cancelled]') !== null");
+        const counts = await evaluate("Array.from(document.querySelectorAll('[data-test^=tus-filter-]'), e => e.innerText.trim().split(/\\s+/).at(-1))");
+        assert.deepEqual(counts,['4','1','1','1','1']);
+        await evaluate("document.querySelector('[data-test=tus-filter-completed]').click()");
+        assert.equal(await evaluate("document.querySelectorAll('[data-test^=tus-group-]').length"),1);
+        assert.equal(await evaluate("document.querySelector('[data-test=tus-group-completed]') !== null"),true);
+        assert.equal(await evaluate("document.querySelector('[data-test=tus-filter-completed]').getAttribute('aria-pressed')"),'true');
+        await evaluate("window.extraTransfers = window.extraTransfers.filter(row=>row.state!=='cancelled'); document.querySelector('[data-test=tus-filter-cancelled]').click(); document.querySelector('[data-test=tus-transfer-manager] button[aria-label]').click()");
+        await waitFor("document.body.innerText.includes('انتقال لغوشده تأییدشده‌ای در دسترس نیست')");
+        assert.equal(await evaluate("document.querySelector('[data-test=tus-filter-cancelled]').getAttribute('aria-pressed')"),'true');
+        await evaluate(`window.extraTransfers=Array.from({length:99},(_,i)=>({...window.transfer,id:'long-'+i,name:'Very long filename '.repeat(20),state:'receiving',telegram_state:'forwarding'})); document.querySelector('[data-test=tus-filter-all]').click(); document.querySelector('[data-test=tus-transfer-manager] button[aria-label]').click()`);
+        await waitFor("document.querySelectorAll('[data-test^=tus-transfer-][data-test]:not([data-test=tus-transfer-manager]):not([data-test=tus-transfer-scroll])').length === 100");
+        for (const width of [320,390,1280]) {
+            await send('Emulation.setDeviceMetricsOverride',{width,height:844,mobile:width<500,deviceScaleFactor:1},sessionId);
+            assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"),true);
+            assert.equal(await evaluate("document.querySelector('[data-test=tus-transfer-scroll]').scrollHeight > document.querySelector('[data-test=tus-transfer-scroll]').clientHeight"),true);
+        }
+        await evaluate(`window.extraTransfers=[];window.transfer={...window.transfer,state:'receiving',telegram_state:'forwarding',received:768,acknowledged:256,total_acknowledged:512,parallel:{total_parts:4,acknowledged_parts:2,leased_parts:1,configured_concurrency:4},retry_at:new Date(Date.now()+30000).toISOString()};document.querySelector('[data-test=tus-transfer-manager] button[aria-label]').click()`);
+        await waitFor("document.querySelector('[data-test=tus-parallel-metrics]') !== null");
+        assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('[role=progressbar]'), e => e.getAttribute('aria-valuenow'))"),['75','50']);
+        assert.equal(await evaluate("document.querySelector('[data-test=tus-parallel-metrics]').innerText.includes('2/4')"),true);
+        assert.equal(await evaluate("!!document.querySelector('[data-test=tus-retry-countdown]')"),true);
     } finally {
         socket?.close();
         if (chrome && chrome.exitCode === null) {
