@@ -1,10 +1,18 @@
-import { verifyAuthenticatedScope, type OfflineScope } from './browserStorageAccount.ts';
+import { validScope, verifyAuthenticatedScope, type OfflineScope } from './browserStorageAccount.ts';
 import { sameTusScope, tusCiphertextHeader, validTusReceipt, verifyTusSource, type TusReceipt } from './tusIngress.ts';
 
 const database = 'roxifile-tus-recovery-v1';
 const key = (scope: OfflineScope, id: string) => scope.instance + ':' + scope.account + ':' + id;
 const OPFS_THRESHOLD = 32 * 1024 * 1024;
-const filePattern = /^[0-9a-f-]{36}-[0-9a-f-]{36}$/i;
+const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const filePattern = new RegExp('^' + uuid + '-' + uuid + '$','i');
+const belongsTo = (name: unknown, id: string): name is string =>
+    typeof name === 'string' && filePattern.test(name) && name.startsWith(id + '-');
+
+function projectReceipt(receipt: TusReceipt, scope: OfflineScope): TusReceipt {
+    return {id:receipt.id,length:receipt.length,sha256:receipt.sha256,encrypted:receipt.encrypted,
+        scope:{...scope},...(receipt.expiresAt ? {expiresAt:receipt.expiresAt} : {})};
+}
 type Stored = { key: string; receipt: TusReceipt; ciphertext?: Blob; privateFile?: string };
 
 async function privateDirectory(scope: OfflineScope, create: boolean) {
@@ -17,14 +25,19 @@ async function privateDirectory(scope: OfflineScope, create: boolean) {
 // Persist only a scoped receipt/digest, and optionally the exact encrypted
 // source. Never persist plaintext source bytes, vault keys or filenames here.
 export function createTusRecovery(scope: OfflineScope, check: () => void) {
+    if (!validScope(scope)) throw new Error('Upload account scope unavailable');
     const bound = { ...scope };
-    async function authorize() {
-        check();
-        await verifyAuthenticatedScope(bound);
+    function guard(signal?: AbortSignal) {
+        signal?.throwIfAborted();
         check();
     }
-    async function transaction<T>(mode: IDBTransactionMode, operation: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-        await authorize();
+    async function authorize(signal?: AbortSignal) {
+        guard(signal);
+        await verifyAuthenticatedScope(bound);
+        guard(signal);
+    }
+    async function transaction<T>(mode: IDBTransactionMode, operation: (store: IDBObjectStore) => IDBRequest<T>, signal?: AbortSignal): Promise<T> {
+        await authorize(signal);
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
             const request = indexedDB.open(database, 1);
             request.onupgradeneeded = () => request.result.createObjectStore('receipts', {keyPath:'key'});
@@ -33,50 +46,56 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
             request.onblocked = () => reject(new Error('Transfer recovery storage unavailable'));
         });
         try {
-            check();
+            guard(signal);
             return await new Promise<T>((resolve, reject) => {
                 const tx = db.transaction('receipts', mode);
                 const request = operation(tx.objectStore('receipts'));
+                const abort = () => { try { tx.abort(); } catch { /* already committed */ } };
+                const cleanup = () => signal?.removeEventListener('abort',abort);
                 tx.oncomplete = () => {
-                    try { check(); resolve(request.result); } catch (error) { reject(error); }
+                    cleanup();
+                    try { guard(signal); resolve(request.result); } catch (error) { reject(error); }
                 };
-                tx.onabort = tx.onerror = () => reject(tx.error ?? request.error);
+                tx.onabort = tx.onerror = () => { cleanup(); reject(signal?.aborted ? signal.reason : tx.error ?? request.error); };
+                signal?.addEventListener('abort',abort,{once:true});
+                if (signal?.aborted) abort();
             });
         } finally { db.close(); }
     }
-    async function locked<T>(operation: () => Promise<T>): Promise<T> {
+    async function locked<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
         if (!navigator.locks) throw new Error('Transfer recovery coordination unavailable');
-        return navigator.locks.request(database + ':' + bound.account,async () => {
-            check();
+        guard(signal);
+        return navigator.locks.request(database + ':' + bound.instance + ':' + bound.account,signal ? {signal} : {},async () => {
+            guard(signal);
             return operation();
         });
     }
     function assertReceipt(receipt: TusReceipt) {
         if (!validTusReceipt(receipt) || !sameTusScope(receipt.scope,bound)) throw new Error('Upload account scope changed');
     }
-    async function read(receipt: TusReceipt): Promise<Stored | undefined> {
-        return transaction('readonly',store => store.get(key(bound,receipt.id)));
+    async function read(receipt: TusReceipt, signal?: AbortSignal): Promise<Stored | undefined> {
+        return transaction('readonly',store => store.get(key(bound,receipt.id)),signal);
     }
     async function removePrivate(name?: string) {
         if (!name || !filePattern.test(name)) return;
         try { await (await privateDirectory(bound,false)).removeEntry(name); } catch { /* missing/evicted */ }
     }
-    async function save(receipt: TusReceipt, ciphertext?: Blob) {
+    async function save(receipt: TusReceipt, ciphertext?: Blob, signal?: AbortSignal) {
         assertReceipt(receipt);
         return locked(async () => {
-            await authorize();
+            await authorize(signal);
             if (ciphertext) {
                 if (!receipt.encrypted) throw new Error('Plaintext source persistence is not allowed');
                 await tusCiphertextHeader(ciphertext);
-                await verifyTusSource(receipt,ciphertext,check);
+                await verifyTusSource(receipt,ciphertext,() => guard(signal));
             }
-            const previous = await read(receipt);
+            const previous = await read(receipt,signal);
             // Do not overwrite another tab's retained exact ciphertext with a
             // metadata-only record, or replace a receipt with a different digest.
-            if (previous && (previous.receipt.sha256 !== receipt.sha256 || previous.receipt.length !== receipt.length ||
+            if (previous && (!validTusReceipt(previous.receipt) || !sameTusScope(previous.receipt.scope,bound) || previous.receipt.id !== receipt.id || previous.receipt.sha256 !== receipt.sha256 || previous.receipt.length !== receipt.length ||
                 previous.receipt.encrypted !== receipt.encrypted)) throw new Error('Upload source does not match');
             if (previous && !ciphertext) return;
-            const safe: TusReceipt = { id:receipt.id, length:receipt.length, sha256:receipt.sha256, encrypted:receipt.encrypted, scope:{ ...bound }, ...(receipt.expiresAt ? {expiresAt:receipt.expiresAt} : {}) };
+            const safe = projectReceipt(receipt,bound);
             const row: Stored = { key:key(bound,receipt.id), receipt:safe };
             if (ciphertext && ciphertext.size > OPFS_THRESHOLD) {
                 // Large ciphertext uses a new private file, then an atomic IDB
@@ -84,6 +103,7 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
                 const estimate = await navigator.storage.estimate();
                 if (estimate.quota !== undefined && estimate.usage !== undefined &&
                     estimate.quota - estimate.usage < ciphertext.size) throw new Error('Transfer recovery quota exceeded');
+                guard(signal);
                 const dir = await privateDirectory(bound,true);
                 const name = receipt.id + '-' + crypto.randomUUID();
                 const handle = await dir.getFileHandle(name,{create:true});
@@ -91,21 +111,21 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
                     const writer = await handle.createWritable();
                     try {
                         for (let offset=0;offset<ciphertext.size;offset+=1024*1024) {
-                            check();
+                            guard(signal);
                             await writer.write(ciphertext.slice(offset,offset+1024*1024));
                         }
-                        check();
+                        guard(signal);
                         await writer.close();
                     } catch (error) { await writer.abort().catch(()=>{}); throw error; }
-                    await verifyTusSource(receipt,await handle.getFile(),check);
+                    await verifyTusSource(receipt,await handle.getFile(),() => guard(signal));
                     row.privateFile = name;
                 } catch (error) { await removePrivate(name); throw error; }
             } else if (ciphertext) row.ciphertext = ciphertext;
             // Do not remove a newly written file on an ambiguous transaction
             // outcome: it may be referenced. A later scoped orphan sweep handles it.
-            await transaction('readwrite',store => store.put(row));
-            await removePrivate(previous?.privateFile);
-        });
+            await transaction('readwrite',store => store.put(row),signal);
+            if (belongsTo(previous?.privateFile,receipt.id)) await removePrivate(previous.privateFile);
+        },signal);
     }
     async function list(): Promise<TusReceipt[]> {
         return locked(async () => {
@@ -125,31 +145,33 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
                 }
             } catch { /* OPFS unavailable: metadata/IDB recovery still works */ }
             check();
-            return rows.filter(row => validTusReceipt(row.receipt) && sameTusScope(row.receipt.scope,bound) && row.key === key(bound,row.receipt.id)).map(row => row.receipt);
+            return rows.filter(row => validTusReceipt(row.receipt) && sameTusScope(row.receipt.scope,bound) && row.key === key(bound,row.receipt.id)).map(row => projectReceipt(row.receipt,bound));
         });
     }
-    async function source(receipt: TusReceipt): Promise<Blob | undefined> {
+    async function source(receipt: TusReceipt, signal?: AbortSignal): Promise<Blob | undefined> {
         assertReceipt(receipt);
         return locked(async () => {
-            const row = await read(receipt);
+            const row = await read(receipt,signal);
             if (!row || !receipt.encrypted || !validTusReceipt(row.receipt) || !sameTusScope(row.receipt.scope,bound) || row.receipt.sha256 !== receipt.sha256 || row.receipt.length !== receipt.length || row.receipt.id !== receipt.id || !row.receipt.encrypted) return undefined;
             let ciphertext = row.ciphertext;
-            if (row.privateFile && filePattern.test(row.privateFile)) {
+            if (row.privateFile) {
+                if (!belongsTo(row.privateFile,receipt.id)) return undefined;
                 try { ciphertext = await (await (await privateDirectory(bound,false)).getFileHandle(row.privateFile)).getFile(); }
                 catch { return undefined; }
             }
             if (!ciphertext) return undefined;
             await tusCiphertextHeader(ciphertext);
-            await verifyTusSource(receipt,ciphertext,check);
+            await verifyTusSource(receipt,ciphertext,() => guard(signal));
+            guard(signal);
             return ciphertext;
-        });
+        },signal);
     }
     async function remove(receipt: TusReceipt) {
         assertReceipt(receipt);
         return locked(async () => {
             const row = await read(receipt);
             await transaction('readwrite',store => store.delete(key(bound,receipt.id)));
-            await removePrivate(row?.privateFile);
+            if (belongsTo(row?.privateFile,receipt.id)) await removePrivate(row.privateFile);
         });
     }
     return { save, list, source, remove };

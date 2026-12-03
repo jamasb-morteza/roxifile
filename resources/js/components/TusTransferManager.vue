@@ -33,6 +33,7 @@ type Transfer = {
 
 const props = defineProps<{
     scope?: string;
+    scopeActive?: () => boolean;
     browserRows?: Record<string, TusBrowserRow>;
     revision?: number;
     beforeCancel?: (id: string) => Promise<void>;
@@ -75,6 +76,21 @@ const actionLabels: Record<TusAction, TranslationKey> = {
 let controller: AbortController | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let disposed = false;
+function scopeActive() {
+    return !disposed && (props.scopeActive?.() ?? true);
+}
+function requireScope() {
+    if (!scopeActive()) throw new Error('Transfer scope changed');
+}
+function invalidateSnapshot() {
+    sampler.reset();
+    metrics.value.clear();
+    transfers.value = [];
+    cancelled.value = [];
+    unavailable.value = true;
+    confirmation.value = null;
+    browserNotices.value = false;
+}
 const filter = ref<TusFilter>('all');
 const cancelled = ref<CancelledReceipt[]>([]);
 const notifications = createTusNotifications();
@@ -98,16 +114,16 @@ function secondsUntil(value: string | number | undefined | null) {
 }
 async function updateCancelled(id: string, remove = false) {
     const scope = props.scope;
-    if (!scope || unavailable.value || disposed || !navigator.locks) return;
+    if (!scope || unavailable.value || !scopeActive() || !navigator.locks) return;
     await navigator.locks.request('roxifile.tus.cancelled.' + scope,async () => {
-        if (disposed || props.scope !== scope || unavailable.value) return;
+        if (!scopeActive() || props.scope !== scope || unavailable.value) return;
         cancelled.value = writeCancelled(scope,localStorage,id,remove);
     });
 }
 function clearCancelled(id: string) { void updateCancelled(id,true).catch(() => {}); }
 function preferenceKey(scope: string) { return 'roxifile.tus.notify.' + scope; }
 async function toggleNotices() {
-    if (!props.scope || unavailable.value || disposed || !('Notification' in window)) return;
+    if (!props.scope || unavailable.value || !scopeActive() || !('Notification' in window)) return;
     const scope = props.scope;
     notificationError.value = false;
     if (browserNotices.value) {
@@ -117,7 +133,7 @@ async function toggleNotices() {
     }
     try {
         const permission = await Notification.requestPermission();
-        if (disposed || props.scope !== scope || unavailable.value) return;
+        if (!scopeActive() || props.scope !== scope || unavailable.value) return;
         browserNotices.value = permission === 'granted';
         if (!browserNotices.value) { notificationError.value = true; return; }
         localStorage.setItem(preferenceKey(scope),'yes');
@@ -125,9 +141,9 @@ async function toggleNotices() {
 }
 async function notify(event: TusNoticeEvent) {
     const scope = props.scope;
-    if (!scope || disposed || unavailable.value) return;
+    if (!scope || !scopeActive() || unavailable.value) return;
     if (document.hidden && !browserNotices.value) return;
-    const valid = () => !disposed && !unavailable.value && props.scope === scope;
+    const valid = () => scopeActive() && !unavailable.value && props.scope === scope;
     if (!await claimTusNotice(scope,event,valid) || !valid()) return;
     const message = t(tusNoticeLabels[event.type]);
     if (document.hidden && browserNotices.value && 'Notification' in window && Notification.permission === 'granted') {
@@ -174,7 +190,8 @@ function eta(value: number | null | undefined) {
     return [hours, minutes, seconds].map(n => String(n).padStart(2, '0')).join(':');
 }
 async function refresh(force = false) {
-    if (disposed || (!force && (loading.value || (document.hidden && !browserNotices.value) || pending.value.size > 0))) return;
+    if (!scopeActive()) { if (!disposed) invalidateSnapshot(); return; }
+    if ((!force && (loading.value || (document.hidden && !browserNotices.value) || pending.value.size > 0))) return;
     if (force) controller?.abort();
     loading.value = true;
     const request = new AbortController();
@@ -188,6 +205,7 @@ async function refresh(force = false) {
         if (!response.ok) throw new Error('Unavailable');
         const result = await response.json() as { transfers: Transfer[]; truncated: boolean };
         if (disposed || request.signal.aborted) return;
+        requireScope();
         metrics.value = sampler.update(result.transfers, performance.now());
         transfers.value = result.transfers;
         truncated.value = result.truncated;
@@ -203,11 +221,7 @@ async function refresh(force = false) {
         emit('snapshot',result.transfers,result.truncated);
     } catch {
         if (!disposed && !request.signal.aborted) {
-            sampler.reset();
-            metrics.value.clear();
-            transfers.value = [];
-            cancelled.value = [];
-            unavailable.value = true;
+            invalidateSnapshot();
         }
     } finally {
         if (controller === request) {
@@ -217,7 +231,7 @@ async function refresh(force = false) {
     }
 }
 async function perform(item: Transfer, action: TusAction) {
-    if (disposed || unavailable.value || pending.value.size > 0 || !tusActions(item).includes(action)) return;
+    if (!scopeActive() || unavailable.value || pending.value.size > 0 || !tusActions(item).includes(action)) return;
     if (action === 'cancel' && confirmation.value !== item.id) {
         confirmation.value = item.id;
         return;
@@ -232,12 +246,17 @@ async function perform(item: Transfer, action: TusAction) {
     try {
         if (action === 'cancel') await props.beforeCancel?.(item.id);
         request.signal.throwIfAborted();
-        const mutation = () => requestTusAction(item.id, action, document.cookie, request.signal, props.scope);
+        const mutation = () => {
+            requireScope();
+            return requestTusAction(item.id, action, document.cookie, request.signal, props.scope);
+        };
         const outcome = props.scope && action !== 'retry'
             ? await withTusReceiptLock(props.scope,item.id,request.signal,mutation)
             : await mutation();
         if (disposed || request.signal.aborted) return;
+        requireScope();
         if (outcome === 'cancelled' && props.scope) await updateCancelled(item.id);
+        requireScope();
         await props.afterAction?.(item.id,action);
     } catch (error) {
         if (!disposed && !request.signal.aborted) {

@@ -305,6 +305,13 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
         await evaluate("window.selectFiles([['legacy.txt',3,47]])");
         await waitNode(()=>requests.some(r=>r.method==='LEGACY'));
         assert.equal(requests.filter(r=>r.method==='POST').length,count);
+        // A logout fence invalidates the manager before the account changes.
+        await evaluate("localStorage.setItem('roxifile.browser-logout-pending.7','fixture'); window.dispatchEvent(new Event('roxifile-browser-copies'))");
+        await waitFor("document.querySelector('[data-test=tus-transfer-manager]')===null");
+        await evaluate("localStorage.removeItem('roxifile.browser-logout-pending.7');window.dispatchEvent(new Event('roxifile-browser-copies'))");
+        assert.equal(await evaluate("document.querySelector('[data-test=tus-transfer-manager]')===null"),true);
+        await open();
+        await waitFor("!!document.querySelector('[data-test=tus-transfer-manager]')");
         await evaluate("window.switchAccount()");
         await waitFor("document.querySelector('[data-test=tus-transfer-manager]')===null");
     } finally {
@@ -314,6 +321,6 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
             await once(chrome, 'exit');
         }
         await server.close();
-        await rm(directory, { recursive: true, force: true });
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
 });

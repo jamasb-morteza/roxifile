@@ -42,7 +42,7 @@ import ConnectionVault from '@/components/ConnectionVault.vue';
 import TusTransferManager from '@/components/TusTransferManager.vue';
 import { createTusIngress, withTusReceiptLock, sameTusScope, tusCiphertextHeader, TusIngressError, type TusReceipt } from '@/lib/tusIngress';
 import { createTusRecovery } from '@/lib/tusRecovery';
-import { validScope, requireOfflineWrite, browserAccountScope, type OfflineScope } from '@/lib/browserStorageAccount';
+import { validScope, requireOfflineWrite, browserAccountScope, browserInstance, type OfflineScope } from '@/lib/browserStorageAccount';
 import { useTusUpload, tusModeEnabled, browserTransferError, type TusBrowserRow, type TusUploadMode, type TusUploadModes } from '@/lib/tusUploadQueue';
 import BrowserDownloads from '@/components/BrowserDownloads.vue';
 import LanguageSelector from '@/components/LanguageSelector.vue';
@@ -699,14 +699,22 @@ let uploadDisposed = false;
 let tusTask: Promise<void> | null = null;
 let uploadEpoch = browserAccount() === vaultUserId ? browserLogoutEpoch(vaultUserId) : null;
 const uploadScopeRevoked = ref(false);
+const uploadScopeReady = ref(false);
 function checkUploadScope(scope: OfflineScope) {
     if (uploadDisposed || uploadScopeRevoked.value || sessionUserId.value !== vaultUserId ||
         !sameTusScope(scope, uploadPage.props.offlineScope)) throw new Error('Upload account scope changed');
     requireOfflineWrite(vaultUserId);
-    if (browserAccountScope(vaultUserId) !== scope.account) throw new Error('Upload account scope changed');
+    if (browserInstance() !== scope.instance || browserAccountScope(vaultUserId) !== scope.account) throw new Error('Upload account scope changed');
     const epoch = browserLogoutEpoch(vaultUserId);
     if (uploadEpoch === null && epoch !== null) uploadEpoch = epoch;
     if (epoch === null || epoch !== uploadEpoch) throw new Error('Upload account scope changed');
+}
+function isUploadScopeActive(): boolean {
+    try {
+        if (!uploadScope) return false;
+        checkUploadScope(uploadScope);
+        return true;
+    } catch { return false; }
 }
 function scopedTus() {
     if (!uploadScope) throw new Error('Upload account scope unavailable');
@@ -724,6 +732,7 @@ function patchLocalTus(id: string, patch: Partial<LocalTus>) {
 }
 function stopScopedUploads() {
     uploadScopeRevoked.value = true;
+    uploadScopeReady.value = false;
     for (const card of uploadCards.value) card.abort.abort();
     uploadForm.cancel();
     uploadForm.file = null;
@@ -1437,7 +1446,11 @@ async function runTusCard(card: UploadCard): Promise<void> {
             }
             tusRevision.value++;
             try {
-                await recovery.save(receipt, receipt.encrypted ? source : undefined);
+                // Keep the receipt even if the user pauses the slower
+                // ciphertext copy. Exact source reselection remains required
+                // if that copy cannot be committed.
+                await recovery.save(receipt);
+                if (receipt.encrypted) await recovery.save(receipt,source,signal);
             } catch {
                 if (!signal.aborted) {
                     patchLocalTus(receiptId,{error:'Browser upload recovery storage unavailable'});
@@ -1451,7 +1464,7 @@ async function runTusCard(card: UploadCard): Promise<void> {
         let source = row.source;
         if (!source && row.receipt.encrypted) {
             patchLocalTus(receiptId,{phase:'checking'});
-            source = await recovery.source(row.receipt);
+            source = await recovery.source(row.receipt,signal);
         }
         signal.throwIfAborted();
         if (!source) {
@@ -1598,6 +1611,7 @@ function onTusSnapshot(rows: {id:string; received:number; length:number; encrypt
     void sweepTusRecovery(rows,truncated).catch(() => {});
 }
 onMounted(() => {
+    uploadScopeReady.value = isUploadScopeActive();
     void restoreTus();
     window.addEventListener('online',reconnectTusUploads);
     window.addEventListener('offline',disconnectTusUploads);
@@ -2403,6 +2417,9 @@ async function refreshBrowserCopyIds(): Promise<void> {
 onMounted(() => {
     unsubscribeBrowserAccount = onBrowserCopiesChanged(() => {
         const currentLogoutEpoch = browserLogoutEpoch(vaultUserId);
+        // Pending logout, scope quarantine and retained-logout markers also
+        // invalidate the page, even before the account/epoch event arrives.
+        if (uploadScopeReady.value && !isUploadScopeActive()) stopScopedUploads();
         if (
             browserAccount() !== vaultUserId ||
             currentLogoutEpoch !== logoutEpoch
@@ -2416,6 +2433,9 @@ onMounted(() => {
         }
         if (!uploadScopeRevoked.value && uploadEpoch === null && browserAccount() === vaultUserId && currentLogoutEpoch !== null) {
             uploadEpoch = currentLogoutEpoch;
+        }
+        if (!uploadScopeReady.value && !uploadScopeRevoked.value && isUploadScopeActive()) {
+            uploadScopeReady.value = true;
             void restoreTus();
         }
         void refreshBrowserCopyIds();
@@ -3592,9 +3612,10 @@ const { t } = useLocalization();
         </div>
 
         <TusTransferManager
-            v-if="props.tus_transfers_enabled && !filters.trash && !uploadScopeRevoked"
+            v-if="props.tus_transfers_enabled && !filters.trash && uploadScopeReady && !uploadScopeRevoked"
             :key="String(usePage().props.auth.user.id) + ':' + (uploadScope?.account ?? '')"
             :scope="uploadScope?.account"
+            :scope-active="isUploadScopeActive"
             :browser-rows="tusBrowserRows"
             :revision="tusRevision"
             :before-cancel="pauseTus"
