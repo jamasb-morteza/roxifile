@@ -1,9 +1,10 @@
 import { validScope, verifyAuthenticatedScope, type OfflineScope } from './browserStorageAccount.ts';
+import { adoptTusStage, isTusStageName, readTusStage, removeTusStageIfIdle } from './tusStaging.ts';
 import { sameTusScope, takeRegisteredTusSource, tusCiphertextHeader, validTusReceipt, verifyTusSource, type TusReceipt } from './tusIngress.ts';
 
 const database = 'roxifile-tus-recovery-v1';
 const key = (scope: OfflineScope, id: string) => scope.instance + ':' + scope.account + ':' + id;
-const OPFS_THRESHOLD = 32 * 1024 * 1024;
+export const TUS_RECOVERY_OPFS_THRESHOLD = 32 * 1024 * 1024;
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const filePattern = new RegExp('^' + uuid + '-' + uuid + '$','i');
 const belongsTo = (name: unknown, id: string): name is string =>
@@ -13,7 +14,7 @@ function projectReceipt(receipt: TusReceipt, scope: OfflineScope): TusReceipt {
     return {id:receipt.id,length:receipt.length,sha256:receipt.sha256,encrypted:receipt.encrypted,
         scope:{...scope},...(receipt.expiresAt ? {expiresAt:receipt.expiresAt} : {})};
 }
-type Stored = { key: string; receipt: TusReceipt; ciphertext?: Blob; privateFile?: string };
+type Stored = { key: string; receipt: TusReceipt; ciphertext?: Blob; privateFile?: string; stageFile?: string };
 
 async function privateDirectory(scope: OfflineScope, create: boolean) {
     if (!navigator.storage?.getDirectory) throw new Error('Private transfer storage unavailable');
@@ -26,8 +27,8 @@ async function privateDirectory(scope: OfflineScope, create: boolean) {
 // source. Never persist plaintext source bytes, vault keys or filenames here.
 export function createTusRecovery(scope: OfflineScope, check: () => void) {
     const bound = {...scope};
-    const {save,list,source,remove} = openRecovery(bound,check,()=>verifyAuthenticatedScope(bound));
-    return {save,list,source,remove};
+    const {save,list,source,remove,referencedStages} = openRecovery(bound,check,()=>verifyAuthenticatedScope(bound));
+    return {save,list,source,remove,referencedStages};
 }
 
 // The only non-network authorization path is fenced local logout erasure.
@@ -57,14 +58,16 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
             guard(signal);
             return await new Promise<T>((resolve, reject) => {
                 const tx = db.transaction('receipts', mode);
-                const request = operation(tx.objectStore('receipts'));
+                let request: IDBRequest<T>;
+                try {request = operation(tx.objectStore('receipts'));}
+                catch (error) {tx.abort();reject(error);return;}
                 const abort = () => { try { tx.abort(); } catch { /* already committed */ } };
                 const cleanup = () => signal?.removeEventListener('abort',abort);
                 tx.oncomplete = () => {
                     cleanup();
                     try { guard(signal); resolve(request.result); } catch (error) { reject(error); }
                 };
-                tx.onabort = tx.onerror = () => { cleanup(); reject(signal?.aborted ? signal.reason : tx.error ?? request.error); };
+                tx.onabort = tx.onerror = () => { cleanup(); reject(signal?.aborted ? signal.reason : tx.error ?? request.error ?? new Error("Transfer recovery transaction failed")); };
                 signal?.addEventListener('abort',abort,{once:true});
                 if (signal?.aborted) abort();
             });
@@ -84,6 +87,18 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
     async function read(receipt: TusReceipt, signal?: AbortSignal): Promise<Stored | undefined> {
         return transaction('readonly',store => store.get(key(bound,receipt.id)),signal);
     }
+    async function stageReferences(signal?: AbortSignal): Promise<Set<string>> {
+        const prefix=bound.instance+':'+bound.account+':';
+        const rows=await transaction<Stored[]>('readonly',store=>store.getAll(IDBKeyRange.bound(prefix,prefix+'\uffff')),signal);
+        return new Set(rows.filter(row=>typeof row.key==='string' && row.key.startsWith(prefix) && isTusStageName(row.stageFile)).map(row=>row.stageFile!));
+    }
+    async function referencedStages(signal?: AbortSignal) {
+        return locked(()=>stageReferences(signal),signal);
+    }
+    async function removeStage(name?: string) {
+        if (!isTusStageName(name) || (await stageReferences()).has(name)) return;
+        await removeTusStageIfIdle(bound,name,()=>guard());
+    }
     async function removePrivate(name?: string) {
         if (!name || !filePattern.test(name)) return;
         try { await (await privateDirectory(bound,false)).removeEntry(name); } catch { /* missing/evicted */ }
@@ -99,7 +114,7 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
                 // Only an exact, just-registered immutable ciphertext Blob
                 // may reuse its already-completed pre-copy verification.
                 // All other sources are fully verified before persistence.
-                if (ciphertext.size <= OPFS_THRESHOLD || !takeRegisteredTusSource(receipt,ciphertext))
+                if (ciphertext.size <= TUS_RECOVERY_OPFS_THRESHOLD || !takeRegisteredTusSource(receipt,ciphertext))
                     await verifyTusSource(receipt,ciphertext,() => guard(signal),signal);
             }
             const previous = await read(receipt,signal);
@@ -111,7 +126,24 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
             const safe = projectReceipt(receipt,bound);
             const row: Stored = { key:key(bound,receipt.id), receipt:safe };
             let persistedSource: Blob | undefined;
-            if (ciphertext && ciphertext.size > OPFS_THRESHOLD) {
+            if (ciphertext && ciphertext.size > TUS_RECOVERY_OPFS_THRESHOLD) {
+                // In-place promotion: no move(), no second writer, no quota
+                // reservation for duplicate bytes. The exact immutable Blob
+                // has already been fully verified (or registration-bound).
+                const adopted = await adoptTusStage(bound,ciphertext,async name=>{
+                    guard(signal);
+                    // Never let one stage become the owner of two receipts.
+                    if ((await stageReferences(signal)).has(name)) throw new Error('Transfer staging already referenced');
+                    row.stageFile=name;
+                    await transaction('readwrite',store=>store.put(row),signal);
+                });
+                if (adopted) {
+                    if (belongsTo(previous?.privateFile,receipt.id)) await removePrivate(previous.privateFile);
+                    await removeStage(previous?.stageFile);
+                    guard(signal);
+                    return ciphertext;
+                }
+
                 // Large ciphertext uses a new private file, then an atomic IDB
                 // pointer. No large ArrayBuffer and no plaintext persistence.
                 const estimate = await navigator.storage.estimate();
@@ -142,6 +174,7 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
             // outcome: it may be referenced. A later scoped orphan sweep handles it.
             await transaction('readwrite',store => store.put(row),signal);
             if (belongsTo(previous?.privateFile,receipt.id)) await removePrivate(previous.privateFile);
+            await removeStage(previous?.stageFile);
             guard(signal);
             return persistedSource;
         },signal);
@@ -178,6 +211,15 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
                 try { ciphertext = await (await (await privateDirectory(bound,false)).getFileHandle(row.privateFile)).getFile(); }
                 catch { return undefined; }
             }
+            if (row.stageFile) {
+                if (!isTusStageName(row.stageFile) || row.privateFile || row.ciphertext) return undefined;
+                // Validate exclusivity: a corrupted duplicate pointer is not
+                // a valid recovery source. Deletion also respects all refs.
+                const prefix=bound.instance+':'+bound.account+':';
+                const rows=await transaction<Stored[]>('readonly',store=>store.getAll(IDBKeyRange.bound(prefix,prefix+'\uffff')),signal);
+                if (rows.filter(item=>item.stageFile===row.stageFile).length!==1) return undefined;
+                try {ciphertext=await readTusStage(bound,row.stageFile);} catch {return undefined;}
+            }
             if (!ciphertext) return undefined;
             await tusCiphertextHeader(ciphertext);
             await verifyTusSource(receipt,ciphertext,() => guard(signal),signal);
@@ -191,6 +233,7 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
             const row = await read(receipt);
             await transaction('readwrite',store => store.delete(key(bound,receipt.id)));
             if (belongsTo(row?.privateFile,receipt.id)) await removePrivate(row.privateFile);
+            await removeStage(row?.stageFile);
         });
     }
     async function eraseForLogout(signal: AbortSignal) {
@@ -214,7 +257,7 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
         await locked(async()=>{
             guard(signal);
             if (!navigator.storage?.getDirectory) {
-                if (rows.some(row=>row.privateFile)) throw new Error('Transfer recovery storage unavailable');
+                if (rows.some(row=>row.privateFile || row.stageFile)) throw new Error('Transfer recovery storage unavailable');
                 return;
             }
             try {
@@ -228,7 +271,7 @@ function openRecovery(scope: OfflineScope, check: () => void, verify: () => Prom
             guard(signal);
         },signal);
     }
-    return { save, list, source, remove, eraseForLogout };
+    return { save, list, source, remove, eraseForLogout, referencedStages };
 }
 
 /** Internal logout operation; the caller must hold the account logout fence. */
@@ -236,4 +279,8 @@ export async function eraseTusRecoveryOnLogout(scope: OfflineScope, check: () =>
     check();
     if (!globalThis.indexedDB) throw new Error('Transfer recovery storage unavailable');
     await openRecovery(scope,check,async()=>check()).eraseForLogout(signal);
+}
+
+export async function referencedTusStagesOnLogout(scope: OfflineScope,check:()=>void,signal:AbortSignal) {
+    return openRecovery(scope,check,async()=>check()).referencedStages(signal);
 }

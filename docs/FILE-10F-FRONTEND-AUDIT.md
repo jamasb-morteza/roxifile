@@ -95,3 +95,36 @@ Scope: the resumable protected upload staging path and existing offline logout p
 Actual Chromium and Firefox fixtures verified aged live staging preservation, busy exclusive cleanup timeout, normal disposal, actual abrupt tab closure without disposal, fresh orphan preservation, aged orphan collection (synthetic future clock), unknown-entry preservation, other-account/installation isolation, retained logout and fresh sign-in recovery, default logout erasure of IDB and large OPFS ciphertext, and waiting for staging and receipt locks. The updated Chromium File Manager test also verified that a paused encrypted upload cooperatively releases staging on actual default logout and that the server reservation and committed offset remain unchanged (no DELETE). Existing 16/64 MiB digest/streamed plaintext, worker, recovery and manager regression scenarios passed. Five browser fixtures passed, plus a separate rerun of the expanded File Manager logout test. Final full non-browser suite: 275 passed, 20 browser-only cases skipped, zero failures. Direct vue-tsc and isolated Vite build passed. No live Telegram or production deployment.
 
 Remaining release gates: D/G/F live QA, independent security review, larger 100/200 MiB measurements and optional true zero-copy adoption; generic non-TUS temporary storage lifecycle remains a separate enhancement. The current development user's browser storage was not reset or manually erased.
+
+## Follow-up — in-place OPFS adoption and 100/200 MiB audit (2026-12-03)
+
+This supersedes the earlier outstanding TUS zero-copy and local large-file benchmark items. Server/Telegram release gates remain open.
+
+- For ciphertext larger than 32 MiB, a finished scoped staging Blob can transfer ownership to the recovery receipt in place. The writer registers the exact Blob in a private WeakMap and holds the staging scope/file locks through the adoption attempt. The one-use registered-source proof or a full source digest, structural header check, matching receipt, authenticated scope and unique stage reference are required before the IDB record commits. No second OPFS writer, file move, or duplicate-byte quota reservation is required. The source remains in the same scope-private staging directory, now owned by a recovery record's `stageFile` reference. This is application-level zero-copy persistence, not a claim about browser-internal buffers or upload I/O.
+- Dispose releases the staging locks, but conservatively preserves bytes once an adoption attempt begins, including failed or ambiguous transaction outcomes. No recovery source is returned without a valid committed row and exact digest. A failed pointer write leaves an unreferenced stage eligible for aged GC; a committed pointer survives disposal. Existing arbitrary/reselected sources continue through the verified copy fallback; small recovery Blobs continue to use IndexedDB. No browser schema version change or legacy migration required.
+- Garbage collection checks live staging locks and current scoped IDB references before removal. A valid referenced file never expires simply by age. Recovery read rejects malformed/duplicate pointers and fully re-verifies ciphertext; deleting a row cannot erase a stage still referenced by another row. Normal completion releases the adopted file. Retained logout clears only unreferenced temporary files; default logout preserves referenced files while draining receipt locks, erases scoped recovery records, and then clears the staging directory. No server cancellation. Lock acquisition for removal from inside the storage lock is nonblocking; GC/retained logout can safely take staging locks before reading references.
+- Actual File Manager Chromium test pauses a 33 MiB protected upload, verifies exactly one new scoped OPFS file and a stage reference instead of a copied recovery file, reloads/unlocks, resumes the same reservation to completion, verifies exact registered SHA-256 and confirms file cleanup. Browser lifecycle tests cover failed IDB insertion and aged orphan collection, duplicate-pointer rejection/removal, retention and normal logout, other-scope protection, quota simulation, and no new Writer/quota check during adoption. Firefox initially failed in the corrupted-record fixture because a cloned small Blob was reused after its original IDB record was deleted; the fixture now materializes those tiny bytes before deletion. Firefox rerun passed. Production error handling also now supplies an explicit transaction error if the browser reports null and aborts on synchronous request errors.
+
+### Local large-file performance
+
+Opt-in sizes are 100 and 200 MiB; ordinary audit remains 16 and 64 MiB. All test inputs are synthetic, local to temporary browser profiles on Omarchy. Actual encryption, SHA-256, OPFS and IDB, mock registration/HEAD/PATCH and streamed decryption verification. The local mock ingress includes source re-verification and bounded checksummed chunks; it is not real server, network or Telegram throughput.
+
+| Browser | Source MiB | Encrypt ms | Registration hash ms | Recovery save ms | Restore ms | Mock ingress ms | Stream decrypt + compare ms | PATCH count | Peak RSS delta MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Chromium | 100 | 927 | 1244 | 22 | 1315 | 2386 | 1993 | 101 | 110 |
+| Chromium | 200 | 1836 | 2505 | 17 | 2643 | 4733 | 3729 | 201 | 131 |
+| Firefox | 100 | 716 | 3431 | 27 | 3479 | 5031 | 1450 | 101 | 200 |
+| Firefox | 200 | 1396 | 7657 | 26 | 7511 | 10784 | 1643 | 201 | 269 |
+
+All four cases used the same staged Blob and zero recovery-phase createWritable calls or duplicate quota checks, even with synthetic zero available quota. Ciphertext lengths were 104,859,264 and 209,718,464 bytes; max PATCH 1 MiB. Independent plaintext digest, full streamed decrypted bytes and exact ciphertext verification passed. Latest successful 64 MiB recovery save samples: 35 ms Chromium and 39 ms Firefox (prior copy-based samples 1040 and 3073 ms). These are separate-run observations, not a controlled statistical A/B. RSS is the sampled sum of browser process tree RSS, not transfer-only memory or a hard upper bound; shared pages may be counted twice. Larger files still incur hashing/encryption costs. Browser-internal physical storage/heap implementation was not measured.
+
+Reproduce with one browser at a time (the test runner serializes the browser cases):
+
+```bash
+TUS_AUDIT_LARGE=1 CHROME_BIN=/usr/bin/chromium FIREFOX_BIN=/usr/bin/firefox \
+  nice -n 10 node --test --test-concurrency=1 tests/frontend/tusAudit.browser.test.mjs
+```
+
+No real Telegram session, production service, database, migration, proxy or D/G backend changes. Generic non-TUS staging lifecycle, independent security review and live D/G/F benchmarks remain separate. No migration or manual deletion of existing developer browser data.
+
+Final verification: the expanded serial Chromium/Firefox audit and three Chromium integration fixtures passed (5/5); the full non-browser frontend run passed 275 tests, with 20 browser-only cases skipped and zero failures. Direct vue-tsc passed. Isolated production build succeeded. No deployed assets were changed.

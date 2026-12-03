@@ -42,7 +42,7 @@ import ConnectionVault from '@/components/ConnectionVault.vue';
 import TusTransferManager from '@/components/TusTransferManager.vue';
 import { collectTusStaging } from '@/lib/tusStaging';
 import { createTusIngress, withTusReceiptLock, sameTusScope, tusCiphertextHeader, TusIngressError, type TusReceipt } from '@/lib/tusIngress';
-import { createTusRecovery } from '@/lib/tusRecovery';
+import { createTusRecovery, TUS_RECOVERY_OPFS_THRESHOLD } from '@/lib/tusRecovery';
 import { validScope, requireOfflineWrite, browserAccountScope, browserInstance, type OfflineScope } from '@/lib/browserStorageAccount';
 import { useTusUpload, tusModeEnabled, browserTransferError, type TusBrowserRow, type TusUploadMode, type TusUploadModes } from '@/lib/tusUploadQueue';
 import BrowserDownloads from '@/components/BrowserDownloads.vue';
@@ -1456,9 +1456,10 @@ async function runTusCard(card: UploadCard): Promise<void> {
                 await recovery.save(receipt);
                 if (receipt.encrypted) {
                     const persisted = await recovery.save(receipt,source,signal);
-                    if (persisted && persisted !== source) {
+                    if (persisted && (persisted !== source || source.size > TUS_RECOVERY_OPFS_THRESHOLD)) {
                         // Only switch after the verified OPFS pointer commits.
-                        // Release the duplicate staging file before network upload.
+                        // Dispose releases the staging locks. An adopted source
+                        // remains in place; a copied staging source is deleted.
                         checkUploadScope(uploadScope!);
                         const oldStage = row.staged;
                         row = {...row,source:persisted,staged:undefined};
@@ -1580,7 +1581,8 @@ function sweepTusStaging() {
     if (!uploadScope || !isUploadScopeActive() || Date.now()-lastStagingSweep < 15*60*1000) return;
     lastStagingSweep = Date.now();
     const scope = uploadScope;
-    void collectTusStaging({scope,check:()=>checkUploadScope(scope)}).catch(()=>{});
+    void collectTusStaging({scope,check:()=>checkUploadScope(scope)},async name=>
+        (await scopedTus().recovery.referencedStages()).has(name)).catch(()=>{});
 }
 async function restoreTus() {
     if (!props.tus_transfers_enabled || !uploadScope || uploadScopeRevoked.value) return;

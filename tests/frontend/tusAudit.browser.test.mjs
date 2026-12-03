@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const MiB=1024*1024;
-const sizes=[16,64];
+// Large-file measurements are opt-in, so ordinary regressions stay bounded.
+const sizes=process.env.TUS_AUDIT_LARGE === "1" ? [100,200] : [16,64];
 
 async function browserDriver(binary,kind,profile,origin) {
     const firefox=kind==='firefox';
@@ -142,8 +143,9 @@ for(const [kind,binary] of [['chromium',process.env.CHROME_BIN],['firefox',proce
                 finally{clearInterval(timer);}
                 peak=Math.max(peak,browserRss(browser.pid));
                 assert.equal(result.shaVerified,true);
-                assert.equal(result.storage,size>32?'OPFS':'IndexedDB');
-                assert.equal(result.usesPersistedSnapshot,size>32);
+                assert.equal(result.storage,size>32?'OPFS adopted':'IndexedDB');
+                assert.equal(result.usesPersistedSnapshot,false);
+                assert.equal(result.recoveryWrites,0);assert.equal(result.quotaChecks,0);
                 assert.equal(result.offset,result.ciphertextBytes);
                 assert.ok(result.maxChunk<=MiB);
                 evidence.push({...result,baselineRssMiB:before,peakRssMiB:peak,rssDeltaMiB:peak-before});
@@ -187,7 +189,9 @@ for(const [kind,binary] of [['chromium',process.env.CHROME_BIN],['firefox',proce
             assert.deepEqual(gc.names,[foreign.ownUnknown]);
             assert.equal(await call(a,'verifyForeignStaging',foreign),true);
             // Real account logout policy, with both retained and default paths.
+            assert.equal(await call(a,'failedPromotionFixture'),true);
             const data=await call(a,'seedLogout');
+            assert.equal(await call(a,'verifyAdoptedGC',data),true);
             assert.equal(await call(a,'retainLogoutFixture',data),true);
             const c=await browser.tab();
             const busyStage=await call(c,'holdStage');
@@ -208,7 +212,7 @@ for(const [kind,binary] of [['chromium',process.env.CHROME_BIN],['firefox',proce
             assert.equal(waiting.ownRows,3);
             assert.ok(waiting.staging.includes(busyStage));
             await call(c,'disposeStage');
-            const receiptWait=await waitLogout(x=>x.staging.length===0);
+            const receiptWait=await waitLogout(x=>x.staging.length===1 && x.staging[0]===data.adopted);
             assert.equal(receiptWait.state,'pending');
             assert.equal(receiptWait.ownRows,3);
             await call(c,'releaseTransfer');

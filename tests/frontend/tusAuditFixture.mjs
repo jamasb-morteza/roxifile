@@ -40,7 +40,7 @@ async function rawRows() {
         return await new Promise((resolve,reject)=>{
             const tx=db.transaction('receipts','readonly');
             const req=tx.objectStore('receipts').getAll();
-            tx.oncomplete=()=>resolve(req.result);tx.onerror=()=>reject(tx.error);
+            tx.oncomplete=()=>resolve(req.result);tx.onerror=()=>reject(tx.error??Error("fixture transaction failed"));
         });
     } finally {db.close();}
 }
@@ -50,7 +50,7 @@ async function mutateRecord(record) {
     });
     try {await new Promise((resolve,reject)=>{
         const tx=db.transaction('receipts','readwrite');tx.objectStore('receipts').put(record);
-        tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);
+        tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error??Error("fixture transaction failed"));
     });} finally {db.close();}
 }
 function wireMock(receipt) {
@@ -90,7 +90,7 @@ export async function benchmark(sizeMiB,expectedHash) {
         for(let i=0;i<sizeMiB;i++)await writer.write(chunk);
         await writer.close();
         const source=await handle.getFile();
-        staged=await measure('encryptMs',()=>encryptFile(source,key,ctx));
+        staged=await measure('encryptMs',()=>encryptFile(source,key,ctx,undefined,sizeMiB>32?{scope,check}:undefined));
         const baseline=await measure('mainThreadHashMs',()=>sha256OfflineFile(staged.file,check));
         const id=crypto.randomUUID();
         const originalFetch=globalThis.fetch;
@@ -108,14 +108,31 @@ export async function benchmark(sizeMiB,expectedHash) {
         } finally {globalThis.fetch=originalFetch;}
         ok(receipt.sha256===baseline,'worker and main-thread digests differ');
         const recovery=store();
-        const persisted=await measure('saveMs',async()=>{await recovery.save(receipt);return recovery.save(receipt,staged.file);});
+        const previous=await stageNames();
+        let writes=0,estimates=0;
+        const proto=FileSystemFileHandle.prototype;
+        const originalWrite=proto.createWritable;
+        const originalEstimate=navigator.storage.estimate;
+        proto.createWritable=function(...args){writes++;return originalWrite.apply(this,args);};
+        Object.defineProperty(navigator.storage,'estimate',{configurable:true,value:async()=>{estimates++;return {quota:1,usage:1};}});
+        let persisted;
+        try {
+            persisted=await measure('saveMs',async()=>{await recovery.save(receipt);return recovery.save(receipt,staged.file);});
+        } finally {
+            proto.createWritable=originalWrite;
+            Object.defineProperty(navigator.storage,'estimate',{configurable:true,value:originalEstimate});
+        }
+        if(sizeMiB>32)ok(writes===0&&estimates===0,'adoption attempted duplicate write/quota');
+        results.recoveryWrites=writes;results.quotaChecks=estimates;
         ok(persisted&&persisted.size===receipt.length,'missing verified saved snapshot');
         results.usesPersistedSnapshot=persisted!==staged.file;
         const row=(await rawRows()).find(row=>row.receipt.id===receipt.id);
         ok(row&&!('secret' in row.receipt),'invalid recovery row');
-        results.storage=row.privateFile?'OPFS':'IndexedDB';
+        results.storage=row.stageFile?'OPFS adopted':row.privateFile?'OPFS copied':'IndexedDB';
+        if(sizeMiB>32)ok(previous.includes(row.stageFile)&&!row.privateFile&&!row.ciphertext,'not in-place adoption');
         results.ciphertextBytes=receipt.length;
         await staged.dispose();staged=undefined;
+        if(sizeMiB>32)ok((await stageNames()).includes(row.stageFile),'dispose deleted adopted stage');
         const recovered=await measure('restoreMs',()=>recovery.source(receipt));
         ok(recovered&&recovered.size===receipt.length,'missing ciphertext');
         mock=wireMock(receipt);
@@ -335,7 +352,7 @@ export async function holdStage() {
 }
 export async function disposeStage() {await heldStage?.dispose();heldStage=undefined;return true;}
 export async function sweepStage(old=false) {
-    const removed=await collectTusStaging({scope,check},Date.now()+(old?day+60000:0));
+    const removed=await collectTusStaging({scope,check},async name=>(await store().referencedStages()).has(name),Date.now()+(old?day+60000:0));
     return {removed,names:await stageNames()};
 }
 export async function verifyBusyStage(name) {
@@ -360,7 +377,7 @@ export async function seedLogout() {
     const local=()=>createTusRecovery(scope,()=>requireOfflineWrite(7));
     const a=await encryptFile(new Blob(['retain ciphertext']),key,ctx);
     // >32 MiB ensures the logout path must erase both IDB and OPFS.
-    const big=await encryptFile(new Blob([new Uint8Array(33*MiB).fill(98)]),key,ctx);
+    const big=await encryptFile(new Blob([new Uint8Array(33*MiB).fill(98)]),key,ctx,undefined,{scope,check});
     const receipts=[];
     try {
         for(const staged of [a,big]){
@@ -383,14 +400,16 @@ export async function seedLogout() {
         localStorage.setItem('roxifile.tus.notify.'+scope.account,'yes');
         localStorage.setItem('roxifile.tus.notices.'+other.account,'[]');
         await orphan();
-        return {receipts,foreign};
+        const adopted=(await rawRows()).find(row=>row.receipt.id===receipts[1].id)?.stageFile;
+        ok(!!adopted,'logout fixture did not adopt');
+        return {receipts,foreign,adopted};
     } finally {await a.dispose();await big.dispose();}
 }
 export async function retainLogoutFixture(data) {
     retainBrowserCopies(7,true);
     await logoutBrowserCopies(7);
     ok(isRetainedLogout(7),'retained logout fence missing');
-    ok((await stageNames()).length===0,'staging not erased on retained logout');
+    ok(JSON.stringify(await stageNames())===JSON.stringify([data.adopted]),'retained logout did not preserve exactly the adopted source');
     const local=()=>createTusRecovery(scope,()=>requireOfflineWrite(7));
     await rejects(()=>local().list(),e=>String(e).includes('Sign in'));
     ok((await rawRows()).filter(row=>row.receipt.scope.account===scope.account).length===3,'retained recovery lost');
@@ -429,5 +448,46 @@ export async function verifyErasedLogout(data,names) {
     ok(browserAccount()===null,'account not logged out');
     ok((await stageNames()).length===0,'staging retained');
     await verifyForeignStaging(names,false);
+    return true;
+}
+
+export async function failedPromotionFixture() {
+    const staged=await encryptFile(new Blob([new Uint8Array(33*MiB).fill(73)]),key,ctx,undefined,{scope,check});
+    const receipt={id:crypto.randomUUID(),scope,encrypted:true,...await identifyTusSource(staged.file,check)};
+    const names=await stageNames();
+    const name=names.find(n=>n===staged.file.name);
+    ok(!!name,'missing scoped stage');
+    await store().save(receipt);
+    const original=IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put=function(value,...args){
+        if(value?.stageFile===name)throw Error('fixture commit rejected');
+        return original.call(this,value,...args);
+    };
+    try {await rejects(()=>store().save(receipt,staged.file),e=>String(e).includes('fixture commit rejected'));}
+    finally {IDBObjectStore.prototype.put=original;await staged.dispose();}
+    ok(!(await store().referencedStages()).has(name),'failed promotion published pointer');
+    ok((await stageNames()).includes(name),'failed promotion lost source');
+    ok(!await store().source(receipt),'failed promotion returned recovery source');
+    await store().remove(receipt);
+    await sweepStage(true);
+    ok(!(await stageNames()).includes(name),'unreferenced failed promotion leaked');
+    return true;
+}
+export async function verifyAdoptedGC(data) {
+    await sweepStage(true);
+    ok((await stageNames()).includes(data.adopted),'GC deleted referenced source');
+    const local=()=>createTusRecovery(scope,()=>requireOfflineWrite(7));
+    ok((await local().source(data.receipts[1]))?.size===data.receipts[1].length,'GC lost adopted ciphertext');
+    // Corrupt a second receipt with a duplicate pointer. Neither read nor
+    // deletion may expose or erase the rightful source.
+    const original=(await rawRows()).find(row=>row.receipt.id===data.receipts[0].id);
+    // Materialize the tiny fixture before deleting its IDB record. Firefox
+    // can invalidate a previously cloned Blob's backing storage on deletion.
+    const originalCiphertext=new Blob([await original.ciphertext.arrayBuffer()]);
+    await mutateRecord({...original,ciphertext:undefined,stageFile:data.adopted});
+    ok(!await local().source(data.receipts[1]),'ambiguous pointer accepted');
+    await local().remove(data.receipts[0]);
+    ok((await local().source(data.receipts[1]))?.size===data.receipts[1].length,'duplicate removal erased adopted source');
+    await mutateRecord({...original,ciphertext:originalCiphertext});
     return true;
 }

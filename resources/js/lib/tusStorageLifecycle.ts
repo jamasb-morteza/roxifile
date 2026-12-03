@@ -1,6 +1,6 @@
 import { browserAccount, browserAccountScope, browserInstance, browserLogoutEpoch, validScope } from './browserStorageAccount.ts';
 import { clearTusStaging } from './tusStaging.ts';
-import { eraseTusRecoveryOnLogout } from './tusRecovery.ts';
+import { eraseTusRecoveryOnLogout, referencedTusStagesOnLogout } from './tusRecovery.ts';
 
 /** Called only inside the existing browser logout lock, before server sign-out. */
 export async function logoutTusStorage(account: number, token: string, retain: boolean): Promise<void> {
@@ -16,9 +16,12 @@ export async function logoutTusStorage(account: number, token: string, retain: b
     // Pending logout aborts other tabs through the existing account event.
     // Wait a bounded interval for their cooperative locks to release.
     const signal = AbortSignal.timeout(10000);
-    await clearTusStaging({scope,check},signal);
+    // Adopted sources are recovery, not temporary staging. Keep referenced
+    // files until receipt locks drain and the recovery records are erased.
+    await clearTusStaging({scope,check},signal,()=>referencedTusStagesOnLogout(scope,check,signal));
     if (!retain) {
         await eraseTusRecoveryOnLogout(scope,check,signal);
+        await clearTusStaging({scope,check},signal);
         check();
         for (const prefix of ['roxifile.tus.cancelled.','roxifile.tus.notices.','roxifile.tus.notify.']) {
             const key = prefix + scope.account;

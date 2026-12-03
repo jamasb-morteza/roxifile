@@ -313,10 +313,21 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
         await click(largeRow.id,'Pause browser upload');
         // A prior abrupt navigation may leave recent scoped staging files.
         // This upload must not retain an additional duplicate.
-        assert.deepEqual(await evaluate(stagingNames),previousStaging);
-        assert.equal(await evaluate("(async()=>{const root=await navigator.storage.getDirectory();const dir=await (await root.getDirectoryHandle('roxifile-tus-recovery-v1')).getDirectoryHandle("+JSON.stringify(scope.instance+'-'+scope.account)+");const names=[];for await(const entry of dir.values())names.push(entry.name);return names.filter(name=>name.startsWith("+JSON.stringify(largeRow.id+'-')+")).length;})()"),1);
-        await click(largeRow.id,'Cancel transfer');await click(largeRow.id,'Confirm cancellation');
-        await waitNode(()=>!rows.has(largeRow.id));
+        const newStages=(await evaluate(stagingNames)).filter(name=>!previousStaging.includes(name));
+        assert.equal(newStages.length,1);
+        const adopted=await evaluate("(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('roxifile-tus-recovery-v1',1);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});try{return await new Promise((resolve,reject)=>{const r=db.transaction('receipts','readonly').objectStore('receipts').get("+JSON.stringify(scope.instance+':'+scope.account+':'+largeRow.id)+");r.onsuccess=()=>resolve({stageFile:r.result.stageFile,privateFile:!!r.result.privateFile});r.onerror=()=>reject(r.error);});}finally{db.close();}})()");
+        assert.deepEqual(adopted,{stageFile:newStages[0],privateFile:false});
+        // Reload and recover the same physical file, then cancel from the
+        // new page. This must not create another stage or reservation.
+        await open();await unlock();
+        await evaluate("document.querySelector('[data-test=tus-transfer-manager] button[aria-expanded]').click()");
+        holdProtected=false;
+        await click(largeRow.id,'Resume browser upload');
+        await waitNode(()=>largeRow.received===largeRow.length);
+        assert.equal(createHash('sha256').update(largeRow.bytes).digest('hex'),largeRow.meta.expected_sha256);
+        await waitFor("(async()=>!(await "+stagingNames+").includes("+JSON.stringify(newStages[0])+"))()");
+        assert.equal(requests.filter(r=>r.method==='POST'&&r.id===largeRow.id).length,1);
+        holdProtected=true;
         // The real File Manager cooperatively releases a paused stage on
         // logout. Local erasure must not cancel the server reservation.
         const seenBeforeLogout=new Set([...rows.keys()]);
