@@ -904,6 +904,7 @@
   ":count files saved offline": ":count files saved offline",
   "Reconnect local offline storage before logout.": "Reconnect local offline storage before logout.",
   "Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.": "Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.",
+  "This also retains resumable upload recovery in this browser. Temporary transfer files are cleared.": "This also retains resumable upload recovery in this browser. Temporary transfer files are cleared.",
   "Offline copies could not be cleared. Reconnect local storage if needed, retry logout, or explicitly retain copies on this personal device.": "Offline copies could not be cleared. Reconnect local storage if needed, retry logout, or explicitly retain copies on this personal device.",
   "Connect both storage drivers before migrating copies.": "Connect both storage drivers before migrating copies.",
   "Not enough Browser Storage space for this copy.": "Not enough Browser Storage space for this copy.",

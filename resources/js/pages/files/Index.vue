@@ -40,6 +40,7 @@ import {
 } from 'vue';
 import ConnectionVault from '@/components/ConnectionVault.vue';
 import TusTransferManager from '@/components/TusTransferManager.vue';
+import { collectTusStaging } from '@/lib/tusStaging';
 import { createTusIngress, withTusReceiptLock, sameTusScope, tusCiphertextHeader, TusIngressError, type TusReceipt } from '@/lib/tusIngress';
 import { createTusRecovery } from '@/lib/tusRecovery';
 import { validScope, requireOfflineWrite, browserAccountScope, browserInstance, type OfflineScope } from '@/lib/browserStorageAccount';
@@ -1425,7 +1426,10 @@ async function runTusCard(card: UploadCard): Promise<void> {
                 if (protectedMetadata) metadata = await encryptMetadata({
                     name:card.file.name, mime:card.file.type || 'application/octet-stream', tags:[], description:'',
                 },key,{userId:vaultUserId,connectionId:connection.id},name);
-                staged = await encryptFile(card.file,key,{userId:vaultUserId,connectionId:connection.id},signal);
+                if (!uploadScope) throw new Error('Missing upload scope');
+                const scope = uploadScope;
+                staged = await encryptFile(card.file,key,{userId:vaultUserId,connectionId:connection.id},signal,
+                    {scope,check:()=>checkUploadScope(scope)});
             }
             signal.throwIfAborted();
             const source = staged?.file ?? card.file;
@@ -1496,14 +1500,14 @@ async function runTusCard(card: UploadCard): Promise<void> {
         }
         signal.throwIfAborted();
         patchLocalTus(receiptId,{source,phase:'uploading',reconnect:false});
-        await withTusReceiptLock(uploadScope.account,receiptId,signal,() =>
-            client.resume(row!.receipt,source!,signal,offset => {
+        await withTusReceiptLock(uploadScope.account,receiptId,signal,async () => {
+            await client.resume(row!.receipt,source!,signal,offset => {
                 card.progress = Math.floor(offset / row!.receipt.length * 100);
-            }, until => patchLocalTus(receiptId!,{phase:until ? 'backpressure' : 'uploading',retryAt:until ?? undefined})),
-        );
-        // Only browser ingress completed. Telegram status stays server-owned.
-        card.status = 'done';
-        await releaseTus(receiptId);
+            }, until => patchLocalTus(receiptId!,{phase:until ? 'backpressure' : 'uploading',retryAt:until ?? undefined}));
+            // Only browser ingress completed. Telegram status stays server-owned.
+            card.status = 'done';
+            await releaseTus(receiptId!);
+        });
         tusRevision.value++;
         if (!uploadDisposed && !uploadScopeRevoked.value) toast.success(t('Browser upload complete; waiting for Telegram'));
     } catch (error) {
@@ -1571,10 +1575,21 @@ async function sweepTusRecovery(rows: {id:string}[], truncated: boolean) {
         }
     } finally { checkingRecovery = false; }
 }
+let lastStagingSweep = 0;
+function sweepTusStaging() {
+    if (!uploadScope || !isUploadScopeActive() || Date.now()-lastStagingSweep < 15*60*1000) return;
+    lastStagingSweep = Date.now();
+    const scope = uploadScope;
+    void collectTusStaging({scope,check:()=>checkUploadScope(scope)}).catch(()=>{});
+}
 async function restoreTus() {
     if (!props.tus_transfers_enabled || !uploadScope || uploadScopeRevoked.value) return;
     try {
-        for (const receipt of await scopedTus().recovery.list()) {
+        const receipts = await scopedTus().recovery.list();
+        // The list has verified the authenticated scope. GC failure must not
+        // prevent receipt recovery.
+        sweepTusStaging();
+        for (const receipt of receipts) {
             checkUploadScope(uploadScope);
             if (!localTus.has(receipt.id)) localTus.set(receipt.id,{
                 receipt,phase:receipt.encrypted ? 'paused' : 'source_required',
@@ -1613,11 +1628,14 @@ function reconnectTusUploads() {
     for (const [id,row] of localTus) if (row.reconnect && row.phase === 'paused') resumeTus(id);
 }
 function onTusSnapshot(rows: {id:string; received:number; length:number; encrypted:boolean}[], truncated: boolean) {
+    sweepTusStaging();
     for (const item of rows) {
         const row = localTus.get(item.id);
         if (row && item.received === item.length && item.length === row.receipt.length &&
             item.encrypted === row.receipt.encrypted &&
-            !uploadCards.value.some(card => card.tusId === item.id)) void releaseTus(item.id);
+            !uploadCards.value.some(card => card.tusId === item.id) && uploadScope) {
+            void withTusReceiptLock(uploadScope.account,item.id,new AbortController().signal,()=>releaseTus(item.id)).catch(()=>{});
+        }
     }
     void sweepTusRecovery(rows,truncated).catch(() => {});
 }

@@ -904,6 +904,7 @@
   ":count files saved offline": ":count فایل برای استفاده آفلاین ذخیره شد",
   "Reconnect local offline storage before logout.": "قبل از خروج، فضای آفلاین محلی را دوباره متصل کنید.",
   "Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.": "نسخه‌های آفلاین را پس از خروج روی این دستگاه شخصی نگه دارید. افراد دارای دسترسی به دستگاه ممکن است فایل‌های رمزنگاری‌نشده را بخوانند.",
+  "This also retains resumable upload recovery in this browser. Temporary transfer files are cleared.": "اطلاعات بازیابی آپلودهای قابل ادامه نیز در این مرورگر حفظ می‌شوند. فایل‌های موقت انتقال پاک می‌شوند.",
   "Offline copies could not be cleared. Reconnect local storage if needed, retry logout, or explicitly retain copies on this personal device.": "نسخه‌های آفلاین پاک نشدند. در صورت نیاز پوشه محلی را دوباره متصل کنید، خروج را تکرار کنید یا صریحاً نگهداری نسخه‌ها را روی این دستگاه شخصی انتخاب کنید.",
   "Connect both storage drivers before migrating copies.": "پیش از انتقال نسخه‌ها، هر دو فضای ذخیره‌سازی را متصل کنید.",
   "Not enough Browser Storage space for this copy.": "فضای مرورگر برای این نسخه کافی نیست.",

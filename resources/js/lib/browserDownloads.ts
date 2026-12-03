@@ -26,6 +26,7 @@ import type { OfflineStorageDriverId } from './offlineStorage.ts';
 import { preferredOfflineDriver } from './offlineStorageSettings.ts';
 import { localFilesystemStorage } from './localFilesystemStorage.ts';
 import { equalOfflineBytes } from './offlineCopyVerification.ts';
+import { logoutTusStorage } from './tusStorageLifecycle.ts';
 import {
     fingerprintFor,
     fingerprintWithChecksum,
@@ -2145,6 +2146,10 @@ async function performOfflineLogout(
             );
     };
     try {
+        // Reuse the same retain preference and pending logout fence for TUS.
+        // No server cancellation: only this browser's scoped local data.
+        await logoutTusStorage(account,token,retain);
+        check();
         if (!browserCatalogAvailable()) {
             if (
                 !retain &&

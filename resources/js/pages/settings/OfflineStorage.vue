@@ -681,11 +681,10 @@ onUnmounted(() => {
                 :disabled="busy || loading"
                 @change="updateRetention"
             />
-            {{
-                t(
-                    'Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.',
-                )
-            }}
+            <span>
+                {{ t('Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.') }}
+                {{ t('This also retains resumable upload recovery in this browser. Temporary transfer files are cleared.') }}
+            </span>
         </label>
 
         <Card>

@@ -47,7 +47,7 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
                 import Index from '/resources/js/pages/files/Index.vue';
                 import {SidebarProvider} from '/resources/js/components/ui/sidebar/index.ts';
                 import {bindBrowserScope} from '/resources/js/lib/browserStorageAccount.ts';
-                import {setBrowserAccount} from '/resources/js/lib/browserDownloads.ts';
+                import {setBrowserAccount,logoutBrowserCopies,retainBrowserCopies} from '/resources/js/lib/browserDownloads.ts';
                 import {createVault} from '/resources/js/lib/contentsEncryption.ts';
                 const page=${JSON.stringify(page())};
                 if(page.props.connections[0].encryption_mode!=='none'){
@@ -83,6 +83,7 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
                     return response;
                 };
                 window.switchAccount=()=>setBrowserAccount(8);
+                window.localLogout=async()=>{retainBrowserCopies(7,false);await logoutBrowserCopies(7);return true;};
                 window.fixtureMode=${JSON.stringify(mode)};
                 window.ready=true;
             </script></body></html>`));return;
@@ -304,18 +305,32 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
         // releases its duplicate staging file before the first PATCH.
         holdProtected=true;
         const knownProtected=new Set([...rows.keys()]);
-        const stagingNames="(async()=>{const root=await navigator.storage.getDirectory();const names=[];for await(const entry of root.values())if(entry.name.startsWith('roxifile-transfer-'))names.push(entry.name);return names.sort();})()";
+        const stagingNames="(async()=>{const root=await navigator.storage.getDirectory();try{const dir=await (await root.getDirectoryHandle('roxifile-tus-staging-v1')).getDirectoryHandle("+JSON.stringify(scope.instance+'-'+scope.account)+");const names=[];for await(const entry of dir.values())names.push(entry.name);return names.sort();}catch(e){if(e.name==='NotFoundError')return [];throw e;}})()";
         const previousStaging=await evaluate(stagingNames);
         await evaluate("window.selectFiles([['large-private.bin',34603009,49]])");
         await waitNode(()=>[...rows.values()].some(r=>r.encrypted&&!knownProtected.has(r.id)&&r.received===chunk));
         const largeRow=[...rows.values()].find(r=>r.encrypted&&!knownProtected.has(r.id));
         await click(largeRow.id,'Pause browser upload');
-        // A prior abrupt navigation may leave old generic staging files.
+        // A prior abrupt navigation may leave recent scoped staging files.
         // This upload must not retain an additional duplicate.
         assert.deepEqual(await evaluate(stagingNames),previousStaging);
         assert.equal(await evaluate("(async()=>{const root=await navigator.storage.getDirectory();const dir=await (await root.getDirectoryHandle('roxifile-tus-recovery-v1')).getDirectoryHandle("+JSON.stringify(scope.instance+'-'+scope.account)+");const names=[];for await(const entry of dir.values())names.push(entry.name);return names.filter(name=>name.startsWith("+JSON.stringify(largeRow.id+'-')+")).length;})()"),1);
         await click(largeRow.id,'Cancel transfer');await click(largeRow.id,'Confirm cancellation');
         await waitNode(()=>!rows.has(largeRow.id));
+        // The real File Manager cooperatively releases a paused stage on
+        // logout. Local erasure must not cancel the server reservation.
+        const seenBeforeLogout=new Set([...rows.keys()]);
+        const deletesBeforeLogout=requests.filter(r=>r.method==='DELETE').length;
+        await evaluate("window.selectFiles([['logout-private.bin',1048593,51]])");
+        await waitNode(()=>[...rows.values()].some(r=>r.encrypted&&!seenBeforeLogout.has(r.id)&&r.received===chunk));
+        const logoutRow=[...rows.values()].find(r=>r.encrypted&&!seenBeforeLogout.has(r.id));
+        await click(logoutRow.id,'Pause browser upload');
+        assert.equal(await evaluate("window.localLogout()"),true);
+        await waitFor("document.querySelector('[data-test=tus-transfer-manager]')===null");
+        assert.deepEqual(await evaluate(stagingNames),[]);
+        assert.equal(rows.has(logoutRow.id),true);
+        assert.equal(logoutRow.received,chunk);
+        assert.equal(requests.filter(r=>r.method==='DELETE').length,deletesBeforeLogout);
         holdProtected=false;
 
         mode='legacy';await open();

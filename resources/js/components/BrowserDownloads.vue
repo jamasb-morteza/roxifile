@@ -304,7 +304,7 @@ defineExpose({ save });
                 v-model="retain"
                 type="checkbox"
                 @change="updateRetention"
-            />{{ t('Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.') }}</label
+            /><span>{{ t('Keep offline copies after logout on this personal device. Anyone with access to this device may read unencrypted copies.') }} {{ t('This also retains resumable upload recovery in this browser. Temporary transfer files are cleared.') }}</span></label
         >
         <p v-if="loading" role="status">{{ t('Opening browser downloads…') }}</p>
         <p v-if="error" role="alert">{{ error }}</p>

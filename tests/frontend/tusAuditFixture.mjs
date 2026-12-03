@@ -5,6 +5,9 @@ import { encryptFile, decryptFileStream } from '../../resources/js/lib/contentsE
 import { sha256TusFile } from '../../resources/js/lib/tusChecksum.ts';
 import { sha256OfflineFile } from '../../resources/js/lib/offlineSha256.ts';
 import { claimTusNotice } from '../../resources/js/lib/tusNotifications.ts';
+import { createTusStaging, collectTusStaging, clearTusStaging } from '../../resources/js/lib/tusStaging.ts';
+import { activateBrowserAccount, logoutBrowserCopies, retainBrowserCopies } from '../../resources/js/lib/browserDownloads.ts';
+import { requireOfflineWrite, isRetainedLogout, browserAccount } from '../../resources/js/lib/browserStorageAccount.ts';
 
 const MiB = 1024 * 1024;
 const scope = {instance:'a'.repeat(64),account:'b'.repeat(64)};
@@ -295,4 +298,136 @@ export async function checksumAudit(expected){
         ok(await sha256TusFile(source,check)===expected,'blocked worker fallback mismatch');
         return {created,terminated,abort:true,scopeRevocation:true,fallback:true};
     } finally {globalThis.Worker=original;}
+}
+
+// Real OPFS + Web Locks lifecycle fixture. No application account or bytes.
+const stageRoot='roxifile-tus-staging-v1';
+const stageScopeName=identity=>identity.instance+'-'+identity.account;
+const day=86400000;
+async function stageFolder(identity=scope,create=false) {
+    return (await root.getDirectoryHandle(stageRoot,{create})).getDirectoryHandle(stageScopeName(identity),{create});
+}
+async function stageNames(identity=scope) {
+    try {
+        const dir=await stageFolder(identity);
+        const names=[];
+        for await(const entry of dir.values())names.push(entry.name);
+        return names.sort();
+    } catch(e) {if(e.name==='NotFoundError')return [];throw e;}
+}
+async function orphan(identity=scope,name='stage-'+crypto.randomUUID()) {
+    const dir=await stageFolder(identity,true);
+    const file=await dir.getFileHandle(name,{create:true});
+    const writer=await file.createWritable();await writer.write(new Uint8Array([11,12,13]));await writer.close();
+    return name;
+}
+let heldStage;
+export async function holdStage() {
+    check();
+    const before=new Set(await stageNames());
+    heldStage=await createTusStaging({scope,check});
+    await heldStage.write(new Uint8Array([11,12,13]));
+    const blob=await heldStage.finish();
+    ok(blob.size===3,'staging incomplete');
+    const added=(await stageNames()).filter(name=>!before.has(name));
+    ok(added.length===1,'unexpected staging file');
+    return added[0];
+}
+export async function disposeStage() {await heldStage?.dispose();heldStage=undefined;return true;}
+export async function sweepStage(old=false) {
+    const removed=await collectTusStaging({scope,check},Date.now()+(old?day+60000:0));
+    return {removed,names:await stageNames()};
+}
+export async function verifyBusyStage(name) {
+    await rejects(()=>clearTusStaging({scope,check},AbortSignal.timeout(75)),e=>e.name==='TimeoutError'||e.name==='AbortError');
+    ok((await stageNames()).includes(name),'busy staging erased');
+    return true;
+}
+export async function seedForeignStaging() {
+    const ownUnknown=await orphan(scope,'unrecognized');
+    const otherAccount=await orphan(other);
+    const foreignInstance=await orphan(otherInstance);
+    return {ownUnknown,otherAccount,foreignInstance};
+}
+export async function verifyForeignStaging(names,keepOwnUnknown=true) {
+    ok((await stageNames(other)).includes(names.otherAccount),'other account staging deleted');
+    ok((await stageNames(otherInstance)).includes(names.foreignInstance),'other installation staging deleted');
+    if(keepOwnUnknown)ok((await stageNames()).includes(names.ownUnknown),'unrecognized file deleted by GC');
+    return true;
+}
+export async function seedLogout() {
+    await activateBrowserAccount(7,scope,()=>true);
+    const local=()=>createTusRecovery(scope,()=>requireOfflineWrite(7));
+    const a=await encryptFile(new Blob(['retain ciphertext']),key,ctx);
+    // >32 MiB ensures the logout path must erase both IDB and OPFS.
+    const big=await encryptFile(new Blob([new Uint8Array(33*MiB).fill(98)]),key,ctx);
+    const receipts=[];
+    try {
+        for(const staged of [a,big]){
+            const receipt={id:crypto.randomUUID(),scope,encrypted:true,...await identifyTusSource(staged.file,check)};
+            await local().save(receipt,staged.file);
+            receipts.push(receipt);
+        }
+        const plain={id:crypto.randomUUID(),scope,encrypted:false,...await identifyTusSource(new Blob(['plain source']),check)};
+        await local().save(plain);
+        receipts.push(plain);
+        // Foreign scoped record: test logout cannot erase another account's
+        // recovery metadata or its directory.
+        const foreign={...plain,id:crypto.randomUUID(),scope:other};
+        await mutateRecord({key:other.instance+':'+other.account+':'+foreign.id,receipt:foreign});
+        const foreignDir=await (await root.getDirectoryHandle(dbName,{create:true})).getDirectoryHandle(stageScopeName(other),{create:true});
+        const foreignFile=await foreignDir.getFileHandle(foreign.id+'-'+crypto.randomUUID(),{create:true});
+        const writer=await foreignFile.createWritable();await writer.write(new Uint8Array([3]));await writer.close();
+        localStorage.setItem('roxifile.tus.cancelled.'+scope.account,'[]');
+        localStorage.setItem('roxifile.tus.notices.'+scope.account,'[]');
+        localStorage.setItem('roxifile.tus.notify.'+scope.account,'yes');
+        localStorage.setItem('roxifile.tus.notices.'+other.account,'[]');
+        await orphan();
+        return {receipts,foreign};
+    } finally {await a.dispose();await big.dispose();}
+}
+export async function retainLogoutFixture(data) {
+    retainBrowserCopies(7,true);
+    await logoutBrowserCopies(7);
+    ok(isRetainedLogout(7),'retained logout fence missing');
+    ok((await stageNames()).length===0,'staging not erased on retained logout');
+    const local=()=>createTusRecovery(scope,()=>requireOfflineWrite(7));
+    await rejects(()=>local().list(),e=>String(e).includes('Sign in'));
+    ok((await rawRows()).filter(row=>row.receipt.scope.account===scope.account).length===3,'retained recovery lost');
+    ok(localStorage.getItem('roxifile.tus.notify.'+scope.account)==='yes','retained preference lost');
+    await activateBrowserAccount(7,scope,()=>true);
+    ok(!isRetainedLogout(7),'fresh authentication did not release retained fence');
+    for(const receipt of data.receipts.filter(r=>r.encrypted))
+        ok((await local().source(receipt))?.size===receipt.length,'retained ciphertext changed');
+    retainBrowserCopies(7,false);
+    return true;
+}
+let logoutState='idle';
+export function beginLogoutFixture() {
+    logoutState='pending';
+    void logoutBrowserCopies(7).then(()=>{logoutState='done';},error=>{logoutState='failed: '+String(error);});
+    return true;
+}
+export async function inspectLogoutFixture(data) {
+    const rows=await rawRows();
+    return {state:logoutState,pending:!!localStorage.getItem('roxifile.browser-logout-pending.7'),
+        ownRows:rows.filter(row=>row.receipt.scope.account===scope.account).length,
+        foreignRow:rows.some(row=>row.receipt.id===data.foreign.id),staging:await stageNames()};
+}
+export async function verifyErasedLogout(data,names) {
+    ok(logoutState==='done','logout did not complete: '+logoutState);
+    const rows=await rawRows();
+    ok(rows.every(row=>row.receipt.scope.account!==scope.account),'own recovery rows retained');
+    ok(rows.some(row=>row.receipt.id===data.foreign.id),'foreign recovery erased');
+    await rejects(()=>receiptDir(),e=>e.name==='NotFoundError');
+    const foreignDir=await (await root.getDirectoryHandle(dbName)).getDirectoryHandle(stageScopeName(other));
+    const foreignFiles=[];for await(const file of foreignDir.values())foreignFiles.push(file.name);
+    ok(foreignFiles.length===1,'foreign OPFS recovery erased');
+    for(const prefix of ['roxifile.tus.cancelled.','roxifile.tus.notices.','roxifile.tus.notify.'])
+        ok(localStorage.getItem(prefix+scope.account)===null,'local transfer history retained');
+    ok(localStorage.getItem('roxifile.tus.notices.'+other.account)==='[]','foreign history erased');
+    ok(browserAccount()===null,'account not logged out');
+    ok((await stageNames()).length===0,'staging retained');
+    await verifyForeignStaging(names,false);
+    return true;
 }

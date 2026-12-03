@@ -57,11 +57,13 @@ async function browserDriver(binary,kind,profile,origin) {
             if(firefox){
                 const {context}=await send('browsingContext.create',{type:'tab'});
                 await send('browsingContext.navigate',{context,url:origin+'/__tus_audit',wait:'complete'});
-                return async expression=>{
+                const evaluate=async expression=>{
                     const response=await send('script.evaluate',{expression:'(async()=>JSON.stringify(await ('+expression+')))()',target:{context},awaitPromise:true});
                     assert.equal(response.type,'success',JSON.stringify(response));
                     return JSON.parse(response.result.value);
                 };
+                evaluate.close=()=>send('browsingContext.close',{context});
+                return evaluate;
             }
             const {targetId}=await send('Target.createTarget',{url:origin+'/__tus_audit'});
             const {sessionId}=await send('Target.attachToTarget',{targetId,flatten:true});
@@ -70,6 +72,7 @@ async function browserDriver(binary,kind,profile,origin) {
                 assert.equal(response.exceptionDetails,undefined,JSON.stringify(response.exceptionDetails));
                 return response.result.value;
             };
+            evaluate.close=()=>send('Target.closeTarget',{targetId});
             for(let i=0;i<200;i++){
                 if(await evaluate('location.pathname === "/__tus_audit" && document.readyState === "complete"'))return evaluate;
                 await new Promise(resolve=>setTimeout(resolve,50));
@@ -163,6 +166,55 @@ for(const [kind,binary] of [['chromium',process.env.CHROME_BIN],['firefox',proce
             assert.equal(await call(b,'switchAccount'),true);
             assert.equal(await call(a,'testRevoked',receipt),true);
             assert.equal(await call(a,'cleanup',receipt),true);
+            // Stage locks protect live files from GC and exclusive logout,
+            // even when a synthetic age would otherwise expire the file.
+            const active=await call(a,'holdStage');
+            assert.deepEqual(await call(b,'sweepStage',true),{removed:0,names:[active]});
+            assert.equal(await call(b,'verifyBusyStage',active),true);
+            assert.equal(await call(a,'disposeStage'),true);
+            assert.deepEqual(await call(a,'sweepStage',true),{removed:0,names:[]});
+            const orphan=await call(b,'holdStage');
+            const foreign=await call(a,'seedForeignStaging');
+            assert.equal((await call(a,'sweepStage',true)).removed,0);
+            await b.close(); // abrupt tab loss, no dispose()
+            assert.equal((await call(a,'sweepStage',false)).removed,0);
+            let gc;
+            for(let i=0;i<40;i++){
+                gc=await call(a,'sweepStage',true);
+                if(!gc.names.includes(orphan))break;
+                await new Promise(resolve=>setTimeout(resolve,100));
+            }
+            assert.deepEqual(gc.names,[foreign.ownUnknown]);
+            assert.equal(await call(a,'verifyForeignStaging',foreign),true);
+            // Real account logout policy, with both retained and default paths.
+            const data=await call(a,'seedLogout');
+            assert.equal(await call(a,'retainLogoutFixture',data),true);
+            const c=await browser.tab();
+            const busyStage=await call(c,'holdStage');
+            const busyReceipt=[...data.receipts].sort((a,b)=>a.id.localeCompare(b.id))[0];
+            assert.equal(await call(c,'holdTransfer',busyReceipt),true);
+            assert.equal(await call(a,'beginLogoutFixture'),true);
+            async function waitLogout(predicate){
+                for(let i=0;i<80;i++){
+                    const state=await call(a,'inspectLogoutFixture',data);
+                    if(predicate(state))return state;
+                    if(state.state.startsWith('failed:'))assert.fail(state.state);
+                    await new Promise(resolve=>setTimeout(resolve,50));
+                }
+                assert.fail('logout fixture timed out');
+            }
+            const waiting=await waitLogout(x=>x.pending);
+            assert.equal(waiting.state,'pending');
+            assert.equal(waiting.ownRows,3);
+            assert.ok(waiting.staging.includes(busyStage));
+            await call(c,'disposeStage');
+            const receiptWait=await waitLogout(x=>x.staging.length===0);
+            assert.equal(receiptWait.state,'pending');
+            assert.equal(receiptWait.ownRows,3);
+            await call(c,'releaseTransfer');
+            await waitLogout(x=>x.state==='done');
+            assert.equal(await call(a,'verifyErasedLogout',data,foreign),true);
+            console.log('TUS_LIFECYCLE_RESULT '+JSON.stringify({browser:kind,activeProtected:true,abruptTabOrphan:true,freshPreserved:true,scopeIsolation:true,retainLogout:true,defaultLogout:true,waitedForLocks:true}));
             console.log('TUS_AUDIT_RESULT '+JSON.stringify({browser:kind,performance:evidence,security:{...security,receipt:undefined,crossTabLock:true,notificationDeduplication:true,accountRevocation:true,serverIsolation:true,cleanup:true}}));
         } finally {await browser?.close();await server.close();await rm(directory,{recursive:true,force:true});}
     });

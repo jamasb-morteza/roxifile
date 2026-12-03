@@ -25,6 +25,14 @@ async function privateDirectory(scope: OfflineScope, create: boolean) {
 // Persist only a scoped receipt/digest, and optionally the exact encrypted
 // source. Never persist plaintext source bytes, vault keys or filenames here.
 export function createTusRecovery(scope: OfflineScope, check: () => void) {
+    const bound = {...scope};
+    const {save,list,source,remove} = openRecovery(bound,check,()=>verifyAuthenticatedScope(bound));
+    return {save,list,source,remove};
+}
+
+// The only non-network authorization path is fenced local logout erasure.
+// It is not exposed as a recovery read/write API.
+function openRecovery(scope: OfflineScope, check: () => void, verify: () => Promise<void>) {
     if (!validScope(scope)) throw new Error('Upload account scope unavailable');
     const bound = { ...scope };
     function guard(signal?: AbortSignal) {
@@ -33,7 +41,7 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
     }
     async function authorize(signal?: AbortSignal) {
         guard(signal);
-        await verifyAuthenticatedScope(bound);
+        await verify();
         guard(signal);
     }
     async function transaction<T>(mode: IDBTransactionMode, operation: (store: IDBObjectStore) => IDBRequest<T>, signal?: AbortSignal): Promise<T> {
@@ -185,5 +193,47 @@ export function createTusRecovery(scope: OfflineScope, check: () => void) {
             if (belongsTo(row?.privateFile,receipt.id)) await removePrivate(row.privateFile);
         });
     }
-    return { save, list, source, remove };
+    async function eraseForLogout(signal: AbortSignal) {
+        const prefix = bound.instance + ':' + bound.account + ':';
+        const rows = await locked(()=>transaction<Stored[]>('readonly',store =>
+            store.getAll(IDBKeyRange.bound(prefix,prefix+'\uffff')),signal),signal);
+        // Never hold the storage lock while waiting for the receipt lock:
+        // ingress/cleanup take the receipt lock first. The logout fence
+        // prevents this account's other tabs from creating new recovery rows.
+        for (const row of rows) {
+            guard(signal);
+            if (typeof row.key !== 'string' || !row.key.startsWith(prefix)) continue;
+            const id = row.key.slice(prefix.length);
+            const erase = () => locked(()=>transaction('readwrite',store=>store.delete(row.key),signal),signal);
+            if (new RegExp('^'+uuid+'$','i').test(id))
+                await navigator.locks.request('roxifile-tus:'+bound.account+':'+id,{signal},erase);
+            else await erase();
+        }
+        // Scope-private directory only. Strictly propagate real deletion
+        // failures, so logout does not claim that recovery was erased.
+        await locked(async()=>{
+            guard(signal);
+            if (!navigator.storage?.getDirectory) {
+                if (rows.some(row=>row.privateFile)) throw new Error('Transfer recovery storage unavailable');
+                return;
+            }
+            try {
+                const root = await navigator.storage.getDirectory();
+                const parent = await root.getDirectoryHandle(database);
+                guard(signal);
+                await parent.removeEntry(bound.instance+'-'+bound.account,{recursive:true});
+            } catch (error) {
+                if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
+            }
+            guard(signal);
+        },signal);
+    }
+    return { save, list, source, remove, eraseForLogout };
+}
+
+/** Internal logout operation; the caller must hold the account logout fence. */
+export async function eraseTusRecoveryOnLogout(scope: OfflineScope, check: () => void, signal: AbortSignal) {
+    check();
+    if (!globalThis.indexedDB) throw new Error('Transfer recovery storage unavailable');
+    await openRecovery(scope,check,async()=>check()).eraseForLogout(signal);
 }

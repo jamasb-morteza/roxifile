@@ -246,18 +246,18 @@ async function perform(item: Transfer, action: TusAction) {
     try {
         if (action === 'cancel') await props.beforeCancel?.(item.id);
         request.signal.throwIfAborted();
-        const mutation = () => {
+        const mutation = async () => {
             requireScope();
-            return requestTusAction(item.id, action, document.cookie, request.signal, props.scope);
+            const outcome = await requestTusAction(item.id, action, document.cookie, request.signal, props.scope);
+            if (disposed || request.signal.aborted) return;
+            requireScope();
+            if (outcome === 'cancelled' && props.scope) await updateCancelled(item.id);
+            requireScope();
+            await props.afterAction?.(item.id,action);
         };
-        const outcome = props.scope && action !== 'retry'
-            ? await withTusReceiptLock(props.scope,item.id,request.signal,mutation)
-            : await mutation();
-        if (disposed || request.signal.aborted) return;
-        requireScope();
-        if (outcome === 'cancelled' && props.scope) await updateCancelled(item.id);
-        requireScope();
-        await props.afterAction?.(item.id,action);
+        if (props.scope && action !== 'retry')
+            await withTusReceiptLock(props.scope,item.id,request.signal,mutation);
+        else await mutation();
     } catch (error) {
         if (!disposed && !request.signal.aborted) {
             actionErrors.value.set(item.id, tusActionError(error instanceof TusActionError || error instanceof TusIngressError ? error.status : 0));

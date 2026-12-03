@@ -1,4 +1,5 @@
 import type { MediaDetails } from './mediaMetadata';
+import { createTusStaging, type TusStagingOwnership } from './tusStaging.ts';
 
 export type VaultContext = { userId: number; connectionId: number };
 type KeyWrap = { iv: string; ciphertext: string };
@@ -603,10 +604,14 @@ export async function encryptFile(
     key: CryptoKey,
     context: VaultContext,
     signal?: AbortSignal,
+    ownership?: TusStagingOwnership,
 ): Promise<StagedFile> {
     const header = headerFor(input.size, context);
     const derived = await fileKey(key, header, context);
-    const sink = await staging(encryptedSize(input.size));
+    const sink = ownership && typeof globalThis.navigator?.storage?.getDirectory === 'function'
+        ? await createTusStaging(ownership,signal)
+        : await staging(encryptedSize(input.size), !ownership);
+
     try {
         await sink.write(header);
         for (
