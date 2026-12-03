@@ -39,3 +39,34 @@ test('compact proxy cards keep probing accessible and move management into info 
     assert.match(proxies, /<CardInfoPopover :title="proxy\?\.name \?\? 'No Proxy'"[\s\S]*?data-test="proxy-probe-results"[\s\S]*?setDefault\(proxy\?\.id \?\? null\)[\s\S]*?edit\(proxy\)[\s\S]*?removal = proxy[\s\S]*?<\/CardInfoPopover>/);
     assert.match(proxies, /proxy\.connections_count > 0 \|\| default_proxy_id === proxy\.id/);
 });
+
+test('proxy packet probe requests bounded extended diagnostics and shows results', () => {
+    const proxies = source('pages/settings/Proxies.vue');
+    assert.match(proxies, /include_packets: true/);
+    assert.match(proxies, /data-test="proxy-packet-results"/);
+    assert.match(proxies, /data-test="proxy-packet-summary"/);
+    assert.match(proxies, /avg_rtt_ms/);
+    assert.match(proxies, /sent_bytes/);
+    assert.match(proxies, /received_bytes/);
+    assert.match(proxies, /proxy_tcp/);
+});
+
+test('multi-destination probe has compact results and paginated server history', () => {
+    const proxies = source('pages/settings/Proxies.vue');
+    assert.match(proxies, /data-test="proxy-destination-results"/);
+    assert.match(proxies, /data-test="proxy-destination-summary"/);
+    assert.match(proxies, /data-test="proxy-history"/);
+    assert.match(proxies, /next_before/);
+    assert.match(proxies, /history_id === null/);
+    assert.match(proxies, /destination.http_status/);
+    assert.match(proxies, /routes.probe.url\(\) \+ '\/history\?'/);
+});
+
+test('layered probe displays gateway, TCP and DNS measurements without treating them as per-proxy loss', () => {
+    const proxies = source('pages/settings/Proxies.vue');
+    assert.match(proxies, /data-test="proxy-host-network"/);
+    assert.match(proxies, /data-test="proxy-dns-results"/);
+    assert.match(proxies, /Host-wide counter delta during this probe, not proxy-specific loss/);
+    assert.match(proxies, /entry.result.host_network/);
+    assert.match(proxies, /entry.result.dns/);
+});

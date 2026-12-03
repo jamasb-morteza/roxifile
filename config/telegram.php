@@ -18,6 +18,10 @@ return [
     'app_id' => env('TELEGRAM_APP_ID'),
     'api_hash' => env('TELEGRAM_API_HASH'),
 
+    // Optional explicit media DC for native resumable uploads only.
+    // Never override the login DC, auth keys, or the legacy uploader.
+    'transfer_media_dc' => env('ROXI_TUS_PIN_MEDIA_DC', false) ? (env('MTPROTO_SERVER_DC') ?: 'invalid') : null,
+
     /*
     |------------------------------------------------------------------
     | Roxi system account

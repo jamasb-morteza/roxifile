@@ -8,6 +8,7 @@ use App\Domains\Telegram\Http\Requests\ManageTelegramProxyRequest;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
+use App\Domains\Telegram\Services\TelegramProxyProbeHistory;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -53,12 +54,34 @@ class TelegramProxyController
         return back();
     }
 
-    public function probe(Request $request, ProbeTelegramProxy $action): JsonResponse
+    public function probe(Request $request, ProbeTelegramProxy $action, TelegramProxyProbeHistory $history): JsonResponse
     {
-        $data = $request->validate(['telegram_proxy_id' => ['present', 'nullable', 'integer', 'exists:telegram_proxies,id']]);
+        $data = $request->validate(['telegram_proxy_id' => ['present', 'nullable', 'integer', 'exists:telegram_proxies,id'], 'include_packets' => ['sometimes', 'boolean']]);
         $proxy = isset($data['telegram_proxy_id']) ? TelegramProxy::query()->findOrFail((int) $data['telegram_proxy_id']) : null;
 
-        return response()->json($action->handle($proxy))->header('Cache-Control', 'no-store');
+        $extended = (bool) ($data['include_packets'] ?? false);
+        $observed = now();
+        $started = hrtime(true);
+        $result = $action->handle($proxy, $extended);
+        if ($extended) {
+            $result['history_id'] = $history->record($proxy?->id, false, $proxy?->type ?? 'direct',
+                $request->routeIs('api.*') ? 'api' : 'panel', $observed,
+                (int) round((hrtime(true) - $started) / 1e6), $result);
+        }
+
+        return response()->json($result)->header('Cache-Control', 'no-store');
+    }
+
+    public function probeHistory(Request $request, TelegramProxyProbeHistory $history): JsonResponse
+    {
+        $data = $request->validate([
+            'telegram_proxy_id' => ['nullable', 'integer', 'exists:telegram_proxies,id', 'prohibits:worker'],
+            'worker' => ['sometimes', 'boolean'],
+            'before' => ['sometimes', 'integer', 'min:1'],
+        ]);
+
+        return response()->json($history->recent(isset($data['telegram_proxy_id']) ? (int) $data['telegram_proxy_id'] : null,
+            (bool) ($data['worker'] ?? false), isset($data['before']) ? (int) $data['before'] : null))->header('Cache-Control', 'no-store');
     }
 
     public function setDefault(Request $request, ManageTelegramProxies $action): RedirectResponse

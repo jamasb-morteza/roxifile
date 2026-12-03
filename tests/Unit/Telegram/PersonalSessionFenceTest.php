@@ -2,9 +2,12 @@
 
 namespace Tests\Unit\Telegram;
 
+use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\PersonalSessionActivity;
 use App\Domains\Telegram\Runtime\PersonalSessionBusy;
 use App\Domains\Telegram\Runtime\PersonalSessionFence;
+use App\Domains\Telegram\Runtime\RuntimeNotAvailable;
+use danog\MadelineProto\Settings;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -18,7 +21,7 @@ final class PersonalSessionFenceTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->root = sys_get_temp_dir().'/roxi-session-fence-'.bin2hex(random_bytes(12));
+        $this->root = sys_get_temp_dir().'/rf-'.bin2hex(random_bytes(12));
         mkdir($this->root, 0700);
     }
 
@@ -44,14 +47,21 @@ final class PersonalSessionFenceTest extends TestCase
     }
 
     /** @return array{resource, array<int, resource>} */
-    private function child(string $code, string $session): array
+    private function child(string $code, string $session, bool $separateBarrier = false): array
     {
         $script = 'require '.var_export(dirname(__DIR__, 3).'/vendor/autoload.php', true).'; '.$code;
-        $process = proc_open([PHP_BINARY, '-r', $script, $session], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+        $descriptors = [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']];
+        if ($separateBarrier) {
+            // Vendor logs may write directly to stdout, bypassing PHP buffers.
+            $descriptors[1] = ['file', $this->root.'/recovery-client.log', 'w'];
+            $descriptors[3] = ['pipe', 'w'];
+        }
+        $process = proc_open([PHP_BINARY, '-r', $script, $session], $descriptors, $pipes);
         $this->assertIsResource($process);
         $this->processes[] = [$process, $pipes];
-        stream_set_timeout($pipes[1], 5);
-        $this->assertSame("ready\n", fgets($pipes[1]), 'Child did not reach its barrier.');
+        $barrier = $pipes[$separateBarrier ? 3 : 1];
+        stream_set_timeout($barrier, 8);
+        $this->assertSame("ready\n", fgets($barrier), 'Child did not reach its barrier.');
 
         return [$process, $pipes];
     }
@@ -271,6 +281,125 @@ final class PersonalSessionFenceTest extends TestCase
         $this->assertFalse($activity->recoverDirty(fn () => $this->fail('Second shutdown.')));
     }
 
+    public function test_drain_quarantine_rejects_mixed_unfenced_calls_and_keeps_dirty_handoff(): void
+    {
+        $session = $this->session();
+        $activity = new PersonalSessionActivity(new PersonalSessionFence($session));
+        $deadline = new MadelineProtoTransferDeadline(30);
+        $release = $activity->retainNativeCall();
+        $settle = $deadline->retainIpcCall($activity);
+        $unfenced = $deadline->retainIpcCall();
+        $this->assertFalse($deadline->canQuarantinePendingIpcCalls());
+        $this->assertFalse($deadline->quarantinePendingIpcCalls());
+        $unfenced();
+        $this->assertTrue($deadline->canQuarantinePendingIpcCalls());
+        $wire = unserialize(serialize($deadline));
+        $this->assertFalse($wire->canQuarantinePendingIpcCalls());
+        $this->assertTrue($deadline->quarantinePendingIpcCalls());
+        $release();
+        $settle();
+        $this->assertFalse($deadline->hasPendingIpcCalls());
+        $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
+        $this->expectException(RuntimeNotAvailable::class);
+        $activity->enter();
+    }
+
+    public function test_quarantined_owner_handoff_requires_verified_raw_ipc_shutdown(): void
+    {
+        $session = $this->session();
+        [$worker, $workerPipes] = $this->child('
+            $activity = new App\Domains\Telegram\Runtime\PersonalSessionActivity(new App\Domains\Telegram\Runtime\PersonalSessionFence($argv[1]));
+            $deadline = new App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline(30);
+            $release = $activity->retainNativeCall();
+            $settle = $deadline->retainIpcCall($activity);
+            if (!$deadline->quarantinePendingIpcCalls()) exit(2);
+            $release(); $settle();
+            echo "ready\n"; fflush(STDOUT); fgets(STDIN);
+        ', $session);
+        mkdir($session, 0700);
+        [$daemon, $daemonPipes] = $this->child('
+            $lock = fopen($argv[1]."/lock", "c+e");
+            if (!flock($lock, LOCK_EX | LOCK_NB)) exit(2);
+            $server = stream_socket_server("unix://".$argv[1]."/ipc");
+            if (!$server) exit(3);
+            echo "ready\n"; fflush(STDOUT);
+            for ($attempt=0; $attempt<2; $attempt++) {
+                $connection = stream_socket_accept($server, 8);
+                if (!$connection) exit(4);
+                $read = new Amp\ByteStream\ReadableResourceStream($connection);
+                $write = new Amp\ByteStream\WritableResourceStream($connection);
+                $ipc = new Amp\Ipc\Sync\ChannelledSocket($read, $write);
+                $responses = ["getSelf"=>["id"=>123456, "bot"=>false],
+                    "getSettings"=>new danog\MadelineProto\Settings,
+                    "getAuthorization"=>danog\MadelineProto\API::LOGGED_IN];
+                $id=0;
+                foreach ($responses as $method=>$reply) {
+                    if ($ipc->receive() !== [$method, []]) exit(5);
+                    $ipc->send([$id++, $reply]);
+                }
+                try { $command = $ipc->receive(); } catch (Throwable $e) { $command = null; }
+                $read->close(); $write->close();
+                if ($attempt === 0) {
+                    if ($command !== null) exit(6);
+                    file_put_contents($argv[1]."/denied", "yes");
+                } else {
+                    if ($command !== danog\MadelineProto\Ipc\Server::SHUTDOWN) exit(7);
+                    file_put_contents($argv[1]."/shutdown", "verified");
+                    Amp\delay(0.25);
+                }
+            }
+            fclose($server); fclose($lock);
+        ', $session);
+        $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
+        $this->assertBusy(new PersonalSessionFence($session));
+        $this->stop($worker, $workerPipes);
+        // The vendor initializes process-global error handlers when decoding
+        // Settings. Run the actual recovery client in a separate PHP process
+        // (as in production), rather than changing PHPUnit's global handlers.
+        [$replacement, $pipes] = $this->child('
+            $barrier = fopen("php://fd/3", "w");
+            $session = $argv[1];
+            $next = new App\Domains\Telegram\Runtime\PersonalSessionFence($session);
+            $recovery = new App\Domains\Telegram\Runtime\DirtyPersonalIpcRecovery;
+            $owned = static fn () => null;
+            $route = static fn (danog\MadelineProto\Settings $settings): bool => true;
+            try {
+                $next->recoverDirty(fn () => $recovery->stop($session, 654321,
+                    new App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline(3), $owned, $route));
+                exit(10);
+            } catch (RuntimeException $error) {
+                if ($error->getMessage() !== "Dirty IPC identity or route mismatch.") throw $error;
+            }
+            if (App\Domains\Telegram\Runtime\PersonalSessionFence::daemonStopped($session)
+                || file_exists($session."/shutdown")) exit(11);
+            $limit = hrtime(true) + 1_000_000_000;
+            do {
+                clearstatcache(true, $session."/denied");
+                if (is_file($session."/denied")) break;
+                if (hrtime(true) >= $limit) exit(14);
+                usleep(1000);
+            } while (true);
+            fwrite($barrier, "ready\n"); fflush($barrier);
+            fgets(STDIN);
+            if (!$next->recoverDirty(fn () => $recovery->stop($session, 123456,
+                new App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline(5), $owned, $route))) exit(12);
+            if (!App\Domains\Telegram\Runtime\PersonalSessionFence::daemonStopped($session)
+                || file_get_contents($session.".roxi-activity") !== "active\n") exit(13);
+            $next->begin(); $next->finish(false);
+            fwrite($barrier, "verified\n"); fflush($barrier); fgets(STDIN);
+        ', $session, true);
+        $this->assertSame('yes', file_get_contents($session.'/denied'));
+        $this->assertFalse(PersonalSessionFence::daemonStopped($session));
+        $this->assertFileDoesNotExist($session.'/shutdown');
+        fwrite($pipes[0], "recover\n");
+        $this->assertSame("verified\n", fgets($pipes[3]));
+        $this->assertSame('verified', file_get_contents($session.'/shutdown'));
+        $this->assertTrue(PersonalSessionFence::daemonStopped($session));
+        $this->assertSame("clean\n", file_get_contents($session.'.roxi-activity'));
+        $this->stop($replacement, $pipes);
+        $this->stop($daemon, $daemonPipes, true);
+    }
+
     public function test_untracked_daemon_cannot_be_automatically_stopped(): void
     {
         $session = $this->session();
@@ -299,7 +428,7 @@ final class PersonalSessionFenceTest extends TestCase
             $this->assertTrue(true);
         }
         $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
-        $this->expectException(\App\Domains\Telegram\Runtime\RuntimeNotAvailable::class);
+        $this->expectException(RuntimeNotAvailable::class);
         $activity->enter();
     }
 }

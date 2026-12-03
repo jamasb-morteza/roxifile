@@ -265,12 +265,19 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
         );
     }
 
-    public function partOperation(string $sessionName, callable $operation, ?int $expectedSelf = null, ?MadelineProtoTransferDeadline $deadline = null): bool
+    public function partOperation(string $sessionName, callable $operation, ?int $expectedSelf = null, ?MadelineProtoTransferDeadline $deadline = null, bool $allowTemporaryReconnect = true): bool
     {
         $activity = $this->activity($sessionName);
-        // Only a temporary-part operation can request an automatic restart.
-        // Publication/reconciliation never initiates a restart or send replay.
-        $eligible = $expectedSelf !== null && $expectedSelf > 0 && $deadline !== null
+        // A detached IPC future may outlive its request deadline. Never
+        // start another native operation on this session until it settles,
+        // even when optional automatic reconnect is disabled.
+        if ($activity->hasNativeCalls()) {
+            throw new PersonalSessionBusy;
+        }
+        // A verified cross-process dirty handoff is safe for reconciliation.
+        // Only temporary parts may request an in-process reconnect after an
+        // uncertain transport outcome. Publication must retain that inhibition.
+        $eligible = $allowTemporaryReconnect && $expectedSelf !== null && $expectedSelf > 0 && $deadline !== null
             && config('resumable-upload.auto_reconnect_enabled');
         $recoveredDirty = false;
         if ($expectedSelf !== null && $expectedSelf > 0 && $deadline !== null

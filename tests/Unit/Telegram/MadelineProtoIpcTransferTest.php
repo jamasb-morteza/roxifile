@@ -11,6 +11,7 @@ use App\Domains\Telegram\Runtime\ErrorClassifier;
 use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
+use App\Domains\Telegram\Runtime\MediaDcPinConflict;
 use App\Domains\Telegram\Runtime\TelegramUploadContent;
 use danog\MadelineProto\Ipc\Client;
 use danog\MadelineProto\Ipc\ExitFailure;
@@ -174,6 +175,36 @@ final class MadelineProtoIpcTransferTest extends TestCase
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('Authorized Telegram DC could not be verified.');
         MadelineProtoPartTransport::resolveIpcMediaDc(fn () => ['nearest_dc' => 2], new MadelineProtoTransferDeadline(30));
+    }
+
+    public function test_media_dc_pin_is_explicit_and_does_not_change_default_authorized_route(): void
+    {
+        $this->assertSame(-4, MadelineProtoPartTransport::selectMediaDc(-4, null));
+        $this->assertSame(-4, MadelineProtoPartTransport::selectMediaDc(-4, ''));
+        $this->assertSame(-2, MadelineProtoPartTransport::selectMediaDc(-4, 'DC 2'));
+        $this->assertSame(-2, MadelineProtoPartTransport::selectMediaDc(-4, 2));
+        $this->assertSame(-2, MadelineProtoPartTransport::checkedPartTarget(-2, -2, 'DC 2'));
+        $this->assertSame(-4, MadelineProtoPartTransport::checkedPartTarget(-4, -2, null));
+    }
+
+    public function test_media_dc_pin_rejects_an_invalid_value(): void
+    {
+        $this->expectException(\RuntimeException::class);
+        MadelineProtoPartTransport::selectMediaDc(-4, 'DC 9');
+    }
+
+    public function test_media_dc_pin_refuses_a_redirect_outside_the_selected_media_dc(): void
+    {
+        try {
+            MadelineProtoPartTransport::checkedPartTarget(-4, -2, 'DC 2');
+            $this->fail('A conflicting redirect was accepted.');
+        } catch (MediaDcPinConflict $error) {
+            $this->assertSame(-2, $error->selectedDc);
+            $this->assertSame(-4, $error->redirectDc);
+            $decision = ErrorClassifier::classify($error);
+            $this->assertFalse($decision->retryable);
+            $this->assertSame('media_dc_pin_conflict', $decision->kind);
+        }
     }
 
     public function test_native_ipc_recovers_lost_timeout_cause_using_local_deadline(): void

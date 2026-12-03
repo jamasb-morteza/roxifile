@@ -6,13 +6,13 @@ use Amp\Http\Server\Driver\SocketClient;
 use Amp\Http\Server\Request;
 use Amp\Http\Server\Response;
 use Amp\Socket\ResourceSocket;
+use App\Domains\Telegram\Models\TelegramAccount;
+use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\PersonalSessionActivity;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\TrackedPersonalMusicStream;
-use App\Domains\Telegram\Models\TelegramAccount;
 use danog\MadelineProto\API;
-use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use GuzzleHttp\Psr7\Uri;
 use RuntimeException;
 
@@ -71,6 +71,47 @@ final class QaConcurrentMusicRange
         }
 
         return $response;
+    }
+
+    /** Measure and authenticate the same bounded range before/during/after upload. */
+    public static function measure(PersonalTelegramRuntimeManager $manager, TelegramAccount $account, array $media, string $root, string $phase): void
+    {
+        if (! in_array($phase, ['baseline', 'mixed', 'recovered'], true)) {
+            throw new RuntimeException('Unexpected measurement phase.');
+        }
+        $original = file_get_contents($root.'/qa-audio.wav');
+        $start = 2 * 1024 * 1024;
+        $length = 65536;
+        $activity = null;
+        $started = hrtime(true);
+        $response = self::open($manager, $account, $media, strlen($original), $start, $start + $length - 1, $activity);
+        $deadline = new MadelineProtoTransferDeadline(90);
+        $body = $response->getBody();
+        $bytes = $body->read($deadline);
+        $first = hrtime(true);
+        if ($bytes === null || $bytes === '') {
+            throw new RuntimeException('Missing measured audio bytes.');
+        }
+        while (($chunk = $body->read($deadline)) !== null) {
+            $bytes .= $chunk;
+            if (strlen($bytes) > $length) {
+                throw new RuntimeException('Measured audio exceeded requested range.');
+            }
+        }
+        $ended = hrtime(true);
+        if ($bytes !== substr($original, $start, $length)) {
+            throw new RuntimeException('Measured audio range integrity mismatch.');
+        }
+        $record = ['phase' => $phase, 'pid' => getmypid(), 'started_ns' => $started,
+            'first_ns' => $first, 'ended_ns' => $ended, 'bytes' => strlen($bytes),
+            'ttfb_ms' => round(($first - $started) / 1e6, 3),
+            'total_ms' => round(($ended - $started) / 1e6, 3),
+            'caller_rss_bytes' => QaPipelineBenchmark::rssBytes(), 'sha256' => hash('sha256', $bytes)];
+        $path = $root.'/music-range-'.$phase.'.json';
+        if (file_put_contents($path.'.tmp', json_encode($record, JSON_THROW_ON_ERROR), LOCK_EX) === false
+            || ! rename($path.'.tmp', $path)) {
+            throw new RuntimeException('Could not persist music measurement.');
+        }
     }
 
     public static function read(Response $response, int $size): string

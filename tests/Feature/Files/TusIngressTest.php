@@ -2,9 +2,12 @@
 
 namespace Tests\Feature\Files;
 
+use Amp\DeferredFuture;
+use Amp\TimeoutCancellation;
 use Amp\TimeoutException;
 use App\Domains\Files\Actions\CleanupUserStorage;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
+use App\Domains\Files\Actions\ManageResumableUpload;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
@@ -17,16 +20,24 @@ use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
+use App\Domains\Telegram\Runtime\NativeIpcRecoveryRequired;
+use App\Domains\Telegram\Runtime\PersonalSessionActivity;
 use App\Domains\Telegram\Runtime\PersonalSessionBusy;
+use App\Domains\Telegram\Runtime\PersonalSessionFence;
+use App\Domains\Telegram\Runtime\RoxiEventHandler;
+use App\Domains\Telegram\Runtime\RuntimeNotAvailable;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use App\Domains\Telegram\Runtime\WorkerHealth;
 use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\RPCErrorException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Revolt\EventLoop;
 use Tests\TestCase;
 
 class TusIngressTest extends TestCase
@@ -509,6 +520,409 @@ class TusIngressTest extends TestCase
         return app(ForwardResumableUploadPart::class);
     }
 
+    public function test_weighted_forward_capacity_skips_saturated_accounts_and_recovers_expired_leases(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.parallel_parts' => 4,
+            'resumable-upload.max_global_parts' => 8, 'resumable-upload.reserved_global_parts' => 2,
+            'resumable-upload.max_account_parts' => 5, 'resumable-upload.reserved_account_parts' => 1]);
+        $other = TelegramConnection::factory()->connected()->create(['user_id' => $this->owner->id,
+            'telegram_account_id' => TelegramAccount::factory()->system()->create()->id]);
+        $make = fn ($connection) => ResumableUpload::factory()->create(['telegram_connection_id' => $connection->id,
+            'length' => 4 * PipelinedUploadSpool::PART_BYTES, 'offset' => 4 * PipelinedUploadSpool::PART_BYTES,
+            'state' => 'received']);
+        $first = $make($this->connection);
+        $blocked = $make($this->connection);
+        $third = $make($other);
+        $first->forceFill(['updated_at' => now()->subMinutes(3)])->save();
+        $blocked->forceFill(['updated_at' => now()->subMinutes(2)])->save();
+        $third->forceFill(['updated_at' => now()->subMinute()])->save();
+        $action = app(ForwardResumableUploadPart::class);
+        $claim = $action->claim();
+        $this->assertSame($first->id, $claim['id']);
+        $this->assertSame(4, $first->fresh()->telegram_lease_slots);
+        $this->assertSame($third->id, $action->claim()['id']);
+        $this->assertSame(2, $third->fresh()->telegram_lease_slots);
+        $this->assertNull($action->claim());
+        $this->assertSame(0, $blocked->fresh()->telegram_attempts);
+        $this->assertNull($blocked->fresh()->telegram_lease_token);
+        $this->travel(121)->seconds();
+        $replacement = $action->claim();
+        $this->assertSame($blocked->id, $replacement['id']);
+        $this->assertSame(4, $blocked->fresh()->telegram_lease_slots);
+        $this->assertGreaterThan($first->fresh()->telegram_claim_order, $blocked->fresh()->telegram_claim_order);
+        $this->assertArrayNotHasKey('telegram_lease_slots', $blocked->fresh()->toArray());
+    }
+
+    public function test_forward_window_never_exceeds_reserved_width_and_dispatches_oldest_unserved_upload(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.parallel_parts' => 4,
+            'resumable-upload.max_global_parts' => 3, 'resumable-upload.reserved_global_parts' => 1,
+            'resumable-upload.max_account_parts' => 3, 'resumable-upload.reserved_account_parts' => 1]);
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $firstUrl = $this->createUpload(3 * $part)->assertCreated()->headers->get('Location');
+        $this->patchBytes($firstUrl, 0, str_repeat('a', 3 * $part))->assertNoContent();
+        $first = ResumableUpload::query()->sole();
+        $secondUrl = $this->createUpload($part)->assertCreated()->headers->get('Location');
+        $this->patchBytes($secondUrl, 0, str_repeat('b', $part))->assertNoContent();
+        $second = ResumableUpload::query()->whereKeyNot($first->id)->sole();
+        $first->forceFill(['updated_at' => now()->subMinute()])->save();
+        $calls = [];
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->never();
+        $transport->shouldReceive('sendWindow')->once()->andReturnUsing(function ($connection, $run) use (&$calls) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use (&$calls) {
+                $calls[] = $args['file_part'];
+
+                return true;
+            });
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $claim = $action->claim();
+        $this->assertSame($first->id, $claim['id']);
+        $this->assertSame(2, $first->fresh()->telegram_lease_slots);
+        // Increasing configured width after claim must never enlarge its permit.
+        config(['resumable-upload.parallel_parts' => 8]);
+        $action->forward($claim);
+        sort($calls);
+        $this->assertSame([0, 1], $calls);
+        $this->assertSame(2 * $part, $first->fresh()->telegram_acked_bytes);
+        $this->assertNull($first->fresh()->telegram_lease_token);
+        // New ingress/metadata updates do not alter the persisted dispatch order.
+        $second->forceFill(['updated_at' => now()->addMinute()])->save();
+        $this->assertSame($second->id, $action->claim()['id']);
+    }
+
+    public function test_continuous_new_ingress_does_not_jump_a_previously_served_ready_upload(): void
+    {
+        $this->enableForwarding();
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $url = $this->createUpload(2 * $part)->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, str_repeat('a', 2 * $part))->assertNoContent();
+        $older = ResumableUpload::query()->sole();
+        $action = $this->fakePartTransport(fn () => true);
+        $action->forward($action->claim());
+        $this->assertSame($part, $older->fresh()->telegram_acked_bytes);
+        $this->assertNull($older->fresh()->telegram_lease_token);
+        $newUrl = $this->createUpload($part)->assertCreated()->headers->get('Location');
+        $this->patchBytes($newUrl, 0, str_repeat('b', $part))->assertNoContent();
+        $newer = ResumableUpload::query()->whereKeyNot($older->id)->sole();
+        $this->assertGreaterThan($older->fresh()->telegram_claim_order, $newer->telegram_claim_order);
+        $this->assertSame($older->id, $action->claim()['id']);
+    }
+
+    public function test_publication_competes_fairly_for_capacity_and_reserves_one_slot(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.publication_enabled' => true, 'resumable-upload.parallel_parts' => 4,
+            'resumable-upload.max_global_parts' => 3, 'resumable-upload.reserved_global_parts' => 2,
+            'resumable-upload.max_account_parts' => 3, 'resumable-upload.reserved_account_parts' => 2]);
+        $ready = ResumableUpload::factory()->create(['telegram_connection_id' => $this->connection->id,
+            'length' => 8, 'offset' => 8, 'state' => 'received']);
+        $ready->forceFill(['telegram_state' => 'parts_ready', 'telegram_acked_bytes' => 8, 'telegram_started_at' => now(),
+            'updated_at' => now()->subMinute()])->save();
+        $waiting = ResumableUpload::factory()->create(['telegram_connection_id' => $this->connection->id,
+            'length' => 8, 'offset' => 8, 'state' => 'received']);
+        $action = app(ForwardResumableUploadPart::class);
+        $claim = $action->claim();
+        $this->assertSame($ready->id, $claim['id']);
+        $this->assertTrue($claim['publication']);
+        $this->assertSame(1, $ready->fresh()->telegram_lease_slots);
+        $this->assertNull($action->claim());
+        $this->assertSame(0, $waiting->fresh()->telegram_attempts);
+        $this->travel(121)->seconds();
+        $this->assertSame($waiting->id, $action->claim()['id']);
+    }
+
+    public function test_parallel_window_preserves_out_of_order_ack_and_resumes_only_missing_part(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.parallel_parts' => 3]);
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $url = $this->createUpload(3 * $part)->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, str_repeat('a', $part).str_repeat('b', $part).str_repeat('c', $part))->assertNoContent();
+        $row = ResumableUpload::query()->sole();
+        $calls = [];
+        $active = 0;
+        $peak = 0;
+        $attempt = 0;
+        $allDispatched = new DeferredFuture;
+        $observed = null;
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->never();
+        $transport->shouldReceive('sendWindow')->twice()->andReturnUsing(function ($connection, $run) use (&$calls, &$active, &$peak, &$attempt, $row, $part, $allDispatched, &$observed) {
+            $attempt++;
+
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use (&$calls, &$active, &$peak, &$attempt, $row, $part, $allDispatched, &$observed) {
+                $index = $args['file_part'];
+                $calls[] = [$args['file_id'], $index, hash('sha256', $args['bytes'])];
+                $active++;
+                $peak = max($peak, $active);
+                try {
+                    if ($attempt === 1) {
+                        $limit = new TimeoutCancellation(5);
+                        if ($active === 3 && ! $allDispatched->isComplete()) {
+                            $allDispatched->complete();
+                        }
+                        $allDispatched->getFuture()->await($limit);
+                        if ($index === 0) {
+                            // Wait for durable later ACKs, not for a guessed SQL
+                            // execution time. All three RPCs must overlap.
+                            do {
+                                $acknowledged = DB::table('resumable_upload_parts')->where('upload_id', $row->id)->where('acknowledged', true)->count();
+                                if ($acknowledged !== 2) {
+                                    \Amp\delay(0.005, cancellation: $limit);
+                                }
+                            } while ($acknowledged !== 2);
+                            $current = $row->fresh();
+                            $observed = [
+                                'acked' => $current->telegram_acked_bytes,
+                                'later_acks' => $acknowledged,
+                                'leased' => $current->telegram_lease_token !== null,
+                                'ledger_parts' => DB::table('resumable_upload_parts')->where('upload_id', $row->id)->count() + intdiv($current->telegram_acked_bytes, $part),
+                            ];
+
+                            throw new TimeoutException('Remote timeout');
+                        }
+                    }
+
+                    return true;
+                } finally {
+                    $active--;
+                }
+            });
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $claim = $action->claim();
+        $this->assertNotNull($claim);
+        $this->assertNull($action->claim());
+        $action->forward($claim);
+        $this->assertSame(3, $peak);
+        $this->assertSame(0, $active);
+        $this->assertSame(['acked' => 0, 'later_acks' => 2, 'leased' => true, 'ledger_parts' => 3], $observed, 'Later ACKs must be durable before the first part times out.');
+        $this->assertSame('retrying', $row->fresh()->telegram_state);
+        $this->assertSame(0, $row->fresh()->telegram_acked_bytes);
+        $this->assertSame(3, count($row->fresh()->telegram_source_digests));
+        $this->assertDatabaseCount('resumable_upload_parts', 3);
+        $this->travel(6)->seconds();
+        // Runtime downgrade to width 1 must still consume the outstanding
+        // ledger rather than forgetting already acknowledged later parts.
+        config(['resumable-upload.parallel_parts' => 1]);
+        $action->forward($action->claim());
+        $this->assertSame([0, 1, 2, 0], array_column($calls, 1));
+        $this->assertSame($calls[0], $calls[3]);
+        $this->assertSame('parts_ready', $row->fresh()->telegram_state);
+        $this->assertSame(3 * $part, $row->fresh()->telegram_acked_bytes);
+        $this->assertSame($row->fresh()->telegram_source_digests, $row->fresh()->telegram_part_digests);
+        $this->assertDatabaseCount('resumable_upload_parts', 0);
+        $this->terminate($url)->assertNoContent();
+    }
+
+    public function test_parallel_window_does_not_send_uncommitted_tail_or_release_lease_before_drain(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.parallel_parts' => 4]);
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $url = $this->createUpload(3 * $part)->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, str_repeat('a', 2 * $part + 17))->assertNoContent();
+        $row = ResumableUpload::query()->sole();
+        $calls = [];
+        $secondDispatched = new DeferredFuture;
+        $cancelled = new DeferredFuture;
+        $observed = [];
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('sendWindow')->once()->andReturnUsing(function ($connection, $run) use ($row, &$calls, $url, $secondDispatched, $cancelled, &$observed) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use ($row, &$calls, $url, $secondDispatched, $cancelled, &$observed) {
+                $index = $args['file_part'];
+                $calls[] = $index;
+                $limit = new TimeoutCancellation(5);
+                if ($index === 0) {
+                    $secondDispatched->getFuture()->await($limit);
+                    $response = $this->terminate($url);
+                    $observed['cancel_status'] = $response->getStatusCode();
+                    $observed['state'] = $row->fresh()->state;
+                    $observed['source_after_cancel'] = is_file($this->spoolPath($row).'/payload');
+                    $cancelled->complete();
+                } else {
+                    $secondDispatched->complete();
+                    $cancelled->getFuture()->await($limit);
+                    $observed['lease_during_drain'] = $row->fresh()->telegram_lease_token !== null;
+                    $observed['source_during_drain'] = is_file($this->spoolPath($row).'/payload');
+                }
+
+                return true;
+            });
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $action->forward($action->claim());
+        $this->assertSame([0, 1], $calls);
+        $this->assertSame(['cancel_status' => 204, 'state' => 'retiring', 'source_after_cancel' => true, 'lease_during_drain' => true, 'source_during_drain' => true], $observed);
+        $this->assertSame(0, $row->fresh()->telegram_acked_bytes);
+        $this->assertNull($row->fresh()->telegram_lease_token);
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->assertDatabaseCount('resumable_uploads', 0);
+        $this->assertDatabaseCount('resumable_upload_parts', 0);
+        $this->assertDirectoryDoesNotExist($this->spoolPath($row));
+    }
+
+    public function test_detached_parallel_rpc_retains_capacity_and_cancelled_spool_until_drain(): void
+    {
+        $this->freezeTime();
+        $this->enableForwarding();
+        config(['resumable-upload.parallel_parts' => 2,
+            'resumable-upload.max_global_parts' => 2, 'resumable-upload.reserved_global_parts' => 0,
+            'resumable-upload.max_account_parts' => 2, 'resumable-upload.reserved_account_parts' => 0]);
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $url = $this->createUpload(2 * $part)->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, str_repeat('a', 2 * $part))->assertNoContent();
+        $upload = ResumableUpload::query()->sole();
+        $otherUrl = $this->createUpload(8)->assertCreated()->headers->get('Location');
+        $this->patchBytes($otherUrl, 0, 'abcdefgh')->assertNoContent();
+        $other = ResumableUpload::query()->whereKeyNot($upload->id)->sole();
+        $started = new DeferredFuture;
+        $remote = new DeferredFuture;
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('sendWindow')->once()->andReturnUsing(function ($connection, $run, $deadline) use ($started, $remote) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use ($started, $remote, $deadline) {
+                if ($args['file_part'] === 0) {
+                    $settle = $deadline->retainIpcCall();
+                    \Amp\async(function () use ($remote, $settle): void {
+                        try {
+                            $remote->getFuture()->await();
+                        } finally {
+                            $settle();
+                        }
+                    })->ignore();
+                    $started->complete();
+                    // Model the caller timing out while its underlying future
+                    // remains alive. Keep the actual part checkpoint intact.
+                    throw new TimeoutException('Detached IPC fixture.');
+                }
+
+                return true;
+            });
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $claim = $action->claim();
+        $this->assertSame($upload->id, $claim['id']);
+        $originalExpiry = $upload->fresh()->telegram_lease_expires_at;
+        $this->travel(100)->seconds();
+        $watcher = EventLoop::repeat(0.1, static fn () => null);
+        $previousStop = RoxiEventHandler::$stopRequested;
+        RoxiEventHandler::$stopRequested = true;
+        $work = \Amp\async(fn () => $action->forward($claim));
+        try {
+            $limit = new TimeoutCancellation(5);
+            $started->getFuture()->await($limit);
+            do {
+                $limit->throwIfRequested();
+                $current = $upload->fresh();
+                if ($current->telegram_lease_expires_at?->gt($originalExpiry)) {
+                    break;
+                }
+                \Amp\delay(0.005);
+            } while (true);
+            $this->assertFalse($work->isComplete());
+            $this->assertSame($claim['token'], $current->telegram_lease_token);
+            $this->assertSame(2, $current->telegram_lease_slots);
+            $this->assertNull($action->claim());
+            $this->assertSame(0, $other->fresh()->telegram_attempts);
+            $this->terminate($url)->assertNoContent();
+            // The original lease has now expired but its drain renewal has not.
+            $this->travel(21)->seconds();
+            app(ManageResumableUpload::class)->expire($upload->id);
+            $this->assertSame('retiring', $upload->fresh()->state);
+            $this->assertFileExists($this->spoolPath($upload).'/payload');
+            $this->assertNull($action->claim());
+            $this->assertSame(0, $upload->fresh()->telegram_acked_bytes);
+        } finally {
+            try {
+                $remote->complete(true);
+                $work->await(new TimeoutCancellation(5));
+            } finally {
+                EventLoop::cancel($watcher);
+                RoxiEventHandler::$stopRequested = $previousStop;
+            }
+        }
+        $this->assertNull($upload->fresh()->telegram_lease_token);
+        $this->assertSame(0, $upload->fresh()->telegram_acked_bytes, 'Detached success must not ACK cancelled data.');
+        $this->assertSame($other->id, $action->claim()['id']);
+        $this->artisan('files:cleanup-resumable-uploads')->assertSuccessful();
+        $this->assertNull($upload->fresh());
+        $this->assertDirectoryDoesNotExist($this->spoolPath($upload));
+    }
+
+    public function test_detached_drain_cannot_release_or_ack_a_replacement_lease(): void
+    {
+        $this->freezeTime();
+        $this->enableForwarding();
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $upload = ResumableUpload::query()->sole();
+        $remote = new DeferredFuture;
+        $started = new DeferredFuture;
+        $requests = [];
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->once()->andReturnUsing(function ($connection, $prepare, $deadline) use ($remote, $started, &$requests) {
+            $requests[] = $prepare(123456, -4, str_repeat('a', 64));
+            $settle = $deadline->retainIpcCall();
+            \Amp\async(function () use ($remote, $settle): void {
+                try {
+                    $remote->getFuture()->await();
+                } finally {
+                    $settle();
+                }
+            })->ignore();
+            $started->complete();
+            throw new TimeoutException('Detached IPC fixture.');
+        });
+        $transport->shouldReceive('send')->once()->andReturnUsing(function ($connection, $prepare) use (&$requests) {
+            $requests[] = $prepare(123456, -4, str_repeat('a', 64));
+
+            return true;
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $claim = $action->claim();
+        $originalExpiry = $upload->fresh()->telegram_lease_expires_at;
+        $this->travel(100)->seconds();
+        $watcher = EventLoop::repeat(0.1, static fn () => null);
+        $work = \Amp\async(fn () => $action->forward($claim));
+        try {
+            $limit = new TimeoutCancellation(5);
+            $started->getFuture()->await($limit);
+            do {
+                $limit->throwIfRequested();
+                $current = $upload->fresh();
+                if ($current->telegram_lease_expires_at?->gt($originalExpiry)) {
+                    break;
+                }
+                \Amp\delay(0.005);
+            } while (true);
+            // Simulate process/DB heartbeat loss with time advanced beyond
+            // the renewed ownership grace. No remote response is fabricated.
+            $this->travel(31)->seconds();
+            $replacement = $action->claim();
+            $this->assertNotNull($replacement);
+            $this->assertNotSame($claim['token'], $replacement['token']);
+        } finally {
+            try {
+                $remote->complete(true);
+                $work->await(new TimeoutCancellation(5));
+            } finally {
+                EventLoop::cancel($watcher);
+            }
+        }
+        $this->assertSame($replacement['token'], $upload->fresh()->telegram_lease_token);
+        $this->assertSame(2, $upload->fresh()->telegram_attempts);
+        $this->assertSame(0, $upload->fresh()->telegram_acked_bytes);
+        $this->assertFileExists($this->spoolPath($upload).'/payload');
+        $action->forward($replacement);
+        $this->assertSame($requests[0], $requests[1]);
+        $this->assertSame('parts_ready', $upload->fresh()->telegram_state);
+        $this->assertSame(8, $upload->fresh()->telegram_acked_bytes);
+    }
+
     public function test_worker_forwards_only_db_committed_full_parts_before_ingress_finishes(): void
     {
         $this->enableForwarding();
@@ -800,6 +1214,34 @@ class TusIngressTest extends TestCase
         $this->assertFileExists($this->spoolPath($record).'/payload');
     }
 
+    public function test_explicit_media_dc_pin_rejects_redirect_without_replaying_or_losing_source(): void
+    {
+        $this->enableForwarding();
+        config(['telegram.transfer_media_dc' => 'DC 2']);
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->once()->andReturnUsing(function ($connection, $prepare) {
+            $request = $prepare(123456, -2, str_repeat('a', 64));
+            $this->assertSame(-2, $request['dc']);
+
+            throw new FileRedirect(-4);
+        });
+        $action = app(ForwardResumableUploadPart::class);
+        $action->forward($action->claim());
+        $record = ResumableUpload::query()->sole();
+        $this->assertSame('failed', $record->telegram_state);
+        $this->assertSame('media_dc_pin_conflict', $record->telegram_error);
+        $this->assertSame(-2, $record->telegram_dc);
+        $this->assertSame(1, $record->telegram_generation);
+        $this->assertNull($record->telegram_redirect_dc);
+        $this->assertSame(0, $record->telegram_acked_bytes);
+        $this->assertSame(hash('sha256', 'abcdefgh'), $record->telegram_pending_digest);
+        $this->assertSame('abcdefgh', file_get_contents($this->spoolPath($record).'/payload'));
+        $this->assertNull($record->telegram_lease_token);
+        $this->assertNull($action->claim());
+    }
+
     public function test_delayed_worker_does_not_get_a_fresh_rpc_deadline_after_claim(): void
     {
         $this->enableForwarding();
@@ -1063,6 +1505,34 @@ class TusIngressTest extends TestCase
         $this->assertDatabaseCount('file_operations', 1);
     }
 
+    public function test_pinned_publication_preflight_rejects_document_on_another_dc_before_send(): void
+    {
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        config(['telegram.transfer_media_dc' => 'DC 4']);
+        $calls = [];
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) use (&$calls) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use (&$calls) {
+                $calls[] = $method;
+                $media = $this->publicationDocument(8);
+                $media['document']['dc_id'] = 2;
+
+                return $media;
+            });
+        });
+        $action->forward($action->claim());
+        $upload->refresh();
+        $this->assertSame(['messages.uploadMedia'], $calls);
+        $this->assertSame('failed', $upload->telegram_state);
+        $this->assertSame('media_dc_pin_conflict', $upload->telegram_error);
+        $this->assertNull($upload->publication_started_at);
+        $this->assertNull($upload->publication_file_id);
+        $this->assertSame(1, $upload->telegram_generation);
+        $this->assertFileExists($this->spoolPath($upload).'/payload');
+        $this->assertDatabaseCount('files', 0);
+        $this->assertDatabaseCount('file_operations', 0);
+        $this->assertNull($action->claim());
+    }
+
     public function test_lost_publication_ack_reconciles_exact_remote_message_without_second_send(): void
     {
         $this->freezeTime();
@@ -1097,6 +1567,176 @@ class TusIngressTest extends TestCase
         $action->forward($action->claim());
         $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search'], $calls);
         $this->assertSame($id, $upload->fresh()->publication_random_id);
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $this->assertDatabaseCount('files', 1);
+        $this->assertDatabaseCount('file_operations', 1);
+    }
+
+    public function test_stuck_fenced_publication_requests_controlled_worker_recovery_and_preserves_checkpoint(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        config(['resumable-upload.auto_dirty_recovery_enabled' => true,
+            'resumable-upload.auto_stuck_recovery_enabled' => true,
+            'resumable-upload.ipc_drain_max_seconds' => 5,
+            'resumable-upload.part_timeout_seconds' => 10,
+            'telegram.worker.drain_seconds' => 60]);
+        $root = sys_get_temp_dir().'/roxi-stuck-drain-'.bin2hex(random_bytes(12));
+        mkdir($root, 0700);
+        $session = $root.'/'.hash('sha256', 'fixture');
+        $activity = new PersonalSessionActivity(
+            new PersonalSessionFence($session));
+        $remote = new DeferredFuture;
+        $started = new DeferredFuture;
+        $settled = new DeferredFuture;
+        $calls = [];
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run, $deadline) use ($activity, $remote, $started, $settled, &$calls) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use ($activity, $remote, $started, $settled, $deadline, &$calls) {
+                $calls[] = $method;
+                if ($method === 'messages.uploadMedia') {
+                    return $this->publicationDocument(8);
+                }
+                $release = $activity->retainNativeCall();
+                $settle = $deadline->retainIpcCall($activity);
+                \Amp\async(function () use ($remote, $release, $settle, $settled): void {
+                    try {
+                        $remote->getFuture()->await();
+                    } finally {
+                        $release();
+                        $settle();
+                        $settled->complete();
+                    }
+                })->ignore();
+                $started->complete();
+                throw new TimeoutException('Stuck fenced IPC fixture.');
+            });
+        });
+        Queue::shouldReceive('connection')->with('redis')->once()->andReturnSelf();
+        Queue::shouldReceive('pop')->once()->andReturn(null);
+        $health = $this->mock(WorkerHealth::class);
+        $health->shouldReceive('recordError')->once()->with(\Mockery::type(NativeIpcRecoveryRequired::class));
+        $consumer = app(TelegramQueueConsumer::class);
+        $oldStop = RoxiEventHandler::$stopRequested;
+        RoxiEventHandler::$stopRequested = false;
+        $watcher = EventLoop::repeat(0.1, static fn () => null);
+        try {
+            try {
+                $consumer->tick();
+                $started->getFuture()->await(new TimeoutCancellation(2));
+                $before = $upload->fresh();
+                $this->assertNotNull($before->publication_started_at);
+                $this->assertFalse($consumer->recoveryRequested());
+                $this->assertFalse($consumer->shouldExit());
+                $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
+                $limit = new TimeoutCancellation(8);
+                while (! $consumer->recoveryRequested()) {
+                    \Amp\delay(0.02, cancellation: $limit);
+                }
+                $this->assertTrue($consumer->isStopping());
+                $this->assertTrue($consumer->shouldExit());
+                $this->assertTrue(RoxiEventHandler::$stopRequested);
+                $consumer->tick(); // no additional queue pop
+                $after = $upload->fresh();
+                $this->assertSame($before->telegram_lease_token, $after->telegram_lease_token);
+                $this->assertGreaterThanOrEqual(now()->timestamp + 90, $after->telegram_lease_expires_at->timestamp);
+                $this->assertSame($before->publication_random_id, $after->publication_random_id);
+                $this->assertSame($before->publication_started_at->timestamp, $after->publication_started_at->timestamp);
+                $this->assertSame(['messages.uploadMedia', 'messages.sendMedia'], $calls);
+                $this->assertDatabaseCount('files', 0);
+                $this->assertFileExists($this->spoolPath($upload).'/payload');
+                $this->terminate($url)->assertConflict();
+                $this->assertNull($action->claim());
+            } finally {
+                try {
+                    $remote->complete(true);
+                    $settled->getFuture()->await(new TimeoutCancellation(2));
+                } finally {
+                    EventLoop::cancel($watcher);
+                    RoxiEventHandler::$stopRequested = $oldStop;
+                }
+            }
+            $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'), 'Late settlement cleared the dirty marker.');
+            $this->assertNotNull($upload->fresh()->telegram_lease_token);
+            $this->assertDatabaseCount('files', 0);
+            $this->expectException(RuntimeNotAvailable::class);
+            $activity->enter();
+        } finally {
+            unlink($session.'.roxi-activity');
+            unlink($session.'.roxi-owner.lock');
+            rmdir($root);
+        }
+    }
+
+    public function test_detached_publication_keeps_lease_and_reconciles_without_resending_after_drain(): void
+    {
+        $this->freezeTime();
+        [$url, $upload, $action, $transport] = $this->readyPublication();
+        $calls = [];
+        $started = new DeferredFuture;
+        $remote = new DeferredFuture;
+        $transport->shouldReceive('publication')->twice()->andReturnUsing(function ($connection, $run, $deadline) use (&$calls, $upload, $started, $remote) {
+            return $run(123456, -4, str_repeat('a', 64), function ($method) use (&$calls, $upload, $started, $remote, $deadline) {
+                $calls[] = $method;
+                if ($method === 'messages.uploadMedia') {
+                    return $this->publicationDocument(8);
+                }
+                if ($method === 'messages.sendMedia') {
+                    $settle = $deadline->retainIpcCall();
+                    \Amp\async(function () use ($remote, $settle): void {
+                        try {
+                            $remote->getFuture()->await();
+                        } finally {
+                            $settle();
+                        }
+                    })->ignore();
+                    $started->complete();
+                    throw new TimeoutException('Detached publication fixture.');
+                }
+
+                return ['messages' => [$this->publicationMessage($upload)]];
+            });
+        });
+        $claim = $action->claim();
+        $this->assertSame($upload->id, $claim['id']);
+        $originalExpiry = $upload->fresh()->telegram_lease_expires_at;
+        $this->travel(100)->seconds();
+        $watcher = EventLoop::repeat(0.1, static fn () => null);
+        $work = \Amp\async(fn () => $action->forward($claim));
+        try {
+            $limit = new TimeoutCancellation(5);
+            $started->getFuture()->await($limit);
+            do {
+                $limit->throwIfRequested();
+                $current = $upload->fresh();
+                if ($current->telegram_lease_expires_at?->gt($originalExpiry)) {
+                    break;
+                }
+                \Amp\delay(0.005);
+            } while (true);
+            $this->assertFalse($work->isComplete());
+            $this->assertNotNull($current->publication_started_at);
+            $this->assertSame($claim['token'], $current->telegram_lease_token);
+            $this->assertSame(1, $current->telegram_lease_slots);
+            $random = $current->publication_random_id;
+            $this->travel(21)->seconds();
+            $this->assertNull($action->claim());
+            $this->terminate($url)->assertConflict();
+            $this->assertDatabaseCount('files', 0);
+            $this->assertFileExists($this->spoolPath($upload).'/payload');
+        } finally {
+            try {
+                $remote->complete(true);
+                $work->await(new TimeoutCancellation(5));
+            } finally {
+                EventLoop::cancel($watcher);
+            }
+        }
+        $this->assertSame('reconciling', $upload->fresh()->telegram_state);
+        $this->assertNull($upload->fresh()->telegram_lease_token);
+        $this->travel(6)->seconds();
+        $action->forward($action->claim());
+        $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search'], $calls);
+        $this->assertSame($random, $upload->fresh()->publication_random_id);
         $this->assertSame('published', $upload->fresh()->telegram_state);
         $this->assertDatabaseCount('files', 1);
         $this->assertDatabaseCount('file_operations', 1);
@@ -1499,6 +2139,7 @@ class TusIngressTest extends TestCase
                 $foreign = $message;
                 $foreign['id'] = 999;
                 $foreign['from_id'] = ['_' => 'peerUser', 'user_id' => 987654];
+                $foreign['out'] = true; // An explicit foreign sender cannot be rescued by the outgoing flag.
 
                 return ['messages' => [$foreign, $message]];
             });

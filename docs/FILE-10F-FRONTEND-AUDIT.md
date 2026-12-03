@@ -128,3 +128,8 @@ TUS_AUDIT_LARGE=1 CHROME_BIN=/usr/bin/chromium FIREFOX_BIN=/usr/bin/firefox \
 No real Telegram session, production service, database, migration, proxy or D/G backend changes. Generic non-TUS staging lifecycle, independent security review and live D/G/F benchmarks remain separate. No migration or manual deletion of existing developer browser data.
 
 Final verification: the expanded serial Chromium/Firefox audit and three Chromium integration fixtures passed (5/5); the full non-browser frontend run passed 275 tests, with 20 browser-only cases skipped and zero failures. Direct vue-tsc passed. Isolated production build succeeded. No deployed assets were changed.
+
+
+### QA scope update (2026-12-03)
+
+Owner removed future 200 MiB performance benchmarks, including optional local browser measurement; the large opt-in browser fixture now uses 100 MiB only. Previously completed 200 MiB measurements above remain historical evidence, not a future release gate. Production file-size limits and functional boundary tests are unchanged.

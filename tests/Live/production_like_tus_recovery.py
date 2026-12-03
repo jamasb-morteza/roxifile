@@ -1,4 +1,4 @@
-"""Private real PG/Redis/HTTP and real worker process crash; synthetic part RPC only."""
+"""Private PG/Redis/HTTP worker crashes with explicit synthetic or dedicated live RPC fixtures."""
 import base64
 import concurrent.futures
 import subprocess
@@ -7,6 +7,8 @@ import json
 import os
 import signal
 import time
+from datetime import datetime
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -17,11 +19,15 @@ PART = 512 * 1024
 
 def recover_tus(root, env, origin, run, start, wait_for):
     live = env.get("ROXI_QA_TUS_LIVE_RECOVERY") == "1"
+    live_publication = live and env.get("ROXI_QA_TUS_LIVE_PUBLICATION") == "1"
     dirty = live and env.get("ROXI_QA_TUS_DIRTY_RECOVERY") == "1"
     browser_music = env.get("ROXI_QA_TUS_BROWSER_MUSIC") == "1"
     browser = None
     music = live and env.get("ROXI_QA_TUS_CONCURRENT_MUSIC") == "1"
     automatic = dirty and env.get("ROXI_QA_TUS_AUTO_DIRTY_RECOVERY") == "1"
+    parallel = live and env.get("ROXI_QA_TUS_PARALLEL_RECOVERY") == "1"
+    check(not parallel or automatic, "Parallel recovery requires verified dirty handoff")
+    stuck = parallel and env.get("ROXI_QA_TUS_STUCK_RECOVERY") == "1"
     check(env.get("ROXI_QA_TUS_RECOVERY") == "1"
           and env.get("ROXI_QA_TRANSPORT") == ("live" if live else "synthetic")
           and env.get("DB_HOST") == str(root/"pg-socket"), "Private synthetic recovery required")
@@ -104,17 +110,36 @@ def recover_tus(root, env, origin, run, start, wait_for):
         if browser_music:
             browser = start("browser-music", ["node", "--test", "tests/Live/production-like-tus-browser-music.mjs"])
             wait_for(lambda:(root/"browser-playing").is_file(),browser,180,"Chromium playing live audio")
+        if parallel:
+            (root/"parallel-window-held").touch()
         check(patch(path,PART,ciphertext[PART:2*PART])[0]==204,"Second PATCH failed")
+        if parallel:
+            check(patch(path,2*PART,ciphertext[2*PART:])[0]==204,"Final parallel ingress failed")
+            (root/"parallel-window-ready").touch()
+
         if env.get("ROXI_QA_TUS_PUBLICATION") == "1":
             check(patch(path,2*PART,ciphertext[2*PART:])[0]==204,"Final ingress failed")
-            wait_for(lambda:(root/"remote-published-before-ack").is_file(),worker,15,"Remote message accepted before DB commit")
+            def publication_barrier():
+                check(not (root/"publication-journal-rejected").is_file(), "QA publication journal rejected the fixture before sendMedia")
+                return (root/"remote-published-before-ack").is_file()
+            wait_for(publication_barrier,worker,360 if live_publication else 15,"Remote message accepted before DB commit")
             check(worker.poll() is None,"Worker exited before publication crash")
             os.kill(worker.pid,signal.SIGKILL)
             check(worker.wait(timeout=5)==-signal.SIGKILL,"Expected real SIGKILL")
             crashed=inspect()
-            check(crashed["send_started"] and crashed["random_id"] and crashed["document_id"]==741
+            check(crashed["send_started"] and crashed["random_id"] and (bool(crashed["document_id"]) if live_publication else crashed["document_id"]==741)
                   and crashed["telegram_state"]=="reconciling" and crashed["files"]==0 and crashed["operations"]==0,
                   "Publication checkpoint not durable before send")
+            if live_publication:
+                check(crashed["lease"] and crashed["lease_expires_at"]
+                      and crashed["acked"]==crashed["offset"]==len(ciphertext)
+                      and crashed["file_id"]==first["file_id"],
+                      "Live publication crash lost lease or acknowledged source identity")
+                lease_expiry = datetime.fromisoformat(crashed["lease_expires_at"]).timestamp()
+                check(time.time()<lease_expiry,"Expected unexpired publication lease at crash")
+                before_calls = (root/"publication-calls.jsonl").read_text().splitlines()
+                check([json.loads(c)["method"] for c in before_calls]==["messages.uploadMedia","messages.sendMedia"],
+                      "Unexpected RPCs before publication crash")
             check(req(owner,"DELETE",path)[0]==409,"Uncertain publication could be retired")
             if env.get("ROXI_QA_TUS_CLEANUP") == "1":
                 run(["php","artisan","files:cleanup-resumable-uploads","--no-interaction"])
@@ -130,27 +155,50 @@ def recover_tus(root, env, origin, run, start, wait_for):
             try:
                 wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,180 if live else 15,"Replacement worker")
                 check(head()==(len(ciphertext),len(ciphertext),"reconciling"),"Unexpected early reconciliation")
+                if live_publication:
+                    early = inspect()
+                    check(early["lease"]==crashed["lease"] and early["lease_expires_at"]==crashed["lease_expires_at"]
+                          and early["random_id"]==crashed["random_id"] and early["files"]==0
+                          and (root/"publication-calls.jsonl").read_text().splitlines()==before_calls,
+                          "Replacement did not respect unexpired publication lease")
                 def published():
-                    time.sleep(1)
+                    time.sleep(5 if live_publication else 1)
                     return head()==(len(ciphertext),len(ciphertext),"published")
-                wait_for(published,replacement,55,"Publication reconciled")
+                wait_for(published,replacement,360 if live_publication else 55,"Publication reconciled")
                 done=inspect()
-                check(done["random_id"]==crashed["random_id"] and done["message_id"]==97
+                check(done["random_id"]==crashed["random_id"] and (bool(done["message_id"]) if live_publication else done["message_id"]==97)
                       and done["published_file"] and done["files"]==1 and done["operations"]==1,
                       "Publication registration is not exactly once")
                 calls=[json.loads(line) for line in (root/"publication-calls.jsonl").read_text().splitlines()]
-                check([c["method"] for c in calls]==["messages.uploadMedia","messages.sendMedia","messages.search"]
-                      and calls[1]["pid"]!=calls[2]["pid"],"Duplicate send or missing reconciliation")
+                if live_publication:
+                    check([c["method"] for c in calls[:2]]==["messages.uploadMedia","messages.sendMedia"]
+                          and len(calls)>=3 and all(c["method"] in ("messages.search","messages.getHistory","messages.getMessages") and c["pid"]==replacement.pid for c in calls[2:])
+                          and calls[1]["pid"]==worker.pid and (root/"automatic-dirty-recovered").is_file()
+                          and all(c["at"]>=lease_expiry for c in calls[2:]),
+                          "Expected read-only reconciliation after dirty IPC recovery")
+                else:
+                    check([c["method"] for c in calls]==["messages.uploadMedia","messages.sendMedia","messages.search"]
+                          and calls[1]["pid"]!=calls[2]["pid"],"Duplicate send or missing reconciliation")
                 time.sleep(2)
                 check(inspect()["files"]==1 and inspect()["operations"]==1,"Duplicate local registration")
-                check(len((root/"publication-calls.jsonl").read_text().splitlines())==3,"Unexpected additional RPC")
+                check(len((root/"publication-calls.jsonl").read_text().splitlines())==len(calls),"Unexpected additional RPC")
                 spool=root/"storage/app/private/tus-spool"/done["id"]/"payload"
                 check(spool.read_bytes()==ciphertext,"Publication source prematurely removed")
+                if live_publication:
+                    (root/"verify-publication").touch()
+                    wait_for(lambda:(root/"verified-publication").is_file(),replacement,240,"Exact remote document verified and deleted")
+                    check((root/"remote-result").read_bytes()==ciphertext,"Real remote ciphertext mismatch")
+                    check(not (Path(env["ROXI_QA_SESSION_ROOT"])/"pending.json").exists(),"Remote cleanup journal retained")
                 verified=invoke(["node","tests/Live/production-like-tus-crypto.mjs","verify"],{
                     "context":context,"envelope":material["envelope"],"password":material["password"],
                     "plaintextDigest":material["plaintextDigest"],"metadata":done["protected_metadata"],
                     "bytes":base64.b64encode(spool.read_bytes()).decode()})
                 check(verified["verified"] is True,"Publication source authentication failed")
+                if live_publication:
+                    run(["php","artisan","files:cleanup-resumable-uploads","--no-interaction"])
+                    check(head()==(len(ciphertext),len(ciphertext),"published") and not spool.parent.exists(),"Published spool cleanup failed")
+                    check(req(owner,"DELETE",path)[0]==204,"Receipt termination failed")
+                    check(invoke(["php","tests/Live/production-like-tus-fixture.php","inspect"])==[],"Receipt retained")
                 if env.get("ROXI_QA_TUS_CLEANUP") == "1":
                     registration=json.dumps(material["registration"]).encode()
                     def register():
@@ -209,7 +257,7 @@ def recover_tus(root, env, origin, run, start, wait_for):
                 print("Native tus publication recovery:",json.dumps({"seconds":round(time.monotonic()-begin,3),
                       "ciphertext_bytes":len(ciphertext),"calls":[c["method"] for c in calls],"worker_sigkill":True,
                       "remote_messages":1,"local_files":1,"local_operations":1,"stable_random_id":True,
-                      "source_retained":True,"client_decrypt":True,"transport":"synthetic"}),flush=True)
+                      "source_retained":True,"client_decrypt":True,"transport":"live" if live_publication else "synthetic","remote_cleanup":live_publication}),flush=True)
                 return
             finally:
                 (root/"stop").touch()
@@ -263,31 +311,87 @@ def recover_tus(root, env, origin, run, start, wait_for):
             # The audio producer was active during part acceptance; crash
             # while the range remains open to exercise cross-process recovery.
             print("Real concurrent audio range and Telegram part ACK verified",flush=True)
-        # Only the child spawned in this disposable root, never the main worker.
-        check(worker.poll() is None,"Worker exited before crash injection")
-        os.kill(worker.pid,signal.SIGKILL)
-        check(worker.wait(timeout=5)==-signal.SIGKILL,"Expected real SIGKILL")
+        if stuck:
+            # Prove the existing worker owns the real cache lock before its
+            # controlled exit. The supervisor never signals this worker.
+            before = inspect()
+            blocked=start("tus-worker-blocked",command+["--resume"])
+            check(blocked.wait(timeout=5)==3,"Worker lock allowed premature restart")
+            check(worker.wait(timeout=140)==1 and (root/"controlled-recovery-exit").is_file(),
+                  "Expected automatic recovery failure exit, not an external signal")
+            print("Controlled stuck IPC exit verified (code 1, no SIGKILL)",flush=True)
+        else:
+            # Only the child spawned in this disposable root, never the main worker.
+            check(worker.poll() is None,"Worker exited before crash injection")
+            os.kill(worker.pid,signal.SIGKILL)
+            check(worker.wait(timeout=5)==-signal.SIGKILL,"Expected real SIGKILL")
         if browser_music:
             (root/"browser-worker-crashed").touch()
             wait_for(lambda:(root/"browser-observed-crash").is_file(),browser,20,"Chromium crash observation")
         crashed=inspect()
-        check(crashed["acked"]==PART and crashed["offset"]==2*PART and crashed["telegram_state"]=="forwarding"
-              and crashed["pending"]==hashlib.sha256(ciphertext[PART:2*PART]).hexdigest()
-              and crashed["file_id"]==first["file_id"] and crashed["lease"] and crashed["attempts"]==1,
-              "Durable crash checkpoint mismatch")
-        # Worker lock is still held; no premature forced release.
-        blocked=start("tus-worker-blocked",command+["--resume"])
-        check(blocked.wait(timeout=5)==3,"Worker lock allowed premature restart")
+        if parallel:
+            check(crashed["acked"]==PART and crashed["offset"]==len(ciphertext)
+                  and crashed["telegram_state"]=="forwarding" and crashed["pending"] is None
+                  and crashed["file_id"]==first["file_id"] and crashed["lease"] and crashed["attempts"]==1,
+                  "Parallel crash checkpoint mismatch")
+            check(crashed["ledger"]==[
+                {"part":1,"digest":hashlib.sha256(ciphertext[PART:2*PART]).hexdigest(),"acknowledged":False,"attempts":1},
+                {"part":2,"digest":hashlib.sha256(ciphertext[2*PART:]).hexdigest(),"acknowledged":True,"attempts":1}],
+                "Out-of-order ACK was not durably committed")
+            print("Parallel crash checkpoint: part 1 uncertain, part 2 durably ACKed",flush=True)
+        else:
+            check(crashed["acked"]==PART and crashed["offset"]==2*PART and crashed["telegram_state"]=="forwarding"
+                  and crashed["pending"]==hashlib.sha256(ciphertext[PART:2*PART]).hexdigest()
+                  and crashed["file_id"]==first["file_id"] and crashed["lease"] and crashed["attempts"]==1,
+                  "Durable crash checkpoint mismatch")
+        if stuck:
+            check(crashed["lease"]==before["lease"] and crashed["lease_expires_at"]>before["lease_expires_at"],
+                  "Controlled exit released or did not extend lease")
+            check((root/"storage/app/private/tus-spool"/crashed["id"]/"payload").read_bytes()==ciphertext,
+                  "Controlled exit lost source")
+        else:
+            # Worker lock is still held; no premature forced release.
+            blocked=start("tus-worker-blocked",command+["--resume"])
+            check(blocked.wait(timeout=5)==3,"Worker lock allowed premature restart")
         # Browser can finish ingress during outage, and cross-user requests remain denied.
-        check(patch(path,2*PART,ciphertext[2*PART:])[0]==204,"Ingress failed while worker down")
+        if not parallel:
+            check(patch(path,2*PART,ciphertext[2*PART:])[0]==204,"Ingress failed while worker down")
         check(req(foreign,"HEAD",path)[0]==404,"Cross-user read accepted")
         check(req(foreign,"DELETE",path)[0]==404,"Cross-user retirement accepted")
         check(head()==(len(ciphertext),PART,"forwarding"),"Unexpected cursor during worker outage")
         calls_before=(root/"remote-calls.jsonl").read_text().splitlines()
-        check(len(calls_before)==2,"Unexpected remote calls before restart")
+        check(len(calls_before)==(3 if parallel else 2),"Unexpected remote calls before restart")
+        if parallel:
+            accepted = {c["part"]:c for c in map(json.loads,calls_before)}
+            check(set(accepted)=={0,1,2},"Missing real parallel ACK")
+            overlap=min(accepted[1]["accepted_ns"],accepted[2]["accepted_ns"])-max(accepted[1]["started_ns"],accepted[2]["started_ns"])
+            check(overlap>0,"No actual overlap at the IPC call boundary")
+            print("Real IPC call overlap ms:",round(overlap/1e6,3),flush=True)
+            if music:
+                baseline=json.loads((root/"music-range-baseline.json").read_text())
+                mixed=json.loads((root/"music-range-mixed.json").read_text())
+                check(baseline["pid"]==mixed["pid"]==worker.pid and baseline["sha256"]==mixed["sha256"]
+                      and baseline["bytes"]==mixed["bytes"]==65536,"Concurrent audio integrity differs")
+                # Actual overlap at local call boundary, not a held response
+                # or a claim that physical packets moved simultaneously.
+                music_overlap=min(mixed["ended_ns"],accepted[1]["accepted_ns"],accepted[2]["accepted_ns"])-max(
+                    mixed["started_ns"],accepted[1]["started_ns"],accepted[2]["started_ns"])
+                check(music_overlap>0,"Audio range did not overlap both IPC calls")
+                print("Concurrent audio measured:",json.dumps({"baseline_ttfb_ms":baseline["ttfb_ms"],
+                    "mixed_ttfb_ms":mixed["ttfb_ms"],"baseline_total_ms":baseline["total_ms"],
+                    "mixed_total_ms":mixed["total_ms"],"triple_overlap_ms":round(music_overlap/1e6,3),
+                    "bytes":mixed["bytes"],"caller_rss_bytes":mixed["caller_rss_bytes"]}),flush=True)
+                if browser_music:
+                    browser_metrics=json.loads((root/"browser-mixed-metrics.json").read_text())
+                    check(browser_metrics["advanced_seconds"]>0.25,"Browser playback did not advance")
+                    print("Browser mixed-window playback:",json.dumps(browser_metrics),flush=True)
+
+
         # Real cache TTL and real DB lease expire naturally. No timestamp edits.
         time.sleep(6)
         replacement=start("tus-worker-resumed",command+["--resume"])
+        if stuck:
+            print("Isolated supervisor started replacement after failure exit",flush=True)
         try:
             wait_for(lambda:(root/"recovery-worker-ready").is_file(),replacement,180 if live else 15,"Replacement worker")
             check(head()==(len(ciphertext),PART,"forwarding"),"Replacement did not respect live DB lease")
@@ -320,14 +424,30 @@ def recover_tus(root, env, origin, run, start, wait_for):
                   and done["lease"] is None and done["attempts"]==0 and done["checksum"]==hashlib.sha256(ciphertext).hexdigest(),
                   "Recovered durable checkpoint differs")
             calls=[json.loads(line) for line in (root/"remote-calls.jsonl").read_text().splitlines()]
-            check([c["part"] for c in calls]==[0,1,1,2],"Committed part replayed or pending replay missing")
+            if parallel:
+                check([c["part"] for c in calls if c["pid"]==replacement.pid]==[1],
+                      "Replacement replayed a durable ACK or missed the uncertain part")
+                check(len(calls)==4 and done["ledger"]==[],"Parallel ledger not folded after recovery")
+                replay=calls[-1]
+                check(replay["digest"]==accepted[1]["digest"] and replay["pid"]!=accepted[1]["pid"],
+                      "Parallel retry identity differs")
+            else:
+                check([c["part"] for c in calls]==[0,1,1,2],"Committed part replayed or pending replay missing")
+                check(calls[1]["digest"]==calls[2]["digest"] and calls[1]["pid"]!=calls[2]["pid"],"Replay not identical across processes")
             check(all(c["id"]==first["file_id"] for c in calls),"File generation changed")
-            check(calls[1]["digest"]==calls[2]["digest"] and calls[1]["pid"]!=calls[2]["pid"],"Replay not identical across processes")
             if live:
                 (root/"verify-remote").touch()
                 wait_for(lambda:(root/"verified-remote").is_file(),replacement,240,"Real Telegram media downloaded")
                 if music:
                     check((root/"music-recovered").is_file(),"Recovered audio range missing")
+                    if parallel:
+                        recovered=json.loads((root/"music-range-recovered.json").read_text())
+                        check(recovered["pid"]==replacement.pid and recovered["sha256"]==mixed["sha256"]
+                              and recovered["bytes"]==65536,"Recovered measured range differs")
+                        print("Recovered audio measured:",json.dumps({"ttfb_ms":recovered["ttfb_ms"],
+                            "total_ms":recovered["total_ms"],"bytes":recovered["bytes"],
+                            "caller_rss_bytes":recovered["caller_rss_bytes"]}),flush=True)
+
                 if browser_music:
                     (root/"browser-recovery-ready").touch()
                     wait_for(lambda:(root/"browser-music-passed").is_file(),browser,120,"Chromium recovered playback")
@@ -355,10 +475,10 @@ def recover_tus(root, env, origin, run, start, wait_for):
             check(replacement.wait(timeout=15)==0,"Replacement failed to drain")
             print("Native tus crash recovery:",json.dumps({"seconds":round(time.monotonic()-begin,3),
                   "ciphertext_bytes":len(ciphertext),"remote_calls":[c["part"] for c in calls],
-                  "unique_parts":len(remote),"worker_sigkill":True,"cache_lock_fenced":True,
+                  "unique_parts":len(remote),"worker_sigkill":not stuck,"controlled_recovery_exit":stuck,"supervisor_replacement":stuck,"cache_lock_fenced":True,
                   "db_lease_fenced":True,"new_worker":True,"sha256":True,"client_decrypt":True,
                   "cleanup":True,"transport":"live" if live else "synthetic",
-                  "dirty_handoff":dirty,"operator_shutdown":dirty and not automatic,"automatic_shutdown":automatic,"concurrent_music":music}),flush=True)
+                  "dirty_handoff":dirty,"operator_shutdown":dirty and not automatic,"automatic_shutdown":automatic,"concurrent_music":music,"parallel_recovery":parallel,"ipc_overlap_ms":round(overlap/1e6,3) if parallel else None}),flush=True)
         finally:
             (root/"stop").touch()
     finally:

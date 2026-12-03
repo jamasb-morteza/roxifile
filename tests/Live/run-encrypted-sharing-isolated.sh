@@ -10,15 +10,28 @@ mode=synthetic
 interrupt_direction=
 personal=0
 pipeline=0
+large_mib=0
+parallel_parts=1
 qa_session=
 primary_hash=
 time_limit=240s
 filter_args=()
 framing="${ROXI_QA_FRAMING:-abridged}"
 comparison="${ROXI_QA_COMPARE_PROXY_PORT:-}"
+media_socket_limit="${ROXI_QA_MEDIA_SOCKET_LIMIT:-1}"
+case "$media_socket_limit" in
+    1) ;;
+    2|4|8)
+        if [[ "${1:-}" != --live || ( "${2:-}" != --fixture=pipeline-10-parallel-4 && "${2:-}" != --fixture=pipeline-50-parallel-4 && "${2:-}" != --fixture=pipeline-100-parallel-4 ) || "$framing" != abridged || -n "$comparison" ]]; then
+            echo "Media socket comparison requires the isolated 10/50/100 MiB parallel-4 fixture and default proxy/framing." >&2
+            exit 2
+        fi ;;
+    *) echo "Invalid ROXI_QA_MEDIA_SOCKET_LIMIT (1|2|4|8)." >&2; exit 2 ;;
+esac
+
 if [[ -n "$comparison" ]]; then
-    if [[ "${1:-}" != --live || ( "${2:-}" != --fixture=large && "${2:-}" != --fixture=multi-chunk && "${2:-}" != --fixture=small ) || ! "$comparison" =~ ^[1-9][0-9]{0,4}$ ]] || (( comparison > 65535 )); then
-        echo "Comparison requires --live and an explicit small, multi-chunk or large fixture and authorized local SOCKS5 port." >&2
+    if [[ "${1:-}" != --live || ( "${2:-}" != --fixture=large && "${2:-}" != --fixture=multi-chunk && "${2:-}" != --fixture=small && "${2:-}" != --fixture=pipeline-ab ) || ! "$comparison" =~ ^[1-9][0-9]{0,4}$ ]] || (( comparison > 65535 )); then
+        echo "Comparison requires --live and an explicit small, multi-chunk, large or pipeline-ab fixture and authorized local SOCKS5 port." >&2
         exit 2
     fi
 fi
@@ -44,6 +57,11 @@ case "${1:-}" in
                 --fixture=pipeline-crash) pipeline=7; personal=1; filter_args=(--filter test_pipeline_real_part_process_crash) ;;
                 --fixture=pipeline-publication) pipeline=6; personal=1; filter_args=(--filter 'test_pipeline_worker_reconciles_real_publication') ;;
                 --fixture=pipeline-publication-interrupted) pipeline=6; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_reconciles_real_publication') ;;
+                --fixture=pipeline-ab) pipeline=8; personal=1; large_mib=2; filter_args=(--filter test_pipeline_large_file_performance) ;;
+                --fixture=pipeline-50-parallel-4|--fixture=pipeline-100-parallel-4) pipeline=8; personal=1; large_mib=${2#--fixture=pipeline-}; large_mib=${large_mib%%-*}; parallel_parts=4; filter_args=(--filter test_pipeline_large_file_performance) ;;
+                --fixture=pipeline-10-parallel-1|--fixture=pipeline-10-parallel-2|--fixture=pipeline-10-parallel-4|--fixture=pipeline-10-parallel-8) pipeline=8; personal=1; large_mib=10; parallel_parts=${2##*-}; filter_args=(--filter test_pipeline_large_file_performance) ;;
+                --fixture=pipeline-ab-parallel-2|--fixture=pipeline-ab-parallel-4|--fixture=pipeline-ab-parallel-8) pipeline=8; personal=1; large_mib=2; parallel_parts=${2##*-}; filter_args=(--filter test_pipeline_large_file_performance) ;;
+                --fixture=pipeline-large-10|--fixture=pipeline-large-12|--fixture=pipeline-large-50|--fixture=pipeline-large-100) pipeline=8; personal=1; large_mib=${2##*-}; filter_args=(--filter test_pipeline_large_file_performance) ;;
                 --fixture=pipeline-worker-expiry) pipeline=5; personal=1; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-worker-route-change) pipeline=5; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-worker-outage) pipeline=5; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
@@ -51,6 +69,7 @@ case "${1:-}" in
                 --fixture=pipeline-worker-interrupted) pipeline=5; personal=1; interrupt_direction=upload; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-worker) pipeline=5; personal=1; filter_args=(--filter 'test_pipeline_worker_commits_real_telegram_parts') ;;
                 --fixture=pipeline-benchmark) pipeline=4; personal=1; filter_args=(--filter 'test_pipeline_live_benchmark') ;;
+                --fixture=qa-transport-verify) pipeline=9; personal=1; filter_args=(--filter test_dedicated_qa_baseline_transport_restored) ;;
                 --fixture=pipeline-restart) pipeline=3; personal=1; filter_args=(--filter 'test_pipeline_low_level_stable_part_ids') ;;
                 --fixture=pipeline-parts) pipeline=2; personal=1; filter_args=(--filter 'test_pipeline_low_level_stable_part_ids') ;;
                 --fixture=pipeline) pipeline=1; personal=1; filter_args=(--filter 'test_pipeline_ack_before_ingress_complete') ;;
@@ -72,6 +91,11 @@ case "${1:-}" in
         time_limit=6600s
         if [[ ${#filter_args[@]} -gt 0 ]]; then time_limit=1200s; fi
         if [[ "${2:-}" == --fixture=large ]]; then time_limit=2800s; fi
+        if (( large_mib > 0 )); then time_limit=7800s; fi
+        if [[ "${2:-}" == --fixture=qa-transport-verify ]]; then
+            if [[ "$framing" != abridged || "$media_socket_limit" != 1 || -n "$comparison" ]]; then exit 2; fi
+            time_limit=180s
+        fi
         tests=(tests/Live/EncryptedSharingIsolatedTest.php)
         ;;
     *) echo "Usage: $0 [--live [--fixture=empty|small|multi-chunk|large|interrupted-download|interrupted-upload|personal-interrupted-upload|personal-interrupted-download|personal-cleanup|pipeline|pipeline-parts|pipeline-restart|pipeline-benchmark|pipeline-worker|pipeline-worker-interrupted|pipeline-worker-repeated|pipeline-worker-outage|pipeline-worker-expiry|pipeline-worker-route-change|pipeline-publication|pipeline-publication-interrupted|pipeline-crash]]" >&2; exit 2 ;;
@@ -98,7 +122,8 @@ env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root/tmp" \
     APP_BASE_PATH="$root" LARAVEL_STORAGE_PATH="$root/storage" \
     APP_ENV=testing APP_KEY="base64:$key" APP_DEBUG=false APP_URL=http://127.0.0.1 \
     ROXIFILE_OFFLINE_INSTANCE_ID="$instance" ROXI_SHARING_QA_ROOT="$root" \
-    ROXI_QA_EXPIRY="$([[ "${2:-}" == --fixture=pipeline-worker-expiry ]] && echo 1 || echo 0)" ROXI_QA_ROUTE_CHANGE="$([[ "${2:-}" == --fixture=pipeline-worker-route-change ]] && echo 1 || echo 0)" ROXI_QA_OUTAGE="$([[ "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_REPEATED="$([[ "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_WORKER_INTERRUPT="$([[ "${2:-}" == --fixture=pipeline-worker-interrupted || "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_TRANSPORT="$mode" ROXI_QA_PIPELINE="$pipeline" ROXI_QA_PERSONAL="$personal" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_COMPARE_PROXY_PORT="$comparison" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
+    ROXI_QA_MEDIA_SOCKET_LIMIT="$media_socket_limit" ROXI_QA_PARALLEL_PARTS="$parallel_parts" ROXI_QA_LARGE_MIB="$large_mib" \
+    ROXI_QA_MEDIA_DC="${ROXI_QA_MEDIA_DC:-}" ROXI_QA_REQUIRE_PAIRED_DC="${ROXI_QA_REQUIRE_PAIRED_DC:-0}" ROXI_QA_EXPECTED_DC="${ROXI_QA_EXPECTED_DC:-2}" ROXI_QA_PART_TIMING="${ROXI_QA_PART_TIMING:-0}" ROXI_QA_PART_TIMING_OUTPUT="${ROXI_QA_PART_TIMING_OUTPUT:-0}" ROXI_QA_BENCHMARK_SEED="${ROXI_QA_BENCHMARK_SEED:-}" ROXI_QA_EXPIRY="$([[ "${2:-}" == --fixture=pipeline-worker-expiry ]] && echo 1 || echo 0)" ROXI_QA_ROUTE_CHANGE="$([[ "${2:-}" == --fixture=pipeline-worker-route-change ]] && echo 1 || echo 0)" ROXI_QA_OUTAGE="$([[ "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_REPEATED="$([[ "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_WORKER_INTERRUPT="$([[ "${2:-}" == --fixture=pipeline-worker-interrupted || "${2:-}" == --fixture=pipeline-worker-repeated || "${2:-}" == --fixture=pipeline-worker-outage ]] && echo 1 || echo 0)" ROXI_QA_TRANSPORT="$mode" ROXI_QA_PIPELINE="$pipeline" ROXI_QA_PERSONAL="$personal" ROXI_QA_INTERRUPT_DIRECTION="$interrupt_direction" ROXI_QA_FRAMING="$framing" ROXI_QA_COMPARE_PROXY_PORT="$comparison" ROXI_QA_SESSION_ROOT="$qa_session" ROXI_QA_PROTECTED_USERNAME_HASH="$primary_hash" \
     APP_CONFIG_CACHE="$root/bootstrap/cache/config.testing.php" \
     APP_ROUTES_CACHE="$root/bootstrap/cache/routes.php" APP_EVENTS_CACHE="$root/bootstrap/cache/events.php" \
     APP_PACKAGES_CACHE="$root/bootstrap/cache/packages.php" APP_SERVICES_CACHE="$root/bootstrap/cache/services.php" \

@@ -16,6 +16,54 @@ final class QaPipelineBenchmarkTest extends TestCase
 {
     private const MIB = 1048576;
 
+    public function test_paired_dc_guard_accepts_only_explicit_authorized_dc(): void
+    {
+        QaPipelineBenchmark::requirePairedDc(-2, -2);
+        QaPipelineBenchmark::requirePairedDc(-4, -4, 4);
+        foreach ([[-4, -2, 2], [-2, -4, 4], [-4, -4, 2], [2, -2, 2], [-2, -2, 4], [-3, -3, 3]] as [$authorized, $selected, $expected]) {
+            try {
+                QaPipelineBenchmark::requirePairedDc($authorized, $selected, $expected);
+                $this->fail('Incompatible DC accepted.');
+            } catch (\RuntimeException $error) {
+                $this->assertStringContainsString('QA paired benchmark refused', $error->getMessage());
+            }
+        }
+    }
+
+    public function test_seeded_fixture_bytes_are_reproducible_and_label_scoped(): void
+    {
+        $previous = getenv('ROXI_QA_BENCHMARK_SEED');
+        putenv('ROXI_QA_BENCHMARK_SEED='.str_repeat('a', 64));
+        try {
+            $first = QaPipelineBenchmark::fixtureBytes(4096, 'same-payload');
+            $this->assertSame($first, QaPipelineBenchmark::fixtureBytes(4096, 'same-payload'));
+            $this->assertNotSame($first, QaPipelineBenchmark::fixtureBytes(4096, 'different-payload'));
+            $this->assertSame($first, substr(QaPipelineBenchmark::fixtureBytes(8192, 'same-payload'), 0, 4096));
+        } finally {
+            if ($previous === false) {
+                putenv('ROXI_QA_BENCHMARK_SEED');
+            } else {
+                putenv('ROXI_QA_BENCHMARK_SEED='.$previous);
+            }
+        }
+    }
+
+    public function test_invalid_benchmark_seed_is_rejected(): void
+    {
+        $previous = getenv('ROXI_QA_BENCHMARK_SEED');
+        putenv('ROXI_QA_BENCHMARK_SEED=not-a-seed');
+        try {
+            $this->expectException(\InvalidArgumentException::class);
+            QaPipelineBenchmark::fixtureBytes(32, 'invalid');
+        } finally {
+            if ($previous === false) {
+                putenv('ROXI_QA_BENCHMARK_SEED');
+            } else {
+                putenv('ROXI_QA_BENCHMARK_SEED='.$previous);
+            }
+        }
+    }
+
     public function test_bounded_pipeline_benchmark(): void
     {
         if (getenv('ROXI_QA_PIPELINE_BENCHMARK') !== '1') {

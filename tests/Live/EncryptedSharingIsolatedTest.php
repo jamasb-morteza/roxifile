@@ -42,6 +42,8 @@ use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use danog\MadelineProto\API;
 use danog\MadelineProto\Ipc\Client;
 use danog\MadelineProto\MTProto\SpecialMethodType;
+use danog\MadelineProto\Stream\MTProtoTransport\AbridgedStream;
+use danog\MadelineProto\Stream\Proxy\SocksProxy;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
@@ -393,6 +395,48 @@ class EncryptedSharingIsolatedTest extends TestCase
         fwrite(STDERR, "Real Telegram part ACK, SIGKILL, same-ID replay and downloaded SHA-256 verified.\n");
     }
 
+    public function test_dedicated_qa_baseline_transport_restored(): void
+    {
+        if (getenv('ROXI_QA_PIPELINE') !== '9' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PERSONAL') !== '1') {
+            $this->markTestSkipped('Explicit dedicated QA transport verification required.');
+        }
+
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || $state === '' || file_exists($state.'/pending.json') || is_link($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
+        }
+        $session = new QaMtprotoSession($state);
+        $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null);
+        $session->restartPipelineIpc();
+        $api = $session->personalApi();
+        $this->assertSame(API::LOGGED_IN, $api->getAuthorization());
+        $client = Client::giveInstanceBySession($api->getSessionName());
+        $this->assertInstanceOf(Client::class, $client);
+        $authorized = MadelineProtoPartTransport::resolveIpcMediaDc(
+            static fn (string $method, array $args): mixed => $client->__call($method, $args),
+            new MadelineProtoTransferDeadline(30),
+        );
+        $pin = getenv('ROXI_QA_MEDIA_DC') ?: null;
+        $partDc = MadelineProtoPartTransport::selectMediaDc($authorized, $pin);
+        fwrite(STDERR, 'QA DC ROUTING '.json_encode([
+            'authorized_session_dc' => abs($authorized), 'file_part_dc' => abs($partDc),
+            'file_part_rpc_target' => $partDc, 'source' => 'configured selection (no payload sent)',
+        ], JSON_THROW_ON_ERROR).PHP_EOL);
+        $effective = $api->getSettings();
+        $this->assertSame(1, $effective->getConnection()->getMaxMediaSocketCount());
+        $this->assertSame(AbridgedStream::class, $effective->getConnection()->getProtocol());
+        $this->assertFalse($effective->getConnection()->getRetry());
+        $this->assertSame(1, $effective->getFiles()->getUploadParallelChunks());
+        $this->assertSame(1, $effective->getFiles()->getDownloadParallelChunks());
+        $this->assertFileDoesNotExist($state.'/pending.json');
+        fwrite(STDERR, "QA baseline transport verified after dedicated IPC restart. No file or message sent.\n");
+        if (getenv('ROXI_QA_REQUIRE_PAIRED_DC') === '1') {
+            QaPipelineBenchmark::requirePairedDc($authorized, $partDc, (int) (getenv('ROXI_QA_EXPECTED_DC') ?: '2'));
+            fwrite(STDERR, "QA PAIRED DC PREFLIGHT PASSED (authorization only; no payload sent).\n");
+        }
+    }
+
     public function test_pipeline_low_level_stable_part_ids(): void
     {
         $restart = getenv('ROXI_QA_PIPELINE') === '3';
@@ -494,6 +538,374 @@ class EncryptedSharingIsolatedTest extends TestCase
             $this->assertTrue($checkpoint->acknowledged(0, $first));
             $save($checkpoint, 0, $first);
             fwrite(STDERR, "QA big-file first part and identical replay acknowledged; no finalization.\n");
+        } finally {
+            $session->restoreTransport();
+        }
+    }
+
+    public function test_pipeline_large_file_performance(): void
+    {
+        if (getenv('ROXI_QA_PIPELINE') !== '8' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PERSONAL') !== '1') {
+            $this->markTestSkipped('Explicit disposable-account large pipeline QA required.');
+        }
+
+        $mib = (int) getenv('ROXI_QA_LARGE_MIB');
+        $this->assertContains($mib, [2, 10, 12, 50, 100]);
+        $parallel = (int) (getenv('ROXI_QA_PARALLEL_PARTS') ?: 1);
+        $this->assertContains($parallel, [1, 2, 4, 8]);
+        $this->assertTrue($parallel === 1 || in_array($mib, [2, 10], true) || (in_array($mib, [50, 100], true) && $parallel === 4));
+        $size = $mib * 1024 * 1024;
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || $state === '' || file_exists($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated QA session missing or prior cleanup unresolved.');
+        }
+        $this->artisan('migrate', ['--force' => true])->assertSuccessful();
+        config(['resumable-upload.enabled' => true, 'resumable-upload.allow_encrypted' => true,
+            'resumable-upload.forward_enabled' => true, 'resumable-upload.publication_enabled' => false,
+            'resumable-upload.part_timeout_seconds' => 180, 'resumable-upload.profile_parts' => $mib === 2 || getenv('ROXI_QA_PART_TIMING') === '1',
+            'resumable-upload.parallel_parts' => $parallel]);
+        $session = new QaMtprotoSession($state);
+        try {
+            // Keep the existing generic QA size guard. This fixture uses
+            // bounded part RPCs and an explicitly bounded download instead.
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
+            $api = $session->personalApi();
+            $client = Client::giveInstanceBySession($api->getSessionName());
+            $this->assertInstanceOf(Client::class, $client);
+            $authorized = MadelineProtoPartTransport::resolveIpcMediaDc(
+                static fn (string $method, array $args): mixed => $client->__call($method, $args),
+                new MadelineProtoTransferDeadline(30),
+            );
+            $pin = getenv('ROXI_QA_MEDIA_DC') ?: null;
+            config(['telegram.transfer_media_dc' => $pin]);
+            $partDc = MadelineProtoPartTransport::selectMediaDc($authorized, $pin);
+            fwrite(STDERR, 'QA DC ROUTING '.json_encode([
+                'authorized_session_dc' => abs($authorized), 'file_part_dc' => abs($partDc),
+                'file_part_rpc_target' => $partDc, 'source' => 'configured selection; awaiting payload ACK',
+            ], JSON_THROW_ON_ERROR).PHP_EOL);
+            if (getenv('ROXI_QA_REQUIRE_PAIRED_DC') === '1') {
+                QaPipelineBenchmark::requirePairedDc($authorized, $partDc, (int) (getenv('ROXI_QA_EXPECTED_DC') ?: '2'));
+            }
+            $self = (int) $api->getSelf()['id'];
+            $owner = User::factory()->create();
+            $account = TelegramAccount::factory()->forUser($owner)->create(['status' => TelegramAccountStatus::Connected]);
+            $connection = TelegramConnection::factory()->connected()->create([
+                'user_id' => $owner->id, 'telegram_account_id' => $account->id,
+                'method' => TelegramMethod::Personal, 'chat_id' => $self, 'encryption_mode' => 'contents',
+            ]);
+            $sessionName = app(PersonalTelegramRuntimeManager::class)->sessionNameFor($account);
+            $factory = new class($api, $sessionName) extends MadelineProtoFactory
+            {
+                public function __construct(private readonly API $api, private readonly string $allowed) {}
+
+                public function makePersonal(array $config, string $session): API
+                {
+                    if ($session !== $this->allowed) {
+                        throw new \RuntimeException('Unexpected personal QA session.');
+                    }
+
+                    return $this->api;
+                }
+            };
+            $this->app->instance(PersonalTelegramSessionClient::class, new MadelineProtoPersonalTelegramSessionClient($factory));
+            $this->app->forgetInstance(PersonalTelegramRuntimeManager::class);
+            $this->app->forgetInstance(TelegramQueueConsumer::class);
+
+            // Generate encrypted fixture in bounded chunks (1 MiB plaintext),
+            // not a file-sized PHP string. Existing ROXIF001 chunk format.
+            $chunk = 1024 * 1024;
+            $plainSize = $size - 64 - 16 * $mib;
+            $salt = QaPipelineBenchmark::fixtureBytes(32, 'large-source-salt');
+            $header = 'ROXIF001'.$salt.pack('JJNN', $plainSize, $connection->id, $chunk, 0);
+            $key = hash_hkdf('sha256', QaPipelineBenchmark::fixtureBytes(32, 'large-source-master'), 32, "roxifile:vault:1:{$owner->id}:{$connection->id}:contents:1", $salt);
+            $source = storage_path('large-source');
+            $stream = fopen($source, 'xb');
+            $this->assertIsResource($stream);
+            $plainHash = hash_init('sha256');
+            fwrite($stream, $header);
+            for ($offset = 0, $index = 0; $offset < $plainSize; $offset += $chunk, $index++) {
+                $plain = QaPipelineBenchmark::fixtureBytes(min($chunk, $plainSize - $offset), 'large-source-plaintext-'.$index);
+                hash_update($plainHash, $plain);
+                $encrypted = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, pack('NNN', 0, 0, $index), $tag, $header.pack('N', $index));
+                $this->assertIsString($encrypted);
+                $this->assertSame(strlen($plain) + 16, fwrite($stream, $encrypted.$tag));
+            }
+            fclose($stream);
+            unset($plain, $encrypted, $tag);
+            $this->assertSame($size, filesize($source));
+            $digest = hash_file('sha256', $source);
+            if (($mib === 2 || ($mib === 10 && getenv('ROXI_QA_BENCHMARK_SEED'))) && $authorized === $partDc) {
+                $name = (string) Str::uuid();
+                $client = Client::giveInstanceBySession($api->getSessionName());
+                $this->assertInstanceOf(Client::class, $client);
+                $nearest = \Amp\async(fn () => $client->__call('methodCallAsyncRead', ['help.getNearestDc', [
+                    'specialMethodType' => SpecialMethodType::USER_RELATED,
+                    'cancellation' => new MadelineProtoTransferDeadline(30), 'timeout' => 30,
+                ], null]))->ignore()->await(new TimeoutCancellation(35));
+                $beforeDc = $nearest['this_dc'];
+                $this->assertContains($beforeDc, [1, 2, 3, 4, 5]);
+                if (getenv('ROXI_QA_REQUIRE_PAIRED_DC') === '1') {
+                    QaPipelineBenchmark::requirePairedDc(-$beforeDc, $partDc, (int) (getenv('ROXI_QA_EXPECTED_DC') ?: '2'));
+                }
+                $startedLegacy = hrtime(true);
+                $legacy = MadelineProtoIpcTransfer::forApi($api)->upload(
+                    static fn (int $offset, int $length): string => file_get_contents($source, offset: $offset, length: $length),
+                    $size, 'application/octet-stream', $name, static function (): void {},
+                    new MadelineProtoTransferDeadline(600),
+                );
+                $legacySeconds = (hrtime(true) - $startedLegacy) / 1e9;
+                $this->assertSame('inputFile', $legacy['_']);
+                $client = Client::giveInstanceBySession($api->getSessionName());
+                $this->assertInstanceOf(Client::class, $client);
+                $legacyMedia = \Amp\async(fn () => $client->__call('methodCallAsyncRead', ['messages.uploadMedia', [
+                    'peer' => ['_' => 'inputPeerSelf'], 'media' => ['_' => 'inputMediaUploadedDocument', 'file' => $legacy,
+                        'mime_type' => 'application/octet-stream',
+                        'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => $name]]],
+                    'cancellation' => new MadelineProtoTransferDeadline(90), 'timeout' => 90,
+                ], abs($beforeDc)]))->ignore()->await(new TimeoutCancellation(95));
+                $this->assertSame($size, $legacyMedia['document']['size']);
+                if (getenv('ROXI_QA_REQUIRE_PAIRED_DC') === '1') {
+                    $this->assertSame($beforeDc, $legacyMedia['document']['dc_id']);
+                }
+                $legacyResult = storage_path('ab-legacy-result');
+                MadelineProtoIpcTransfer::forApi($api)->download($legacyMedia, $legacyResult, new MadelineProtoTransferDeadline(180));
+                $this->assertSame($digest, hash_file('sha256', $legacyResult));
+                unlink($legacyResult);
+                fwrite(STDERR, 'QA AB LEGACY '.json_encode(['bytes' => $size, 'seconds' => round($legacySeconds, 3),
+                    'bytes_per_second' => round($size / $legacySeconds), 'authorized_dc' => $beforeDc, 'document_dc' => $legacyMedia['document']['dc_id'], 'source_sha256' => $digest, 'sha256' => true], JSON_THROW_ON_ERROR).PHP_EOL);
+            } elseif ($mib <= 10 && $authorized !== $partDc) {
+                fwrite(STDERR, 'QA AB LEGACY SKIPPED '.json_encode([
+                    'reason' => 'MadelineProto legacy uploader uses a different authorized session DC.',
+                    'authorized_dc' => abs($authorized), 'required_dc' => abs($partDc),
+                ], JSON_THROW_ON_ERROR).PHP_EOL);
+            }
+            $ingress = app(ManageResumableUpload::class);
+            $this->assertLessThanOrEqual($ingress->maxSize(), $size);
+            $upload = $ingress->create($owner, new CreateResumableUploadData(
+                $size, $connection->id, null, (string) Str::uuid(), '', base64_encode($header), $digest,
+            ));
+            $worker = app(TelegramQueueConsumer::class);
+            $started = hrtime(true);
+            $peakRss = QaPipelineBenchmark::rssBytes();
+            $daemonPeakRss = 0;
+            $proxyConnectionsPeak = 0;
+            $daemonSamples = 0;
+            $daemonSampler = null;
+            if ($mib >= 10) {
+                $proxies = $api->getSettings()->getConnection()->getProxies();
+                $proxy = $proxies[SocksProxy::class][0] ?? null;
+                $this->assertIsArray($proxy);
+                $this->assertSame('127.0.0.1', $proxy['address']);
+                $this->assertIsInt($proxy['port']);
+                $probe = new QaDaemonBenchmark($state.'/session', $proxy['port']);
+                $sampleDaemon = static function () use ($probe, &$daemonPeakRss, &$proxyConnectionsPeak, &$daemonSamples): void {
+                    $sample = $probe->sample();
+                    if ($sample !== null) {
+                        $daemonSamples++;
+                        $daemonPeakRss = max($daemonPeakRss, $sample['rss_bytes']);
+                        $proxyConnectionsPeak = max($proxyConnectionsPeak, $sample['proxy_tcp_connections']);
+                    }
+                };
+                $sampleDaemon();
+                $daemonSampler = EventLoop::repeat(1, $sampleDaemon);
+            }
+            memory_reset_peak_usage();
+            $sampler = EventLoop::repeat(0.25, static function () use (&$peakRss): void {
+                $peakRss = max($peakRss, QaPipelineBenchmark::rssBytes());
+            });
+            $firstAck = null;
+            $ingressSeconds = null;
+            $forwardStarted = null;
+            $peakBacklogBytes = 0;
+            $maxPartAttemptsSeen = 0;
+            $retryTransitions = 0;
+            $lastState = $upload->telegram_state;
+            $retryKinds = [];
+            $deadline = new TimeoutCancellation(5400);
+            try {
+                for ($offset = 0; $offset < $size; $offset += $part) {
+                    $bytes = file_get_contents($source, offset: $offset, length: $part);
+                    $this->assertIsString($bytes);
+                    $ingress->append($owner, $upload->id, $offset, $bytes);
+                    $forwardStarted ??= hrtime(true);
+                    $worker->tick();
+                    \Amp\delay(0.05, cancellation: $deadline);
+                    $upload->refresh();
+                    $peakBacklogBytes = max($peakBacklogBytes, max(0, $upload->offset - $upload->telegram_acked_bytes));
+                    if ($upload->telegram_state === 'retrying' && $lastState !== 'retrying') {
+                        $retryTransitions++;
+                        $kind = $upload->telegram_error ?? 'unknown';
+                        $retryKinds[$kind] = ($retryKinds[$kind] ?? 0) + 1;
+                    }
+                    $lastState = $upload->telegram_state;
+                    if (getenv('ROXI_QA_PART_TIMING') === '1') {
+                        $maxPartAttemptsSeen = max($maxPartAttemptsSeen, (int) DB::table('resumable_upload_parts')
+                            ->where('upload_id', $upload->id)->max('attempts'));
+                    }
+                    if ($firstAck === null && $upload->telegram_acked_bytes > 0) {
+                        $firstAck = ['seconds' => round((hrtime(true) - $started) / 1e9, 3), 'ingress_bytes' => $upload->offset];
+                    }
+                }
+                $ingressSeconds = (hrtime(true) - $started) / 1e9;
+                $lastReported = 0;
+                $lastGeneration = $upload->telegram_generation;
+                $generationAge = max(60, min(3600, (int) config('resumable-upload.generation_max_age_seconds', 3600)));
+                fwrite(STDERR, 'QA GENERATION BUDGET initial '.json_encode(QaPipelineBenchmark::generationBudget($size, 0, 0, $generationAge), JSON_THROW_ON_ERROR).PHP_EOL);
+                $lastAck = $upload->telegram_acked_bytes;
+                $lastProgress = hrtime(true);
+                $lastProbe = 0;
+                $stallProbe = null;
+                do {
+                    $worker->tick();
+                    \Amp\delay(0.25, cancellation: $deadline);
+                    $upload->refresh();
+                    $peakBacklogBytes = max($peakBacklogBytes, max(0, $upload->offset - $upload->telegram_acked_bytes));
+                    if ($upload->telegram_state === 'retrying' && $lastState !== 'retrying') {
+                        $retryTransitions++;
+                        $kind = $upload->telegram_error ?? 'unknown';
+                        $retryKinds[$kind] = ($retryKinds[$kind] ?? 0) + 1;
+                    }
+                    $lastState = $upload->telegram_state;
+                    if (getenv('ROXI_QA_PART_TIMING') === '1') {
+                        $maxPartAttemptsSeen = max($maxPartAttemptsSeen, (int) DB::table('resumable_upload_parts')
+                            ->where('upload_id', $upload->id)->max('attempts'));
+                    }
+                    if ($firstAck === null && $upload->telegram_acked_bytes > 0) {
+                        $firstAck = ['seconds' => round((hrtime(true) - $started) / 1e9, 3), 'ingress_bytes' => $upload->offset];
+                    }
+                    if ($upload->telegram_generation !== $lastGeneration) {
+                        $lastGeneration = $upload->telegram_generation;
+                        $lastReported = 0;
+                        fwrite(STDERR, "QA generation changed to {$lastGeneration}; contiguous progress reset.\n");
+                    }
+                    if ($upload->telegram_acked_bytes - $lastReported >= 2 * 1024 * 1024) {
+                        $lastReported = $upload->telegram_acked_bytes;
+                        fwrite(STDERR, "QA large ACK {$lastReported}/{$size} bytes\n");
+                        if ($upload->telegram_started_at !== null && $mib >= 50) {
+                            $age = max(0, now()->getTimestamp() - $upload->telegram_started_at->getTimestamp());
+                            fwrite(STDERR, 'QA GENERATION BUDGET '.json_encode([
+                                'generation' => $lastGeneration,
+                                ...QaPipelineBenchmark::generationBudget($size, $lastReported, $age, $generationAge),
+                            ], JSON_THROW_ON_ERROR).PHP_EOL);
+                        }
+                    }
+                    if ($upload->telegram_acked_bytes !== $lastAck) {
+                        $lastAck = $upload->telegram_acked_bytes;
+                        $lastProgress = hrtime(true);
+                    }
+                    // Snapshot after 60s without contiguous progress, at most
+                    // once per 120s. Only run during a stall, not normal transfer.
+                    if ($stallProbe?->isComplete()) {
+                        $stallProbe->await();
+                        $stallProbe = null;
+                    }
+                    if ($upload->telegram_state !== 'failed' && $stallProbe === null
+                        && hrtime(true) - $lastProgress >= 60_000_000_000
+                        && hrtime(true) - $lastProbe >= 120_000_000_000) {
+                        $lastProbe = hrtime(true);
+                        $stallProbe = \Amp\async(fn () => $session->probeNetwork('stall'));
+                    }
+                    if ($upload->telegram_state === 'failed') {
+                        break;
+                    }
+                } while ($upload->telegram_state !== 'parts_ready' || ! $worker->isDrained());
+            } finally {
+                $forwardEnded = hrtime(true);
+                EventLoop::cancel($sampler);
+                if (isset($stallProbe)) {
+                    $stallProbe->await();
+                }
+                if ($daemonSampler !== null) {
+                    EventLoop::cancel($daemonSampler);
+                }
+            }
+            $seconds = ($forwardEnded - ($forwardStarted ?? $started)) / 1e9;
+            $endToEndSeconds = ($forwardEnded - $started) / 1e9;
+            if ($upload->telegram_state !== 'parts_ready') {
+                fwrite(STDERR, 'QA LARGE FAILED '.json_encode([
+                    'state' => $upload->telegram_state, 'error' => $upload->telegram_error,
+                    'received_bytes' => $upload->offset, 'acknowledged_bytes' => $upload->telegram_acked_bytes,
+                    'generation' => $upload->telegram_generation, 'attempts' => $upload->telegram_attempts,
+                    'forward_seconds' => round($seconds, 3), 'daemon_samples' => $daemonSamples,
+                    'sampled_daemon_rss_peak_bytes' => $daemonSamples > 0 ? $daemonPeakRss : null,
+                    'sampled_daemon_proxy_tcp_peak' => $daemonSamples > 0 ? $proxyConnectionsPeak : null,
+                ], JSON_THROW_ON_ERROR).PHP_EOL);
+            }
+            $this->assertSame('parts_ready', $upload->telegram_state, $upload->telegram_error ?? 'Large forwarding failed.');
+            if ($pin !== null) {
+                $this->assertSame($partDc, $upload->telegram_dc, 'TUS file parts did not stay on the selected media DC.');
+            }
+            $this->assertSame($size, $upload->telegram_acked_bytes);
+            $this->assertSame($digest, $upload->checksum);
+            $this->assertCount(intdiv($size, $part), $upload->telegram_part_digests);
+            $this->assertSame($upload->telegram_part_digests, $upload->telegram_source_digests);
+            $spool = Storage::disk('local')->path('tus-spool/'.$upload->id.'/payload');
+            $stats = stat($spool);
+            $this->assertSame($size, $stats['size']);
+            $this->assertSame($digest, hash_file('sha256', $spool));
+            fwrite(STDERR, 'QA LARGE FORWARD '.json_encode([
+                'bytes' => $size, 'parts' => intdiv($size, $part), 'generation' => $upload->telegram_generation, 'parallel_parts' => $parallel,
+                'telegram_dc' => $upload->telegram_dc, 'source_sha256' => $digest, 'max_part_attempts_seen' => $maxPartAttemptsSeen,
+                'retry_transitions' => $retryTransitions, 'retry_kinds' => $retryKinds,
+                'peak_backlog_bytes' => $peakBacklogBytes, 'spool_allocated_bytes' => $stats['blocks'] * 512,
+                'media_socket_limit' => QaMtprotoSession::mediaSocketLimit(getenv('ROXI_QA_MEDIA_SOCKET_LIMIT')),
+                'ingress_seconds' => round($ingressSeconds, 3), 'end_to_end_seconds' => round($endToEndSeconds, 3), 'first_ack' => $firstAck,
+                'forward_seconds' => round($seconds, 3), 'bytes_per_second' => round($size / $seconds),
+                'php_peak_bytes' => memory_get_peak_usage(true), 'sampled_caller_rss_bytes' => max($peakRss, QaPipelineBenchmark::rssBytes()),
+                'retained_payload_bytes' => $stats['size'], 'allocated_payload_bytes' => $stats['blocks'] * 512,
+                'daemon_samples' => $daemonSamples,
+                'sampled_daemon_rss_peak_bytes' => $daemonSamples > 0 ? $daemonPeakRss : null,
+                'sampled_daemon_proxy_tcp_peak' => $daemonSamples > 0 ? $proxyConnectionsPeak : null,
+            ], JSON_THROW_ON_ERROR).PHP_EOL);
+
+            $client = Client::giveInstanceBySession($api->getSessionName());
+            $this->assertInstanceOf(Client::class, $client);
+            $file = ['_' => $size > 10 * 1024 * 1024 ? 'inputFileBig' : 'inputFile',
+                'id' => $upload->telegram_file_id, 'parts' => intdiv($size, $part), 'name' => $upload->filename];
+            if ($file['_'] === 'inputFile') {
+                $file['md5_checksum'] = md5_file($source);
+            }
+            $deadline = new MadelineProtoTransferDeadline(90);
+            $media = \Amp\async(fn () => $client->__call('methodCallAsyncRead', ['messages.uploadMedia', [
+                'peer' => ['_' => 'inputPeerSelf'], 'media' => ['_' => 'inputMediaUploadedDocument', 'file' => $file,
+                    'mime_type' => 'application/octet-stream',
+                    'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => $upload->filename]]],
+                'cancellation' => $deadline, 'timeout' => 90,
+            ], abs($upload->telegram_dc)]))->ignore()->await(new TimeoutCancellation(95));
+            $this->assertSame('messageMediaDocument', $media['_']);
+            $this->assertSame($size, $media['document']['size']);
+            if ($pin !== null) {
+                $this->assertSame(abs($partDc), $media['document']['dc_id'], 'Telegram did not create the document on the requested DC.');
+            }
+            $result = storage_path('large-result');
+            $downloadStarted = hrtime(true);
+            MadelineProtoIpcTransfer::forApi($api)->download($media, $result, new MadelineProtoTransferDeadline(1800));
+            $this->assertSame($digest, hash_file('sha256', $result));
+            $stream = fopen($result, 'rb');
+            $this->assertIsResource($stream);
+            $this->assertSame($header, fread($stream, 64));
+            $decodedHash = hash_init('sha256');
+            for ($offset = 0, $index = 0; $offset < $plainSize; $offset += $chunk, $index++) {
+                $length = min($chunk, $plainSize - $offset);
+                $payload = fread($stream, $length + 16);
+                $decoded = openssl_decrypt(substr($payload, 0, -16), 'aes-256-gcm', $key, OPENSSL_RAW_DATA, pack('NNN', 0, 0, $index), substr($payload, -16), $header.pack('N', $index));
+                $this->assertIsString($decoded);
+                hash_update($decodedHash, $decoded);
+            }
+            fclose($stream);
+            $this->assertSame(hash_final($plainHash), hash_final($decodedHash));
+            $this->assertDatabaseCount('files', 0);
+            $this->assertDatabaseCount('file_operations', 0);
+            $ingress->terminate($owner, $upload->id);
+            $this->assertFileDoesNotExist($spool);
+            $this->assertDatabaseCount('resumable_uploads', 0);
+            $this->assertDatabaseCount('resumable_upload_parts', 0);
+            fwrite(STDERR, 'QA LARGE VERIFIED '.json_encode(['bytes' => $size, 'download_and_verify_seconds' => round((hrtime(true) - $downloadStarted) / 1e9, 3), 'sha256' => true, 'decrypt' => true, 'cleanup' => true], JSON_THROW_ON_ERROR).PHP_EOL);
+        } catch (\Throwable $error) {
+            $session->probeNetwork('failure');
+            throw $error;
         } finally {
             $session->restoreTransport();
         }
@@ -1316,9 +1728,15 @@ class EncryptedSharingIsolatedTest extends TestCase
             throw new \RuntimeException('Private personal QA journal required.');
         }
         $record = json_decode(file_get_contents($journal), true, flags: JSON_THROW_ON_ERROR);
+        $processPublication = ($record['native_pipeline_qa'] ?? false) === true
+            && ($record['name'] ?? null) === 'opaque-'.str_repeat('a', 32)
+            && ($record['size'] ?? null) === 1048689
+            && is_int($record['random_id'] ?? null) && $record['random_id'] !== 0
+            && is_int($record['document_id'] ?? null) && $record['document_id'] !== 0
+            && preg_match('/^RoxiFile transfer: [a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $record['marker'] ?? '');
         if (($record['personal_qa'] ?? false) !== true || ! is_int($record['account_id'] ?? null)
             || ! is_int($record['message_id'] ?? null) || $record['message_id'] < 1
-            || ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $record['name'] ?? '')
+            || (! $processPublication && ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $record['name'] ?? ''))
             || ! is_int($record['size'] ?? null) || (! in_array($record['size'], [1048689, 524305], true) || ($record['size'] === 524305 && ($record['native_pipeline_qa'] ?? false) !== true))
             || ! preg_match('/^[a-f0-9]{64}$/D', $record['sha256'] ?? '')) {
             throw new \RuntimeException('Unknown or invalid personal QA journal; manual review required.');
@@ -1333,6 +1751,16 @@ class EncryptedSharingIsolatedTest extends TestCase
                 $message = $api->messages->getMessages(id: [$id])['messages'][0];
                 $this->assertSame($record['marker'], $message['message']);
                 $this->assertSame($record['document_id'], $message['media']['document']['id']);
+                // Never delete a journalled native publication solely on a name or message ID.
+                $download = storage_path('qa-cleanup-'.bin2hex(random_bytes(12)));
+                try {
+                    $session->download($message['media'], $download);
+                    $this->assertSame($record['sha256'], hash_file('sha256', $download));
+                } finally {
+                    if (is_file($download)) {
+                        unlink($download);
+                    }
+                }
             }
             $result = $api->messages->deleteMessages(id: [$id], revoke: false, floodWaitLimit: 5);
             $this->assertSame('messages.affectedMessages', $result['_'] ?? null);

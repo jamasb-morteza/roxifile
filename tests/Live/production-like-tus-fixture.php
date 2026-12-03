@@ -4,11 +4,15 @@ use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Enums\TelegramAccountStatus;
+use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Tests\Live\ProductionLikeIsolation;
+use Tests\Live\QaMtprotoSession;
 
 require __DIR__.'/production-like-autoload.php';
 $app = require __DIR__.'/../../bootstrap/app.php';
@@ -23,7 +27,7 @@ if (($argv[1] ?? '') === 'seed') {
     $self = null;
     if ($live) {
         $state = getenv('ROXI_QA_SESSION_ROOT');
-        $qa = new \Tests\Live\QaMtprotoSession($state);
+        $qa = new QaMtprotoSession($state);
         $qa->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
         $self = (int) $qa->personalApi()->getSelf()['id'];
         // First adoption must prove the old daemon stopped before acquiring the fence.
@@ -33,8 +37,8 @@ if (($argv[1] ?? '') === 'seed') {
     foreach (['contents_and_metadata', 'none'] as $mode) {
         $password = bin2hex(random_bytes(24));
         $user = User::factory()->create(['password' => Hash::make($password)]);
-        $personal = $live ? TelegramAccount::factory()->forUser($user)->create(['status' => \App\Domains\Telegram\Enums\TelegramAccountStatus::Connected]) : null;
-        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => $mode, ...($systemAccount ? ['telegram_account_id' => $systemAccount->id] : []), ...($personal ? ['telegram_account_id' => $personal->id, 'method' => \App\Domains\Telegram\Enums\TelegramMethod::Personal, 'chat_id' => $self] : [])]);
+        $personal = $live ? TelegramAccount::factory()->forUser($user)->create(['status' => TelegramAccountStatus::Connected]) : null;
+        $connection = TelegramConnection::factory()->connected()->create(['user_id' => $user->id, 'encryption_mode' => $mode, ...($systemAccount ? ['telegram_account_id' => $systemAccount->id] : []), ...($personal ? ['telegram_account_id' => $personal->id, 'method' => TelegramMethod::Personal, 'chat_id' => $self] : [])]);
         $rows[] = ['credentials' => ['email' => $user->email, 'password' => $password],
             'identity' => ['connectionId' => $connection->id, 'userId' => $user->id]];
     }
@@ -46,7 +50,7 @@ if (($argv[1] ?? '') === 'seed') {
         || ! is_file(ProductionLikeIsolation::root().'/dirty-worker-paused')) {
         throw new RuntimeException('Dirty recovery barrier not satisfied.');
     }
-    $qa = new \Tests\Live\QaMtprotoSession(getenv('ROXI_QA_SESSION_ROOT'));
+    $qa = new QaMtprotoSession(getenv('ROXI_QA_SESSION_ROOT'));
     $qa->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: 3145745);
     $name = $qa->personalApi()->getSessionName();
     if ((int) $qa->personalApi()->getSelf()['id'] !== (int) $row->telegram_chat_id
@@ -81,6 +85,13 @@ if (($argv[1] ?? '') === 'seed') {
         'send_started' => $upload->publication_started_at !== null,
         'document_id' => $upload->publication_document_id, 'published_file' => $upload->publication_file_id,
         'message_id' => $upload->publication_message_id, 'files' => File::query()->count(), 'operations' => FileOperation::query()->count(),
+        'ledger' => getenv('ROXI_QA_TUS_PARALLEL_RECOVERY') === '1'
+            ? DB::table('resumable_upload_parts')->where('upload_id', $upload->id)
+                ->where('generation', $upload->telegram_generation)->orderBy('part_index')
+                ->get(['part_index', 'digest', 'acknowledged', 'attempts'])->map(fn ($part) => [
+                    'part' => (int) $part->part_index, 'digest' => $part->digest,
+                    'acknowledged' => (bool) $part->acknowledged, 'attempts' => (int) $part->attempts,
+                ])->all() : [],
     ]), JSON_THROW_ON_ERROR);
 } else {
     throw new RuntimeException('Unknown QA operation.');

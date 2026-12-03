@@ -87,11 +87,13 @@ class TelegramWorkerCommand extends Command
             $health->register(sessionLoaded: false);
             $uploadStreamServer->start();
             $heartbeat->start(max(1, min(15, (int) config('telegram.worker.heartbeat_interval_seconds', 15), intdiv($ttl, 3))));
-            if (config('telegram.app_id') && config('telegram.api_hash')) {
-                return $this->runMadelineRuntime($factory, $health, $lock);
-            }
+            $result = config('telegram.app_id') && config('telegram.api_hash')
+                ? $this->runMadelineRuntime($factory, $health, $lock)
+                : $this->runPlainLoop($health, $lock, $consumer);
 
-            return $this->runPlainLoop($health, $lock, $consumer);
+            // A normal signal stop is not a failure; a stuck native IPC
+            // handoff is an explicit recovery exit for the supervisor.
+            return $consumer->recoveryRequested() ? self::FAILURE : $result;
         } finally {
             $heartbeat->stop();
             $uploadStreamServer->stop();

@@ -10,6 +10,8 @@ final class PersonalSessionActivity
 {
     private int $active = 0;
 
+    private int $nativeCalls = 0;
+
     private bool $exclusive = false;
 
     private bool $pending = false;
@@ -40,6 +42,33 @@ final class PersonalSessionActivity
         }
 
         return $this->retain();
+    }
+
+    /** Count local native RPC futures separately from music/legacy activity.
+     * @return Closure(): void
+     */
+    public function retainNativeCall(): Closure
+    {
+        $release = $this->retain();
+        $this->nativeCalls++;
+        $released = false;
+
+        return function () use ($release, &$released): void {
+            if ($released) {
+                return;
+            }
+            $released = true;
+            try {
+                $release();
+            } finally {
+                $this->nativeCalls--;
+            }
+        };
+    }
+
+    public function hasNativeCalls(): bool
+    {
+        return $this->nativeCalls !== 0;
     }
 
     /** Retain actual asynchronous work, including work outliving its caller.

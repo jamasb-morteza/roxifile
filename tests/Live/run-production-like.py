@@ -23,6 +23,9 @@ parser.add_argument("--stress", action="store_true")
 parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--tus-live-recovery", action="store_true")
+parser.add_argument("--tus-live-publication", action="store_true")
+parser.add_argument("--tus-parallel-recovery", action="store_true")
+parser.add_argument("--tus-stuck-recovery", action="store_true")
 parser.add_argument("--tus-dirty-recovery", action="store_true")
 parser.add_argument("--tus-auto-dirty-recovery", action="store_true")
 parser.add_argument("--tus-concurrent-music", action="store_true")
@@ -34,6 +37,18 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.tus_stuck_recovery:
+    if args.tus_concurrent_music or args.tus_browser_music or args.interrupt_upload:
+        parser.error("Stuck reply recovery is a separate fixture")
+    args.tus_parallel_recovery = True
+if args.tus_parallel_recovery:
+    if args.tus_generation or args.tus_publication or args.tus_cleanup or args.tus_live_publication:
+        parser.error("Choose only the parallel part recovery fixture")
+    args.tus_auto_dirty_recovery = True
+if args.tus_live_publication:
+    if args.tus_generation or args.tus_publication or args.tus_cleanup or args.tus_concurrent_music or args.tus_browser_music:
+        parser.error("Choose only the live publication crash fixture")
+    args.tus_auto_dirty_recovery = True
 if args.tus_browser_music:
     args.tus_concurrent_music = True
 if args.tus_concurrent_music:
@@ -140,6 +155,12 @@ try:
                 " && getenv('ROXI_QA_REAL_SERVICES') === '1'"
                 " && getenv('APP_ENV') === 'testing'"
                 " && $this->session === getenv('ROXI_QA_SESSION_ROOT').'/session'))")
+    if args.tus_stuck_recovery:
+        # Only the disposable source copy receives this hook. The real RPC
+        # and native awaitIpcCall tracking/timeout are otherwise unchanged.
+        replace("app/Domains/Telegram/Runtime/MadelineProtoPartTransport.php",
+                "fn () => $client->__call($method, $args), $deadline, $activity,\n                );",
+                r"fn () => \Tests\Live\QaStuckIpcReply::call($client, $method, $args), $deadline, $activity,"+"\n                );")
     if args.grant_race:
         # Only the disposable Blade copy receives parser-inserted probes.
         # DevTools Runtime.evaluate is privileged and is not an XSS test.
@@ -200,6 +221,12 @@ try:
             env.update(ROXI_QA_TUS_LIVE_RECOVERY="1", ROXI_QA_PERSONAL="1", ROXI_QA_PIPELINE="7", ROXI_TUS_PART_TIMEOUT_SECONDS="90", ROXI_TUS_AUTO_RECONNECT_ENABLED="true")
         if args.tus_dirty_recovery:
             env.update(ROXI_QA_TUS_DIRTY_RECOVERY="1")
+        if args.tus_parallel_recovery:
+            env.update(ROXI_QA_TUS_PARALLEL_RECOVERY="1", ROXI_TUS_PARALLEL_PARTS="2")
+        if args.tus_stuck_recovery:
+            env.update(ROXI_QA_TUS_STUCK_RECOVERY="1", ROXI_TUS_AUTO_STUCK_RECOVERY_ENABLED="true",
+                       ROXI_TUS_IPC_DRAIN_MAX_SECONDS="5", TELEGRAM_DRAIN_SECONDS="10")
+
         if args.tus_auto_dirty_recovery:
             env.update(ROXI_TUS_AUTO_DIRTY_RECOVERY_ENABLED="true", ROXI_QA_TUS_AUTO_DIRTY_RECOVERY="1")
         if args.tus_concurrent_music:
@@ -211,6 +238,8 @@ try:
             env.update(ROXI_QA_TUS_BROWSER_MUSIC="1", ROXI_QA_MUSIC_PORT=str(initial_music_port), ROXI_QA_MUSIC_REPLACEMENT_PORT=str(replacement_music_port), ROXI_QA_MUSIC_TOKEN=secrets.token_hex(24))
         if args.tus_generation:
             env.update(ROXI_QA_TUS_GENERATION="1")
+        if args.tus_live_publication:
+            env.update(ROXI_QA_TUS_LIVE_PUBLICATION="1", ROXI_QA_TUS_PUBLICATION="1", ROXI_TUS_PUBLICATION_ENABLED="true")
         if args.tus_publication:
             env.update(ROXI_QA_TUS_PUBLICATION="1", ROXI_TUS_PUBLICATION_ENABLED="true")
         if args.tus_cleanup:

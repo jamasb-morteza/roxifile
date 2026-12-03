@@ -4,6 +4,7 @@ namespace App\Domains\Telegram\Runtime;
 
 use Amp\Cancellation;
 use Amp\CancelledException;
+use Amp\DeferredFuture;
 use Amp\TimeoutCancellation;
 use Amp\TimeoutException;
 use Closure;
@@ -19,6 +20,84 @@ final class MadelineProtoTransferDeadline implements Cancellation
     private int $expiresAt;
 
     private TimeoutCancellation $local;
+
+    // Local caller lifetime only; never serialized to the IPC daemon.
+    private int $activeIpcCalls = 0;
+
+    private ?DeferredFuture $ipcDrain = null;
+
+    private int $ipcCallSequence = 0;
+
+    /** @var array<int, PersonalSessionActivity> */
+    private array $fencedIpcCalls = [];
+
+    /** @return Closure(): void */
+    public function retainIpcCall(?PersonalSessionActivity $activity = null): Closure
+    {
+        if ($this->activeIpcCalls++ === 0) {
+            $this->ipcDrain = new DeferredFuture;
+        }
+        $id = ++$this->ipcCallSequence;
+        if ($activity?->isFenced() && $activity->hasNativeCalls()) {
+            $this->fencedIpcCalls[$id] = $activity;
+        }
+        $released = false;
+
+        return function () use ($id, &$released): void {
+            if ($released) {
+                return;
+            }
+            $released = true;
+            unset($this->fencedIpcCalls[$id]);
+            if (--$this->activeIpcCalls === 0) {
+                $drain = $this->ipcDrain;
+                $this->ipcDrain = null;
+                $drain?->complete();
+            }
+        };
+    }
+
+    public function hasPendingIpcCalls(): bool
+    {
+        return $this->activeIpcCalls !== 0;
+    }
+
+    public function canQuarantinePendingIpcCalls(): bool
+    {
+        return $this->activeIpcCalls > 0 && count($this->fencedIpcCalls) === $this->activeIpcCalls;
+    }
+
+    /**
+     * All outstanding calls must have entered a durable activity fence.
+     * Keep the dirty marker even if the late local reply arrives before exit.
+     */
+    public function quarantinePendingIpcCalls(): bool
+    {
+        if (! $this->canQuarantinePendingIpcCalls()) {
+            return false;
+        }
+        foreach ($this->fencedIpcCalls as $activity) {
+            $activity->quarantine();
+        }
+
+        return true;
+    }
+
+    /** Wait only for local IPC settlement, never extend the RPC deadline. */
+    public function awaitIpcDrain(float $seconds): bool
+    {
+        $drain = $this->ipcDrain;
+        if ($drain === null) {
+            return true;
+        }
+        try {
+            $drain->getFuture()->await(new TimeoutCancellation($seconds));
+        } catch (CancelledException) {
+            return ! $this->hasPendingIpcCalls();
+        }
+
+        return ! $this->hasPendingIpcCalls();
+    }
 
     public function __construct(float $seconds)
     {

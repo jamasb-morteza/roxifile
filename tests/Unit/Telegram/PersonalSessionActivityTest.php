@@ -135,13 +135,14 @@ final class PersonalSessionActivityTest extends TestCase
         $activity = new PersonalSessionActivity;
         $remote = new DeferredFuture;
         $started = new DeferredFuture;
-        $call = async(function () use ($activity, $remote, $started): void {
+        $deadline = new MadelineProtoTransferDeadline(0.01);
+        $call = async(function () use ($activity, $remote, $started, $deadline): void {
             try {
                 MadelineProtoPartTransport::awaitIpcCall(static function () use ($remote, $started): mixed {
                     $started->complete();
 
                     return $remote->getFuture()->await();
-                }, new MadelineProtoTransferDeadline(0.01), $activity);
+                }, $deadline, $activity);
                 $this->fail('Expected timeout.');
             } catch (CancelledException $error) {
                 $this->assertInstanceOf(TimeoutException::class, $error->getPrevious());
@@ -152,6 +153,12 @@ final class PersonalSessionActivityTest extends TestCase
         $watcher = EventLoop::repeat(0.1, static fn () => null);
         try {
             $call->await(new TimeoutCancellation(6));
+            $this->assertTrue($deadline->hasPendingIpcCalls());
+            $this->assertTrue($activity->hasNativeCalls());
+            $wire = unserialize(serialize($deadline));
+            $this->assertFalse($wire->hasPendingIpcCalls(), 'Caller-only drain state crossed IPC.');
+            $this->assertTrue($wire->isRequested());
+            $this->assertFalse($deadline->awaitIpcDrain(0.01));
             $activity->requestReconnect();
             $this->assertTrue($activity->awaitingDrain());
             $this->assertFalse($activity->reconnectIfIdle(fn () => $this->fail('Detached IPC call still active.')));
@@ -159,7 +166,9 @@ final class PersonalSessionActivityTest extends TestCase
             $remote->complete(true);
             EventLoop::cancel($watcher);
         }
-        delay(0.01);
+        $this->assertTrue($deadline->awaitIpcDrain(1));
+        $this->assertFalse($activity->hasNativeCalls());
+        $this->assertTrue($deadline->isRequested());
         $this->assertTrue($activity->reconnectIfIdle(static fn () => null));
     }
 }

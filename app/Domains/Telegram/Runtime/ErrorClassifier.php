@@ -31,6 +31,10 @@ class ErrorClassifier
             return self::classify($e->getPrevious());
         }
 
+        if ($e instanceof MediaDcPinConflict) {
+            return new RetryDecision(retryable: false, delaySeconds: null, kind: 'media_dc_pin_conflict');
+        }
+
         if ($e instanceof PersonalSessionBusy) {
             return new RetryDecision(retryable: true, delaySeconds: 5, kind: 'session_busy');
         }

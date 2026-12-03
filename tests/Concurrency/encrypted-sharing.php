@@ -91,6 +91,9 @@ function runOperation(array $job): array
         if (in_array($job['kind'], ['tus-claim', 'tus-publication-claim'], true)) {
             config(['resumable-upload.enabled' => true, 'resumable-upload.allow_plaintext' => true,
                 'resumable-upload.forward_enabled' => true, 'resumable-upload.publication_enabled' => $job['kind'] === 'tus-publication-claim']);
+            if (isset($job['capacity'])) {
+                config($job['capacity']);
+            }
             $claim = app(ForwardResumableUploadPart::class)->claim();
             if ($job['kind'] === 'tus-publication-claim' && $claim !== null && ! ($claim['publication'] ?? false)) {
                 throw new RuntimeException('Unexpected part claim instead of publication.');
@@ -550,5 +553,37 @@ $failed->fresh()->forceFill(['telegram_lease_expires_at' => now()->subSecond()])
 $action->expire($failed->id);
 check(ResumableUpload::query()->count() === 0, 'Retry reservation cleanup failed.');
 pass('real native retry: competing owners, worker lease fencing and deferred retirement');
+
+// Weighted admission across different uploads/accounts and independent
+// PostgreSQL sessions. No transport call or real credentials are involved.
+$shared = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
+$sharedSecond = TelegramConnection::factory()->connected()->create(['user_id' => User::factory()->create()->id,
+    'telegram_account_id' => $shared->telegram_account_id]);
+$other = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
+$rows = [];
+foreach ([$shared, $sharedSecond, $shared, $other, $other, $other] as $connection) {
+    $rows[] = ResumableUpload::factory()->create(['telegram_connection_id' => $connection->id,
+        'length' => 4 * 524288, 'offset' => 4 * 524288, 'state' => 'received']);
+}
+$capacityConfig = ['resumable-upload.parallel_parts' => 4,
+    'resumable-upload.max_global_parts' => 8, 'resumable-upload.reserved_global_parts' => 2,
+    'resumable-upload.max_account_parts' => 5, 'resumable-upload.reserved_account_parts' => 1];
+$weightedJob = ['kind' => 'tus-claim', 'capacity' => $capacityConfig];
+$gate = fn () => DB::table('resumable_upload_capacity')->where('id', 1)->lockForUpdate()->first();
+check(race(array_fill(0, 6, $weightedJob), $gate) === [200, 200, 409, 409, 409, 409], 'Weighted forwarding admission oversubscribed.');
+$leases = ResumableUpload::query()->where('telegram_lease_expires_at', '>', now());
+check((int) (clone $leases)->sum('telegram_lease_slots') === 6, 'Global weighted capacity mismatch.');
+check((clone $leases)->distinct()->count('telegram_account_id') === 2, 'Saturated account blocked another account.');
+check((clone $leases)->selectRaw('telegram_account_id, sum(telegram_lease_slots) AS slots')->groupBy('telegram_account_id')->get()
+    ->every(fn ($row) => (int) $row->slots <= 4), 'Account weighted capacity mismatch.');
+check(ResumableUpload::query()->whereNull('telegram_lease_token')->where('telegram_attempts', '!=', 0)->doesntExist(), 'Capacity losers consumed attempts.');
+pass('weighted TUS admission: six independent contenders, global and per-account budgets, reserved headroom');
+$old = (clone $leases)->orderByDesc('telegram_lease_slots')->firstOrFail();
+$old->forceFill(['telegram_lease_expires_at' => now()->subSecond()])->save();
+check(race(array_fill(0, 4, $weightedJob), $gate) === [200, 409, 409, 409], 'Expired capacity was not reclaimed exactly once.');
+check((int) (clone $leases)->sum('telegram_lease_slots') === 6, 'Reclaimed global capacity mismatch.');
+check($old->fresh()->telegram_lease_expires_at->lte(now()), 'Oldest unserved upload did not get capacity before abandoned upload.');
+check(ResumableUpload::query()->where('telegram_claim_order', '>', 0)->count() === 3, 'Durable fair dispatch order not preserved.');
+pass('weighted TUS admission: expired lease recovery and oldest-unserved scheduling');
 
 echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;

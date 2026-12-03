@@ -1,5 +1,10 @@
 <?php
 
+use Amp\Http\Server\DefaultErrorHandler;
+use Amp\Http\Server\Request;
+use Amp\Http\Server\RequestHandler\ClosureRequestHandler;
+use Amp\Http\Server\Response;
+use Amp\Http\Server\SocketHttpServer;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Telegram\Contracts\PersonalTelegramSessionClient;
 use App\Domains\Telegram\Models\TelegramAccount;
@@ -14,21 +19,27 @@ use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use App\Domains\Telegram\Runtime\TrackedPersonalMusicStream;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use danog\MadelineProto\API;
+use danog\MadelineProto\Settings;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\DB;
+use Psr\Log\NullLogger;
 use Revolt\EventLoop;
 use Tests\Live\ProductionLikeIsolation;
-use Tests\Live\QaMtprotoSession;
 use Tests\Live\QaConcurrentMusicRange;
+use Tests\Live\QaLivePublicationJournal;
+use Tests\Live\QaMtprotoSession;
 
 require __DIR__.'/production-like-autoload.php';
 $app = require __DIR__.'/../../bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
 ProductionLikeIsolation::verify();
 $root = ProductionLikeIsolation::root();
+$publication = getenv('ROXI_QA_TUS_LIVE_PUBLICATION') === '1';
 if (getenv('ROXI_QA_TUS_LIVE_RECOVERY') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'live'
-    || getenv('ROXI_QA_TUS_PUBLICATION') === '1') {
+    || (getenv('ROXI_QA_TUS_PUBLICATION') === '1') !== $publication) {
     throw new RuntimeException('Explicit isolated live part recovery required.');
 }
 $lock = new WorkerLock('qa-tus-recovery', 5);
@@ -48,11 +59,14 @@ $automatic = getenv('ROXI_QA_TUS_AUTO_DIRTY_RECOVERY') === '1';
 try {
     $state = getenv('ROXI_QA_SESSION_ROOT');
     QaMtprotoSession::assertPrivateDirectory($state);
-    if (file_exists($state.'/pending.json')) {
-        throw new RuntimeException('Prior QA cleanup unresolved.');
-    }
     $name = $state.'/session';
     $upload = ResumableUpload::query()->sole();
+    $journal = new QaLivePublicationJournal($state);
+    if ($publication && $resume) {
+        $journal->load($upload);
+    } elseif (file_exists($state.'/pending.json')) {
+        throw new RuntimeException('Prior QA cleanup unresolved.');
+    }
     $connection = TelegramConnection::query()->findOrFail($upload->telegram_connection_id);
     $factory = new class($name, (int) $connection->chat_id) extends MadelineProtoFactory
     {
@@ -77,7 +91,7 @@ try {
             return $api;
         }
 
-        public function buildPersonal(array $config, string $session): \danog\MadelineProto\Settings
+        public function buildPersonal(array $config, string $session): Settings
         {
             if ($session !== $this->allowed) {
                 throw new RuntimeException('Unexpected QA session.');
@@ -87,7 +101,7 @@ try {
                 throw new RuntimeException('Unexpected QA identity.');
             }
 
-            return (new \danog\MadelineProto\Settings)->setConnection(QaMtprotoSession::networkSettings($qa['proxy_port']));
+            return (new Settings)->setConnection(QaMtprotoSession::networkSettings($qa['proxy_port']));
         }
 
         public function stopDirtyPersonal(array $config, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, callable $assertOwnership): void
@@ -121,14 +135,108 @@ try {
     };
     $app->instance(PersonalTelegramSessionClient::class, $client);
     $app->instance(PersonalTelegramRuntimeManager::class, $manager);
-    $transport = new class(app(RoxiRuntime::class), $manager, $root, $name, $resume, $dirty) extends MadelineProtoPartTransport
+    $transport = new class(app(RoxiRuntime::class), $manager, $root, $name, $resume, $dirty, $publication, $journal) extends MadelineProtoPartTransport
     {
         private ?array $lastAck = null;
 
         public function __construct(RoxiRuntime $runtime, PersonalTelegramRuntimeManager $personal, private readonly string $root,
-            private readonly string $name, private readonly bool $resume, private readonly bool $dirty)
+            private readonly string $name, private readonly bool $resume, private readonly bool $dirty, private readonly bool $publication, private readonly QaLivePublicationJournal $journal)
         {
             parent::__construct($runtime, $personal);
+        }
+
+        public function publication(TelegramConnection $connection, callable $operation, MadelineProtoTransferDeadline $deadline): bool
+        {
+            if (! $this->publication) {
+                throw new RuntimeException('Unexpected live publication.');
+            }
+
+            return parent::publication($connection, function ($self, $dc, $route, $rpc) use ($operation, $deadline) {
+                return $operation($self, $dc, $route, function ($method, $args, $target) use ($rpc, $deadline) {
+                    if ($this->resume && in_array($method, ['messages.uploadMedia', 'messages.sendMedia'], true)) {
+                        throw new RuntimeException('Refusing to resend uncertain publication.');
+                    }
+                    if ($method === 'messages.sendMedia') {
+                        $row = ResumableUpload::query()->sole();
+                        try {
+                            $this->journal->prepare($row, $args);
+                        } catch (Throwable $exception) {
+                            touch($this->root.'/publication-journal-rejected');
+                            throw $exception;
+                        }
+                    }
+                    $log = fopen($this->root.'/publication-calls.jsonl', 'ab');
+                    $entry = json_encode(['method' => $method, 'pid' => getmypid(), 'at' => microtime(true)], JSON_THROW_ON_ERROR).PHP_EOL;
+                    if ($log === false || fwrite($log, $entry) !== strlen($entry) || ! fflush($log) || ! fsync($log)) {
+                        throw new RuntimeException('Publication call journal failed.');
+                    }
+                    fclose($log);
+                    if ($method !== 'messages.sendMedia') {
+                        return $rpc($method, $args, $target);
+                    }
+                    $response = $rpc($method, $args, $target);
+                    $this->journal->capture($row, $response);
+                    if (file_get_contents($this->name.'.roxi-activity') !== "active\n" || PersonalSessionFence::daemonStopped($this->name)) {
+                        throw new RuntimeException('Expected dirty live IPC marker.');
+                    }
+                    touch($this->root.'/remote-published-before-ack');
+                    \Amp\delay(9, cancellation: $deadline);
+                    throw new RuntimeException('Publication crash injection missed.');
+                });
+            }, $deadline);
+        }
+
+        public function sendWindow(TelegramConnection $connection, callable $operation, MadelineProtoTransferDeadline $deadline): bool
+        {
+            if (getenv('ROXI_QA_TUS_PARALLEL_RECOVERY') !== '1' || ! $this->dirty || $this->publication) {
+                throw new RuntimeException('Unexpected parallel live recovery window.');
+            }
+
+            return parent::sendWindow($connection, function ($self, $dc, $route, $rpc) use ($operation, $deadline) {
+                return $operation($self, $dc, $route, function ($method, $args, $target) use ($rpc, $deadline) {
+                    $index = $args['file_part'];
+                    $started = hrtime(true);
+                    if (! $this->resume && $index > 0 && getenv('ROXI_QA_TUS_CONCURRENT_MUSIC') === '1') {
+                        touch($this->root.'/music-part-'.$index.'-dispatched');
+                    }
+                    $result = $rpc($method, $args, $target);
+                    if ($result !== true) {
+                        return false;
+                    }
+                    $record = ['id' => (string) $args['file_id'], 'part' => $index,
+                        'digest' => hash('sha256', $args['bytes']), 'pid' => getmypid(),
+                        'started_ns' => $started, 'accepted_ns' => hrtime(true)];
+                    $line = json_encode($record, JSON_THROW_ON_ERROR).PHP_EOL;
+                    $file = fopen($this->root.'/remote-calls.jsonl', 'ab');
+                    if ($file === false || ! flock($file, LOCK_EX) || fwrite($file, $line) !== strlen($line)
+                        || ! fflush($file) || ! fsync($file)) {
+                        throw new RuntimeException('Parallel QA ACK journal failed.');
+                    }
+                    fclose($file);
+                    if (! $this->resume && $index === 1) {
+                        // Hold the real ACK of part 1 before returning it to
+                        // the coordinator; part 2 must commit independently.
+                        do {
+                            $deadline->throwIfRequested();
+                            $row = ResumableUpload::query()->sole();
+                            $laterAck = DB::table('resumable_upload_parts')
+                                ->where('upload_id', $row->id)->where('generation', $row->telegram_generation)
+                                ->where('part_index', 2)->where('acknowledged', true)->exists();
+                            $musicMeasured = getenv('ROXI_QA_TUS_CONCURRENT_MUSIC') !== '1'
+                                || is_file($this->root.'/music-range-mixed.json');
+                            $browserMeasured = getenv('ROXI_QA_TUS_BROWSER_MUSIC') !== '1'
+                                || is_file($this->root.'/browser-mixed-playing');
+                            if ($laterAck && $musicMeasured && $browserMeasured) {
+                                break;
+                            }
+                            \Amp\delay(0.02, cancellation: $deadline);
+                        } while (true);
+                        $this->crashBarrier($record, $deadline, "active\n");
+                    }
+
+                    return true;
+                });
+            }, $deadline);
         }
 
         public function send(TelegramConnection $connection, callable $prepare, MadelineProtoTransferDeadline $deadline): bool
@@ -180,7 +288,7 @@ try {
 
         private function crashBarrier(array $record, MadelineProtoTransferDeadline $deadline, string $expected): void
         {
-            if ($record['part'] !== 1 || $this->resume) {
+            if ($this->publication || $record['part'] !== 1 || $this->resume) {
                 return;
             }
             if (file_get_contents($this->name.'.roxi-activity') !== $expected
@@ -196,6 +304,10 @@ try {
     $app->forgetInstance(TelegramQueueConsumer::class);
     $consumer = app(TelegramQueueConsumer::class);
     $tick = EventLoop::repeat(0.05, static function () use ($consumer, $root, $dirty, $resume, $automatic): void {
+        if (getenv('ROXI_QA_TUS_PARALLEL_RECOVERY') === '1' && ! $resume
+            && is_file($root.'/parallel-window-held') && ! is_file($root.'/parallel-window-ready')) {
+            return;
+        }
         if ($dirty && ! $automatic && $resume && is_file($root.'/dirty-worker-paused') && ! is_file($root.'/dirty-daemon-stopped')) {
             return;
         }
@@ -208,38 +320,42 @@ try {
         if (! $port || ! is_string($token) || strlen($token) !== 48) {
             throw new RuntimeException('Invalid isolated browser bridge.');
         }
-        $browserServer = \Amp\Http\Server\SocketHttpServer::createForDirectAccess(new \Psr\Log\NullLogger, enableCompression: false);
+        $browserServer = SocketHttpServer::createForDirectAccess(new NullLogger, enableCompression: false);
         $browserServer->expose('127.0.0.1:'.$port);
-        $browserServer->start(new \Amp\Http\Server\RequestHandler\ClosureRequestHandler(
-            static function (\Amp\Http\Server\Request $request) use ($manager, $connection, $root, $token): \Amp\Http\Server\Response {
+        $browserServer->start(new ClosureRequestHandler(
+            static function (Request $request) use ($manager, $connection, $root, $token): Response {
                 if ($request->getUri()->getPath() !== '/'.$token || ! in_array($request->getMethod(), ['GET', 'HEAD'], true)) {
-                    return new \Amp\Http\Server\Response(404);
+                    return new Response(404);
                 }
                 if (! is_file($root.'/qa-audio-media.serialized')) {
-                    return new \Amp\Http\Server\Response(503);
+                    return new Response(503);
                 }
                 try {
                     $media = unserialize(file_get_contents($root.'/qa-audio-media.serialized'), ['allowed_classes' => false]);
                     $size = filesize($root.'/qa-audio.wav');
-                    $response = $manager->musicOperation($connection->account, static fn (API $api, PersonalSessionActivity $activity) => \App\Domains\Telegram\Runtime\TrackedPersonalMusicStream::response($api, $media, $request, $size, 'audio/wav', 'qa-audio.wav', $activity));
+                    $response = $manager->musicOperation($connection->account, static fn (API $api, PersonalSessionActivity $activity) => TrackedPersonalMusicStream::response($api, $media, $request, $size, 'audio/wav', 'qa-audio.wav', $activity));
                     $response->setHeader('cache-control', 'no-store');
                     file_put_contents($root.'/browser-range.jsonl', json_encode(['status' => $response->getStatus(), 'range' => $request->getHeader('range'), 'pid' => getmypid()], JSON_THROW_ON_ERROR).PHP_EOL, FILE_APPEND | LOCK_EX);
 
                     return $response;
-                } catch (\Throwable) {
-                    return new \Amp\Http\Server\Response(503);
+                } catch (Throwable) {
+                    return new Response(503);
                 }
             }
-        ), new \Amp\Http\Server\DefaultErrorHandler);
+        ), new DefaultErrorHandler);
     }
     $musicFuture = null;
+    $mixedMusicFuture = null;
     $musicResponse = null;
     $musicActivity = null;
     touch($root.($resume ? '/recovery-worker-ready' : '/initial-worker-ready'));
-    while (! is_file($root.'/stop')) {
+    while (! is_file($root.'/stop') && ! $consumer->shouldExit()) {
         if ($music && ! $resume && is_file($root.'/start-music') && $musicFuture === null && $consumer->isDrained()) {
             $musicFuture = \Amp\async(function () use ($manager, $connection, $root, &$musicResponse, &$musicActivity): void {
                 $media = $manager->musicOperation($connection->account, fn (API $api) => QaConcurrentMusicRange::prepare($api, $root));
+                if (getenv('ROXI_QA_TUS_PARALLEL_RECOVERY') === '1') {
+                    QaConcurrentMusicRange::measure($manager, $connection->account, $media, $root, 'baseline');
+                }
                 $size = filesize($root.'/qa-audio.wav');
                 $musicResponse = QaConcurrentMusicRange::open($manager, $connection->account, $media, $size, 44, $size - 1, $musicActivity);
                 $first = $musicResponse->getBody()->read(new MadelineProtoTransferDeadline(90));
@@ -257,6 +373,17 @@ try {
                 }
                 touch($root.'/music-drained');
             });
+        }
+        if ($music && ! $resume && getenv('ROXI_QA_TUS_PARALLEL_RECOVERY') === '1'
+            && $mixedMusicFuture === null && is_file($root.'/music-part-1-dispatched')
+            && is_file($root.'/music-part-2-dispatched')) {
+            $mixedMusicFuture = \Amp\async(function () use ($manager, $connection, $root): void {
+                $media = unserialize(file_get_contents($root.'/qa-audio-media.serialized'), ['allowed_classes' => false]);
+                QaConcurrentMusicRange::measure($manager, $connection->account, $media, $root, 'mixed');
+            });
+        }
+        if ($mixedMusicFuture !== null && $mixedMusicFuture->isComplete()) {
+            $mixedMusicFuture->await();
         }
         if ($musicFuture !== null && $musicFuture->isComplete()) {
             $musicFuture->await();
@@ -283,6 +410,15 @@ try {
                 }
                 touch($root.'/dirty-worker-paused');
             }
+        }
+        if ($publication && $resume && is_file($root.'/verify-publication') && ! is_file($root.'/verified-publication') && $consumer->isDrained()) {
+            $row = ResumableUpload::query()->sole();
+            $manager->partOperation($connection->account, function (API $api, PersonalSessionActivity $activity) use ($factory, $journal, $row, $root): bool {
+                $journal->verifyAndDelete($factory->qa(), $row, $root.'/remote-result');
+
+                return true;
+            });
+            touch($root.'/verified-publication');
         }
         if (is_file($root.'/verify-remote') && ! is_file($root.'/verified-remote') && $consumer->isDrained()) {
             $row = ResumableUpload::query()->sole();
@@ -311,6 +447,9 @@ try {
                 if (! hash_equals(hash('sha256', substr(file_get_contents($root.'/qa-audio.wav'), 44, 65536)), hash('sha256', $range))) {
                     throw new RuntimeException('Recovered audio range differs.');
                 }
+                if (getenv('ROXI_QA_TUS_PARALLEL_RECOVERY') === '1') {
+                    QaConcurrentMusicRange::measure($manager, $connection->account, $media, $root, 'recovered');
+                }
                 touch($root.'/music-recovered');
             }
             touch($root.'/verified-remote');
@@ -323,7 +462,24 @@ try {
     if (! $consumer->isDrained()) {
         throw new RuntimeException('Fixture worker not drained.');
     }
+    if ($consumer->recoveryRequested()) {
+        if (getenv('ROXI_QA_TUS_STUCK_RECOVERY') !== '1' || $resume
+            || ! RoxiEventHandler::$stopRequested || file_get_contents($name.'.roxi-activity') !== "active\n"
+            || PersonalSessionFence::daemonStopped($name)) {
+            throw new RuntimeException('Unexpected controlled recovery exit.');
+        }
+        $row = ResumableUpload::query()->sole();
+        if ($row->telegram_lease_token === null || $row->telegram_lease_expires_at->lte(now())) {
+            throw new RuntimeException('Recovery exit lost durable reservation.');
+        }
+        touch($root.'/controlled-recovery-exit');
+    }
+
 } finally {
     EventLoop::cancel($heartbeat);
     $lock->release();
+}
+
+if ($consumer->recoveryRequested()) {
+    exit(1);
 }

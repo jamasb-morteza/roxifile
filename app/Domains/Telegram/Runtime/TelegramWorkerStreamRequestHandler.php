@@ -17,6 +17,12 @@ class TelegramWorkerStreamRequestHandler implements RequestHandler
 
     public function handleRequest(Request $request): Response
     {
+        // A recovery exit stops admission on both the Redis queue and the
+        // HTTP bridge. Existing responses may drain through the server.
+        if (RoxiEventHandler::$stopRequested) {
+            return new Response(HttpStatus::SERVICE_UNAVAILABLE, ['Retry-After' => '5', 'Cache-Control' => 'no-store']);
+        }
+
         if ($request->getMethod() === 'GET' && preg_match('~^/music/accounts/([1-9][0-9]*)/dialogs$~D', $request->getUri()->getPath(), $matches) === 1) {
             return $this->musicDiscovery->handleRequest($request, (int) $matches[1]);
         }

@@ -16,6 +16,8 @@ class TelegramQueueConsumer
 
     private bool $activePart = false;
 
+    private bool $recoveryRequested = false;
+
     private float $nextPartPoll = 0;
 
     public function __construct(private readonly WorkerHealth $health, private readonly ForwardResumableUploadPart $parts) {}
@@ -27,7 +29,7 @@ class TelegramQueueConsumer
         }
         try {
             $limit = max(1, (int) config('telegram.worker.max_concurrent_operations', 4));
-            while ($this->activeJobs < $limit) {
+            while ($this->stoppingAt === null && $this->activeJobs < $limit) {
                 $job = Queue::connection('redis')->pop((string) config('telegram.worker.queue', 'telegram'));
                 if ($job === null) {
                     break;
@@ -44,7 +46,7 @@ class TelegramQueueConsumer
                     }
                 });
             }
-            if (! $this->activePart && $this->activeJobs < $limit && microtime(true) >= $this->nextPartPoll && $this->parts->enabled()) {
+            if ($this->stoppingAt === null && ! $this->activePart && $this->activeJobs < $limit && microtime(true) >= $this->nextPartPoll && $this->parts->enabled()) {
                 $this->nextPartPoll = microtime(true) + 0.5;
                 $claim = $this->parts->claim();
                 if ($claim !== null) {
@@ -53,6 +55,13 @@ class TelegramQueueConsumer
                     async(function () use ($claim): void {
                         try {
                             $this->parts->forward($claim);
+                        } catch (NativeIpcRecoveryRequired $error) {
+                            // Stop admission before diagnostics (which may fail).
+                            // Do not release the runtime or vendor lock here.
+                            $this->recoveryRequested = true;
+                            $this->invalidateParts();
+                            RoxiEventHandler::$stopRequested = true;
+                            $this->health->recordError($error);
                         } catch (Throwable $error) {
                             $this->health->recordError(new \RuntimeException('Native part coordinator failed: '.$error::class));
                         } finally {
@@ -76,6 +85,11 @@ class TelegramQueueConsumer
     public function stop(): void
     {
         $this->stoppingAt ??= microtime(true);
+    }
+
+    public function recoveryRequested(): bool
+    {
+        return $this->recoveryRequested;
     }
 
     public function isStopping(): bool

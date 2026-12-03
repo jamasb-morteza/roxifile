@@ -7,6 +7,7 @@ use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\EncryptedFileFormat;
 use App\Domains\Files\Services\PipelinedUploadSpool;
+use App\Domains\Files\Services\ResumableForwardCapacity;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
@@ -19,7 +20,7 @@ use RuntimeException;
 
 final class ManageResumableUpload
 {
-    public function __construct(private readonly EnsureStorageCapacity $capacity, private readonly EncryptedFileFormat $format) {}
+    public function __construct(private readonly EnsureStorageCapacity $capacity, private readonly EncryptedFileFormat $format, private readonly ResumableForwardCapacity $forwardCapacity) {}
 
     public function maxSize(): int
     {
@@ -34,7 +35,8 @@ final class ManageResumableUpload
         return DB::transaction(function () use ($user, $data): ResumableUpload {
             // Serialize admission across users. Existing transfers already
             // serialize per-user capacity checks on the user row.
-            if (DB::table('resumable_upload_capacity')->where('id', 1)->lockForUpdate()->first() === null) {
+            $gate = DB::table('resumable_upload_capacity')->where('id', 1)->lockForUpdate()->first();
+            if ($gate === null) {
                 throw new RuntimeException('Upload capacity lock missing.');
             }
             try {
@@ -62,7 +64,7 @@ final class ManageResumableUpload
                 $connection->update(['encryption_locked_at' => now()]);
             }
 
-            return ResumableUpload::query()->create([
+            $upload = ResumableUpload::query()->make([
                 'user_id' => $user->id, 'telegram_connection_id' => $connection->id,
                 'telegram_account_id' => $connection->telegram_account_id, 'telegram_chat_id' => $connection->chat_id,
                 'directory_id' => $data->directoryId, 'length' => $data->length, 'offset' => 0,
@@ -72,6 +74,11 @@ final class ManageResumableUpload
                 'plaintext_mime' => $data->plaintextMime,
                 'expires_at' => now()->addHours(max(1, min(168, (int) config('resumable-upload.ttl_hours')))),
             ]);
+            // New reservations join the tail instead of starving existing
+            // partially forwarded uploads under a continuous ingress workload.
+            $upload->forceFill(['telegram_claim_order' => $this->forwardCapacity->nextOrder((int) $gate->claim_sequence)])->save();
+
+            return $upload;
         });
     }
 
@@ -157,6 +164,10 @@ final class ManageResumableUpload
             $this->assertCommitted($upload);
             // Retain every source digest, generation, identity, quota and expiry.
             // The coordinator reauthorizes the route and rechecks the part bytes.
+            if ($upload->telegram_window_mode) {
+                DB::table('resumable_upload_parts')->where('upload_id', $upload->id)
+                    ->where('generation', $upload->telegram_generation)->where('acknowledged', false)->update(['attempts' => 0]);
+            }
             $upload->forceFill(['telegram_state' => 'retrying', 'telegram_attempts' => 0,
                 'telegram_error' => null, 'telegram_available_at' => null])->save();
 
@@ -320,6 +331,9 @@ final class ManageResumableUpload
 
             return;
         }
+        if ($upload->telegram_window_mode) {
+            DB::table('resumable_upload_parts')->where('upload_id', $upload->id)->delete();
+        }
         $upload->forceFill(['state' => 'cleaned',
             'expires_at' => now()->addHours(max(1, min(168, (int) config('resumable-upload.ttl_hours')))),
             'telegram_part_digests' => null, 'telegram_source_digests' => null, 'telegram_pending_digest' => null,
@@ -370,7 +384,8 @@ final class ManageResumableUpload
         $path = $this->path($upload->id).'/payload';
         $digests = $upload->telegram_source_digests ?? [];
         $part = PipelinedUploadSpool::PART_BYTES;
-        if ($upload->state !== 'received' || $upload->offset !== $upload->length
+        if (($upload->telegram_window_mode && DB::table('resumable_upload_parts')->where('upload_id', $upload->id)->exists())
+            || $upload->state !== 'received' || $upload->offset !== $upload->length
             || $upload->telegram_acked_bytes !== $upload->length || $upload->telegram_pending_digest !== null
             || $digests !== $upload->telegram_part_digests || ! array_is_list($digests)
             || count($digests) !== intdiv($upload->length - 1, $part) + 1

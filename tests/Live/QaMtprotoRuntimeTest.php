@@ -90,6 +90,41 @@ final class QaMtprotoRuntimeTest extends TestCase
         QaMtprotoSession::networkSettings(65536);
     }
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_media_socket_limit_is_bounded_and_preserves_proxy(): void
+    {
+        $this->assertSame(1, QaMtprotoSession::mediaSocketLimit(false));
+        foreach ([1, 2, 4, 8] as $limit) {
+            $this->assertSame($limit, QaMtprotoSession::mediaSocketLimit((string) $limit));
+            $connection = QaMtprotoSession::networkSettings(2080, 'abridged', $limit);
+            $this->assertSame($limit, $connection->getMaxMediaSocketCount());
+            $this->assertFalse($connection->getRetry());
+            $this->assertSame(QaMtprotoSession::networkSettings(2080)->getProxies(), $connection->getProxies());
+        }
+        foreach (['0', '-1', '3', '9', '02', '4.0'] as $invalid) {
+            try {
+                QaMtprotoSession::mediaSocketLimit($invalid);
+                $this->fail('Invalid limit accepted.');
+            } catch (RuntimeException $error) {
+                $this->assertSame('Invalid QA media socket limit.', $error->getMessage());
+            }
+        }
+    }
+
+    public function test_daemon_tcp_measurement_counts_only_owned_established_proxy_sockets(): void
+    {
+        $table = implode("\n", [
+            '0: 0100007F:ABCD 0100007F:0820 01 00000000:00000000 00:00000000 00000000 1000 0 42',
+            '1: 0100007F:ABCE 0100007F:0820 01 00000000:00000000 00:00000000 00000000 1000 0 43',
+            '2: 0100007F:ABCF 0100007F:0820 06 00000000:00000000 00:00000000 00000000 1000 0 44',
+            '3: 0100007F:ABD0 0100007F:0821 01 00000000:00000000 00:00000000 00000000 1000 0 45',
+            '4: 0100007F:ABD1 0100007F:0820 01 00000000:00000000 00:00000000 00000000 1000 0 46',
+        ]);
+        $this->assertSame(2, QaDaemonBenchmark::countProxyConnections($table, [42 => true, 43 => true, 44 => true, 45 => true], 2080));
+        $this->assertSame(0, QaDaemonBenchmark::countProxyConnections($table, [], 2080));
+    }
+
     public function test_comparison_route_requires_an_explicit_distinct_port(): void
     {
         $this->assertNull(QaMtprotoSession::comparisonProxyPort(false, 2080));
@@ -104,6 +139,25 @@ final class QaMtprotoRuntimeTest extends TestCase
                 $this->assertStringContainsString('Comparison requires a different', $error->getMessage());
             }
         }
+    }
+
+    public function test_generation_budget_is_per_generation_and_does_not_invent_rates(): void
+    {
+        $size = 100 * 1024 * 1024;
+        $initial = QaPipelineBenchmark::generationBudget($size, 0, 0, 3600);
+        $this->assertSame(29128, $initial['required_bytes_per_second']);
+        $this->assertNull($initial['observed_bytes_per_second']);
+        $this->assertNull($initial['fits_estimate']);
+        $slow = QaPipelineBenchmark::generationBudget($size, 15 * 1024 * 1024, 1024, 3600);
+        $this->assertSame(15360, $slow['observed_bytes_per_second']);
+        $this->assertFalse($slow['fits_estimate']);
+        $fast = QaPipelineBenchmark::generationBudget($size, 50 * 1024 * 1024, 1200, 3600);
+        $this->assertTrue($fast['fits_estimate']);
+        $this->assertSame(1200, $fast['projected_remaining_seconds']);
+        $expired = QaPipelineBenchmark::generationBudget($size, 1024, 3601, 3600);
+        $this->assertNull($expired['required_bytes_per_second']);
+        $this->assertFalse($expired['fits_estimate']);
+        $this->assertTrue(QaPipelineBenchmark::generationBudget($size, $size, 3500, 3600)['fits_estimate']);
     }
 
     public function test_large_fixture_attempt_budget_is_bounded_and_small_budget_is_preserved(): void

@@ -161,6 +161,16 @@ test('live Telegram audio in MediaPlayback survives worker replacement with expl
         await verifyRange('/__live-audio');
         await screenshot('browser-before-crash');
         await mark('browser-playing');
+        if (process.env.ROXI_QA_TUS_PARALLEL_RECOVERY === '1') {
+            await marker('music-part-1-dispatched');
+            await marker('music-part-2-dispatched');
+            const started = await evaluate('document.querySelector("audio").currentTime');
+            await waitFor('!document.querySelector("audio").paused && document.querySelector("audio").currentTime > ' + (started + 0.25));
+            const ended = await evaluate('document.querySelector("audio").currentTime');
+            await writeFile(path.join(fixture, 'browser-mixed-metrics.json'), JSON.stringify({started, ended, advanced_seconds: ended - started}));
+            await mark('browser-mixed-playing');
+        }
+
         await marker('browser-worker-crashed');
         await screenshot('browser-after-crash');
         await mark('browser-observed-crash');

@@ -64,13 +64,13 @@ class PersonalTelegramRuntimeManager
         return $this->sessions->exists($this->configuredSessionName($account), $messageId);
     }
 
-    public function partOperation(TelegramAccount $account, callable $operation, ?int $expectedSelf = null, ?MadelineProtoTransferDeadline $deadline = null): bool
+    public function partOperation(TelegramAccount $account, callable $operation, ?int $expectedSelf = null, ?MadelineProtoTransferDeadline $deadline = null, bool $allowTemporaryReconnect = true): bool
     {
         if (! $this->sessions instanceof MadelineProtoPersonalTelegramSessionClient) {
             throw new RuntimeNotAvailable('Personal part runtime not available.');
         }
 
-        return $this->sessions->partOperation($this->configuredSessionName($account), $operation, $expectedSelf, $deadline);
+        return $this->sessions->partOperation($this->configuredSessionName($account), $operation, $expectedSelf, $deadline, $allowTemporaryReconnect);
     }
 
     public function musicOperation(TelegramAccount $account, callable $operation): mixed

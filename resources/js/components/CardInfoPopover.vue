@@ -4,7 +4,7 @@ import { PopoverClose, PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigge
 import { ref } from 'vue';
 import { Button } from '@/components/ui/button';
 
-defineProps<{ title: string }>();
+defineProps<{ title: string; dir?: 'ltr' | 'rtl' }>();
 const open = ref(false);
 </script>
 
@@ -18,6 +18,7 @@ const open = ref(false);
         <PopoverPortal>
             <PopoverContent
                 :aria-label="title"
+                :dir="dir"
                 align="end"
                 :side-offset="8"
                 :collision-padding="12"

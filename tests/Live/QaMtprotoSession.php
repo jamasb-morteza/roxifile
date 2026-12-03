@@ -3,9 +3,11 @@
 namespace Tests\Live;
 
 use Amp\TimeoutCancellation;
+use App\Domains\Telegram\Actions\ProbeTelegramProxy;
 use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
 use App\Domains\Telegram\Runtime\PersonalSessionFence;
+use App\Domains\Telegram\Services\TelegramProxyProbeTransport;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\API;
 use danog\MadelineProto\Ipc\Client;
@@ -138,6 +140,9 @@ final class QaMtprotoSession implements QaMtprotoClient
             }
             self::assertProxyAvailable($comparison);
         }
+        if (! $interactive && $comparison === null && $interruptDirection === null) {
+            $this->probeNetwork('before');
+        }
         self::assertProxyAvailable($port);
         if ($interactive) {
             fwrite(STDOUT, "Connecting to Telegram through SOCKS5 127.0.0.1:$port. Waiting for MTProto initialization...\n");
@@ -171,11 +176,18 @@ final class QaMtprotoSession implements QaMtprotoClient
         // Keep the dedicated QA proxy from being saturated by parallel parts.
         $settings->getFiles()->setUploadParallelChunks(1)->setDownloadParallelChunks(1);
         $framing = getenv('ROXI_QA_FRAMING') ?: 'abridged';
+        $mediaSocketLimit = self::mediaSocketLimit(getenv('ROXI_QA_MEDIA_SOCKET_LIMIT'));
+        if ($mediaSocketLimit !== 1 && ($interactive || $comparison !== null || $interruptDirection !== null
+            || $framing !== 'abridged' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('ROXI_QA_PIPELINE') !== '8' || ! in_array(getenv('ROXI_QA_LARGE_MIB'), ['10', '50', '100'], true)
+            || getenv('ROXI_QA_PARALLEL_PARTS') !== '4')) {
+            throw new RuntimeException('Media socket comparison requires the isolated 10/50/100 MiB parallel-4 fixture.');
+        }
         if ($interruptDirection !== null && ($interactive || ! in_array($interruptDirection, ['download', 'upload'], true))) {
             throw new RuntimeException('Interruption testing requires a non-interactive QA run.');
         }
         $this->interruptDirection = $interruptDirection;
-        $settings->setConnection(self::networkSettings($port, $framing));
+        $settings->setConnection(self::networkSettings($port, $framing, $mediaSocketLimit));
         $this->api = new API($session, $settings);
         if ($interactive && ! $resumeOnly && $this->api->getAuthorization() !== API::LOGGED_IN) {
             $this->api->start();
@@ -215,13 +227,19 @@ final class QaMtprotoSession implements QaMtprotoClient
         $connection = $effective->getConnection();
         if ($connection->getProxies() !== $settings->getConnection()->getProxies()
             || $connection->getRetry() || $connection->getProtocol() !== $settings->getConnection()->getProtocol()
-            || $connection->getMaxMediaSocketCount() !== 1
+            || $connection->getMaxMediaSocketCount() !== $mediaSocketLimit
             || $effective->getFiles()->getUploadParallelChunks() !== 1
             || $effective->getFiles()->getDownloadParallelChunks() !== 1
             || $effective->getRpc()->getRpcDropTimeout() !== max(120, $this->attemptSeconds + 45)) {
             throw new RuntimeException('QA transport profile did not reach the IPC session.');
         }
         unset($effective);
+        // Framing comparisons must use a fresh connection, not a settings
+        // change applied to an already established media socket.
+        if (($framing !== 'abridged' || $mediaSocketLimit !== 1) && ! $interactive && $comparison === null && $interruptDirection === null) {
+            $this->originalConnection = self::networkSettings($port);
+            $this->refreshQaTransport($settings->getConnection());
+        }
         if ($comparison !== null) {
             // Only the pinned QA IPC session is restarted; its private config
             // and the application's configured default proxy are never edited.
@@ -239,7 +257,7 @@ final class QaMtprotoSession implements QaMtprotoClient
             $this->refreshQaTransport($relayConnection);
             $this->faultRelay->assertTraffic();
         }
-        fwrite(STDERR, "QA MTProto framing=$framing, media_socket_limit=1, upload_parallel=1, download_parallel=1, direct_retry=off, payload_deadline={$this->attemptSeconds}s\n");
+        fwrite(STDERR, "QA MTProto framing=$framing, media_socket_limit=$mediaSocketLimit, upload_parallel=1, download_parallel=1, direct_retry=off, payload_deadline={$this->attemptSeconds}s\n");
 
     }
 
@@ -259,17 +277,20 @@ final class QaMtprotoSession implements QaMtprotoClient
         $fresh = async(fn () => $this->api->fullGetSelf())->await(new TimeoutCancellation(45));
         if (! is_array($fresh) || ($fresh['id'] ?? null) !== $this->configuration['account_id']
             || $this->api->getSettings()->getConnection()->getProxies() !== $connection->getProxies()
+            || $this->api->getSettings()->getConnection()->getProtocol() !== $connection->getProtocol()
+            || $this->api->getSettings()->getConnection()->getMaxMediaSocketCount() !== $connection->getMaxMediaSocketCount()
             || $this->api->getSettings()->getConnection()->getRetry()) {
             throw new RuntimeException('Fresh QA transport verification failed.');
         }
     }
 
-    public static function networkSettings(int $port, string $framing = 'abridged'): Connection
+    public static function networkSettings(int $port, string $framing = 'abridged', int $mediaSocketLimit = 1): Connection
     {
         if ($port < 1 || $port > 65535) {
             throw new RuntimeException('QA SOCKS5 proxy port is invalid.');
         }
 
+        self::mediaSocketLimit((string) $mediaSocketLimit);
         $protocol = match ($framing) {
             'abridged' => AbridgedStream::class,
             'intermediate' => IntermediateStream::class,
@@ -277,8 +298,20 @@ final class QaMtprotoSession implements QaMtprotoClient
         };
 
         return (new Connection)->setTimeout(5)->setRetry(false)->setIpv6(false)
-            ->setMaxMediaSocketCount(1)->setProtocol($protocol)
+            ->setMaxMediaSocketCount($mediaSocketLimit)->setProtocol($protocol)
             ->addProxy(SocksProxy::class, ['address' => '127.0.0.1', 'port' => $port]);
+    }
+
+    public static function mediaSocketLimit(string|false $requested): int
+    {
+        if ($requested === false || $requested === '') {
+            return 1;
+        }
+        if (! in_array($requested, ['1', '2', '4', '8'], true)) {
+            throw new RuntimeException('Invalid QA media socket limit.');
+        }
+
+        return (int) $requested;
     }
 
     public static function comparisonProxyPort(string|false $requested, int $configured): ?int
@@ -473,6 +506,25 @@ final class QaMtprotoSession implements QaMtprotoClient
         MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline($this->attemptSeconds));
     }
 
+    /** Diagnostic only: the pinned QA proxy, never a production profile. */
+    public function probeNetwork(string $phase): void
+    {
+        if (getenv('ROXI_QA_TRANSPORT') !== 'live' || getenv('ROXI_QA_PIPELINE') !== '8'
+            || ! isset($this->configuration['proxy_port'])
+            || ! in_array($phase, ['before', 'stall', 'failure'], true)) {
+            return;
+        }
+        try {
+            $configured = $this->configuration['proxy_port'];
+            $port = self::comparisonProxyPort(getenv('ROXI_QA_COMPARE_PROXY_PORT'), $configured) ?? $configured;
+            $result = (new ProbeTelegramProxy(new TelegramProxyProbeTransport))
+                ->handleConfig(['type' => 'socks5', 'host' => '127.0.0.1', 'port' => $port], true);
+            fwrite(STDERR, 'QA NETWORK PROBE '.$phase.' '.json_encode(['observed_at' => gmdate(DATE_ATOM), ...$result], JSON_THROW_ON_ERROR).PHP_EOL);
+        } catch (\Throwable) {
+            fwrite(STDERR, 'QA NETWORK PROBE '.$phase.' unavailable'.PHP_EOL);
+        }
+    }
+
     /** Only the explicitly selected disposable-account Saved Messages fixture. */
     public function personalApi(): API
     {
@@ -491,7 +543,7 @@ final class QaMtprotoSession implements QaMtprotoClient
     /** Restart only the pinned QA IPC daemon for the explicit part-resume fixture. */
     public function restartPipelineIpc(): void
     {
-        if (! in_array(getenv('ROXI_QA_PIPELINE'), ['3', '6'], true)) {
+        if (! in_array(getenv('ROXI_QA_PIPELINE'), ['3', '6', '9'], true)) {
             throw new RuntimeException('Explicit pipeline restart fixture required.');
         }
         $this->personalApi();

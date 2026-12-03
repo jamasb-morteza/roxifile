@@ -9,7 +9,7 @@ import path from 'node:path';
 
 const MiB=1024*1024;
 // Large-file measurements are opt-in, so ordinary regressions stay bounded.
-const sizes=process.env.TUS_AUDIT_LARGE === "1" ? [100,200] : [16,64];
+const sizes=process.env.TUS_AUDIT_LARGE === "1" ? [100] : [16,64];
 
 async function browserDriver(binary,kind,profile,origin) {
     const firefox=kind==='firefox';

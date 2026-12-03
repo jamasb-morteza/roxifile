@@ -36,3 +36,5 @@ frankenphp-worker.php
 /.frankenphp
 /MadelineProto.log
 /public/MadelineProto.log
+
+/tests/Live/__pycache__/
