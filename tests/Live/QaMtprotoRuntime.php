@@ -2,7 +2,11 @@
 
 namespace Tests\Live;
 
+use Amp\Cancellation;
+use Amp\Http\Server\Request;
+use Amp\Http\Server\Response;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
+use danog\MadelineProto\MTProtoTools\ResponseInfo;
 use RuntimeException;
 
 /** Allowlisted, run-scoped adapter used by the real RoxiTelegramStorageDriver. */
@@ -219,6 +223,33 @@ final class QaMtprotoRuntime extends RoxiRuntime
             throw new RuntimeException('QA Telegram bytes did not match the original fixture.');
         }
         $this->digests[$permitted['chat']] = $digest;
+    }
+
+    public function downloadToResponse(
+        array $media, Request $request, int $size, string $mime, string $name,
+        ?Cancellation $cancellation = null,
+    ): Response {
+        $permitted = $this->media;
+        $this->media = null;
+        if (getenv('ROXI_QA_DIRECT_STREAM') !== '1' || ! $this->transport instanceof QaMtprotoSession
+            || $permitted === null || $permitted['media'] !== $media) {
+            throw new RuntimeException('Unexpected direct streaming QA media.');
+        }
+        $record = $this->messages[$permitted['chat']];
+        if ($record['size'] !== $size || $record['mime'] !== $mime || $record['name'] !== $name) {
+            throw new RuntimeException('QA stream metadata mismatch.');
+        }
+        $info = ResponseInfo::parseHeaders(
+            $request->getMethod(), array_map(static fn (array $header) => $header[0], $request->getHeaders()),
+            ['size' => $size, 'mime' => $mime, 'name' => $name],
+        );
+        $body = '';
+        if ($info->shouldServe()) {
+            [$start, $end] = $info->getServeRange();
+            $body = $this->transport->downloadRange($media, $start, $end);
+        }
+
+        return new Response($info->getCode(), $info->getHeaders(), $body);
     }
 
     public function deleteMessages(int $chatId, array $messageIds): void

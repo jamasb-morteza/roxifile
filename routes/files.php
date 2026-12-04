@@ -78,9 +78,9 @@ use Illuminate\Auth\Middleware\RequirePassword;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
-Route::prefix('s/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-shares.')->group(function (): void {
+Route::prefix('s/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-shares.')->middleware(ProtectSharingResponse::class)->group(function (): void {
     Route::get('/', [PublicFileShareController::class, 'show'])->middleware('throttle:60,1,share-show')->name('show');
-    Route::get('quota', [PublicFileShareController::class, 'quota'])->middleware(['throttle:30,1,share-quota', ProtectSharingResponse::class])->name('quota');
+    Route::get('quota', [PublicFileShareController::class, 'quota'])->middleware('throttle:30,1,share-quota')->name('quota');
     Route::post('unlock', [PublicFileShareController::class, 'unlock'])->middleware('throttle:8,1,share-unlock')->name('unlock');
     Route::post('files/{file}/prepare', [PublicFileShareController::class, 'prepare'])->whereNumber('file')->middleware('throttle:10,1,share-prepare')->name('prepare');
     Route::get('files/{file}/status', [PublicFileShareController::class, 'status'])->whereNumber('file')->middleware('throttle:60,1,share-status')->name('status');
@@ -217,11 +217,11 @@ Route::middleware(['auth'])->group(function (): void {
             Route::post('{grant}/access/{operation}', [EncryptedGrantController::class, 'access'])->whereUuid('grant')->whereIn('operation', ['prepare', 'status', 'key', 'download'])->middleware('throttle:60,1,encrypted-grant-access')->name('access');
         });
 
-    Route::get('shares', [FileShareController::class, 'index'])->name('shares.index');
-    Route::post('shares', [FileShareController::class, 'store'])->middleware('throttle:20,1')->name('shares.store');
-    Route::put('shares/{share}', [FileShareController::class, 'update'])->whereNumber('share')->name('shares.update');
-    Route::delete('shares/{share}', [FileShareController::class, 'revoke'])->whereNumber('share')->name('shares.revoke');
-    Route::get('shares/{share}/activity', [FileShareController::class, 'activity'])->whereNumber('share')->name('shares.activity');
+    Route::get('shares', [FileShareController::class, 'index'])->middleware(ProtectSharingResponse::class)->name('shares.index');
+    Route::post('shares', [FileShareController::class, 'store'])->middleware(['throttle:20,1', ProtectSharingResponse::class])->name('shares.store');
+    Route::put('shares/{share}', [FileShareController::class, 'update'])->whereNumber('share')->middleware(ProtectSharingResponse::class)->name('shares.update');
+    Route::delete('shares/{share}', [FileShareController::class, 'revoke'])->whereNumber('share')->middleware(ProtectSharingResponse::class)->name('shares.revoke');
+    Route::get('shares/{share}/activity', [FileShareController::class, 'activity'])->whereNumber('share')->middleware(ProtectSharingResponse::class)->name('shares.activity');
     Route::get('files', ListFilesController::class)->middleware(ProtectSharingResponse::class)->name('files.index');
     Route::get('saved-file-searches', [SavedFileSearchController::class, 'index'])->name('saved-file-searches.index');
     Route::post('saved-file-searches', [SavedFileSearchController::class, 'store'])->name('saved-file-searches.store');

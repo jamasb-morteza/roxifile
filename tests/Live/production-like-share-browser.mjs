@@ -156,6 +156,21 @@ const bytes='RoxiFile workspace QA synthetic fixture.\n';
         assert.equal(await evaluate("document.documentElement.dir==='rtl' && document.documentElement.scrollWidth<=innerWidth"),true);
         assert.equal(await evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bg').trim()"),'#10141d');
         use('guest');
+        // Real HTTP middleware, with the unlocked guest's exact cookies but
+        // cross-site fetch metadata and no CSRF token. Never print cookies.
+        const {cookies}=await send('Network.getCookies',{urls:[cfg.origin+publicPath]},sessionId);
+        assert.ok(cookies.length);
+        const cookieHeader=cookies.map(c=>c.name+'='+c.value).join('; ');
+        for(const action of ['prepare','download']){
+            const blocked=await fetch(cfg.origin+publicPath+'/files/'+sourceId+'/'+action,{
+                method:'POST',redirect:'manual',headers:{Cookie:cookieHeader,Origin:'https://cross-site.invalid','Sec-Fetch-Site':'cross-site',Accept:'application/json','Content-Type':'application/json'},
+                body:JSON.stringify({preview:true}),
+            });
+            assert.equal(blocked.status,419);
+            assert.match(blocked.headers.get('cache-control'),/no-store/);
+            await blocked.body?.cancel();
+        }
+        console.log('PASS cross-site HTTP forgery attempts denied even with unlocked guest cookies');
         await click('Preview');
         await waitFor("!!document.querySelector('[data-prepared-submit]')");
         assert.equal(await evaluate("document.querySelector('#remaining-transfers').textContent.trim()"),'1');

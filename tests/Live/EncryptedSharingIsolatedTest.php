@@ -3,6 +3,7 @@
 namespace Tests\Live;
 
 use Amp\DeferredFuture;
+use Amp\Http\Server\Request;
 use Amp\TimeoutCancellation;
 use Amp\TimeoutException;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
@@ -15,6 +16,7 @@ use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\PipelinedUploadSpool;
+use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Identity\Models\User;
 use App\Domains\Identity\Services\OfflineScope;
 use App\Domains\Telegram\Contracts\PersonalTelegramSessionClient;
@@ -33,6 +35,8 @@ use App\Domains\Telegram\Runtime\PersonalSessionFence;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
+use App\Domains\Telegram\Runtime\TelegramDownloadStreamRequestHandler;
+use App\Domains\Telegram\Runtime\TelegramDownloadStreamToken;
 use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\WorkerHealth;
@@ -45,6 +49,7 @@ use danog\MadelineProto\Ipc\Client;
 use danog\MadelineProto\MTProto\SpecialMethodType;
 use danog\MadelineProto\Stream\MTProtoTransport\AbridgedStream;
 use danog\MadelineProto\Stream\Proxy\SocksProxy;
+use GuzzleHttp\Psr7\Uri;
 use Illuminate\Foundation\Application;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Carbon;
@@ -2192,8 +2197,42 @@ class EncryptedSharingIsolatedTest extends TestCase
         foreach ([$source, $copy] as $file) {
             $this->assertSame(64 + $plaintextSize + max(1, (int) ceil($plaintextSize / 1048576)) * 16, $file->size);
         }
+        if (getenv('ROXI_QA_DIRECT_STREAM') === '1') {
+            $this->assertLiveDirectStream($copy);
+        }
         config(['encrypted-sharing.test_candidate' => false]);
         $this->getJson('/encrypted-grants')->assertNotFound();
+    }
+
+    private function assertLiveDirectStream(File $file): void
+    {
+        $operation = FileOperation::query()->where('file_id', $file->id)->where('operation', 'download')
+            ->where('status', 'completed')->sole();
+        $expected = Storage::disk('local')->get($operation->metadata['downloaded_path']);
+        $this->assertSame($file->checksum, hash('sha256', $expected));
+        $manifest = app(PreparedDownloadIntegrity::class)->manifest($file);
+        $this->assertSame($file->checksum, $manifest['sha256']);
+        $this->assertCount(3, $manifest['blocks']);
+        $handler = new TelegramDownloadStreamRequestHandler(app(StorageManager::class));
+        $block = PreparedDownloadIntegrity::BLOCK_BYTES;
+        foreach ([[null, 0, $file->size - 1], ['bytes=7-17', 7, 17], ['bytes='.($block - 7).'-'.($block + 7), $block - 7, $block + 7], ['bytes=-9', $file->size - 9, $file->size - 1]] as [$range,$start,$end]) {
+            $expires = time() + 60;
+            $request = new Request(\Mockery::mock(\Amp\Http\Server\Driver\Client::class), 'GET',
+                new Uri('http://127.0.0.1/files/'.$file->id.'/content'), [
+                    'X-Roxi-Download-User' => (string) $file->user_id,
+                    'X-Roxi-Download-Expires' => (string) $expires,
+                    'X-Roxi-Download-Capability' => TelegramDownloadStreamToken::create($file->id, $file->user_id, $expires),
+                    ...($range === null ? [] : ['Range' => $range]),
+                ]);
+            $response = $handler->handleRequest($request);
+            $this->assertSame($range === null ? 200 : 206, $response->getStatus());
+            $this->assertSame((string) ($end - $start + 1), $response->getHeader('content-length'));
+            if ($range !== null) {
+                $this->assertSame("bytes {$start}-{$end}/{$file->size}", $response->getHeader('content-range'));
+            }
+            $this->assertSame(substr($expected, $start, $end - $start + 1), \Amp\ByteStream\buffer($response->getBody()));
+        }
+        fwrite(STDERR, "PASS verified full, prefix, cross-block and suffix ranges against live Telegram ciphertext.\n");
     }
 
     /** Deliver only the same operation at its real scheduled retry time. */

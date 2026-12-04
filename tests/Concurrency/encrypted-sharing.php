@@ -37,6 +37,7 @@ use App\Domains\Media\Data\UpdateMediaLibraryData;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Artisan;
@@ -166,6 +167,11 @@ function runOperation(array $job): array
         }
         if ($job['kind'] === 'plain-share-transfer') {
             $request = Request::create('/', 'POST');
+            if ($job['mode'] === 'prepare') {
+                app(AccessFileShare::class)->prepare($job['token'], $request, $job['file'], false);
+
+                return ['status' => 202];
+            }
             if ($job['mode'] === 'copy') {
                 $request->setUserResolver(fn () => User::findOrFail($job['recipient']));
                 if (isset($job['max_bytes'])) {
@@ -256,6 +262,8 @@ function runOperation(array $job): array
         return ['status' => 422];
     } catch (ValidationException $e) {
         return ['status' => 422];
+    } catch (ModelNotFoundException $e) {
+        return ['status' => 404];
     } catch (HttpExceptionInterface $e) {
         return ['status' => $e->getStatusCode()];
     }
@@ -378,6 +386,33 @@ check((int) DB::table('file_shares')->where('id', $plainShare['id'])->value('dow
     && DB::table('file_share_events')->where('file_share_id', $plainShare['id'])->whereIn('event', ['preview', 'download', 'save_requested'])->count() === 1,
     'Plain share permit or audit count differs.');
 pass('plain share last permit: preview, download and accepted copy race atomically, one charge and audit');
+
+$prepareFile = File::factory()->uploaded()->create(['user_id' => $plainOwner->id, 'telegram_connection_id' => $plainSource->id,
+    'telegram_account_id' => $plainSource->telegram_account_id, 'name' => 'prepare-race.txt', 'mime_type' => 'text/plain', 'size' => 7]);
+$prepareShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData([
+    'name' => 'prepare race', 'audience' => 'link', 'permission' => 'downloader', 'kind' => 'files', 'file_ids' => [$prepareFile->id],
+]));
+$prepareJob = [...$plainJob, 'mode' => 'prepare', 'token' => basename($prepareShare['url']), 'file' => $prepareFile->id];
+check(race([$prepareJob], function () use ($plainOwner, $prepareShare): void {
+    User::query()->whereKey($plainOwner->id)->lockForUpdate()->first();
+    DB::table('file_shares')->where('id', $prepareShare['id'])->update(['revoked_at' => now()]);
+}) === [404], 'Revoked public share admitted preparation.');
+check(FileOperation::query()->where('file_id', $prepareFile->id)->count() === 0, 'Revoked share reserved a download.');
+pass('plain share: committed revocation fences waiting preparation before quota reservation');
+
+$folderRoot = Directory::factory()->create(['user_id' => $plainOwner->id, 'name' => 'Prepare root']);
+$folderChild = Directory::factory()->forParent($folderRoot)->create(['name' => 'Prepare child']);
+$prepareFile->update(['directory_id' => $folderChild->id]);
+$folderShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData([
+    'name' => 'prepare folder race', 'audience' => 'link', 'permission' => 'downloader', 'kind' => 'folder', 'directory_id' => $folderRoot->id,
+]));
+$folderJob = [...$prepareJob, 'token' => basename($folderShare['url'])];
+check(race([$folderJob], function () use ($plainOwner, $prepareFile): void {
+    User::query()->whereKey($plainOwner->id)->lockForUpdate()->first();
+    $prepareFile->update(['directory_id' => null]);
+}) === [404], 'Moved file admitted preparation outside share root.');
+check(FileOperation::query()->where('file_id', $prepareFile->id)->count() === 0, 'Moved file reserved a download.');
+pass('plain share: committed move outside folder fences waiting preparation');
 
 // A dedicated recipient avoids assumptions about the winning operation above.
 $copyRecipient = User::factory()->create();

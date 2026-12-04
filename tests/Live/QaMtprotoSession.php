@@ -11,6 +11,7 @@ use App\Domains\Telegram\Services\TelegramProxyProbeTransport;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\API;
 use danog\MadelineProto\Ipc\Client;
+use danog\MadelineProto\Ipc\Wrapper;
 use danog\MadelineProto\Logger;
 use danog\MadelineProto\Settings;
 use danog\MadelineProto\Settings\Connection;
@@ -533,6 +534,43 @@ final class QaMtprotoSession implements QaMtprotoClient
             return;
         }
         MadelineProtoIpcTransfer::forApi($this->api)->download($media, $path, new MadelineProtoTransferDeadline($this->attemptSeconds));
+    }
+
+    /** QA-only actual remote range RPC through the dedicated IPC session. End is exclusive. */
+    public function downloadRange(array $media, int $start, int $end): string
+    {
+        if (getenv('ROXI_QA_DIRECT_STREAM') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'live'
+            || getenv('APP_ENV') !== 'testing' || $start < 0 || $end <= $start
+            || $end - $start > QaMtprotoRuntime::MAX_FIXTURE_BYTES
+            || ! $this->api->isIpc() || $this->api->getSessionName() !== $this->root.'/session') {
+            throw new RuntimeException('Unexpected direct range QA request.');
+        }
+        $client = Client::giveInstanceBySession($this->api->getSessionName());
+        if (! $client instanceof Client) {
+            throw new RuntimeException('Missing dedicated QA IPC client.');
+        }
+        $bytes = '';
+        $read = static function (string $chunk, int $offset) use (&$bytes, $start, $end): int {
+            if ($offset !== $start + strlen($bytes) || strlen($chunk) > $end - $offset) {
+                throw new RuntimeException('Unexpected QA remote range bytes.');
+            }
+            $bytes .= $chunk;
+
+            return strlen($chunk);
+        };
+        $deadline = new MadelineProtoTransferDeadline($this->attemptSeconds);
+        $parameters = [$media, &$read, null, false, $start, $end, 512 * 1024, $deadline];
+        $wrapper = Wrapper::create($parameters, $client->getSession(), $client->getLogger());
+        $wrapper->wrap($read, false);
+        async(fn () => $client->__call('downloadToCallable', $wrapper))->ignore()
+            ->await(new TimeoutCancellation($deadline->remainingSeconds() + 5));
+        $deadline->throwIfRequested();
+        if (strlen($bytes) !== $end - $start) {
+            throw new RuntimeException('Incomplete QA remote range.');
+        }
+        fwrite(STDERR, "QA real Telegram range: offset={$start}, bytes=".strlen($bytes)."\n");
+
+        return $bytes;
     }
 
     /** Diagnostic only: the pinned QA proxy, never a production profile. */

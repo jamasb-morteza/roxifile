@@ -39,7 +39,8 @@ class TelegramDownloadStreamRequestHandler implements RequestHandler
             return new Response(HttpStatus::UNAUTHORIZED);
         }
 
-        $file = File::query()->with('connection')->where('user_id', $userId)->find($fileId);
+        $file = File::query()->with('connection')->where('user_id', $userId)
+            ->whereHas('user', fn ($query) => $query->whereNull('deletion_requested_at'))->find($fileId);
         if ($file === null || $file->status !== FileStatus::Uploaded) {
             return new Response(HttpStatus::NOT_FOUND);
         }

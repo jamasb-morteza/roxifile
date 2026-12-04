@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Files;
 
+use App\Domains\Files\Actions\AccessFileShare;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
@@ -16,6 +17,7 @@ use App\Http\Middleware\HandleInertiaRequests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Middleware\ThrottleRequests;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Inertia\Testing\AssertableInertia;
@@ -310,6 +312,42 @@ class FileSharingTest extends TestCase
         $this->getJson($path.'/status')->assertNotFound();
         $this->postJson($path.'/download')->assertNotFound();
         $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 1]);
+        Queue::assertNothingPushed();
+    }
+
+    public function test_public_share_errors_are_protected_and_unexpected_failures_are_redacted(): void
+    {
+        $url = '/s/'.str_repeat('f', 64);
+        $this->get($url)->assertNotFound()->assertHeader('Cache-Control', 'no-store, private')
+            ->assertHeader('Referrer-Policy', 'no-referrer')->assertHeader('X-Robots-Tag', 'noindex, nofollow')
+            ->assertHeader('X-Frame-Options', 'DENY');
+        $this->getJson($url.'/files/1/status')->assertNotFound()->assertHeader('Cache-Control', 'no-store, private');
+    }
+
+    public function test_public_share_debug_failure_does_not_disclose_sensitive_exception(): void
+    {
+        config(['app.debug' => true]);
+        $this->mock(AccessFileShare::class)->shouldReceive('resolve')->once()
+            ->andThrow(new \RuntimeException('private-share-fixture-secret'));
+        Log::spy();
+        $this->get('/s/'.str_repeat('f', 64))->assertStatus(500)
+            ->assertSeeText('Sharing operation failed.')->assertDontSee('private-share-fixture-secret')
+            ->assertHeader('Cache-Control', 'no-store, private');
+        Log::shouldHaveReceived('error')->once()
+            ->with('Sharing operation failed.', ['exception_type' => \RuntimeException::class]);
+    }
+
+    public function test_deleting_owner_share_cannot_prepare_or_download(): void
+    {
+        $owner = User::factory()->create();
+        $file = $this->file($owner);
+        $share = $this->actingAs($owner)->postJson('/shares', $this->payload($file))->assertCreated()->json('share');
+        $this->guest();
+        $owner->forceFill(['deletion_requested_at' => now()])->save();
+        Queue::fake([TelegramOperationJob::class]);
+        $this->get($share['url'])->assertNotFound();
+        $this->postJson($share['url'].'/files/'.$file->id.'/prepare')->assertNotFound();
+        $this->postJson($share['url'].'/files/'.$file->id.'/download')->assertNotFound();
         Queue::assertNothingPushed();
     }
 

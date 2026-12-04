@@ -9,6 +9,7 @@ use Amp\Http\Server\Response;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Services\PreparedDownloadIntegrity;
+use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Drivers\RoxiTelegramStorageDriver;
 use App\Domains\Telegram\Runtime\TelegramDownloadStreamRequestHandler;
 use App\Domains\Telegram\Runtime\TelegramDownloadStreamToken;
@@ -38,6 +39,33 @@ class TelegramDownloadStreamRangeTest extends TestCase
         $response = (new TelegramDownloadStreamRequestHandler($storageManager))->handleRequest($request);
 
         $this->assertSame(401, $response->getStatus());
+    }
+
+    public function test_worker_capabilities_are_bound_to_owner_and_file_and_recheck_current_access(): void
+    {
+        $file = File::factory()->uploaded()->create(['size' => 10]);
+        $other = File::factory()->uploaded()->create(['user_id' => $file->user_id, 'size' => 10]);
+        $foreign = User::factory()->create();
+        $storage = Mockery::mock(StorageManager::class);
+        $storage->shouldNotReceive('for');
+        $handler = new TelegramDownloadStreamRequestHandler($storage);
+        $expires = time() + TelegramDownloadStreamToken::TTL_SECONDS;
+        $token = TelegramDownloadStreamToken::create($file->id, $file->user_id, $expires);
+        $request = static fn (int $id, int $user, string $capability): Request => new Request(
+            Mockery::mock(Client::class), 'GET', new Uri("http://127.0.0.1/files/{$id}/content"), [
+                'X-Roxi-Download-User' => (string) $user,
+                'X-Roxi-Download-Expires' => (string) $expires,
+                'X-Roxi-Download-Capability' => $capability,
+            ]);
+        $this->assertSame(401, $handler->handleRequest($request($other->id, $file->user_id, $token))->getStatus());
+        $this->assertSame(401, $handler->handleRequest($request($file->id, $foreign->id, $token))->getStatus());
+        $this->assertSame(401, $handler->handleRequest($request($file->id, $file->user_id, str_repeat('0', 64)))->getStatus());
+        $this->assertSame(404, $handler->handleRequest($request($file->id, $foreign->id, TelegramDownloadStreamToken::create($file->id, $foreign->id, $expires)))->getStatus());
+        $file->user->forceFill(['deletion_requested_at' => now()])->save();
+        $this->assertSame(404, $handler->handleRequest($request($file->id, $file->user_id, $token))->getStatus());
+        $file->user->forceFill(['deletion_requested_at' => null])->save();
+        $file->delete();
+        $this->assertSame(404, $handler->handleRequest($request($file->id, $file->user_id, $token))->getStatus());
     }
 
     public function test_worker_rejects_a_file_above_the_mtproto_limit(): void

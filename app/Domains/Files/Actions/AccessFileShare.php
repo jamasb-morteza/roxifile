@@ -34,6 +34,7 @@ class AccessFileShare
     private function active(?object $share): object
     {
         abort_if($share === null || $share->revoked_at !== null || ($share->expires_at !== null && now()->gte(Carbon::parse($share->expires_at))), 404);
+        abort_unless(User::query()->whereKey($share->user_id)->whereNull('deletion_requested_at')->exists(), 404);
         if ($share->kind === 'folder') {
             $this->root($share);
         }
@@ -154,15 +155,20 @@ class AccessFileShare
 
     public function prepare(string $token, Request $request, int $id, bool $preview): void
     {
-        $share = $this->resolve($token);
-        abort_unless($this->authorized($share, $request), 403);
-        $file = $this->file($share, $id);
-        $this->assertTransfer($share, $file, $preview);
-        try {
-            $this->downloads->handle($file);
-        } catch (\InvalidArgumentException $exception) {
-            throw ValidationException::withMessages(['file' => __('This file could not be prepared. Try again later.')]);
-        }
+        $initial = $this->resolve($token);
+        DB::transaction(function () use ($token, $request, $id, $preview, $initial): void {
+            $owner = User::query()->whereKey($initial->user_id)->lockForUpdate()->firstOrFail();
+            abort_if($owner->deletion_requested_at !== null, 404);
+            $share = $this->resolve($token, true);
+            abort_unless($this->authorized($share, $request), 403);
+            $file = $this->file($share, $id, true);
+            $this->assertTransfer($share, $file, $preview);
+            try {
+                $this->downloads->handle($file, deferDispatch: true);
+            } catch (\InvalidArgumentException $exception) {
+                throw ValidationException::withMessages(['file' => __('This file could not be prepared. Try again later.')]);
+            }
+        });
     }
 
     public function download(string $token, Request $request, int $id, bool $preview): BinaryFileResponse
