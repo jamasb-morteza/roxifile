@@ -8,6 +8,7 @@ use Amp\Http\Server\RequestHandler;
 use Amp\Http\Server\Response;
 use App\Domains\Files\Enums\FileStatus;
 use App\Domains\Files\Models\File;
+use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Telegram\Contracts\TelegramDownloadStreamDriver;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\StorageManager;
@@ -60,13 +61,16 @@ class TelegramDownloadStreamRequestHandler implements RequestHandler
         if ($range instanceof Response) {
             return $range;
         }
-        if ($range !== null) {
-            $request = clone $request;
-            $request->setHeader('range', $range);
+        // Whole-file SHA-256 cannot authenticate an arbitrary range. A first
+        // prepared download establishes the block manifest; clients already
+        // support the 501 prepared-download fallback.
+        $manifest = app(PreparedDownloadIntegrity::class)->manifest($file);
+        if ($manifest === null) {
+            return new Response(HttpStatus::NOT_IMPLEMENTED);
         }
 
         try {
-            return $driver->streamDownloadResponse($file, $request);
+            return app(VerifiedDownloadStream::class)->handle($driver, $file, $request, $range, $manifest);
         } catch (Throwable) {
             return new Response(HttpStatus::BAD_GATEWAY);
         }

@@ -6,8 +6,12 @@ use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Identity\Models\User;
+use App\Domains\Telegram\Contracts\TelegramStorageDriver;
+use App\Domains\Telegram\Drivers\FakeTelegramStorageDriver;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
+use App\Domains\Telegram\StorageManager;
 use App\Http\Middleware\HandleInertiaRequests;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Middleware\ThrottleRequests;
@@ -46,6 +50,7 @@ class FileSharingTest extends TestCase
     {
         $path = 'telegram-download/share-test-'.$file->id;
         Storage::disk('local')->put($path, 'content');
+        $file->update(['checksum' => hash('sha256', 'content')]);
         FileOperation::factory()->create([
             'user_id' => $file->user_id, 'file_id' => $file->id, 'operation' => 'download', 'status' => 'completed',
             'metadata' => ['downloaded_path' => $path, 'expires_at' => now()->addMinutes(15)->toIso8601String()],
@@ -234,6 +239,54 @@ class FileSharingTest extends TestCase
         $this->postJson($url.'/files/'.$first->id.'/download')->assertConflict();
         $this->assertDatabaseHas('file_shares', ['download_count' => 0]);
         $this->get('/files/'.$first->id.'/download')->assertRedirect(route('login'));
+    }
+
+    public function test_corrupt_prepared_download_retries_without_delivery_and_keeps_original_checksum(): void
+    {
+        $owner = User::factory()->create();
+        $bytes = 'correct';
+        $file = $this->file($owner, ['mime_type' => 'text/plain', 'checksum' => hash('sha256', $bytes)]);
+        $driver = new FakeTelegramStorageDriver;
+        $driver->contents[$file->telegram_message_id] = 'damaged';
+        $this->app->bind(StorageManager::class, fn () => new class($driver) extends StorageManager
+        {
+            public function __construct(private readonly FakeTelegramStorageDriver $driver) {}
+
+            public function for(TelegramConnection $connection): TelegramStorageDriver
+            {
+                return $this->driver;
+            }
+        });
+        Queue::fake([TelegramOperationJob::class]);
+        $share = $this->actingAs($owner)->postJson('/shares', $this->payload($file, ['download_limit' => 1]))->assertCreated()->json('share');
+        $this->guest();
+        $path = $share['url'].'/files/'.$file->id;
+
+        $this->postJson($path.'/prepare')->assertAccepted();
+        $operation = FileOperation::query()->where('file_id', $file->id)->where('operation', 'download')->sole();
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+        $operation->refresh();
+        $this->assertSame('retrying', $operation->status->value);
+        $this->assertStringContainsString('[download_integrity]', $operation->error);
+        $this->assertArrayNotHasKey('downloaded_path', $operation->metadata);
+        $this->assertSame([], Storage::disk('local')->files('telegram-download'));
+        $this->getJson($path.'/status')->assertExactJson(['ready' => false, 'status' => 'retrying']);
+        $this->postJson($path.'/download')->assertConflict();
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 1]);
+        $this->postJson($path.'/prepare')->assertAccepted();
+        $this->assertDatabaseCount('file_operations', 1);
+
+        $driver->contents[$file->telegram_message_id] = $bytes;
+        $this->travelTo($operation->available_at);
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+
+        $this->assertSame(2, $operation->refresh()->attempts);
+        $this->assertSame('completed', $operation->status->value);
+        $this->assertSame(hash('sha256', $bytes), $file->refresh()->checksum);
+        $this->getJson($path.'/status')->assertExactJson(['ready' => true, 'status' => 'completed']);
+        $this->assertSame($bytes, $this->post($path.'/download')->assertOk()->streamedContent());
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 0]);
+        Queue::assertPushed(TelegramOperationJob::class, 2);
     }
 
     public function test_expired_cache_and_disabled_connection_prevent_delivery_without_charging(): void

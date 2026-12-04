@@ -19,7 +19,7 @@ class DownloadFileController
     {
         $this->authorize('view', $file);
         $request->validate(['operation_id' => ['nullable', 'integer'], 'inline' => ['nullable', 'boolean']]);
-        $operation = $action->prepared($file, $request->integer('operation_id') ?: null);
+        $operation = $action->prepared($file, $request->integer('operation_id') ?: null, verifyContent: true);
         abort_if($operation === null || $operation->status !== FileOperationStatus::Completed, 409, 'Prepare this download first.');
         abort_unless($action->isReady($operation), 410, 'This download expired. Prepare it again.');
 

@@ -7,6 +7,7 @@ use App\Domains\Files\Enums\FileOperationType;
 use App\Domains\Files\Enums\FileStatus;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use Illuminate\Support\Facades\DB;
@@ -14,7 +15,7 @@ use Illuminate\Support\Facades\Storage;
 
 class DownloadFile
 {
-    public function __construct(private readonly EnsureStorageCapacity $capacity) {}
+    public function __construct(private readonly EnsureStorageCapacity $capacity, private readonly PreparedDownloadIntegrity $integrity) {}
 
     public function handle(File $file, bool $deferDispatch = false): FileOperation
     {
@@ -26,12 +27,26 @@ class DownloadFile
             }
 
             $existing = FileOperation::query()->where('file_id', $file->id)
-                ->where('operation', FileOperationType::Download)->latest('id')->first();
+                ->where('operation', FileOperationType::Download)->latest('id')->lockForUpdate()->first();
             if ($existing !== null && in_array($existing->status, [FileOperationStatus::Pending, FileOperationStatus::Downloading, FileOperationStatus::Retrying], true)) {
                 return $existing;
             }
-            if ($existing !== null && $this->isReady($existing)) {
+            if ($existing !== null && ($proof = $this->verifyCache($existing)) !== null) {
+                $existing->update(['metadata' => [...$existing->metadata, ...$proof]]);
+
                 return $existing;
+            }
+            // Release a stale cache reservation before admitting its replacement.
+            if ($existing?->status === FileOperationStatus::Completed) {
+                $path = $existing->metadata['downloaded_path'] ?? null;
+                if (is_string($path) && preg_match('~^telegram-download/[A-Za-z0-9_-]+$~D', $path)) {
+                    if (! Storage::disk('local')->delete($path)) {
+                        throw new \RuntimeException('Stale download cache could not be removed.');
+                    }
+                }
+                $existing->update(['reserved_temp_bytes' => 0, 'metadata' => [
+                    ...$existing->metadata, 'downloaded_path' => null, 'integrity_cache' => null,
+                ]]);
             }
 
             $this->capacity->handle($file->user, temporaryBytes: $file->size);
@@ -58,17 +73,24 @@ class DownloadFile
         return $operation->refresh();
     }
 
-    public function prepared(File $file, ?int $operationId): ?FileOperation
+    public function prepared(File $file, ?int $operationId, bool $verifyContent = false): ?FileOperation
     {
-        return DB::transaction(function () use ($file, $operationId): ?FileOperation {
+        return DB::transaction(function () use ($file, $operationId, $verifyContent): ?FileOperation {
             $operation = FileOperation::query()->where('user_id', $file->user_id)->where('file_id', $file->id)
                 ->where('operation', FileOperationType::Download)
                 ->when($operationId !== null, fn ($query) => $query->whereKey($operationId))
                 ->latest('id')->lockForUpdate()->first();
-            if ($operation !== null && $this->isReady($operation)) {
-                $operation->forceFill(['metadata' => array_merge($operation->metadata ?? [], [
-                    'expires_at' => now()->addMinutes(15)->toIso8601String(),
-                ])])->save();
+            if ($operation !== null) {
+                if (($proof = $this->verifyCache($operation, $verifyContent)) !== null) {
+                    $operation->update(['metadata' => [
+                        ...$operation->metadata, ...$proof,
+                        'expires_at' => now()->addMinutes(15)->toIso8601String(),
+                    ]]);
+                } elseif (isset($operation->metadata['integrity_cache'])) {
+                    // A forced content check must not fall through to a stale
+                    // fingerprint when the caller checks readiness again.
+                    $operation->update(['metadata' => [...$operation->metadata, 'integrity_cache' => null]]);
+                }
             }
 
             return $operation;
@@ -77,10 +99,50 @@ class DownloadFile
 
     public function isReady(FileOperation $operation): bool
     {
+        return $this->verifyCache($operation) !== null;
+    }
+
+    /** @return array<string, mixed>|null */
+    private function verifyCache(FileOperation $operation, bool $verifyContent = false): ?array
+    {
         $path = $operation->metadata['downloaded_path'] ?? null;
         $expires = $operation->metadata['expires_at'] ?? null;
 
-        return $operation->status === FileOperationStatus::Completed && is_string($path)
-            && is_string($expires) && now()->lt($expires) && Storage::disk('local')->exists($path);
+        if ($operation->status !== FileOperationStatus::Completed || ! is_string($path)
+            || ! preg_match('~^telegram-download/[A-Za-z0-9_-]+$~D', $path)
+            || ! is_string($expires) || ! now()->lt($expires) || $operation->file === null) {
+            return null;
+        }
+        $file = $operation->file;
+        $absolute = Storage::disk('local')->path($path);
+        $fingerprint = $this->integrity->fingerprint($file, $absolute);
+        if ($fingerprint === null) {
+            return null;
+        }
+        $stable = max($fingerprint['mtime'], $fingerprint['ctime']) < time();
+        // Fingerprints only accelerate status checks, not delivery. JSONB
+        // does not preserve key order, so compare values rather than order.
+        if (! $verifyContent && $stable
+            && ($operation->metadata['integrity_cache'] ?? null) == $fingerprint
+            && ($operation->metadata['integrity_source'] ?? null) === $fingerprint['source']) {
+            return ['integrity_cache' => $fingerprint];
+        }
+
+        // Old caches with no checksum or remote observation are not a trust root.
+        $baseline = $this->integrity->manifest($file);
+        if ($file->checksum === null && $baseline === null) {
+            return null;
+        }
+        try {
+            $manifest = $this->integrity->assertValid($file, $absolute, $baseline);
+        } catch (\RuntimeException) {
+            return null;
+        }
+        if ($this->integrity->fingerprint($file, $absolute) !== $fingerprint) {
+            return null;
+        }
+
+        return ['integrity_cache' => $stable ? $fingerprint : null, 'integrity_source' => $manifest['source'],
+            ...($baseline === null ? ['integrity_manifest' => $manifest] : [])];
     }
 }

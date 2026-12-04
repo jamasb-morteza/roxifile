@@ -6,6 +6,7 @@ use Amp\CancelledException;
 use Amp\TimeoutException;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramConnection;
@@ -75,6 +76,10 @@ class RoxiStorageRoundtripTest extends TestCase
         $this->assertSame(901, $file->telegram_message_id);
         $this->assertSame($chatId, $file->telegram_chat_id);
         $this->assertSame(hash('sha256', $bytes), $file->checksum);
+        $manifest = app(PreparedDownloadIntegrity::class)->manifest($file);
+        $this->assertSame('upload', $manifest['origin']);
+        $this->assertSame([hash('sha256', $bytes)], $manifest['blocks']);
+        $this->assertSame(1, FileOperation::query()->where('file_id', $file->id)->count());
         $this->postJson('/files/'.$file->id.'/prepare-download')->assertAccepted();
         $download = $this->get('/files/'.$file->id.'/download')->assertOk();
         $this->assertSame($bytes, $download->streamedContent());

@@ -59,6 +59,7 @@ class SharedPlaylistTest extends TestCase
     {
         $path = 'telegram-download/shared-track-'.$file->id;
         Storage::disk('local')->put($path, 'content');
+        $file->update(['checksum' => hash('sha256', 'content')]);
         FileOperation::factory()->create([
             'user_id' => $file->user_id, 'file_id' => $file->id, 'operation' => 'download', 'status' => 'completed',
             'metadata' => ['downloaded_path' => $path, 'expires_at' => now()->addMinutes(15)->toIso8601String()],

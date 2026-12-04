@@ -175,7 +175,7 @@ class AccessFileShare
             abort_unless($this->authorized($share, $request), 403);
             $file = $this->file($share, $id, true);
             $this->assertTransfer($share, $file, $preview);
-            $operation = $this->downloads->prepared($file, null);
+            $operation = $this->downloads->prepared($file, null, verifyContent: true);
             abort_if($operation === null || $operation->status !== FileOperationStatus::Completed, 409, 'Prepare this download first.');
             abort_unless($this->downloads->isReady($operation), 410);
             $response = response()->file($this->storage->fullPath($operation->metadata['downloaded_path']), [

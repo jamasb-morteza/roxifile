@@ -6,6 +6,7 @@ use Amp\CancelledException;
 use Amp\Ipc\Sync\ChannelException;
 use Amp\Socket\ConnectException;
 use Amp\TimeoutException;
+use App\Domains\Files\Services\DownloadIntegrityException;
 use App\Domains\Telegram\Data\RetryDecision;
 use danog\MadelineProto\NothingInTheSocketException;
 use danog\MadelineProto\RPCError\RateLimitError;
@@ -29,6 +30,10 @@ class ErrorClassifier
     {
         if ($e instanceof UncaughtThrowable && $e->getPrevious() !== null) {
             return self::classify($e->getPrevious());
+        }
+
+        if ($e instanceof DownloadIntegrityException) {
+            return new RetryDecision(retryable: true, delaySeconds: 5, kind: 'download_integrity');
         }
 
         if ($e instanceof MediaDcPinConflict) {

@@ -16,7 +16,7 @@ use App\Domains\Files\Events\FileUploadProgress;
 use App\Domains\Files\Events\FileUploadStarted;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
-use App\Domains\Files\Services\EncryptedFileFormat;
+use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Media\Data\SharedChatCopySource;
 use App\Domains\Telegram\Actions\DownloadSharedChatTrack;
 use App\Domains\Telegram\Data\TelegramUploadResult;
@@ -44,7 +44,7 @@ class TelegramOperationProcessor
         private readonly WorkerHealth $health,
         private readonly OperationLease $lease,
         private readonly TelegramUploadStreamBridge $uploadStreams,
-        private readonly EncryptedFileFormat $encryptedFormat,
+        private readonly PreparedDownloadIntegrity $downloadIntegrity,
     ) {}
 
     /**
@@ -233,12 +233,15 @@ class TelegramOperationProcessor
                 'telegram_file_id' => $result->telegramFileId ?? $file->telegram_file_id,
             ])->save();
 
+            $metadata = $operation->metadata ?? [];
+            $manifest = $this->downloadIntegrity->fromUploadedBlocks($file, $metadata['upload_integrity_blocks'] ?? null);
+            unset($metadata['upload_integrity_blocks']);
             $operation->forceFill([
                 'status' => FileOperationStatus::Completed,
                 'progress' => 100,
                 'error' => null,
                 'completed_at' => Carbon::now(),
-                'metadata' => array_merge($operation->metadata ?? [], ['temp_path' => null]),
+                'metadata' => array_merge($metadata, ['temp_path' => null], $manifest === null ? [] : ['integrity_manifest' => $manifest]),
                 'reserved_temp_bytes' => 0,
             ])->save();
 
@@ -290,15 +293,17 @@ class TelegramOperationProcessor
                 $file,
                 Storage::disk('local')->path($destination),
             );
-            $this->encryptedFormat->assertPreparedCiphertext($file, Storage::disk('local')->path($destination));
-            $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($destination): void {
+            $absolute = Storage::disk('local')->path($destination);
+            $baseline = $this->downloadIntegrity->manifest($file);
+            $manifest = $this->downloadIntegrity->assertValid($file, $absolute, $baseline);
+            $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($destination, $manifest, $baseline): void {
                 if (! empty($current->metadata['cancel_requested_at'])) {
                     throw new \DomainException('Transfer cancellation requested.');
                 }
                 $current->forceFill([
                     'status' => FileOperationStatus::Completed, 'progress' => 100, 'error' => null,
                     'completed_at' => Carbon::now(),
-                    'metadata' => array_merge($current->metadata ?? [], ['downloaded_path' => $destination, 'expires_at' => now()->addMinutes(15)->toIso8601String()]),
+                    'metadata' => array_merge($current->metadata ?? [], ['downloaded_path' => $destination, 'expires_at' => now()->addMinutes(15)->toIso8601String(), 'integrity_cache' => null, 'integrity_source' => $manifest['source'], ...($baseline === null ? ['integrity_manifest' => $manifest] : [])]),
                 ])->save();
             });
         } catch (Throwable $e) {

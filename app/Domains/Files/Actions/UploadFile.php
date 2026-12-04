@@ -12,6 +12,7 @@ use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Services\EncryptedFileFormat;
+use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Actions\SendTelegramUploadStream;
 use App\Domains\Telegram\Data\SendTelegramUploadStreamData;
@@ -34,6 +35,7 @@ class UploadFile
         private readonly EncryptedFileFormat $encryptedFormat,
         private readonly SendTelegramUploadStream $sendTelegramUploadStream,
         private readonly TelegramTempStorage $tempStorage,
+        private readonly PreparedDownloadIntegrity $downloadIntegrity,
     ) {}
 
     public function handle(User $user, UploadFileData $data, ?\Closure $authorizeReservation = null, ?\Closure $onReserved = null): FileOperation
@@ -52,10 +54,16 @@ class UploadFile
         $mimeType = $data->encrypted ? 'application/octet-stream' : ($uploaded->getMimeType() ?: 'application/octet-stream');
         $header = $data->encrypted ? $this->encryptedFormat->inspect($uploaded, $data->connection->id) : null;
         $sourcePath = $uploaded->getRealPath();
-        $checksum = is_string($sourcePath) ? hash_file('sha256', $sourcePath) : false;
-        if (! is_string($checksum)) {
+        try {
+            if (! is_string($sourcePath)) {
+                throw new \RuntimeException('Missing upload source.');
+            }
+            $measured = $this->downloadIntegrity->scan($sourcePath);
+        } catch (\RuntimeException) {
             throw new \RuntimeException('The uploaded file could not be checked.');
         }
+        $checksum = $measured['sha256'];
+        $blocks = $measured['size'] === (int) $uploaded->getSize() ? $measured['blocks'] : null;
 
         $retainSource = match (config('telegram.storage.upload_retry_mode', 'encrypted')) {
             'all' => true,
@@ -65,7 +73,7 @@ class UploadFile
         };
         $stagedPath = null;
         try {
-            $operation = DB::transaction(function () use ($user, $data, $uploaded, $mimeType, $checksum, $directory, $header, $authorizeReservation, $onReserved, $retainSource, &$stagedPath): FileOperation {
+            $operation = DB::transaction(function () use ($user, $data, $uploaded, $mimeType, $checksum, $blocks, $directory, $header, $authorizeReservation, $onReserved, $retainSource, &$stagedPath): FileOperation {
                 $size = (int) $uploaded->getSize();
                 $this->capacity->handle($user, $size, $retainSource ? $size : 0);
                 $authorizeReservation?->__invoke();
@@ -124,6 +132,7 @@ class UploadFile
                     'metadata' => [
                         'file_name' => $file->name,
                         'upload_source' => $retainSource ? 'staged' : 'worker_bridge',
+                        'upload_integrity_blocks' => $blocks,
                         ...($retainSource ? ['temp_path' => $stagedPath] : []),
                         'random_id' => random_int(1, PHP_INT_MAX),
                         'original_name' => (string) $uploaded->getClientOriginalName(),

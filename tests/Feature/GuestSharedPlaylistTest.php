@@ -39,6 +39,7 @@ class GuestSharedPlaylistTest extends TestCase
         $entry = DB::table('shared_playlist_entries')->value('id');
         $path = 'telegram-download/guest-test';
         Storage::disk('local')->put($path, 'content');
+        $file->update(['checksum' => hash('sha256', 'content')]);
         FileOperation::factory()->create(['user_id' => $owner->id, 'file_id' => $file->id, 'operation' => 'download', 'status' => 'completed', 'metadata' => ['downloaded_path' => $path, 'expires_at' => now()->addMinutes(15)->toIso8601String()]]);
         $this->postJson($cover, ['cover' => UploadedFile::fake()->image('cover.png', 900, 600)])->assertNoContent();
         $this->get($cover)->assertOk()->assertHeader('Content-Type', 'image/jpeg');

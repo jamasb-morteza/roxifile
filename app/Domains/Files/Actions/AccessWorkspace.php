@@ -334,7 +334,7 @@ class AccessWorkspace
 
                 return ['status' => $operation->status->value];
             }
-            $operation = $this->downloads->prepared($file, null);
+            $operation = $this->downloads->prepared($file, null, verifyContent: $mode !== 'status');
             if ($mode === 'status') {
                 return ['ready' => $operation !== null && $this->downloads->isReady($operation), 'status' => $operation?->status->value];
             }

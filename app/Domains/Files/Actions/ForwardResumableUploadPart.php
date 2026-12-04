@@ -11,6 +11,7 @@ use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\PipelinedUploadSpool;
+use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Files\Services\ResumableForwardCapacity;
 use App\Domains\Files\Services\ResumablePartLedger;
 use App\Domains\Identity\Models\User;
@@ -746,11 +747,17 @@ final class ForwardResumableUploadPart
         ]);
         $file->uuid = $upload->id;
         $file->save();
+        // The publication checkpoint already verifies each source part and
+        // full SHA-256 before sending. Reuse those exact aligned hashes.
+        $manifest = $upload->telegram_source_digests === $upload->telegram_part_digests
+            ? app(PreparedDownloadIntegrity::class)->fromUploadedBlocks($file, $upload->telegram_source_digests)
+            : null;
         $operation = new FileOperation(['file_id' => $file->id, 'telegram_account_id' => $upload->telegram_account_id,
             'telegram_connection_id' => $upload->telegram_connection_id, 'operation' => FileOperationType::Upload,
             'status' => FileOperationStatus::Completed, 'progress' => 100, 'reserved_temp_bytes' => 0,
             'metadata' => ['upload_source' => 'native_tus', 'random_id' => $upload->publication_random_id,
-                'upload_result' => ['message_id' => $messageId, 'media_id' => null, 'file_id' => null]],
+                'upload_result' => ['message_id' => $messageId, 'media_id' => null, 'file_id' => null],
+                ...($manifest === null ? [] : ['integrity_manifest' => $manifest])],
             'completed_at' => now()]);
         $operation->user_id = $upload->user_id;
         $operation->save();

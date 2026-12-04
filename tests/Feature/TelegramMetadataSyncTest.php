@@ -198,6 +198,7 @@ class TelegramMetadataSyncTest extends TestCase
         $this->assertSame('Persist despite outage', $file->fresh()->description);
         $this->assertSame('uploaded', $file->fresh()->status->value);
         Storage::disk('local')->put('telegram-download/ready', 'original stored bytes');
+        $file->update(['size' => strlen('original stored bytes'), 'checksum' => hash('sha256', 'original stored bytes')]);
         $download = FileOperation::factory()->create([
             'user_id' => $file->user_id, 'file_id' => $file->id, 'operation' => 'download', 'status' => 'completed',
             'metadata' => ['downloaded_path' => 'telegram-download/ready', 'expires_at' => now()->addMinutes(15)->toIso8601String()],

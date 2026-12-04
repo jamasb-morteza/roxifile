@@ -101,6 +101,7 @@ class PersonalTelegramStorageDriverTest extends TestCase
         $file = $this->createFile($owner, $account, $connection, [
             'status' => FileStatus::Uploaded,
             'telegram_message_id' => 51001,
+            'size' => strlen('ROXIF001ciphertext'),
         ]);
         $operation = $this->createOperation($file, FileOperationType::Download);
         $client = $this->fakeClient();
@@ -299,6 +300,7 @@ class PersonalTelegramStorageDriverTest extends TestCase
         $file = $this->createFile($owner, $account, $connection, [
             'status' => FileStatus::Uploaded,
             'telegram_message_id' => 51001,
+            'size' => strlen('ROXIF001ciphertext'),
         ]);
         $operation = $this->createOperation($file, FileOperationType::Download);
         $client = $this->fakeClient();

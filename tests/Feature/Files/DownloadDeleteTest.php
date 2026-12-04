@@ -173,11 +173,14 @@ class DownloadDeleteTest extends TestCase
 
     private function storedFile(): File
     {
-        return File::factory()->uploaded()->create([
+        $file = File::factory()->uploaded()->create([
             'user_id' => $this->user->id,
             'telegram_account_id' => $this->connection->telegram_account_id,
             'telegram_connection_id' => $this->connection->id,
         ]);
+        $file->update(['size' => strlen('fake-telegram-content-'.$file->id)]);
+
+        return $file;
     }
 
     private function countCalls(string $method): int

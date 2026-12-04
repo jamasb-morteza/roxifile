@@ -275,6 +275,7 @@ class WorkspaceTest extends TestCase
         $file = $this->file();
         $path = $this->url('/files/'.$file->id);
         Storage::disk('local')->put('telegram-download/workspace-test', 'content');
+        $file->update(['checksum' => hash('sha256', 'content')]);
         FileOperation::factory()->create(['user_id' => $this->owner->id, 'file_id' => $file->id, 'operation' => 'download', 'status' => 'completed',
             'metadata' => ['downloaded_path' => 'telegram-download/workspace-test', 'expires_at' => now()->addMinutes(15)->toIso8601String()]]);
         $this->actingAs($viewer)->postJson($path.'/prepare')->assertForbidden();
@@ -626,6 +627,7 @@ class WorkspaceTest extends TestCase
         $file = $this->file();
         $url = $this->url('/files/'.$file->id);
         Storage::disk('local')->put('telegram-download/expired-workspace', 'content');
+        $file->update(['checksum' => hash('sha256', 'content')]);
         $operation = FileOperation::factory()->create(['user_id' => $this->owner->id, 'file_id' => $file->id,
             'operation' => 'download', 'status' => 'completed',
             'metadata' => ['downloaded_path' => 'telegram-download/expired-workspace', 'expires_at' => now()->subMinute()->toIso8601String()]]);

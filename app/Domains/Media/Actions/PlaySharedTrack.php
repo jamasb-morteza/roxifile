@@ -89,7 +89,7 @@ class PlaySharedTrack
             return $response;
         }
         $file = $track['file'];
-        $operation = $this->downloads->prepared($file, null);
+        $operation = $this->downloads->prepared($file, null, verifyContent: true);
         abort_if($operation === null || $operation->status !== FileOperationStatus::Completed, 409);
         abort_unless($this->downloads->isReady($operation), 410);
         $response = response()->file($this->storage->fullPath($operation->metadata['downloaded_path']), ['Content-Type' => $file->mime_type, 'Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff', 'Content-Security-Policy' => "sandbox; default-src 'none'", 'Referrer-Policy' => 'no-referrer']);
