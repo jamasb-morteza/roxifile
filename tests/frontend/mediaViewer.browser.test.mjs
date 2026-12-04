@@ -854,9 +854,9 @@ window.player = createApp(MediaPlayback, {
                           : id === 6
                             ? 'Unsafe'
                             : 'Photo';
-                await evaluate(
-                    `Array.from(document.querySelectorAll('[data-test=file-row]')).find(row=>row.innerText.includes('${label} ${id}')).querySelector('[data-test=entry-menu-button]').click()`,
-                );
+                const menu = `Array.from(document.querySelectorAll('[data-test=file-row]')).find(row=>row.querySelector('button.truncate')?.textContent.trim() === ${JSON.stringify(`${label} ${id}`)})?.querySelector('[data-test=entry-menu-button]')`;
+                await waitFor(`!!(${menu}) && !(${menu}).disabled`);
+                await evaluate(`(${menu}).click()`);
                 await waitFor(
                     `Array.from(document.querySelectorAll('[role=menuitem]')).some(item=>item.textContent.includes('Details & preview'))`,
                 );
