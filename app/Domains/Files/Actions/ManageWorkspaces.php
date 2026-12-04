@@ -286,9 +286,9 @@ class ManageWorkspaces
         });
     }
 
-    public function event(int $id, int $actor, string $event, ?int $file = null, ?string $body = null, ?int $invitation = null): void
+    public function event(int $id, int $actor, string $event, ?int $file = null, ?string $body = null, ?int $invitation = null, ?int $directory = null): void
     {
-        DB::table('workspace_events')->insert(['workspace_id' => $id, 'actor_id' => $actor, 'event' => $event, 'file_id' => $file, 'body' => $body, 'created_at' => now()]);
+        DB::table('workspace_events')->insert(['workspace_id' => $id, 'actor_id' => $actor, 'event' => $event, 'file_id' => $file, 'directory_id' => $directory, 'body' => $body, 'created_at' => now()]);
         $this->notifications->record($id, $actor, $event, $invitation);
     }
 

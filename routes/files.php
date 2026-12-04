@@ -166,6 +166,9 @@ Route::middleware(['auth'])->group(function (): void {
             Route::post('comments', [WorkspaceController::class, 'comment'])->middleware('throttle:30,1,workspace-comment')->name('comments.store');
             Route::post('read', [WorkspaceController::class, 'read'])->name('read');
             Route::post('folders', [WorkspaceController::class, 'folder'])->name('folders.store');
+            Route::get('folders/{folder}/destinations', [WorkspaceController::class, 'folderDestinations'])->whereNumber('folder')->middleware(['throttle:60,1,workspace-folder-destinations', ProtectSharingResponse::class])->name('folders.destinations');
+            Route::patch('folders/{folder}', [WorkspaceController::class, 'editFolder'])->whereNumber('folder')->middleware(['throttle:30,1,workspace-folder-mutation', ProtectSharingResponse::class])->name('folders.update');
+            Route::delete('folders/{folder}', [WorkspaceController::class, 'trashFolder'])->whereNumber('folder')->middleware(['throttle:30,1,workspace-folder-mutation', ProtectSharingResponse::class])->name('folders.destroy');
             Route::post('files', [WorkspaceController::class, 'upload'])->middleware('throttle:20,1,workspace-upload')->name('files.upload');
             Route::patch('files/{file}', [WorkspaceController::class, 'edit'])->whereNumber('file')->name('files.update');
             Route::delete('files/{file}', [WorkspaceController::class, 'trash'])->whereNumber('file')->name('files.destroy');

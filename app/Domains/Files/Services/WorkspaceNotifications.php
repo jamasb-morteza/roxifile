@@ -14,7 +14,7 @@ use Throwable;
 final class WorkspaceNotifications
 {
     public const KINDS = ['invitation_created', 'invitation_accepted', 'invitation_declined', 'comment',
-        'file_comment_added', 'folder_created', 'file_updated', 'file_trashed', 'upload_requested'];
+        'file_comment_added', 'folder_created', 'folder_renamed', 'folder_moved', 'folder_trashed', 'file_updated', 'file_trashed', 'upload_requested'];
 
     /** Run inside the originating transaction. A rollback removes the notification too. */
     public function record(int $workspace, int $actor, string $kind, ?int $invitation = null): void

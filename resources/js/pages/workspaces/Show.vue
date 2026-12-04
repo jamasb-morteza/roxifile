@@ -5,6 +5,7 @@ import { Archive, Copy, ArrowLeft, Bell, Download, Eye, File, Folder, FolderPlus
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { ContextMenuRoot, ContextMenuContent, ContextMenuItem, ContextMenuTrigger, ContextMenuPortal } from 'reka-ui';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog';
 import SaveSharedFileDialog from '@/components/SaveSharedFileDialog.vue';
 import WorkspaceFileCommentsDialog from '@/components/WorkspaceFileCommentsDialog.vue';
@@ -14,7 +15,7 @@ import * as routes from '@/routes/workspaces';
 import * as filesRoutes from '@/routes/workspaces/files';
 import * as membersRoutes from '@/routes/workspaces/members';
 import { destroy as revokeInvitation } from '@/routes/workspaces/invitations';
-import { store as createFolder } from '@/routes/workspaces/folders';
+import { store as createFolder, update as updateFolder, destroy as destroyFolder, destinations as folderDestinations } from '@/routes/workspaces/folders';
 import { store as createComment } from '@/routes/workspaces/comments';
 import { workspaceRequest, roles, permitsWorkspace, type Workspace, type WorkspaceRole, type WorkspaceMember, type WorkspaceEvent, type WorkspaceFolder, type WorkspaceFile, type WorkspaceConnection, type WorkspacePage, type PendingWorkspaceInvitation } from '@/lib/workspaces';
 
@@ -24,7 +25,7 @@ const props = defineProps<{
     uploads: {id:number;name:string|null;status:string;progress:number}[]; unread_count:number;
     members: WorkspaceMember[]; invitations: PendingWorkspaceInvitation[]; events: WorkspaceEvent[]; actor_id:number; connections:WorkspaceConnection[]; csrf:string;
 }>();
-const { t, locale } = useLocalization();
+const { t, locale, direction } = useLocalization();
 const tab = ref<'files'|'members'|'activity'>('files');
 const pending = ref(false);
 const error = ref('');
@@ -41,8 +42,19 @@ watch(() => props.files.data, files => {
 });
 
 const saveTarget=ref<WorkspaceFile|null>(null);
-const dialog = ref<'folder'|'edit'|'trash'|'member'|'remove'|'archive'|null>(null);
+const dialog = ref<'folder'|'edit'|'trash'|'rename-folder'|'move-folder'|'trash-folder'|'member'|'remove'|'archive'|null>(null);
 const selected = ref<WorkspaceFile|null>(null);
+const selectedFolder = ref<WorkspaceFolder|null>(null);
+type DestinationPage = { directory: WorkspaceFolder & {parent_id:number|null}; folders: WorkspacePage<WorkspaceFolder> };
+const destinationPage = ref<DestinationPage|null>(null);
+const destinationBusy = ref(false);
+let destinationController: AbortController | undefined;
+watch(dialog, value => {
+    if (value !== 'move-folder') {
+        destinationController?.abort(); destinationPage.value = null; destinationBusy.value = false;
+    }
+});
+onBeforeUnmount(() => destinationController?.abort());
 const member = ref<WorkspaceMember|null>(null);
 const name = ref('');
 const description = ref('');
@@ -68,6 +80,22 @@ function navigate(id: number|null, page = 1, foldersPage = 1): void {
     router.get(routes.show.url(props.workspace.id), {directory_id:id ?? undefined,page,folders_page:foldersPage}, {preserveState:false,preserveScroll:true});
 }
 function beginFolder(): void { name.value = ''; error.value = ''; dialog.value = 'folder'; }
+function beginFolderAction(folder: WorkspaceFolder, action: 'rename-folder'|'move-folder'|'trash-folder'): void {
+    selectedFolder.value = folder; name.value = folder.name; destination.value = null; error.value = ''; dialog.value = action;
+    if (action === 'move-folder') void loadDestinations(null);
+}
+async function loadDestinations(parentId:number|null, page=1): Promise<void> {
+    if (!selectedFolder.value) return;
+    destinationController?.abort();
+    const request = new AbortController(); destinationController = request;
+    destinationBusy.value = true; destinationPage.value = null; destination.value = null; error.value = '';
+    try {
+        const result = await workspaceRequest<DestinationPage>(folderDestinations.url([props.workspace.id,selectedFolder.value.id],{query:{directory_id:parentId ?? undefined,page}}),'GET',undefined,request.signal);
+        if (!request.signal.aborted) { destinationPage.value = result; destination.value = result.directory.id; }
+    } catch (reason) {
+        if (!request.signal.aborted) error.value = reason instanceof Error ? reason.message : t('Access denied or file unavailable.');
+    } finally { if (!request.signal.aborted) destinationBusy.value = false; }
+}
 function beginEdit(file: WorkspaceFile): void { selected.value = file; name.value = file.name; description.value = file.description ?? ''; destination.value = props.directory.id; error.value = ''; dialog.value = 'edit'; }
 function beginMember(item:WorkspaceMember|null = null): void { member.value = item; email.value = item?.email ?? ''; role.value = item && item.role !== 'owner' ? item.role : 'viewer'; error.value = ''; dialog.value = 'member'; }
 function manageMember(item: WorkspaceMember): boolean { return item.role !== 'owner' && (item.id === props.actor_id || (canManage.value && (props.workspace.role === 'owner' || item.role !== 'manager'))); }
@@ -82,6 +110,9 @@ function saveDialog(): void {
     const id = props.workspace.id;
     switch(dialog.value) {
         case 'folder': void mutate(createFolder.url(id),'POST',{name:name.value,directory_id:props.directory.id}); break;
+        case 'rename-folder': if (selectedFolder.value) void mutate(updateFolder.url([id,selectedFolder.value.id]),'PATCH',{name:name.value}); break;
+        case 'move-folder': if (selectedFolder.value && destination.value !== null) void mutate(updateFolder.url([id,selectedFolder.value.id]),'PATCH',{directory_id:destination.value}); break;
+        case 'trash-folder': if (selectedFolder.value) void mutate(destroyFolder.url([id,selectedFolder.value.id]),'DELETE'); break;
         case 'edit': if (selected.value) void mutate(filesRoutes.update.url([id,selected.value.id]),'PATCH',{name:name.value,description:description.value || null,directory_id:destination.value}); break;
         case 'trash': if (selected.value) void mutate(filesRoutes.destroy.url([id,selected.value.id]),'DELETE'); break;
         case 'member': void mutate(membersRoutes.store.url(id),'POST',{email:email.value,role:role.value}); break;
@@ -115,7 +146,7 @@ async function prepare(file:WorkspaceFile, preview:boolean): Promise<void> {
 }
 function sendComment(): void { if (comment.value.trim()) void mutate(createComment.url(props.workspace.id),'POST',{body:comment.value},() => { comment.value = ''; refresh(); }); }
 function markRead(): void { void mutate(routes.read.url(props.workspace.id),'POST',{through:latest.value}); }
-const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialog.value === 'edit' ? t('Edit file') : dialog.value === 'trash' ? t('Move to trash') : dialog.value === 'member' ? t('Manage member') : dialog.value === 'remove' ? t('Remove member') : t('Archive workspace'));
+const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialog.value === 'rename-folder' ? t('Rename folder') : dialog.value === 'move-folder' ? t('Move folder') : dialog.value === 'trash-folder' ? t('Move to trash') : dialog.value === 'edit' ? t('Edit file') : dialog.value === 'trash' ? t('Move to trash') : dialog.value === 'member' ? t('Manage member') : dialog.value === 'remove' ? t('Remove member') : t('Archive workspace'));
 </script>
 <template>
     <Head :title="workspace.name" />
@@ -160,7 +191,23 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
                 </div>
             </div>
             <div class="divide-y rounded-xl border bg-card">
-                <button v-for="folder in folders.data" :key="'d'+folder.id" type="button" class="flex w-full items-center gap-3 p-3 text-start hover:bg-muted/50" @click="navigate(folder.id)"><Folder class="size-5 text-primary" /><span class="min-w-0 flex-1 truncate text-sm font-medium">{{ folder.name }}</span></button>
+                <ContextMenuRoot :dir="direction" v-for="folder in folders.data" :key="'d'+folder.id">
+                    <ContextMenuTrigger as-child :disabled="!canEdit">
+                        <div class="flex items-center gap-1 p-2 hover:bg-muted/50">
+                            <button type="button" class="flex min-w-0 flex-1 items-center gap-3 p-1 text-start" @click="navigate(folder.id)"><Folder class="size-5 shrink-0 text-primary" /><span class="truncate text-sm font-medium">{{ folder.name }}</span></button>
+                            <template v-if="canEdit">
+                                <Button size="icon" variant="ghost" :disabled="pending" :aria-label="t('Rename folder')" :title="t('Rename folder')" @click="beginFolderAction(folder,'rename-folder')"><Pencil class="size-4" /></Button>
+                                <Button size="sm" variant="ghost" :disabled="pending" @click="beginFolderAction(folder,'move-folder')">{{ t('Move folder') }}</Button>
+                                <Button size="icon" variant="ghost" class="text-destructive" :disabled="pending" :aria-label="t('Move to trash')" :title="t('Move to trash')" @click="beginFolderAction(folder,'trash-folder')"><Trash2 class="size-4" /></Button>
+                            </template>
+                        </div>
+                    </ContextMenuTrigger>
+                    <ContextMenuPortal v-if="canEdit"><ContextMenuContent class="z-50 min-w-36 rounded-md border bg-popover p-1 text-popover-foreground shadow-md">
+                        <ContextMenuItem class="cursor-default rounded-sm px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-accent data-[disabled]:opacity-50" :disabled="pending" @select="beginFolderAction(folder,'rename-folder')">{{ t('Rename folder') }}</ContextMenuItem>
+                        <ContextMenuItem class="cursor-default rounded-sm px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-accent data-[disabled]:opacity-50" :disabled="pending" @select="beginFolderAction(folder,'move-folder')">{{ t('Move folder') }}</ContextMenuItem>
+                        <ContextMenuItem class="cursor-default rounded-sm px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-accent data-[disabled]:opacity-50" :disabled="pending" @select="beginFolderAction(folder,'trash-folder')">{{ t('Move to trash') }}</ContextMenuItem>
+                    </ContextMenuContent></ContextMenuPortal>
+                </ContextMenuRoot>
                 <div v-for="file in files.data" :key="'f'+file.id" class="flex flex-wrap items-center gap-3 p-3">
                     <File class="size-5 shrink-0 text-muted-foreground" />
                     <div class="min-w-0 flex-1"><p class="break-all text-sm font-medium" dir="auto">{{ file.name }}</p><p class="text-xs text-muted-foreground">{{ (file.size/1024).toLocaleString(locale,{maximumFractionDigits:1}) }} KiB · {{ file.mime_type }}</p><p v-if="file.description" class="line-clamp-2 text-xs text-muted-foreground">{{ file.description }}</p></div>
@@ -211,14 +258,31 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
         <Dialog :open="dialog !== null" @update:open="value => !value && !pending && (dialog=null)">
             <DialogContent class="sm:max-w-md"><DialogTitle>{{ title }}</DialogTitle><DialogDescription>{{ workspace.name }}</DialogDescription>
                 <form class="space-y-3" @submit.prevent="saveDialog">
-                    <template v-if="dialog === 'folder' || dialog === 'edit'"><label class="grid gap-1 text-sm">{{ t('Name') }}<Input v-model="name" required :maxlength="dialog === 'folder' ? 128 : 255" /></label></template>
+                    <template v-if="dialog === 'folder' || dialog === 'rename-folder' || dialog === 'edit'"><label class="grid gap-1 text-sm">{{ t('Name') }}<Input v-model="name" required :maxlength="dialog === 'edit' ? 255 : 128" /></label></template>
                     <template v-if="dialog === 'edit'"><label class="grid gap-1 text-sm">{{ t('Description') }}<textarea v-model="description" maxlength="2000" class="min-h-20 rounded-md border bg-background p-2" /></label><label class="grid gap-1 text-sm">{{ t('Move to folder') }}<select v-model="destination" class="h-9 rounded-md border bg-background px-2"><option :value="directory.id">{{ directory.name }}</option><option v-if="directory.parent_id !== null" :value="directory.parent_id">{{ t('Parent folder') }}</option><option v-if="workspace.root_id !== directory.id && workspace.root_id !== directory.parent_id" :value="workspace.root_id">{{ t('Workspace folder') }}</option><option v-for="folder in folders.data" :key="folder.id" :value="folder.id">{{ folder.name }}</option></select></label></template>
                     <template v-if="dialog === 'member'"><label class="grid gap-1 text-sm">{{ t('Recipient email') }}<Input v-model="email" type="email" required :readonly="!!member" /></label><label class="grid gap-1 text-sm">{{ t('Role') }}<select v-model="role" class="h-9 rounded-md border bg-background px-2"><option v-for="item in inviteRoles" :key="item" :value="item">{{ t(item) }}</option></select></label><p class="text-xs text-muted-foreground">{{ t(member ? 'Role changes take effect immediately for existing members.' : 'The recipient must accept the invitation before gaining access. Invitations expire after seven days.') }}</p></template>
+                    <div v-if="dialog === 'move-folder'" class="space-y-2">
+                        <p class="text-sm">{{ selectedFolder?.name }} — {{ t('Move to folder') }}</p>
+                        <p v-if="destinationBusy" role="status" class="text-sm text-muted-foreground">{{ t('Loading…') }}</p>
+                        <template v-if="destinationPage">
+                            <div class="flex items-center gap-2"><Button v-if="destinationPage.directory.parent_id !== null" type="button" size="sm" variant="outline" @click="loadDestinations(destinationPage.directory.parent_id)"><ArrowLeft class="size-4" />{{ t('Parent folder') }}</Button><span class="min-w-0 truncate text-sm font-medium">{{ destinationPage.directory.name }}</span></div>
+                            <div class="max-h-48 overflow-auto rounded-md border">
+                                <button v-for="folder in destinationPage.folders.data" :key="folder.id" type="button" class="flex w-full items-center gap-2 border-b p-2 text-start text-sm last:border-b-0 hover:bg-muted" @click="loadDestinations(folder.id)"><Folder class="size-4 shrink-0" /><span class="truncate">{{ folder.name }}</span></button>
+                                <p v-if="!destinationPage.folders.data.length" class="p-3 text-sm text-muted-foreground">{{ t('No available files.') }}</p>
+                            </div>
+                            <div v-if="destinationPage.folders.last_page > 1" class="flex items-center gap-2">
+                                <Button type="button" size="sm" variant="outline" :disabled="destinationPage.folders.current_page <= 1" @click="loadDestinations(destinationPage.directory.id,destinationPage.folders.current_page-1)">{{ t('Previous') }}</Button>
+                                <span class="text-sm">{{ destinationPage.folders.current_page }}/{{ destinationPage.folders.last_page }}</span>
+                                <Button type="button" size="sm" variant="outline" :disabled="destinationPage.folders.current_page >= destinationPage.folders.last_page" @click="loadDestinations(destinationPage.directory.id,destinationPage.folders.current_page+1)">{{ t('Next') }}</Button>
+                            </div>
+                        </template>
+                    </div>
+                    <p v-if="dialog === 'trash-folder'" class="text-sm">{{ selectedFolder?.name }} — {{ t('The owner can restore the folder and its files from Trash.') }}</p>
                     <p v-if="dialog === 'trash'" class="text-sm">{{ selected?.name }} — {{ t('The owner can restore the file from Trash.') }}</p>
                     <p v-if="dialog === 'remove'" class="text-sm">{{ member?.name }} — {{ t('This member will lose future workspace access.') }}</p>
                     <p v-if="dialog === 'archive'" class="text-sm">{{ t('Archiving revokes workspace access but does not delete the original files or folder.') }}</p>
                     <p v-if="error" role="alert" class="text-sm text-destructive">{{ error }}</p>
-                    <DialogFooter><Button type="button" variant="outline" :disabled="pending" @click="dialog=null">{{ t('Cancel') }}</Button><Button type="submit" :disabled="pending">{{ t('Save') }}</Button></DialogFooter>
+                    <DialogFooter><Button type="button" variant="outline" :disabled="pending" @click="dialog=null">{{ t('Cancel') }}</Button><Button type="submit" :disabled="pending || (dialog === 'move-folder' && (destinationBusy || destination === null))">{{ dialog === 'move-folder' ? t('Move folder') : t('Save') }}</Button></DialogFooter>
                 </form>
             </DialogContent>
         </Dialog>

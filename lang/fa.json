@@ -1332,5 +1332,12 @@
   "Could not refresh notifications. Try again.": "تازه‌سازی اعلان‌ها ممکن نبود. دوباره تلاش کنید.",
   "No workspace notifications yet.": "هنوز اعلانی برای فضای کاری وجود ندارد.",
   "Email me about workspace invitations": "ارسال اعلان ایمیلی دعوت‌های فضای کاری",
-  "Email notifications are optional and require configured mail delivery. File and comment contents are never included.": "اعلان ایمیلی اختیاری است و نیاز به تنظیم سرویس ایمیل دارد. محتوای فایل‌ها و دیدگاه‌ها هرگز ارسال نمی‌شود."
+  "Email notifications are optional and require configured mail delivery. File and comment contents are never included.": "اعلان ایمیلی اختیاری است و نیاز به تنظیم سرویس ایمیل دارد. محتوای فایل‌ها و دیدگاه‌ها هرگز ارسال نمی‌شود.",
+  "folder_renamed": "نام پوشه تغییر کرد",
+  "folder_moved": "پوشه جابه‌جا شد",
+  "folder_trashed": "پوشه به سطل زباله منتقل شد",
+  "Rename folder": "تغییر نام پوشه",
+  "Move folder": "جابه‌جایی پوشه",
+  "Choose folder": "انتخاب پوشه",
+  "The owner can restore the folder and its files from Trash.": "مالک می‌تواند پوشه و فایل‌های آن را از سطل زباله بازیابی کند."
 }

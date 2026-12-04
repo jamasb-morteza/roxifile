@@ -6,6 +6,7 @@ use App\Domains\Files\Data\CreateDirectoryData;
 use App\Domains\Files\Data\UpdateFileDescriptionData;
 use App\Domains\Files\Data\UploadFileData;
 use App\Domains\Files\Enums\FileOperationStatus;
+use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Identity\Models\User;
@@ -30,6 +31,9 @@ class AccessWorkspace
         private readonly MoveFile $move,
         private readonly UpdateFileDescription $description,
         private readonly DeleteFile $delete,
+        private readonly RenameDirectory $renameDirectory,
+        private readonly MoveDirectory $moveDirectory,
+        private readonly DeleteDirectory $deleteDirectory,
     ) {}
 
     private function file(object $workspace, int $id, bool $lock = false): File
@@ -88,6 +92,98 @@ class AccessWorkspace
             $parent = $this->workspaces->directory($workspace, $directoryId);
             $this->directories->handle(User::query()->findOrFail($workspace->user_id), new CreateDirectoryData($name, $parent->id));
             $this->workspaces->event($id, $actor->id, 'folder_created');
+        });
+    }
+
+    /** Reject paths crossing another active workspace, even if the actor owns it. */
+    private function folderBoundary(object $workspace, Directory $directory): void
+    {
+        $current = $directory;
+        $ids = [];
+        while ($current->id !== (int) $workspace->directory_id) {
+            $ids[] = $current->id;
+            $parent = Directory::query()->where('user_id', $workspace->user_id)->where('purging', false)->findOrFail($current->parent_id);
+            abort_unless($current->path === $parent->path.'/'.$current->name, 409);
+            $current = $parent;
+        }
+        abort_if(DB::table('workspaces')->whereNull('archived_at')->whereIn('directory_id', $ids)->exists(), 403);
+    }
+
+    /** Validate the entire affected subtree while holding the owner's mutation lock. */
+    private function mutableFolder(object $workspace, int $folderId): Directory
+    {
+        $folder = $this->workspaces->directory($workspace, $folderId);
+        abort_if($folder->id === (int) $workspace->directory_id, 403);
+        $this->folderBoundary($workspace, $folder);
+        $ids = $this->deleteDirectory->subtreeIds($folder, includeTrashed: true);
+        abort_if(count($ids) > 2000, 409);
+        $subtree = Directory::withTrashed()->where('user_id', $workspace->user_id)->whereIn('id', $ids);
+        abort_if((clone $subtree)->where('purging', true)->exists(), 409);
+        abort_if(DB::table('workspaces')->whereNull('archived_at')->whereIn('directory_id', $ids)->exists(), 403);
+
+        // The existing path rewrite uses a materialized prefix; fail closed if it
+        // disagrees with actual parent links, including previously trashed rows.
+        $prefix = Directory::withTrashed()->where('user_id', $workspace->user_id)
+            ->where(fn ($q) => $q->whereKey($folder->id)->orWhereRaw('SUBSTR(path, 1, ?) = ?', [mb_strlen($folder->path) + 1, $folder->path.'/']));
+        abort_unless((clone $prefix)->count() === count($ids) && ! $prefix->whereNotIn('id', $ids)->exists(), 409);
+
+        // Hidden files must never be indirectly mutated by a delegated folder action.
+        abort_if(File::withTrashed()->whereIn('directory_id', $ids)
+            ->whereNotIn('id', $this->shares->eligibleFiles((int) $workspace->user_id)->select('files.id'))->exists(), 403);
+        abort_if(FileOperation::query()->where('user_id', $workspace->user_id)->whereIn('operation', ['upload', 'copy'])
+            ->whereNotIn('status', ['completed', 'cancelled', 'failed'])
+            ->whereHas('file', fn ($query) => $query->whereIn('directory_id', $ids))->exists(), 409);
+
+        return $folder;
+    }
+
+    public function folderDestinations(User $actor, int $id, int $folderId, ?int $parentId): array
+    {
+        return $this->workspaces->locked($actor, $id, 'editor', function (object $workspace) use ($folderId, $parentId): array {
+            $source = $this->workspaces->directory($workspace, $folderId);
+            abort_if($source->id === (int) $workspace->directory_id, 403);
+            $this->folderBoundary($workspace, $source);
+            $parent = $this->workspaces->directory($workspace, $parentId);
+            $this->folderBoundary($workspace, $parent);
+            $current = $parent;
+            while ($current->id !== (int) $workspace->directory_id) {
+                abort_if($current->id === $source->id, 403);
+                $current = $this->workspaces->directory($workspace, $current->parent_id);
+            }
+            $folders = $parent->children()->where('user_id', $workspace->user_id)->where('purging', false)
+                ->whereKeyNot($source->id)
+                ->whereNotIn('id', DB::table('workspaces')->whereNull('archived_at')->whereNotNull('directory_id')->select('directory_id'))
+                ->orderBy('name')->orderBy('id')->paginate(50, ['id', 'name']);
+
+            return [
+                'directory' => ['id' => $parent->id, 'name' => $parent->name, 'parent_id' => $parent->id === (int) $workspace->directory_id ? null : $parent->parent_id],
+                'folders' => $folders,
+            ];
+        });
+    }
+
+    public function editFolder(User $actor, int $id, int $folderId, array $data): void
+    {
+        $this->workspaces->locked($actor, $id, 'editor', function (object $workspace) use ($actor, $id, $folderId, $data): void {
+            $folder = $this->mutableFolder($workspace, $folderId);
+            if (array_key_exists('directory_id', $data)) {
+                $destination = $this->workspaces->directory($workspace, (int) $data['directory_id']);
+                $this->folderBoundary($workspace, $destination);
+                $folder = $this->moveDirectory->handle($folder, $destination->id);
+                $this->workspaces->event($id, $actor->id, 'folder_moved', directory: $folderId);
+            }
+            if (array_key_exists('name', $data)) {
+                $this->renameDirectory->handle($folder, $data['name']);
+                $this->workspaces->event($id, $actor->id, 'folder_renamed', directory: $folderId);
+            }
+        });
+    }
+
+    public function trashFolder(User $actor, int $id, int $folderId): void
+    {
+        $this->workspaces->locked($actor, $id, 'editor', function (object $workspace) use ($actor, $id, $folderId): void {
+            $this->deleteDirectory->handle($this->mutableFolder($workspace, $folderId));
+            $this->workspaces->event($id, $actor->id, 'folder_trashed', directory: $folderId);
         });
     }
 

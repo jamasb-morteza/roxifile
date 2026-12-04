@@ -300,6 +300,92 @@ class WorkspaceTest extends TestCase
         $this->assertSoftDeleted('files', ['id' => $file->id]);
     }
 
+    public function test_editor_can_rename_move_and_trash_folders_with_audit_and_notifications(): void
+    {
+        $editor = $this->member('editor');
+        $viewer = $this->member('viewer');
+        $folder = Directory::factory()->forParent($this->root)->create(['name' => 'Draft']);
+        $child = Directory::factory()->forParent($folder)->create(['name' => 'Child']);
+        $destination = Directory::factory()->forParent($this->root)->create(['name' => 'Destination']);
+        $file = $this->file(['directory_id' => $child->id]);
+        $url = $this->url('/folders/'.$folder->id);
+
+        $this->actingAs($viewer)->patchJson($url, ['name' => 'Denied'])->assertForbidden();
+        $this->deleteJson($url)->assertForbidden();
+        $this->actingAs($editor)->patchJson($url, ['name' => 'Renamed'])->assertNoContent();
+        $this->assertSame('Team/Renamed/Child', $child->refresh()->path);
+        $this->patchJson($url, ['directory_id' => $destination->id])->assertNoContent();
+        $this->assertSame('Team/Destination/Renamed/Child', $child->refresh()->path);
+        $this->deleteJson($url)->assertNoContent();
+        $this->assertSoftDeleted($folder);
+        $this->assertSoftDeleted($child);
+        $this->assertSoftDeleted($file);
+
+        foreach (['folder_renamed', 'folder_moved', 'folder_trashed'] as $event) {
+            $this->assertDatabaseHas('workspace_events', ['workspace_id' => $this->workspace, 'actor_id' => $editor->id, 'event' => $event, 'directory_id' => $folder->id, 'body' => null]);
+            $this->assertTrue(app(WorkspaceNotifications::class)->query($viewer)->get()->contains(fn ($notice) => $notice->data['kind'] === $event));
+        }
+    }
+
+    public function test_folder_mutations_reject_root_foreign_cycle_nested_and_hidden_content(): void
+    {
+        $editor = $this->member('editor');
+        $uploader = $this->member('uploader');
+        $folder = Directory::factory()->forParent($this->root)->create(['name' => 'Source']);
+        $child = Directory::factory()->forParent($folder)->create(['name' => 'Child']);
+        $nestedRoot = Directory::factory()->forParent($this->root)->create(['name' => 'Nested']);
+        $nestedChild = Directory::factory()->forParent($nestedRoot)->create();
+        $outside = Directory::factory()->forUser($this->owner)->create();
+        $foreign = Directory::factory()->create();
+        $this->actingAs($this->owner)->postJson('/workspaces', ['name' => 'Nested', 'directory_id' => $nestedRoot->id, 'connection_id' => $this->connection->id])->assertCreated();
+        $url = $this->url('/folders/'.$folder->id);
+
+        $this->actingAs($uploader)->patchJson($url, ['name' => 'Denied'])->assertForbidden();
+        $this->deleteJson($url)->assertForbidden();
+        $this->actingAs($editor)->patchJson($this->url('/folders/'.$this->root->id), ['name' => 'Root'])->assertForbidden();
+        $this->deleteJson($this->url('/folders/'.$this->root->id))->assertForbidden();
+        $this->patchJson($this->url('/folders/'.$outside->id), ['name' => 'Denied'])->assertNotFound();
+        $this->deleteJson($this->url('/folders/'.$foreign->id))->assertNotFound();
+        $this->patchJson($url, ['directory_id' => $outside->id])->assertNotFound();
+        $this->patchJson($url, ['directory_id' => $foreign->id])->assertNotFound();
+        $this->patchJson($url, ['directory_id' => $child->id])->assertUnprocessable();
+        $this->patchJson($url, ['directory_id' => $folder->id])->assertUnprocessable();
+        $this->patchJson($url, ['directory_id' => $nestedChild->id])->assertForbidden();
+        $this->getJson($url.'/destinations')->assertOk()->assertJsonMissing(['id' => $nestedRoot->id, 'name' => $nestedRoot->name])->assertJsonMissing(['id' => $folder->id, 'name' => $folder->name]);
+        $this->getJson($url.'/destinations?directory_id='.$child->id)->assertForbidden();
+        $this->getJson($url.'/destinations?directory_id='.$nestedChild->id)->assertForbidden();
+        $this->getJson($url.'/destinations?directory_id='.$outside->id)->assertNotFound();
+        $this->patchJson($this->url('/folders/'.$nestedChild->id), ['name' => 'Denied'])->assertForbidden();
+        $this->deleteJson($this->url('/folders/'.$nestedRoot->id))->assertForbidden();
+        $this->patchJson($url, [])->assertUnprocessable();
+        $this->patchJson($url, ['name' => '../no'])->assertUnprocessable();
+
+        $protected = $this->file(['directory_id' => $child->id, 'encryption_header' => 'protected']);
+        $this->patchJson($url, ['name' => 'Denied'])->assertForbidden();
+        $this->patchJson($url, ['directory_id' => $this->root->id])->assertForbidden();
+        $this->deleteJson($url)->assertForbidden();
+        $this->assertNotSoftDeleted($protected);
+        $this->assertSame('Source', $folder->refresh()->name);
+        $this->assertDatabaseMissing('workspace_events', ['workspace_id' => $this->workspace, 'event' => 'folder_trashed']);
+    }
+
+    public function test_folder_mutations_reject_nested_workspace_descendants_and_inconsistent_paths(): void
+    {
+        $editor = $this->member('editor');
+        $folder = Directory::factory()->forParent($this->root)->create(['name' => 'Source']);
+        $child = Directory::factory()->forParent($folder)->create(['name' => 'Child']);
+        $this->actingAs($this->owner)->postJson('/workspaces', ['name' => 'Nested', 'directory_id' => $child->id, 'connection_id' => $this->connection->id])->assertCreated();
+        $url = $this->url('/folders/'.$folder->id);
+        $this->actingAs($editor)->patchJson($url, ['name' => 'Denied'])->assertForbidden();
+        $this->deleteJson($url)->assertForbidden();
+
+        $other = Directory::factory()->forParent($this->root)->create(['name' => 'Other']);
+        $forged = Directory::factory()->forUser($this->owner)->create(['name' => 'Outside']);
+        $forged->update(['path' => $other->path.'/Outside']);
+        $this->patchJson($this->url('/folders/'.$other->id), ['name' => 'Denied'])->assertStatus(409);
+        $this->assertSame('Other', $other->refresh()->name);
+    }
+
     public function test_delegated_upload_uses_owner_connection_quota_and_rechecks_membership_before_reservation(): void
     {
         $uploader = $this->member('uploader');

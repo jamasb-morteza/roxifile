@@ -13,7 +13,7 @@ import { workspaceRequest } from '@/lib/workspaces';
 
 const props = defineProps<{ userId: number }>();
 const { t, locale } = useLocalization();
-type Kind = 'invitation_created'|'invitation_accepted'|'invitation_declined'|'comment'|'file_comment_added'|'folder_created'|'file_updated'|'file_trashed'|'upload_requested';
+type Kind = 'invitation_created'|'invitation_accepted'|'invitation_declined'|'comment'|'file_comment_added'|'folder_created'|'folder_renamed'|'folder_moved'|'folder_trashed'|'file_updated'|'file_trashed'|'upload_requested';
 type Notice = { id: string; kind: Kind; read: boolean; created_at: string };
 type Snapshot = { notifications: Notice[]; unread: number; email_enabled: boolean };
 const open = ref(false), busy = ref(false), failed = ref(false), saving = ref(false);

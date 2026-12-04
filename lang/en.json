@@ -1332,5 +1332,12 @@
   "Could not refresh notifications. Try again.": "Could not refresh notifications. Try again.",
   "No workspace notifications yet.": "No workspace notifications yet.",
   "Email me about workspace invitations": "Email me about workspace invitations",
-  "Email notifications are optional and require configured mail delivery. File and comment contents are never included.": "Email notifications are optional and require configured mail delivery. File and comment contents are never included."
+  "Email notifications are optional and require configured mail delivery. File and comment contents are never included.": "Email notifications are optional and require configured mail delivery. File and comment contents are never included.",
+  "folder_renamed": "Folder renamed",
+  "folder_moved": "Folder moved",
+  "folder_trashed": "Folder moved to Trash",
+  "Rename folder": "Rename folder",
+  "Move folder": "Move folder",
+  "Choose folder": "Choose folder",
+  "The owner can restore the folder and its files from Trash.": "The owner can restore the folder and its files from Trash."
 }

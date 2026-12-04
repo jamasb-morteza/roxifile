@@ -92,6 +92,25 @@ class WorkspaceController
         return response()->noContent();
     }
 
+    public function folderDestinations(WorkspaceRequest $request, int $workspace, int $folder): Response
+    {
+        return response()->json($this->access->folderDestinations($request->user(), $workspace, $folder, $request->integer('directory_id') ?: null), 200, ['Cache-Control' => 'private, no-store']);
+    }
+
+    public function editFolder(WorkspaceRequest $request, int $workspace, int $folder): Response
+    {
+        $this->validatedOperation(fn () => $this->access->editFolder($request->user(), $workspace, $folder, $request->validated()));
+
+        return response()->noContent();
+    }
+
+    public function trashFolder(Request $request, int $workspace, int $folder): Response
+    {
+        $this->validatedOperation(fn () => $this->access->trashFolder($request->user(), $workspace, $folder));
+
+        return response()->noContent();
+    }
+
     public function upload(WorkspaceRequest $request, int $workspace): Response
     {
         $operation = $this->validatedOperation(fn () => $this->access->upload($request->user(), $workspace, $request->integer('directory_id') ?: null, $request->file('file')));
