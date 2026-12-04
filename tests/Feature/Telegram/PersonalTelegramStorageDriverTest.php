@@ -322,6 +322,52 @@ class PersonalTelegramStorageDriverTest extends TestCase
         $this->assertCount(2, $client->calls);
     }
 
+    public function test_share_preparation_uses_owner_personal_session_and_retries_without_charging(): void
+    {
+        $owner = User::factory()->create();
+        [$account, $connection] = $this->connectedPersonalConnection($owner);
+        $connection->update(['encryption_mode' => 'none']);
+        $bytes = 'QA personal share bytes';
+        $file = $this->createFile($owner, $account, $connection, [
+            'status' => FileStatus::Uploaded, 'telegram_message_id' => 51001,
+            'name' => 'qa-personal.txt', 'mime_type' => 'text/plain', 'size' => strlen($bytes),
+            'checksum' => hash('sha256', $bytes), 'encryption_header' => null,
+        ]);
+        $client = $this->fakeClient();
+        $client->messages[51001] = $bytes;
+        $client->throwOnNextStorageCall = new CancelledException(new TimeoutException('Transfer timed out'));
+        Queue::fake([TelegramOperationJob::class]);
+        $share = $this->actingAs($owner)->postJson('/shares', [
+            'name' => 'QA personal share', 'kind' => 'files', 'file_ids' => [$file->id], 'audience' => 'link', 'permission' => 'downloader', 'download_limit' => 1,
+        ])->assertCreated()->json('share');
+        auth()->logout();
+        $this->app['auth']->forgetGuards();
+        $path = $share['url'].'/files/'.$file->id;
+
+        $this->postJson($path.'/prepare')->assertAccepted();
+        $operation = FileOperation::query()->where('file_id', $file->id)->where('operation', 'download')->sole();
+        $this->runWorker($operation);
+        $operation->refresh();
+        $this->assertSame(FileOperationStatus::Retrying, $operation->status);
+        $this->getJson($path.'/status')->assertExactJson(['ready' => false, 'status' => 'retrying']);
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 1]);
+        $this->assertSame([], Storage::disk('local')->files('telegram-download'));
+
+        $this->travelTo($operation->available_at);
+        $this->runWorker($operation);
+        $this->assertSame(2, $operation->refresh()->attempts);
+        $this->assertCount(2, $client->calls);
+        foreach ($client->calls as $call) {
+            $this->assertSame(app(PersonalTelegramRuntimeManager::class)->sessionNameFor($account), $call['session']);
+            $this->assertSame(51001, $call['message_id']);
+        }
+        $this->getJson($path.'/status')->assertExactJson(['ready' => true, 'status' => 'completed']);
+        $response = $this->post($path.'/download')->assertOk();
+        $this->assertSame($bytes, $response->streamedContent());
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 0]);
+        $this->assertDatabaseCount('file_operations', 1);
+    }
+
     public function test_duplicate_worker_delivery_does_not_upload_a_personal_file_twice(): void
     {
         $owner = User::factory()->create();

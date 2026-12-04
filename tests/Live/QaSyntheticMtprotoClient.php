@@ -70,7 +70,7 @@ final class QaSyntheticMtprotoClient implements QaMtprotoClient
         $bytes = $this->uploads[$media['document']['id']]['bytes'];
         if ($this->failFirstDownload) {
             $this->failFirstDownload = false;
-            file_put_contents($path, substr($bytes, 0, 64));
+            file_put_contents($path, substr($bytes, 0, min(64, intdiv(strlen($bytes), 2))));
             throw new \RuntimeException('Network connection reset during download.');
         }
         file_put_contents($path, $bytes);

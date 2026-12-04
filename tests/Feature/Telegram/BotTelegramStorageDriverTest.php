@@ -247,6 +247,78 @@ class BotTelegramStorageDriverTest extends TestCase
         $this->assertNull($file->fresh());
     }
 
+    public function test_public_share_download_recovers_bot_rate_limit_without_charging_preparation(): void
+    {
+        $bytes = 'QA bot share bytes';
+        $this->connection->update(['encryption_mode' => 'none']);
+        $this->file->update(['name' => 'qa-bot.txt', 'mime_type' => 'text/plain', 'size' => strlen($bytes), 'checksum' => hash('sha256', $bytes), 'encryption_header' => null]);
+        Http::fake([
+            'api.telegram.org/bot'.self::TOKEN.'/getFile' => Http::response(['ok' => true, 'result' => ['file_path' => 'documents/qa-share.txt']]),
+            'api.telegram.org/file/bot'.self::TOKEN.'/documents/qa-share.txt' => Http::sequence()
+                ->push(['parameters' => ['retry_after' => 45]], 429)
+                ->push($bytes),
+        ]);
+        Queue::fake([TelegramOperationJob::class]);
+        $share = $this->actingAs($this->user)->postJson('/shares', [
+            'name' => 'QA bot share', 'kind' => 'files', 'file_ids' => [$this->file->id], 'audience' => 'link', 'permission' => 'downloader', 'download_limit' => 1,
+        ])->assertCreated()->json('share');
+        auth()->logout();
+        $this->app['auth']->forgetGuards();
+        $path = $share['url'].'/files/'.$this->file->id;
+
+        $this->postJson($path.'/prepare')->assertAccepted();
+        $operation = FileOperation::query()->where('file_id', $this->file->id)->where('operation', 'download')->sole();
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+        $operation->refresh();
+        $this->assertSame('retrying', $operation->status->value);
+        $this->getJson($path.'/status')->assertExactJson(['ready' => false, 'status' => 'retrying']);
+        $this->postJson($path.'/download')->assertConflict();
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 1]);
+        $this->assertSame([], Storage::disk('local')->files('telegram-download'));
+
+        $this->travelTo($operation->available_at);
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+        $this->assertSame(2, $operation->refresh()->attempts);
+        $this->getJson($path.'/status')->assertExactJson(['ready' => true, 'status' => 'completed']);
+        $response = $this->post($path.'/download')->assertOk();
+        $this->assertSame($bytes, $response->streamedContent());
+        $this->assertStringStartsWith('attachment;', $response->headers->get('Content-Disposition'));
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 0]);
+        $this->assertDatabaseHas('file_share_events', ['file_share_id' => $share['id'], 'event' => 'download']);
+        $this->assertDatabaseCount('file_operations', 1);
+    }
+
+    public function test_unavailable_bot_file_does_not_consume_share_quota_or_keep_reserved_bytes(): void
+    {
+        $this->connection->update(['encryption_mode' => 'none']);
+        $this->file->update(['name' => 'qa-missing.txt', 'mime_type' => 'text/plain', 'size' => 20, 'encryption_header' => null]);
+        Http::fake([
+            'api.telegram.org/bot'.self::TOKEN.'/getFile' => Http::response(['ok' => false, 'error_code' => 400, 'description' => 'Bad Request: wrong file identifier'], 400),
+        ]);
+        Queue::fake([TelegramOperationJob::class]);
+        $share = $this->actingAs($this->user)->postJson('/shares', [
+            'name' => 'QA unavailable file', 'kind' => 'files', 'file_ids' => [$this->file->id], 'audience' => 'link', 'permission' => 'downloader', 'download_limit' => 1,
+        ])->assertCreated()->json('share');
+        auth()->logout();
+        $this->app['auth']->forgetGuards();
+        $path = $share['url'].'/files/'.$this->file->id;
+
+        $this->postJson($path.'/prepare')->assertAccepted();
+        $operation = FileOperation::query()->where('file_id', $this->file->id)->where('operation', 'download')->sole();
+        (new TelegramOperationJob($operation->id))->handle(app(TelegramOperationProcessor::class));
+
+        $operation->refresh();
+        $this->assertSame('failed', $operation->status->value);
+        $this->assertSame(1, $operation->attempts);
+        $this->assertSame(0, $operation->reserved_temp_bytes);
+        $this->assertSame([], Storage::disk('local')->files('telegram-download'));
+        $this->getJson($path.'/status')->assertExactJson(['ready' => false, 'status' => 'failed']);
+        $this->postJson($path.'/download')->assertConflict();
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 1]);
+        $this->assertDatabaseMissing('file_share_events', ['file_share_id' => $share['id'], 'event' => 'download']);
+        Http::assertSentCount(1);
+    }
+
     public function test_a_stale_bot_response_cannot_overwrite_the_replacement_owners_metadata(): void
     {
         $operation = FileOperation::factory()->create(['operation' => 'upload']);

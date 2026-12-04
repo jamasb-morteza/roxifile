@@ -20,6 +20,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
+parser.add_argument("--share-recovery", action="store_true", help="Inject one synthetic share download failure")
 parser.add_argument("--share-qa", action="store_true", help="Isolated file and folder sharing browser acceptance")
 parser.add_argument("--playlist-qa", action="store_true", help="Isolated shared playlist playback fixture")
 parser.add_argument("--copy-qa", action="store_true", help="Isolated independent library copy browser fixture")
@@ -48,8 +49,10 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
-if args.share_qa and any(value for name, value in vars(args).items() if name not in ("share_qa", "live")):
-    parser.error("Share QA accepts only optional --live")
+if args.share_recovery and (not args.share_qa or args.live):
+    parser.error("Share recovery requires synthetic share QA")
+if args.share_qa and any(value for name, value in vars(args).items() if name not in ("share_qa", "share_recovery", "live")):
+    parser.error("Share QA accepts only optional --live or --share-recovery")
 if args.playlist_qa and any(value for name, value in vars(args).items() if name not in ("playlist_qa", "live")):
     parser.error("Playlist QA accepts only optional --live")
 if args.copy_recovery and (not args.copy_qa or args.live):
@@ -241,7 +244,7 @@ try:
     if args.playlist_qa:
         env.update(ROXI_QA_WORKSPACE="1", ROXI_QA_PLAYLIST="1", TELEGRAM_MAX_USER_BYTES="65536", TELEGRAM_MAX_TEMP_USER_BYTES="65536", TELEGRAM_UPLOAD_RETRY_MODE="all")
     if args.share_qa:
-        env.update(ROXI_QA_SHARE="1")
+        env.update(ROXI_QA_SHARE="1", ROXI_QA_SHARE_RECOVERY="1" if args.share_recovery else "0")
     if args.copy_qa:
         env.update(ROXI_QA_COPY="1", ROXI_QA_COPY_RECOVERY="1" if args.copy_recovery else "0")
     if args.request_qa:

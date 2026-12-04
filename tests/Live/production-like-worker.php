@@ -12,6 +12,7 @@ use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Queue;
@@ -34,10 +35,11 @@ $requestQa = getenv('ROXI_QA_REQUEST') === '1';
 $copyQa = getenv('ROXI_QA_COPY') === '1';
 $shareQa = getenv('ROXI_QA_SHARE') === '1';
 $playlistQa = getenv('ROXI_QA_PLAYLIST') === '1';
+$shareRecovery = $shareQa && getenv('ROXI_QA_SHARE_RECOVERY') === '1';
 $copyRecovery = $copyQa && getenv('ROXI_QA_COPY_RECOVERY') === '1';
 $requestRecovery = $requestQa && getenv('ROXI_QA_REQUEST_RECOVERY') === '1';
-if (($requestRecovery || $copyRecovery) && $live) {
-    throw new RuntimeException('Request recovery injection requires synthetic transport.');
+if (($requestRecovery || $copyRecovery || $shareRecovery) && $live) {
+    throw new RuntimeException('Recovery injection requires synthetic transport.');
 }
 $session = null;
 $runtime = null;
@@ -57,7 +59,7 @@ try {
         $chats = ['sender' => -1000000000101, 'recipient' => -1000000000102];
         $journal = $root.'/pending.json';
     }
-    $runtime = new QaMtprotoRuntime($session ?? new QaSyntheticMtprotoClient(failFirstUpload: $requestRecovery, failFirstDownload: $copyRecovery), $chats, $journal, realpath(Storage::disk('local')->path('telegram-download')));
+    $runtime = new QaMtprotoRuntime($session ?? new QaSyntheticMtprotoClient(failFirstUpload: $requestRecovery, failFirstDownload: $copyRecovery || $shareRecovery), $chats, $journal, realpath(Storage::disk('local')->path('telegram-download')));
     $app->instance(RoxiRuntime::class, $runtime);
     $identities = [];
     $credentials = [];
@@ -133,7 +135,19 @@ try {
             || DB::table('file_share_events')->where('file_share_id', $folderShare->id)->where('event', 'download')->count() !== 1) {
             throw new RuntimeException('File sharing persisted invariants failed.');
         }
-        fwrite(STDERR, "Share verified: exact fixture digest, one charged preview and one independent folder download, matching audits and revoked link.\n");
+        $download = FileOperation::query()->where('file_id', $file->id)->where('operation', 'download')->sole();
+        $path = $download->metadata['downloaded_path'];
+        if ($download->attempts !== ($shareRecovery ? 2 : 1)
+            || $download->reserved_temp_bytes !== $file->size
+            || Storage::disk('local')->files('telegram-download') !== [$path]) {
+            throw new RuntimeException('Share retry or temporary cache invariants failed.');
+        }
+        $download->update(['metadata' => [...$download->metadata, 'expires_at' => now()->subMinute()->toIso8601String()]]);
+        if (Artisan::call('telegram:cleanup-uploads') !== 0
+            || Storage::disk('local')->exists($path) || $download->refresh()->reserved_temp_bytes !== 0) {
+            throw new RuntimeException('Share expired cache cleanup failed.');
+        }
+        fwrite(STDERR, 'Share verified: exact fixture digest, one charged preview and one independent folder download, matching audits and revoked link; download attempts='.$download->attempts.", expired cache and reservation released.\n");
     } elseif ($playlistQa && is_file($root.'/browser-passed')) {
         $file = File::query()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::PLAYLIST_NAME)->sole();
         $digest = hash('sha256', QaMtprotoRuntime::playlistBytes());

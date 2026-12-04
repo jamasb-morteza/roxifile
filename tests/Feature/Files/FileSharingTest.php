@@ -236,6 +236,30 @@ class FileSharingTest extends TestCase
         $this->get('/files/'.$first->id.'/download')->assertRedirect(route('login'));
     }
 
+    public function test_expired_cache_and_disabled_connection_prevent_delivery_without_charging(): void
+    {
+        $owner = User::factory()->create();
+        $file = $this->file($owner, ['mime_type' => 'text/plain']);
+        $this->prepared($file);
+        $share = $this->actingAs($owner)->postJson('/shares', $this->payload($file, ['download_limit' => 1]))->assertCreated()->json('share');
+        $this->guest();
+        $path = $share['url'].'/files/'.$file->id;
+        $this->travel(16)->minutes();
+
+        $this->getJson($path.'/status')->assertExactJson(['ready' => false, 'status' => 'completed']);
+        $this->postJson($path.'/download')->assertGone();
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 1]);
+        $file->connection->update(['status' => 'disabled']);
+        Queue::fake([TelegramOperationJob::class]);
+
+        $this->get($share['url'])->assertOk()->assertDontSee($file->name);
+        $this->postJson($path.'/prepare')->assertNotFound();
+        $this->getJson($path.'/status')->assertNotFound();
+        $this->postJson($path.'/download')->assertNotFound();
+        $this->getJson($share['url'].'/quota')->assertExactJson(['remaining' => 1]);
+        Queue::assertNothingPushed();
+    }
+
     public function test_password_attempts_are_throttled(): void
     {
         $owner = User::factory()->create();
