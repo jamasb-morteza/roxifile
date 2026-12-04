@@ -87,7 +87,7 @@ Route::prefix('s/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-sha
     Route::post('files/{file}/download', [PublicFileShareController::class, 'download'])->whereNumber('file')->middleware('throttle:20,1,share-download')->name('download');
 });
 
-Route::prefix('r/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-file-requests.')->group(function (): void {
+Route::prefix('r/{token}')->where(['token' => '[a-f0-9]{64}'])->name('public-file-requests.')->middleware(ProtectSharingResponse::class)->group(function (): void {
     Route::get('/', [PublicFileRequestController::class, 'show'])->middleware('throttle:60,1,file-request-show')->name('show');
     Route::post('unlock', [PublicFileRequestController::class, 'unlock'])->middleware('throttle:8,1,file-request-unlock')->name('unlock');
     Route::post('submit', [PublicFileRequestController::class, 'submit'])->middleware('throttle:10,1,file-request-submit')->name('submit');
@@ -181,7 +181,7 @@ Route::middleware(['auth'])->group(function (): void {
             Route::post('files/{file}/download', [WorkspaceController::class, 'download'])->whereNumber('file')->middleware('throttle:30,1,workspace-download')->name('files.download');
         });
     });
-    Route::middleware(RequireVerifiedSharingAccount::class)->group(function (): void {
+    Route::middleware([RequireVerifiedSharingAccount::class, ProtectSharingResponse::class])->group(function (): void {
         Route::get('file-requests', [FileRequestController::class, 'index'])->name('file-requests.index');
         Route::post('file-requests', [FileRequestController::class, 'store'])->middleware('throttle:10,1,file-request-create')->name('file-requests.store');
         Route::put('file-requests/{fileRequest}', [FileRequestController::class, 'update'])->whereNumber('fileRequest')->name('file-requests.update');

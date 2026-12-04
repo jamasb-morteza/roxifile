@@ -5,15 +5,19 @@ declare(strict_types=1);
 use App\Domains\Files\Actions\AccessFileShare;
 use App\Domains\Files\Actions\AccessWorkspace;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
+use App\Domains\Files\Actions\ManageFileRequests;
 use App\Domains\Files\Actions\ManageFileShares;
 use App\Domains\Files\Actions\ManageResumableUpload;
 use App\Domains\Files\Actions\ManageWorkspaceFolderAccess;
 use App\Domains\Files\Actions\ManageWorkspaces;
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
 use App\Domains\Files\Actions\SaveSharedFile;
+use App\Domains\Files\Actions\SubmitFileRequest;
 use App\Domains\Files\Data\CreateResumableUploadData;
+use App\Domains\Files\Data\FileRequestData;
 use App\Domains\Files\Data\FileShareData;
 use App\Domains\Files\Data\SaveSharedFileData;
+use App\Domains\Files\Data\SubmitFileRequestData;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
@@ -30,12 +34,14 @@ use App\Domains\Telegram\Models\TelegramConnection;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 require __DIR__.'/../../vendor/autoload.php';
@@ -113,6 +119,14 @@ function runOperation(array $job): array
             }
 
             return ['status' => $claim === null ? 409 : 200];
+        }
+        if ($job['kind'] === 'file-request-submit') {
+            config(['telegram.storage.upload_retry_mode' => 'all']);
+            $request = Request::create('/', 'POST');
+            $file = UploadedFile::fake()->createWithContent('receipt.txt', str_repeat('x', $job['bytes']));
+            app(SubmitFileRequest::class)->submit($job['token'], $request, new SubmitFileRequestData($file, null));
+
+            return ['status' => 202];
         }
         if ($job['kind'] === 'workspace-folder-edit') {
             app(AccessWorkspace::class)->editFolder(User::findOrFail($job['actor']), $job['workspace'], $job['folder'], ['name' => $job['name']]);
@@ -219,6 +233,8 @@ function runOperation(array $job): array
         });
 
         return ['status' => $result === false ? 422 : 200];
+    } catch (ValidationException $e) {
+        return ['status' => 422];
     } catch (HttpExceptionInterface $e) {
         return ['status' => $e->getStatusCode()];
     }
@@ -341,6 +357,33 @@ check((int) DB::table('file_shares')->where('id', $plainShare['id'])->value('dow
     && DB::table('file_share_events')->where('file_share_id', $plainShare['id'])->whereIn('event', ['preview', 'download', 'save_requested'])->count() === 1,
     'Plain share permit or audit count differs.');
 pass('plain share last permit: preview, download and accepted copy race atomically, one charge and audit');
+
+$requestOwner = User::factory()->create();
+$requestConnection = TelegramConnection::factory()->connected()->create(['user_id' => $requestOwner->id, 'encryption_mode' => 'none']);
+$requestFolder = Directory::factory()->create(['user_id' => $requestOwner->id]);
+$requestManager = app(ManageFileRequests::class);
+$requestSettings = ['name' => 'Race fixture', 'directory_id' => $requestFolder->id, 'connection_id' => $requestConnection->id,
+    'expires_at' => now()->addHour()->toIso8601String(), 'max_files' => 1, 'max_file_mib' => 1, 'max_total_mib' => 1];
+$requestLink = $requestManager->save($requestOwner, new FileRequestData($requestSettings));
+$requestJob = ['kind' => 'file-request-submit', 'token' => basename($requestLink['url']), 'bytes' => 32];
+$requestLock = fn () => User::query()->whereKey($requestOwner->id)->lockForUpdate()->first();
+check(race(array_fill(0, 4, $requestJob), $requestLock) === [202, 422, 422, 422], 'Concurrent request exceeded final count permit.');
+check(DB::table('file_request_submissions')->where('file_request_id', $requestLink['id'])->count() === 1
+    && (int) DB::table('file_requests')->where('id', $requestLink['id'])->value('submitted_bytes') === 32,
+    'Concurrent receipt and counters diverged.');
+pass('file request: four guests contend for final submission; exactly one reservation');
+$byteLink = $requestManager->save($requestOwner, new FileRequestData([...$requestSettings, 'max_files' => 4]));
+$byteJob = [...$requestJob, 'token' => basename($byteLink['url']), 'bytes' => 700000];
+check(race([$byteJob, $byteJob], $requestLock) === [202, 422], 'Concurrent request exceeded aggregate byte limit.');
+check((int) DB::table('file_requests')->where('id', $byteLink['id'])->value('submitted_bytes') === 700000
+    && DB::table('file_request_submissions')->where('file_request_id', $byteLink['id'])->count() === 1,
+    'Aggregate byte reservation accounting diverged.');
+pass('file request: aggregate byte reservation is atomic');
+$revokedLink = $requestManager->save($requestOwner, new FileRequestData($requestSettings));
+$revokedJob = [...$requestJob, 'token' => basename($revokedLink['url'])];
+check(race([$revokedJob], fn () => $requestManager->revoke($requestOwner, $revokedLink['id'])) === [404], 'Waiting guest bypassed committed revocation.');
+check(DB::table('file_request_submissions')->where('file_request_id', $revokedLink['id'])->count() === 0, 'Revoked guest left a receipt.');
+pass('file request: committed revocation fences a waiting reservation');
 
 $workspaces = app(ManageWorkspaces::class);
 $workspace = $workspaces->create($plainOwner, ['name' => 'Invite race', 'connection_id' => $plainSource->id]);

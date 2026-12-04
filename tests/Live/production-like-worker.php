@@ -30,6 +30,11 @@ $root = ProductionLikeIsolation::root();
 $live = getenv('ROXI_QA_TRANSPORT') === 'live';
 $direction = getenv('ROXI_QA_INTERRUPT_DIRECTION') ?: null;
 $workspaceQa = getenv('ROXI_QA_WORKSPACE') === '1';
+$requestQa = getenv('ROXI_QA_REQUEST') === '1';
+$requestRecovery = $requestQa && getenv('ROXI_QA_REQUEST_RECOVERY') === '1';
+if ($requestRecovery && $live) {
+    throw new RuntimeException('Request recovery injection requires synthetic transport.');
+}
 $session = null;
 $runtime = null;
 $consumer = null;
@@ -48,7 +53,7 @@ try {
         $chats = ['sender' => -1000000000101, 'recipient' => -1000000000102];
         $journal = $root.'/pending.json';
     }
-    $runtime = new QaMtprotoRuntime($session ?? new QaSyntheticMtprotoClient, $chats, $journal, realpath(Storage::disk('local')->path('telegram-download')));
+    $runtime = new QaMtprotoRuntime($session ?? new QaSyntheticMtprotoClient(failFirstUpload: $requestRecovery), $chats, $journal, realpath(Storage::disk('local')->path('telegram-download')));
     $app->instance(RoxiRuntime::class, $runtime);
     $identities = [];
     $credentials = [];
@@ -102,7 +107,28 @@ try {
     if (! $consumer->isDrained() || Queue::connection('redis')->size('telegram') !== 0) {
         throw new RuntimeException('QA queue did not drain.');
     }
-    if ($workspaceQa && is_file($root.'/browser-passed')) {
+    if ($requestQa && is_file($root.'/browser-passed')) {
+        $file = File::query()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
+        $digest = hash('sha256', QaMtprotoRuntime::WORKSPACE_BYTES);
+        $receipt = DB::table('file_request_submissions')->where('file_id', $file->id)->sole();
+        $request = DB::table('file_requests')->where('id', $receipt->file_request_id)->sole();
+        if ($file->checksum !== $digest || $file->directory_id !== $workspace['root']
+            || $runtime->downloadedDigest((int) $file->telegram_chat_id) !== $digest
+            || FileOperation::query()->where('file_id', $file->id)->count() !== 2
+            || FileOperation::query()->where('file_id', $file->id)->where('status', 'completed')->count() !== 2
+            || (int) $request->submission_count !== 1 || (int) $request->submitted_bytes !== strlen(QaMtprotoRuntime::WORKSPACE_BYTES)
+            || $request->revoked_at === null || (int) $receipt->size !== strlen(QaMtprotoRuntime::WORKSPACE_BYTES)) {
+            throw new RuntimeException('Request persisted transfer, receipt or quota invariants failed.');
+        }
+        fwrite(STDERR, "Request persisted upload/download digest, receipt, quota and revocation verified.\n");
+        if ($requestRecovery) {
+            $upload = FileOperation::query()->where('file_id', $file->id)->where('operation', 'upload')->sole();
+            if ($upload->attempts !== 2) {
+                throw new RuntimeException('Expected exactly one pre-publication failure and one successful retry.');
+            }
+            fwrite(STDERR, "Request recovery verified: two upload attempts, one completed file and one charged receipt.\n");
+        }
+    } elseif ($workspaceQa && is_file($root.'/browser-passed')) {
         $file = File::query()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
         $digest = hash('sha256', QaMtprotoRuntime::WORKSPACE_BYTES);
         if ($file->checksum !== $digest || $runtime->downloadedDigest((int) $file->telegram_chat_id) !== $digest

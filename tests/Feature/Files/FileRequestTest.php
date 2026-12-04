@@ -3,6 +3,7 @@
 namespace Tests\Feature\Files;
 
 use App\Domains\Files\Actions\EnsureStorageCapacity;
+use App\Domains\Files\Actions\SubmitFileRequest;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
@@ -12,6 +13,7 @@ use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Inertia\Testing\AssertableInertia;
 use Tests\TestCase;
 
@@ -200,6 +202,47 @@ class FileRequestTest extends TestCase
             $this->postJson($link['url'].'/unlock', ['password' => 'wrong-password'])->assertUnprocessable();
         }
         $this->postJson($link['url'].'/unlock', ['password' => 'strong-secret'])->assertTooManyRequests();
+    }
+
+    public function test_request_errors_keep_sensitive_headers_and_redact_unexpected_failures(): void
+    {
+        $link = $this->createLink(['password' => 'strong-secret']);
+        $this->guest();
+        $this->get($link['url'])->assertOk()->assertHeader('X-Content-Type-Options', 'nosniff')
+            ->assertHeader('Referrer-Policy', 'no-referrer')->assertHeader('Cache-Control', 'no-store, private');
+        $this->postJson($link['url'].'/unlock', ['password' => 'wrong-password'])->assertUnprocessable()
+            ->assertHeader('Cache-Control', 'no-store, private')->assertHeader('Referrer-Policy', 'no-referrer')
+            ->assertHeader('X-Robots-Tag', 'noindex, nofollow');
+        $this->postJson($link['url'].'/submit', ['file' => UploadedFile::fake()->create('receipt.pdf', 1)])->assertForbidden()
+            ->assertHeader('Cache-Control', 'no-store, private')->assertHeader('X-Frame-Options', 'DENY');
+        $this->get('/r/'.str_repeat('a', 64))->assertNotFound()
+            ->assertHeader('Cache-Control', 'no-store, private')->assertHeader('X-Robots-Tag', 'noindex, nofollow');
+        $this->actingAs(User::factory()->create())->getJson('/file-requests/'.$link['id'].'/submissions')->assertNotFound()
+            ->assertHeader('Cache-Control', 'no-store, private')->assertHeader('Referrer-Policy', 'no-referrer');
+        $this->guest();
+
+        $secret = 'synthetic-private-exception-detail';
+        config(['app.debug' => true]);
+        Log::spy();
+        $this->mock(SubmitFileRequest::class, fn ($mock) => $mock->shouldReceive('resolve')->once()->andThrow(new \RuntimeException($secret)));
+        $this->get($link['url'])->assertStatus(500)->assertSee('Sharing operation failed.')
+            ->assertDontSee($secret)->assertHeader('Cache-Control', 'no-store, private');
+        Log::shouldHaveReceived('error')->once()->with('Sharing operation failed.', ['exception_type' => \RuntimeException::class]);
+    }
+
+    public function test_password_grant_expires_without_extending_request_lifetime(): void
+    {
+        $link = $this->createLink(['password' => 'strong-secret', 'expires_at' => now()->addHours(2)->toIso8601String()]);
+        $this->guest();
+        $this->postJson($link['url'].'/unlock', ['password' => 'strong-secret'])->assertOk();
+        $this->get($link['url'])->assertOk()->assertSee('Collect receipts');
+        $this->travel(61)->minutes();
+        $this->get($link['url'])->assertOk()->assertDontSee('Collect receipts');
+        $this->postJson($link['url'].'/submit', ['file' => UploadedFile::fake()->create('receipt.pdf', 1)])->assertForbidden();
+        $this->postJson($link['url'].'/unlock', ['password' => 'strong-secret'])->assertOk();
+        $this->travel(60)->minutes();
+        $this->get($link['url'])->assertNotFound();
+        $this->assertDatabaseCount('file_request_submissions', 0);
     }
 
     public function test_bot_limit_and_immutable_destination_are_validated(): void
