@@ -20,6 +20,7 @@ use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\ErrorClassifier;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
@@ -293,6 +294,9 @@ final class ForwardResumableUploadPart
                     'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
             });
         } finally {
+            if ($successful) {
+                app(AdaptiveWorkerCapacity::class)->success();
+            }
             $timing->report('coordinator', $successful);
         }
     }
@@ -825,6 +829,7 @@ final class ForwardResumableUploadPart
         for ($cause = $error; $cause !== null && count($chain) < 6; $cause = $cause->getPrevious()) {
             $chain[] = $cause::class;
         }
+        app(AdaptiveWorkerCapacity::class)->failure($kind);
         // Never log exception messages, traces, RPC arguments or session paths.
         try {
             Log::warning('Native Telegram transfer attempt failed', [

@@ -1412,5 +1412,19 @@
   "Retry deliveries per minute": "تحویل مجدد در دقیقه",
   "Histogram upper bounds since worker start; age includes delayed retries.": "کران بالای هیستوگرام از زمان شروع Worker؛ عمر شامل تلاش مجدد تأخیری است.",
   "One sample per minute. Gaps are missing data, not zero. Rates are observed payload averages, not physical network speed.": "یک نمونه در دقیقه. فاصله‌ها داده مفقود هستند نه صفر. نرخ‌ها میانگین بایت‌های مشاهده‌شده هستند، نه سرعت فیزیکی شبکه.",
-  "Some alert signals are unavailable; missing data is not recovery.": "برخی سیگنال‌های هشدار در دسترس نیستند؛ نبود داده به معنی رفع مشکل نیست."
+  "Some alert signals are unavailable; missing data is not recovery.": "برخی سیگنال‌های هشدار در دسترس نیستند؛ نبود داده به معنی رفع مشکل نیست.",
+  "Worker resource policy": "سیاست منابع Worker",
+  "Manual capacity": "ظرفیت دستی",
+  "Adaptive capacity": "ظرفیت تطبیقی",
+  "Resource policy request failed.": "درخواست تنظیم سیاست منابع ناموفق بود.",
+  "The worker applies the saved policy on its next heartbeat. Active transfers are not interrupted.": "Worker سیاست ذخیره‌شده را در Heartbeat بعدی اعمال می‌کند. انتقال‌های فعال قطع نمی‌شوند.",
+  "Bulk circuit open": "توقف موقت پذیرش انتقال حجیم",
+  "Adaptive capacity limit": "سقف ظرفیت تطبیقی",
+  "Gradual recovery": "بازیابی تدریجی",
+  "Configured ceiling": "سقف تنظیم‌شده",
+  "Cooldown": "زمان انتظار بازیابی",
+  "PHP memory pressure": "فشار حافظه PHP",
+  "Existing transfers and protected lanes may exceed the adaptive target.": "انتقال‌های موجود و مسیرهای محفوظ ممکن است از هدف تطبیقی فراتر روند.",
+  "Coordinator limit": "سقف هماهنگ‌کننده",
+  "TUS width limit": "سقف قطعات هم‌زمان TUS"
 }

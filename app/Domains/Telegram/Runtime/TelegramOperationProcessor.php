@@ -221,6 +221,7 @@ class TelegramOperationProcessor
                 // Some transports report only intermediate progress. A
                 // successful result establishes the remaining payload bytes.
                 app(TransferMeasurement::class)->bytes('upload', max(0, $file->size - $measuredBytes));
+                app(AdaptiveWorkerCapacity::class)->success();
             } finally {
                 $content->close();
                 $this->uploadStreams->finish($operation->id);
@@ -304,6 +305,7 @@ class TelegramOperationProcessor
             $baseline = $this->downloadIntegrity->manifest($file);
             $manifest = $this->downloadIntegrity->assertValid($file, $absolute, $baseline);
             app(TransferMeasurement::class)->bytes('download', $file->size);
+            app(AdaptiveWorkerCapacity::class)->success();
             $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($destination, $manifest, $baseline): void {
                 if (! empty($current->metadata['cancel_requested_at'])) {
                     throw new \DomainException('Transfer cancellation requested.');

@@ -23,6 +23,7 @@ use App\Domains\Telegram\Actions\ManageTelegramConnection;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\NativeIpcRecoveryRequired;
 use App\Domains\Telegram\Runtime\PersonalSessionActivity;
@@ -1308,6 +1309,56 @@ class TusIngressTest extends TestCase
         $this->assertDatabaseCount('files', 0);
         $this->assertDatabaseCount('file_operations', 0);
         $this->assertFileExists($this->spoolPath($record).'/payload');
+    }
+
+    public function test_adaptive_circuit_from_real_tus_failure_preserves_durable_retry_and_resumes_after_cooldown(): void
+    {
+        $this->enableForwarding();
+        $this->freezeTime();
+        config(['resumable-upload.parallel_parts' => 1, 'telegram.worker.transfer_budget' => 12]);
+        $policy = app(AdaptiveWorkerCapacity::class);
+        $policy->setMode('adaptive');
+        $scheduler = app(WorkerTransferScheduler::class);
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $attempt = 0;
+        $calls = [];
+        $action = $this->fakePartTransport(function ($request) use (&$attempt, &$calls) {
+            $calls[] = $request;
+            if (++$attempt <= 3) {
+                throw new TimeoutException('Fixture transport timeout.');
+            }
+
+            return true;
+        });
+        foreach ([5, 10, 20] as $delay) {
+            $reservation = $scheduler->acquireTus();
+            $this->assertNotNull($reservation);
+            $claim = $action->claim($reservation['width']);
+            $this->assertNotNull($claim);
+            $action->forward($claim);
+            $reservation['release']();
+            $upload = ResumableUpload::query()->sole();
+            $this->assertSame('retrying', $upload->telegram_state);
+            $this->assertSame(0, $upload->telegram_acked_bytes);
+            $this->assertNull($upload->telegram_lease_token);
+            if ($attempt < 3) {
+                $this->travel($delay + 1)->seconds();
+            }
+        }
+        $this->assertSame('open', $policy->state());
+        $this->assertNull($scheduler->acquireTus());
+        $this->assertSame(3, ResumableUpload::query()->sole()->telegram_attempts);
+        $this->travel(31)->seconds();
+        $reservation = $scheduler->acquireTus();
+        $this->assertSame(1, $reservation['width']);
+        $action->forward($action->claim($reservation['width']));
+        $reservation['release']();
+        $upload = ResumableUpload::query()->sole();
+        $this->assertSame('parts_ready', $upload->telegram_state);
+        $this->assertSame(8, $upload->telegram_acked_bytes);
+        $this->assertSame($calls[0], $calls[3]);
+        $this->assertTrue($scheduler->isIdle());
     }
 
     public function test_lost_ack_retries_exact_part_and_id_only_after_delay(): void

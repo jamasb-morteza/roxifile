@@ -14,6 +14,7 @@ use App\Domains\Telegram\Http\Controllers\TelegramSettingsController;
 use App\Domains\Telegram\Http\Controllers\TransferMetricsHistoryController;
 use App\Domains\Telegram\Http\Controllers\UpdateRoxiSharingController;
 use App\Domains\Telegram\Http\Controllers\UpdateTelegramWorkerSettingsController;
+use App\Domains\Telegram\Http\Controllers\WorkerResourceModeController;
 use App\Http\Middleware\ProtectSharingResponse;
 use Illuminate\Auth\Middleware\RequirePassword;
 use Illuminate\Support\Facades\Route;
@@ -40,6 +41,8 @@ Route::middleware(['auth'])->group(function () {
     Route::prefix('settings/connections')->name('settings.connections.')->middleware(['can:administer-telegram-connections', RequirePassword::class])->group(function () {
         Route::get('/', [AdminTelegramConnectionController::class, 'index'])->name('index');
         Route::get('transfer-metrics', TransferMetricsHistoryController::class)->middleware('throttle:30,1')->name('transfer-metrics');
+        Route::get('resource-mode', [WorkerResourceModeController::class, 'show'])->name('resource-mode.show');
+        Route::put('resource-mode', [WorkerResourceModeController::class, 'update'])->middleware('throttle:10,1')->name('resource-mode.update');
         Route::put('roxi-sharing', UpdateRoxiSharingController::class)->name('roxi-sharing');
         Route::patch('{connection}', [AdminTelegramConnectionController::class, 'update'])->name('update');
         Route::post('{connection}/verify', [AdminTelegramConnectionController::class, 'verify'])->name('verify');

@@ -29,6 +29,7 @@ final class WorkerTransferTelemetry
             // turn an unavailable metric into a zero or leak exception data.
         }
 
+        app(AdaptiveWorkerCapacity::class)->refresh(array_sum($this->scheduler->usage()), $queueDepth['ready'] ?? null);
         $fairness = $this->fairQueue->snapshot();
         $sampledAt = $fairness['sampled_at'];
         $fresh = is_string($sampledAt) && strtotime($sampledAt) >= now()->timestamp - 45;

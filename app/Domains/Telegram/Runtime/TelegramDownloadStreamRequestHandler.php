@@ -81,7 +81,8 @@ class TelegramDownloadStreamRequestHandler implements RequestHandler
             $response->onDispose($release);
 
             return $response;
-        } catch (Throwable) {
+        } catch (Throwable $error) {
+            app(AdaptiveWorkerCapacity::class)->failure(ErrorClassifier::classify($error)->kind);
             $release();
 
             return new Response(HttpStatus::BAD_GATEWAY);

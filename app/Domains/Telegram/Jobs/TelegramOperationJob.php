@@ -6,6 +6,7 @@ use App\Domains\Files\Actions\ManageFileOperation;
 use App\Domains\Files\Enums\FileOperationStatus;
 use App\Domains\Files\Enums\FileOperationType;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\ErrorClassifier;
 use App\Domains\Telegram\Runtime\OperationLease;
 use App\Domains\Telegram\Runtime\TelegramErrors;
@@ -132,6 +133,10 @@ class TelegramOperationJob implements ShouldQueue
                 });
 
                 return;
+            }
+
+            if (in_array($operation->operation, [FileOperationType::Upload, FileOperationType::Download, FileOperationType::Copy], true)) {
+                app(AdaptiveWorkerCapacity::class)->failure(ErrorClassifier::classify($e)->kind);
             }
 
             if ($operation->operation === FileOperationType::Upload

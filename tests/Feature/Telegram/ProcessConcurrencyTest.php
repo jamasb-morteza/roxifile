@@ -13,6 +13,7 @@ use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramWorkerStatus;
+use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\FairTelegramQueue;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
@@ -349,6 +350,43 @@ class ProcessConcurrencyTest extends TestCase
         $measurement = app(TransferMeasurement::class)->snapshot();
         $this->assertSame(2, $measurement['retry_deliveries']);
         $this->assertSame(5, $measurement['selected_age_count']);
+    }
+
+    public function test_fair_redis_adaptive_circuit_defers_payloads_without_attempts_but_drains_active_bridge(): void
+    {
+        $this->freezeTime();
+        $this->queueName = 'adaptive-'.$this->schema;
+        $owner = User::factory()->create();
+        $bulk = FileOperation::factory()->create(['user_id' => $owner->id, 'operation' => 'download']);
+        $upload = FileOperation::factory()->create(['user_id' => $owner->id, 'operation' => 'upload']);
+        $queue = Queue::connection('redis');
+        $bulkId = $queue->push(new TelegramOperationJob($bulk->id), '', $this->queueName);
+        $uploadId = $queue->push(new TelegramOperationJob($upload->id), '', $this->queueName);
+        $scheduler = app(WorkerTransferScheduler::class);
+        $selector = app(FairTelegramQueue::class);
+        $policy = app(AdaptiveWorkerCapacity::class);
+        $policy->setMode('adaptive');
+        $bridge = app(TelegramUploadStreamBridge::class);
+        $bridge->begin($upload->id, 8);
+        try {
+            foreach (['network', 'timeout', 'network'] as $kind) {
+                $policy->failure($kind);
+            }
+            $selected = $selector->pop($queue, $this->queueName, $scheduler);
+            $this->assertSame($uploadId, $selected['job']->getJobId());
+            $selected['job']->delete();
+            $this->assertNull($selector->pop($queue, $this->queueName, $scheduler));
+            $this->assertSame(1, $queue->size($this->queueName));
+            $this->assertSame(2, ((array) $scheduler->snapshot()['backpressure'])['queue.circuit_open']);
+            $this->travel(30)->seconds();
+            $selected = $selector->pop($queue, $this->queueName, $scheduler);
+            $this->assertSame($bulkId, $selected['job']->getJobId());
+            $this->assertSame(1, $selected['job']->attempts());
+            $selected['job']->delete();
+            $this->assertSame(0, $queue->size($this->queueName));
+        } finally {
+            $bridge->finish($upload->id);
+        }
     }
 
     public function test_fair_redis_live_bridge_priority_is_bounded_and_other_tenants_receive_a_turn(): void

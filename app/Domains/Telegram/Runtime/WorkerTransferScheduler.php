@@ -39,6 +39,17 @@ final class WorkerTransferScheduler
 
     private array $admissions = [];
 
+    private function policy(): AdaptiveWorkerCapacity
+    {
+        return app(AdaptiveWorkerCapacity::class);
+    }
+
+    public function coordinatorLimit(int $configured): int
+    {
+        return $this->policy()->adaptive() && ($this->policy()->state() === 'open' || $this->policy()->restricted())
+            ? 1 : $configured;
+    }
+
     private function deny(string $kind, string $reason, int $status): int
     {
         $key = $kind.'.'.$reason;
@@ -61,6 +72,10 @@ final class WorkerTransferScheduler
 
         return [
             'budget' => $this->budget(),
+            'adaptive' => [...$this->policy()->snapshot(),
+                'coordinator_limit' => $this->coordinatorLimit($limits[self::QUEUE]),
+                'tus_width_limit' => ! $this->policy()->bulkAllowed() ? 0 : ($this->policy()->adaptive() && ($used[self::MUSIC] > 0 || $this->policy()->restricted()) ? 1 : $limits[self::TUS]),
+            ],
             'used' => array_sum($used),
             'free' => max(0, $this->budget() - array_sum($used)),
             'classes' => $used,
@@ -87,6 +102,12 @@ final class WorkerTransferScheduler
             return $this->deny($kind, 'owner_limit', 429);
         }
         $used = $this->usage();
+        if ($kind !== self::MUSIC && ! $this->policy()->bulkAllowed()) {
+            return $this->deny($kind, 'circuit_open', 503);
+        }
+        if ($kind !== self::MUSIC && $this->policy()->restricted() && $used[self::DOWNLOAD] + $used[self::UPLOAD] + $used[self::TUS] > 0) {
+            return $this->deny($kind, 'adaptive_limit', 503);
+        }
         $bridge = array_intersect_key($used, self::BRIDGE_LIMITS);
         $total = array_sum($bridge);
         if ($used[$kind] >= self::BRIDGE_LIMITS[$kind] || $total >= self::BRIDGE_TOTAL || $this->available($kind) < 1) {
@@ -102,6 +123,11 @@ final class WorkerTransferScheduler
     }
 
     /** Reserve before popping a job; release on empty queue or exception. */
+    public function recordQueueCircuitPressure(): void
+    {
+        $this->deny(self::QUEUE, 'circuit_open', 503);
+    }
+
     public function acquireQueue(): ?Closure
     {
         if ($this->available(self::QUEUE) < 1) {
@@ -145,10 +171,20 @@ final class WorkerTransferScheduler
     /** @return array{width:int,release:Closure}|null */
     public function acquireTus(): ?array
     {
-        if ($this->usage()[self::TUS] !== 0) {
+        if (! $this->policy()->bulkAllowed()) {
+            $this->deny(self::TUS, 'circuit_open', 503);
+
+            return null;
+        }
+        $used = $this->usage();
+        if ($used[self::TUS] !== 0 || ($this->policy()->restricted() && $used[self::DOWNLOAD] + $used[self::UPLOAD] > 0)) {
             return null;
         }
         $width = min(8, max(1, (int) config('resumable-upload.parallel_parts', 1)), $this->available(self::TUS));
+
+        if ($this->policy()->adaptive() && ($used[self::MUSIC] > 0 || $this->policy()->restricted())) {
+            $width = min(1, $width);
+        }
 
         if ($width < 1) {
             $this->deny(self::TUS, 'capacity', 503);
@@ -184,6 +220,16 @@ final class WorkerTransferScheduler
     {
         $used = $this->usage();
         $budget = $this->budget();
+        // Keep the original hard ceiling for an existing bridge producer's
+        // queue drain and playback; never strand it after an adaptive cut.
+        if ($kind === self::MUSIC || ($kind === self::QUEUE && ($used[self::UPLOAD] > 0 || ! $this->policy()->bulkAllowed() || $this->policy()->restricted()))) {
+            $budget = $this->policy()->maximum();
+        } elseif ($this->policy()->adaptive()) {
+            // The first playback lane already has reserved headroom. Allow
+            // the second protected playback lane without starving the only
+            // recovery probe, always within the original hard ceiling.
+            $budget = min($this->policy()->maximum(), $budget + max(0, $used[self::MUSIC] - 1));
+        }
         $headroom = 0;
         foreach (self::KINDS as $other) {
             if ($other !== $kind && $used[$other] === 0) {
@@ -196,7 +242,7 @@ final class WorkerTransferScheduler
 
     private function budget(): int
     {
-        return max(count(self::KINDS), min(64, (int) config('telegram.worker.transfer_budget', 12)));
+        return $this->policy()->budget();
     }
 
     private function reserve(string $kind, int $owner, int $units): Closure

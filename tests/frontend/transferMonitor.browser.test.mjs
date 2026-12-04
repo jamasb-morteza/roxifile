@@ -23,11 +23,11 @@ test('transfer monitor renders capacity, pressure, sample age and offline state 
             name: 'proxy-test-fixture',
             enforce: 'pre',
             resolveId(id, importer) {
-                if (id === '@inertiajs/vue3' && importer?.endsWith('/settings/Proxies.vue')) return '\0proxy-fixture-inertia';
+                if (id === '@inertiajs/vue3' && importer?.endsWith('/components/WorkerResourcePolicy.vue')) return '\0proxy-fixture-inertia';
                 if (id.endsWith('/composables/useLocalization')) return '\0proxy-fixture-localization';
             },
             load(id) {
-                if (id === '\0proxy-fixture-inertia') return "import { reactive } from 'vue'; export const Head = { render: () => null }; export const useForm = data => reactive({...data,errors:{},processing:false,reset(){},clearErrors(){}});";
+                if (id === '\0proxy-fixture-inertia') return "import { reactive } from 'vue'; export const Head = { render: () => null }; export const useHttp = data => reactive({...data,processing:false,put(url,opts){window.policyMode=this.mode;window.policySaves++;opts.onSuccess();}});";
                 if (id === '\0proxy-fixture-localization') return "import { translate } from '@/lib/localization.js'; export const useLocalization = () => ({t:key=>translate(key,document.documentElement.lang || 'en'),locale:{value:document.documentElement.lang || 'en'},direction:document.documentElement.dir === 'rtl' ? 'rtl' : 'ltr'});";
             },
             configureServer(server) {
@@ -38,12 +38,16 @@ test('transfer monitor renders capacity, pressure, sample age and offline state 
                     import {createApp,h,ref} from 'vue';
                     import '/resources/css/app.css';
                     import Monitor from '/resources/js/components/TransferMonitor.vue';
-                    const snapshot = {version:1,observed_at:'2026-12-04T12:00:00Z',budget:12,used:7,free:5,classes:{download:2,upload:1,music:1,queue:1,tus:2},class_limits:{download:4,upload:2,music:2,queue:4,tus:8},class_budget_headroom:{},queue_active_owners:1,queue_max_active_per_owner:1,queue_owner_limit:2,reservation_attempts_granted:{},backpressure:{'download.owner_limit':3},queue_depth:{ready:140,delayed:2,reserved:1},fairness:{selected:12,owner_blocked_polls:1,owner_blocked_candidate_observations:64,last_selected_age_seconds:4,max_selected_age_seconds:130,sample_size:64,visible_owners:2,visible_owner_blocked:12,visible_oldest_age_seconds:130,sample_fresh:true,starvation_risk:true,owners:[{owner_id:7,ready:12,blocked:12,oldest_age_seconds:130}],sampled_at:'2026-12-04T12:00:00Z'}};
+                    import Policy from '/resources/js/components/WorkerResourcePolicy.vue';
+                    window.policyMode='manual';window.policySaves=0;
+                    window.fetch=async (url)=>{if(!String(url).endsWith('/resource-mode'))throw new Error('Unexpected request');return new Response(JSON.stringify({mode:window.policyMode}),{status:200})};
+
+                    const snapshot = {version:1,observed_at:'2026-12-04T12:00:00Z',budget:12,used:7,free:5,adaptive:{mode:'adaptive',state:'recovering',maximum:12,effective_budget:12,memory_pressure:true,cooldown_seconds:0,coordinator_limit:1,tus_width_limit:1},classes:{download:2,upload:1,music:1,queue:1,tus:2},class_limits:{download:4,upload:2,music:2,queue:4,tus:8},class_budget_headroom:{},queue_active_owners:1,queue_max_active_per_owner:1,queue_owner_limit:2,reservation_attempts_granted:{},backpressure:{'download.owner_limit':3},queue_depth:{ready:140,delayed:2,reserved:1},fairness:{selected:12,owner_blocked_polls:1,owner_blocked_candidate_observations:64,last_selected_age_seconds:4,max_selected_age_seconds:130,sample_size:64,visible_owners:2,visible_owner_blocked:12,visible_oldest_age_seconds:130,sample_fresh:true,starvation_risk:true,owners:[{owner_id:7,ready:12,blocked:12,oldest_age_seconds:130}],sampled_at:'2026-12-04T12:00:00Z'}};
                     const current = ref(snapshot), running = ref(true), unavailable = ref(false), localeKey = ref(0);
                     window.offline=()=>{running.value=false};
                     window.stale=()=>{running.value=true;current.value={...snapshot,queue_depth:null,fairness:{...snapshot.fairness,sample_fresh:false,starvation_risk:false,sample_size:null,visible_owners:null,visible_owner_blocked:null,visible_oldest_age_seconds:null}}};
                     window.remountFa=()=>{document.documentElement.lang='fa';document.documentElement.dir='rtl';document.documentElement.classList.add('dark');current.value=snapshot;localeKey.value++};
-                    createApp({render:()=>h(Monitor,{key:localeKey.value,snapshot:current.value,running:running.value,unavailable:unavailable.value})}).mount('#app');
+                    createApp({render:()=>h('div',[h(Policy,{key:'p'+localeKey.value}),h(Monitor,{key:localeKey.value,snapshot:current.value,running:running.value,unavailable:unavailable.value})])}).mount('#app');
                     window.ready=true;
                     </script></body></html>`));
                 });
@@ -110,6 +114,13 @@ test('transfer monitor renders capacity, pressure, sample age and offline state 
         await send('Page.navigate', {url:`http://127.0.0.1:${server.httpServer.address().port}/__monitor_test`},sessionId);
         await waitFor('window.ready === true');
         await waitFor("document.querySelector('[data-test=monitor-budget]')?.innerText.includes('7 / 12')");
+        await waitFor("Array.from(document.querySelectorAll('button')).some(b=>b.innerText==='Manual capacity' && b.getAttribute('aria-pressed')==='true')");
+        assert.equal(await evaluate("document.querySelector('[data-test=monitor-adaptive]').innerText.includes('Gradual recovery')"),true);
+        assert.equal(await evaluate("document.querySelector('[data-test=monitor-adaptive]').innerText.includes('PHP memory pressure')"),true);
+        await evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='Adaptive capacity').click()");
+        await waitFor("Array.from(document.querySelectorAll('button')).some(b=>b.innerText==='Adaptive capacity' && b.getAttribute('aria-pressed')==='true')");
+        assert.equal(await evaluate('window.policySaves'),1);
+
         assert.equal(await evaluate("document.querySelector('[role=progressbar]').getAttribute('aria-valuenow')"), '7');
         assert.equal(await evaluate("document.querySelector('[data-test=monitor-class-download]').innerText.includes('2 / 4')"), true);
         assert.equal(await evaluate("document.querySelector('[data-test=transfer-monitor]').innerText.includes('140')"), true);

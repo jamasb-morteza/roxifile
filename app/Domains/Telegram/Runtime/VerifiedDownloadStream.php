@@ -66,6 +66,10 @@ final class VerifiedDownloadStream
                         app(TransferMeasurement::class)->bytes('download', $length);
                         yield substr($block, $from - $offset, $to - $from + 1);
                     }
+                    app(AdaptiveWorkerCapacity::class)->success();
+                } catch (\Throwable $error) {
+                    app(AdaptiveWorkerCapacity::class)->failure(ErrorClassifier::classify($error)->kind);
+                    throw $error;
                 } finally {
                     $body->close();
                 }

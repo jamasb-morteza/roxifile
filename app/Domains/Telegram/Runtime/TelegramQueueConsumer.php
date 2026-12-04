@@ -35,6 +35,7 @@ class TelegramQueueConsumer
         $this->dispatching = true;
         try {
             $limit = max(1, $limitOverride ?? (int) config('telegram.worker.max_concurrent_operations', 4));
+            $limit = $this->scheduler->coordinatorLimit($limit);
             $queueEmpty = false;
             $partPolled = false;
             while ($this->stoppingAt === null && $this->activeJobs < $limit) {

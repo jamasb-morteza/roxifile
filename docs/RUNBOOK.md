@@ -548,6 +548,33 @@ transitions go to Laravel logs; the dashboard shows current evaluated alerts.
 No email/webhook delivery, distributed aggregation or scheduler self-watchdog.
 Monitor the scheduler service separately if external availability matters.
 
+### Adaptive resource management
+
+Apply `2026_12_04_100000_add_resource_mode_to_telegram_worker_settings`
+after earlier scheduler/monitoring migrations. Build assets and gracefully
+restart updated worker/web services on deployment. Super Admin > Settings
+> Connections > Worker resource policy selects Manual (default) or
+Adaptive. After deployment, mode changes take effect at the next worker
+heartbeat; no additional restart is needed. Proxy settings are unaffected.
+
+Adaptive starts at min(8, configured hard ceiling), reduces target by
+25% on classified network/timeout/flood/rate-limit faults (minimum 5),
+and adds one unit at >=15s intervals only with successful transfers and
+demand. PHP allocated memory >=85% of finite PHP memory_limit reduces
+target; <=70% clears memory pressure. This does not measure host RAM/CPU.
+Three network/timeout failures in 30s open the bulk circuit for 30s.
+Known queued payload jobs are not popped while open, except an existing
+bridge upload's drain; TUS/new bulk bridge admission pauses. Metadata/control
+work and music remain eligible. Recovery uses a restricted coordinator
+and part width, closes after two observed successes on heartbeat, and
+reopens on failure. Account-specific flood waits do not globally open
+the circuit. Existing streams and lease checkpoints are preserved.
+Protected lanes may exceed the soft target but not the hard ceiling.
+These are worker-wide coordinator reservations, not physical RPC counts
+or an exclusive per-proxy probe. Use Manual to disable this policy.
+Live tuning, route-specific isolation, and host-wide resource telemetry
+remain separate operational work.
+
 TUS selects the least recently dispatched owner before the oldest file
 turn, using the indexed `telegram_dispatch_order` column. Apply migration
 `2026_12_04_070000_add_resumable_tenant_dispatch_order` before starting the

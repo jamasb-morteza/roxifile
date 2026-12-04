@@ -162,6 +162,15 @@ final class FairTelegramQueue
         $candidates = $this->classify(array_merge($head, $tail));
         $eligible = array_values(array_filter($candidates, fn (array $candidate): bool => $scheduler->canRunQueueOwner($candidate['owner'])));
         $this->observe($candidates, $eligible);
+        // Keep deferred bulk envelopes in the ready list; no attempt is
+        // consumed and no lease is created during the circuit cooldown.
+        if (! app(AdaptiveWorkerCapacity::class)->bulkAllowed()) {
+            $before = count($eligible);
+            $eligible = array_values(array_filter($eligible, static fn (array $candidate): bool => ! $candidate['bulk'] || $candidate['urgent']));
+            if (count($eligible) < $before) {
+                $scheduler->recordQueueCircuitPressure();
+            }
+        }
         if ($eligible === []) {
             return null;
         }
@@ -226,7 +235,7 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
         return ['job' => new RedisJob(app(), $queue, $result[0], $result[1], $queue->getConnectionName(), $name), 'owner' => $chosen['owner']];
     }
 
-    /** @return list<array{raw:string,owner:int,interactive:bool,urgent:bool,index:int,created:int}> */
+    /** @return list<array{raw:string,owner:int,interactive:bool,urgent:bool,bulk:bool,index:int,created:int}> */
     private function classify(array $payloads): array
     {
         $references = [];
@@ -270,6 +279,7 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
             $candidates[] = ['raw' => $raw, 'owner' => max(0, (int) $owner),
                 'interactive' => $kind === 'connection' || $kind === 'account' || $operation?->operation->value === 'download',
                 'urgent' => $operation !== null && $operation->operation->value === 'upload' && $bridge->hasSession($id),
+                'bulk' => in_array($operation?->operation->value, ['upload', 'download', 'copy'], true),
                 'index' => $index, 'created' => $created[$index]];
         }
 

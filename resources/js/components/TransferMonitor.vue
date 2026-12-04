@@ -9,6 +9,7 @@ export type TransferMonitorSnapshot = {
     version: number;
     observed_at: string;
     budget: number;
+    adaptive?: { mode: 'manual' | 'adaptive'; state: 'manual' | 'closed' | 'open' | 'recovering'; maximum: number; effective_budget: number; memory_pressure: boolean; cooldown_seconds: number; coordinator_limit?: number; tus_width_limit?: number };
     used: number;
     free: number;
     classes: Record<string, number>;
@@ -50,7 +51,10 @@ const pressureReasons: Partial<Record<string, TranslationKey>> = {
     owner_limit: 'Owner limit',
     capacity: 'Capacity limit',
     reserved_headroom: 'Reserved headroom',
+    circuit_open: 'Bulk circuit open',
+    adaptive_limit: 'Adaptive capacity limit',
 };
+const states: Record<string, TranslationKey> = { manual: 'Manual capacity', closed: 'Adaptive capacity', open: 'Bulk circuit open', recovering: 'Gradual recovery' };
 const snapshot = computed(() => props.running && !props.unavailable && props.snapshot?.version === 1 ? props.snapshot : null);
 const usage = computed(() => snapshot.value ? Math.min(100, Math.round(100 * snapshot.value.used / Math.max(1, snapshot.value.budget))) : 0);
 const pressures = computed(() => Object.entries(snapshot.value?.backpressure ?? {}).map(([key, count]) => {
@@ -82,10 +86,21 @@ const age = (value: number | null | undefined): string => value == null ? '—' 
                         <span class="font-medium">{{ t('Worker budget') }}</span>
                         <span class="tabular-nums" data-test="monitor-budget">{{ number(snapshot.used) }} / {{ number(snapshot.budget) }} · {{ number(snapshot.free) }} {{ t('Free units') }}</span>
                     </div>
-                    <div class="bg-muted h-2 overflow-hidden rounded-full" role="progressbar" :aria-label="t('Worker budget')" :aria-valuenow="snapshot.used" :aria-valuemin="0" :aria-valuemax="snapshot.budget">
+                    <div class="bg-muted h-2 overflow-hidden rounded-full" role="progressbar" :aria-label="t('Worker budget')" :aria-valuenow="Math.min(snapshot.used, snapshot.budget)" :aria-valuemin="0" :aria-valuemax="snapshot.budget">
                         <div class="bg-primary h-full rounded-full" :style="{ width: usage + '%' }" />
                     </div>
                     <p class="text-muted-foreground">{{ t('Coordinator units, not physical connections. Free units may be reserved for another class.') }}</p>
+                    <div v-if="snapshot.adaptive" class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border p-2" data-test="monitor-adaptive">
+                        <span class="font-medium">{{ t(states[snapshot.adaptive.state]) }}</span>
+                        <span>{{ t('Configured ceiling') }}: {{ number(snapshot.adaptive.maximum) }}</span>
+                        <span>{{ t('Coordinator limit') }}: {{ number(snapshot.adaptive.coordinator_limit) }}</span>
+                        <span>{{ t('TUS width limit') }}: {{ number(snapshot.adaptive.tus_width_limit) }}</span>
+
+                        <span v-if="snapshot.adaptive.cooldown_seconds">{{ t('Cooldown') }}: {{ number(snapshot.adaptive.cooldown_seconds) }} s</span>
+                        <span v-if="snapshot.adaptive.memory_pressure" class="text-amber-700 dark:text-amber-300">{{ t('PHP memory pressure') }}</span>
+                        <span v-if="snapshot.used > snapshot.budget" class="text-muted-foreground">{{ t('Existing transfers and protected lanes may exceed the adaptive target.') }}</span>
+                    </div>
+
                 </div>
                 <div class="grid gap-3 @min-[60rem]/settings:grid-cols-2">
                     <div class="min-w-0 space-y-2">

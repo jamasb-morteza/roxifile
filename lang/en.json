@@ -1412,5 +1412,19 @@
   "Retry deliveries per minute": "Retry deliveries per minute",
   "Histogram upper bounds since worker start; age includes delayed retries.": "Histogram upper bounds since worker start; age includes delayed retries.",
   "One sample per minute. Gaps are missing data, not zero. Rates are observed payload averages, not physical network speed.": "One sample per minute. Gaps are missing data, not zero. Rates are observed payload averages, not physical network speed.",
-  "Some alert signals are unavailable; missing data is not recovery.": "Some alert signals are unavailable; missing data is not recovery."
+  "Some alert signals are unavailable; missing data is not recovery.": "Some alert signals are unavailable; missing data is not recovery.",
+  "Worker resource policy": "Worker resource policy",
+  "Manual capacity": "Manual capacity",
+  "Adaptive capacity": "Adaptive capacity",
+  "Resource policy request failed.": "Resource policy request failed.",
+  "The worker applies the saved policy on its next heartbeat. Active transfers are not interrupted.": "The worker applies the saved policy on its next heartbeat. Active transfers are not interrupted.",
+  "Bulk circuit open": "Bulk circuit open",
+  "Adaptive capacity limit": "Adaptive capacity limit",
+  "Gradual recovery": "Gradual recovery",
+  "Configured ceiling": "Configured ceiling",
+  "Cooldown": "Cooldown",
+  "PHP memory pressure": "PHP memory pressure",
+  "Existing transfers and protected lanes may exceed the adaptive target.": "Existing transfers and protected lanes may exceed the adaptive target.",
+  "Coordinator limit": "Coordinator limit",
+  "TUS width limit": "TUS width limit"
 }
