@@ -5,10 +5,12 @@ namespace Tests\Feature;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Identity\Models\User;
+use App\Domains\Media\Actions\ManageSharedPlaylists;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
 
@@ -64,6 +66,27 @@ class GuestSharedPlaylistTest extends TestCase
         $this->get($cover)->assertNotFound();
     }
 
+    public function test_guest_errors_preserve_security_headers(): void
+    {
+        $path = '/p/'.str_repeat('a', 64);
+        $this->get($path)->assertNotFound()->assertHeader('Cache-Control', 'no-store, private')
+            ->assertHeader('X-Robots-Tag', 'noindex, nofollow')->assertHeader('Referrer-Policy', 'no-referrer')
+            ->assertHeader('X-Frame-Options', 'DENY');
+        $this->getJson($path.'/entries/1/status')->assertNotFound()->assertHeader('Cache-Control', 'no-store, private');
+    }
+
+    public function test_guest_unexpected_failures_are_redacted(): void
+    {
+        $path = '/p/'.str_repeat('a', 64);
+        $secret = 'synthetic-private-playlist-exception-detail';
+        config(['app.debug' => true]);
+        Log::spy();
+        $this->mock(ManageSharedPlaylists::class, fn ($mock) => $mock->shouldReceive('resolve')->once()->andThrow(new \RuntimeException($secret)));
+        $this->get($path)->assertStatus(500)->assertSee('Sharing operation failed.')->assertDontSee($secret)
+            ->assertHeader('Cache-Control', 'no-store, private')->assertHeader('X-Robots-Tag', 'noindex, nofollow');
+        Log::shouldHaveReceived('error')->once()->with('Sharing operation failed.', ['exception_type' => \RuntimeException::class]);
+    }
+
     public function test_guest_expansion_and_contribution_require_explicit_consent(): void
     {
         $owner = User::factory()->create();
@@ -83,6 +106,6 @@ class GuestSharedPlaylistTest extends TestCase
         $this->postJson($second.'/entries', $data)->assertUnprocessable();
         $this->postJson($second.'/entries', [...$data, 'may_share_with_guests' => true])->assertNoContent();
         $this->actingAs($owner)->putJson($first, [...$settings, 'allow_guests' => true])->assertUnprocessable();
-        $this->postJson($first.'/cover', ['cover' => UploadedFile::fake()->create('cover.svg',1,'image/svg+xml')])->assertUnprocessable();
+        $this->postJson($first.'/cover', ['cover' => UploadedFile::fake()->create('cover.svg', 1, 'image/svg+xml')])->assertUnprocessable();
     }
 }

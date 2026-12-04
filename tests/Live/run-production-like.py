@@ -20,6 +20,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
+parser.add_argument("--playlist-qa", action="store_true", help="Isolated shared playlist playback fixture")
 parser.add_argument("--copy-qa", action="store_true", help="Isolated independent library copy browser fixture")
 parser.add_argument("--copy-recovery", action="store_true", help="Inject one synthetic copy download failure")
 parser.add_argument("--request-qa", action="store_true", help="Isolated real browser public file request candidate; optionally --live")
@@ -46,6 +47,8 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.playlist_qa and any(value for name, value in vars(args).items() if name not in ("playlist_qa", "live")):
+    parser.error("Playlist QA accepts only optional --live")
 if args.copy_recovery and (not args.copy_qa or args.live):
     parser.error("Copy recovery requires synthetic copy QA")
 if args.copy_qa and any(value for name, value in vars(args).items() if name not in ("copy_qa", "copy_recovery", "live")):
@@ -232,6 +235,8 @@ try:
     })
     if args.workspace_qa or args.request_qa or args.copy_qa:
         env.update(ROXI_QA_WORKSPACE="1", TELEGRAM_MAX_USER_BYTES="128", TELEGRAM_MAX_TEMP_USER_BYTES="128", TELEGRAM_UPLOAD_RETRY_MODE="all")
+    if args.playlist_qa:
+        env.update(ROXI_QA_WORKSPACE="1", ROXI_QA_PLAYLIST="1", TELEGRAM_MAX_USER_BYTES="65536", TELEGRAM_MAX_TEMP_USER_BYTES="65536", TELEGRAM_UPLOAD_RETRY_MODE="all")
     if args.copy_qa:
         env.update(ROXI_QA_COPY="1", ROXI_QA_COPY_RECOVERY="1" if args.copy_recovery else "0")
     if args.request_qa:
@@ -401,6 +406,17 @@ try:
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")
     config = json.loads((root/"ready.json").read_text())
     (root/"ready.json").unlink()
+    if args.playlist_qa:
+        from production_like_playlist import run_playlist
+        run_playlist(f"http://127.0.0.1:{http}", config)
+        (root/"browser-passed").touch()
+        (root/"stop").touch()
+        worker.wait(timeout=120)
+        if worker.returncode != 0:
+            raise RuntimeError("Private playlist worker failed")
+        success = True
+        print("Real-service shared playlist QA PASSED (transport="+("live" if args.live else "synthetic")+")", flush=True)
+        raise SystemExit(0)
     if args.copy_qa:
         from production_like_stress import Client, HttpMetrics
         origin = f"http://127.0.0.1:{http}"

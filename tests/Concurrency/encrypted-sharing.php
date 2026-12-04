@@ -30,6 +30,10 @@ use App\Domains\Identity\Data\SharingContactCardData;
 use App\Domains\Identity\Data\SharingDeviceEnrollmentData;
 use App\Domains\Identity\Data\SharingDeviceProofData;
 use App\Domains\Identity\Models\User;
+use App\Domains\Media\Actions\ManageMediaLibrary;
+use App\Domains\Media\Actions\ManageSharedPlaylists;
+use App\Domains\Media\Data\SharedPlaylistData;
+use App\Domains\Media\Data\UpdateMediaLibraryData;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use Illuminate\Contracts\Console\Kernel;
@@ -119,6 +123,18 @@ function runOperation(array $job): array
             }
 
             return ['status' => $claim === null ? 409 : 200];
+        }
+        if ($job['kind'] === 'playlist-order') {
+            app(ManageSharedPlaylists::class)->order(User::findOrFail($job['actor']), $job['token'],
+                new SharedPlaylistData(['entry_ids' => $job['entries'], 'revision' => $job['revision']]));
+
+            return ['status' => 204];
+        }
+        if ($job['kind'] === 'playlist-copy') {
+            app(SaveSharedFile::class)->fromPlaylist(User::findOrFail($job['actor']), $job['token'], $job['entry'],
+                new SaveSharedFileData($job['destination'], null, 'playlist-copy.wav', $job['request']));
+
+            return ['status' => 202];
         }
         if ($job['kind'] === 'file-request-submit') {
             config(['telegram.storage.upload_retry_mode' => 'all']);
@@ -393,6 +409,34 @@ check(race([$revokeJob], fn () => app(ManageFileShares::class)->revoke($plainOwn
     'Revocation did not fence waiting copy reservation.');
 check(DB::table('shared_file_copies')->where('file_share_id', $revokeShare['id'])->count() === 0, 'Revoked copy left a grant.');
 pass('copy: committed share revocation fences a waiting reservation');
+
+$musicOwner = User::factory()->create();
+$musicRecipient = User::factory()->create();
+$musicStorage = TelegramConnection::factory()->connected()->create(['user_id' => $musicOwner->id, 'encryption_mode' => 'none']);
+$musicDest = TelegramConnection::factory()->connected()->create(['user_id' => $musicRecipient->id, 'encryption_mode' => 'none']);
+$musicFiles = collect(['A.wav', 'B.wav'])->map(fn ($name) => File::factory()->uploaded()->create([
+    'user_id' => $musicOwner->id, 'telegram_connection_id' => $musicStorage->id, 'telegram_account_id' => $musicStorage->telegram_account_id,
+    'name' => $name, 'file_type' => 'audio', 'mime_type' => 'audio/wav', 'size' => 7, 'checksum' => hash('sha256', 'content'),
+]));
+$musicSource = app(ManageMediaLibrary::class)->createPlaylist(new UpdateMediaLibraryData($musicOwner->id, ['name' => 'QA music', 'file_ids' => $musicFiles->pluck('id')->all()]));
+$music = app(ManageSharedPlaylists::class);
+$musicShare = $music->save($musicOwner, new SharedPlaylistData(['name' => 'QA music', 'visibility' => 'private', 'source_playlist_id' => $musicSource]));
+$musicToken = basename($musicShare['url']);
+$music->member($musicOwner, $musicToken, new SharedPlaylistData(['email' => $musicRecipient->email, 'role' => 'collaborator']));
+$musicIds = DB::table('shared_playlist_entries')->where('shared_playlist_id', $musicShare['id'])->orderBy('position')->pluck('id')->all();
+$musicRevision = DB::table('shared_playlists')->where('id', $musicShare['id'])->value('revision');
+check(count($musicIds) === 2, 'Expected two playlist fixtures.');
+$musicLock = fn () => DB::table('shared_playlists')->where('id', $musicShare['id'])->lockForUpdate()->first();
+$musicJob = ['kind' => 'playlist-order', 'actor' => $musicOwner->id, 'token' => $musicToken, 'entries' => array_reverse($musicIds), 'revision' => $musicRevision];
+check(race([$musicJob, [...$musicJob, 'actor' => $musicRecipient->id, 'entries' => $musicIds]], $musicLock) === [204, 409], 'Concurrent reorder accepted stale revision.');
+check((int) DB::table('shared_playlists')->where('id', $musicShare['id'])->value('revision') === $musicRevision + 1
+    && DB::table('shared_playlist_entries')->where('shared_playlist_id', $musicShare['id'])->pluck('position')->sort()->values()->all() === [1, 2], 'Playlist order invariant failed.');
+pass('playlist: competing reorder revisions serialize; one succeeds and one conflicts');
+$music->copyPermission($musicOwner, $musicToken, $musicIds[0], true);
+$musicCopy = ['kind' => 'playlist-copy', 'actor' => $musicRecipient->id, 'token' => $musicToken, 'entry' => $musicIds[0], 'destination' => $musicDest->id, 'request' => uuid()];
+check(race([$musicCopy], fn () => $music->copyPermission($musicOwner, $musicToken, $musicIds[0], false)) === [403], 'Committed consent withdrawal failed to fence copy.');
+check(DB::table('shared_file_copies')->where('recipient_id', $musicRecipient->id)->count() === 0, 'Denied playlist copy left a grant.');
+pass('playlist: committed contributor consent withdrawal fences waiting copy reservation');
 
 $requestOwner = User::factory()->create();
 $requestConnection = TelegramConnection::factory()->connected()->create(['user_id' => $requestOwner->id, 'encryption_mode' => 'none']);

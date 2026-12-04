@@ -42,7 +42,7 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withExceptions(function (Exceptions $exceptions): void {
         $sharingSurface = static fn (Request $request): bool => $request->is(
             'r/*', 'file-requests', 'file-requests/*',
-            'shared-copy-options', 's/*/files/*/save', 'workspaces/*/files/*/save', 'shared-playlists/*/entries/*/save',
+            'shared-copy-options', 's/*/files/*/save', 'workspaces/*/files/*/save', 'shared-playlists', 'shared-playlists/*', 'p/*',
             'workspace-notifications', 'workspace-notifications/*', 's/*/quota', 'workspaces/*/files/*/comments', 'workspaces/invitations/*', 'workspaces/*/invitations/*',
             'encrypted-grants', 'encrypted-grants/*', 'encrypted-collections', 'encrypted-collections/*',
             'settings/sharing-devices', 'settings/sharing-devices/*', 'settings/trusted-recipients', 'settings/trusted-recipients/*',
@@ -54,7 +54,8 @@ return Application::configure(basePath: dirname(__DIR__))
         $sensitiveSurface = static fn (Request $request): bool => $sharingSurface($request) || $vaultSurface($request) || $tusSurface($request);
         $sharingApi = static fn (Request $request): bool => $sharingSurface($request)
             && ! ($request->isMethod('GET') && ($request->is('encrypted-grants/manage', 'encrypted-collections/manage', 'settings/sharing-devices', 'settings/trusted-recipients', 'file-requests')
-                || ($request->is('r/*') && ! $request->is('r/*/*'))));
+                || ($request->is('r/*', 'p/*') && ! $request->is('r/*/*', 'p/*/*'))
+                || ($request->is('shared-playlists', 'shared-playlists/*') && ! $request->is('shared-playlists/*/*', 'shared-playlists/candidates'))));
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $tusSurface($request) || $sharingApi($request) || $request->is('api/*') || $request->expectsJson(),
         );
@@ -97,7 +98,7 @@ return Application::configure(basePath: dirname(__DIR__))
                     : response($message, $response->getStatusCode(), ['Content-Type' => 'text/plain; charset=UTF-8']);
             }
 
-            if ($request->is('r/*')) {
+            if ($request->is('r/*', 'p/*')) {
                 $response->headers->set('X-Robots-Tag', 'noindex, nofollow');
             }
 

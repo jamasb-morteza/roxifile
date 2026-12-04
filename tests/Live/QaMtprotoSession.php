@@ -458,11 +458,12 @@ final class QaMtprotoSession implements QaMtprotoClient
     {
         // Exercise the same cancellable IPC payload transport as personal uploads.
         $workspace = QaMtprotoRuntime::workspaceFixture($size, $mime, $name);
-        if (! $workspace && ($size < 80 || $size > QaMtprotoRuntime::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream')) {
+        $playlist = QaMtprotoRuntime::playlistFixture($size, $mime, $name);
+        if (! $workspace && ! $playlist && ($size < 80 || $size > QaMtprotoRuntime::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream')) {
             throw new RuntimeException('QA upload must contain a bounded authorized fixture.');
         }
         $bytes = $read(0, $size);
-        if (! is_string($bytes) || strlen($bytes) !== $size || ($workspace ? $bytes !== QaMtprotoRuntime::WORKSPACE_BYTES : substr($bytes, 0, 8) !== 'ROXIF001')) {
+        if (! is_string($bytes) || strlen($bytes) !== $size || ($playlist ? $bytes !== QaMtprotoRuntime::playlistBytes() : ($workspace ? $bytes !== QaMtprotoRuntime::WORKSPACE_BYTES : substr($bytes, 0, 8) !== 'ROXIF001'))) {
             throw new RuntimeException('QA upload fixture bytes are invalid.');
         }
         $interrupt = $this->faultRelay !== null && $this->interruptDirection === 'upload' && ! $this->interruptionRecovered;

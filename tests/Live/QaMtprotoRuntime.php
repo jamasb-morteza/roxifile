@@ -14,6 +14,20 @@ final class QaMtprotoRuntime extends RoxiRuntime
 
     public const WORKSPACE_NAME = 'roxifile-workspace-qa.txt';
 
+    public const PLAYLIST_NAME = 'roxifile-playlist-qa.wav';
+
+    public static function playlistBytes(): string
+    {
+        return 'RIFF'.pack('V', 8036).'WAVEfmt '.pack('VvvVVvv', 16, 1, 1, 8000, 8000, 1, 8).'data'.pack('V', 8000).str_repeat("\x80", 8000);
+    }
+
+    public static function playlistFixture(int $size, string $mime, string $name): bool
+    {
+        return getenv('ROXI_QA_PLAYLIST') === '1' && getenv('ROXI_QA_REAL_SERVICES') === '1'
+            && getenv('APP_ENV') === 'testing' && $size === strlen(self::playlistBytes())
+            && in_array($mime, ['audio/wav', 'audio/x-wav'], true) && $name === self::PLAYLIST_NAME;
+    }
+
     public static function workspaceFixture(int $size, string $mime, string $name): bool
     {
         return getenv('ROXI_QA_WORKSPACE') === '1' && getenv('ROXI_QA_REAL_SERVICES') === '1'
@@ -53,8 +67,9 @@ final class QaMtprotoRuntime extends RoxiRuntime
     public function uploadFromCallable(callable $read, int $size, string $mime, string $name, callable $cb, bool $seekable): array
     {
         $workspace = self::workspaceFixture($size, $mime, $name);
+        $playlist = self::playlistFixture($size, $mime, $name);
         if ($this->upload !== null || $this->pending !== null || count($this->messages) >= 2
-            || (! $workspace && ($size < 80 || $size > self::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream'
+            || (! $workspace && ! $playlist && ($size < 80 || $size > self::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream'
                 || ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $name))) || $seekable) {
             throw new RuntimeException('QA permits only bounded, explicitly authorized fixture uploads.');
         }
@@ -67,7 +82,7 @@ final class QaMtprotoRuntime extends RoxiRuntime
             }
             $bytes .= $chunk;
         }
-        if ($workspace ? $bytes !== self::WORKSPACE_BYTES : substr($bytes, 0, 8) !== 'ROXIF001') {
+        if ($playlist ? $bytes !== self::playlistBytes() : ($workspace ? $bytes !== self::WORKSPACE_BYTES : substr($bytes, 0, 8) !== 'ROXIF001')) {
             throw new RuntimeException('QA fixture bytes did not match the permitted format.');
         }
         $file = $this->transport->upload(static fn (int $offset, int $length): string => substr($bytes, $offset, $length), $size, $mime, $name, $cb);

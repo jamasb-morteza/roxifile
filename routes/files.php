@@ -109,7 +109,7 @@ Route::middleware(['auth'])->group(function (): void {
     Route::put('media/tracks/{file}/tags', [SetMediaTagsController::class, 'file'])->whereNumber('file')->name('media.tracks.tags');
     Route::put('media/chat-tracks/{track}/tags', [SetMediaTagsController::class, 'track'])->whereNumber('track')->name('media.chat-tracks.tags');
     Route::put('media/playlists/{playlist}/tags', [SetMediaTagsController::class, 'playlist'])->whereNumber('playlist')->name('media.playlists.tags');
-    Route::prefix('shared-playlists')->middleware(RequireVerifiedSharingAccount::class)->name('shared-playlists.')->group(function (): void {
+    Route::prefix('shared-playlists')->middleware([RequireVerifiedSharingAccount::class, ProtectSharingResponse::class])->name('shared-playlists.')->group(function (): void {
         Route::get('/', [SharedPlaylistController::class, 'index'])->name('index');
         Route::post('/', [SharedPlaylistController::class, 'store'])->middleware('throttle:10,1,playlist-create')->name('store');
         Route::get('candidates', [SharedPlaylistController::class, 'candidates'])->middleware('throttle:30,1,playlist-candidates')->name('candidates');

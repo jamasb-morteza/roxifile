@@ -32,6 +32,7 @@ $direction = getenv('ROXI_QA_INTERRUPT_DIRECTION') ?: null;
 $workspaceQa = getenv('ROXI_QA_WORKSPACE') === '1';
 $requestQa = getenv('ROXI_QA_REQUEST') === '1';
 $copyQa = getenv('ROXI_QA_COPY') === '1';
+$playlistQa = getenv('ROXI_QA_PLAYLIST') === '1';
 $copyRecovery = $copyQa && getenv('ROXI_QA_COPY_RECOVERY') === '1';
 $requestRecovery = $requestQa && getenv('ROXI_QA_REQUEST_RECOVERY') === '1';
 if (($requestRecovery || $copyRecovery) && $live) {
@@ -48,7 +49,7 @@ try {
             throw new RuntimeException('Live QA session or cleanup required.');
         }
         $session = new QaMtprotoSession($state);
-        $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, interruptDirection: $direction, fixtureBytes: $workspaceQa ? strlen(QaMtprotoRuntime::WORKSPACE_BYTES) : ($direction ? 1048593 : 73));
+        $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, interruptDirection: $direction, fixtureBytes: $playlistQa ? strlen(QaMtprotoRuntime::playlistBytes()) : ($workspaceQa ? strlen(QaMtprotoRuntime::WORKSPACE_BYTES) : ($direction ? 1048593 : 73)));
         $chats = $session->destinations();
         $journal = $state.'/pending.json';
     } else {
@@ -113,7 +114,16 @@ try {
     if (! $consumer->isDrained() || Queue::connection('redis')->size('telegram') !== 0) {
         throw new RuntimeException('QA queue did not drain.');
     }
-    if ($copyQa && is_file($root.'/browser-passed')) {
+    if ($playlistQa && is_file($root.'/browser-passed')) {
+        $file = File::query()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::PLAYLIST_NAME)->sole();
+        $digest = hash('sha256', QaMtprotoRuntime::playlistBytes());
+        if ($file->checksum !== $digest || $runtime->downloadedDigest((int) $file->telegram_chat_id) !== $digest
+            || FileOperation::query()->where('file_id', $file->id)->where('status', 'completed')->count() !== 2
+            || ! DB::table('shared_playlists')->whereNotNull('revoked_at')->exists()) {
+            throw new RuntimeException('Playlist persisted transfer invariants failed.');
+        }
+        fwrite(STDERR, "Playlist verified: real uploaded audio fixture, prepared digest, revoked playlist and completed operations.\n");
+    } elseif ($copyQa && is_file($root.'/browser-passed')) {
         $source = File::withTrashed()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
         $copy = File::query()->where('user_id', $identities['recipient']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
         $operation = FileOperation::query()->where('file_id', $copy->id)->where('operation', 'copy')->sole();
