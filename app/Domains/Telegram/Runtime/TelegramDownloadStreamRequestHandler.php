@@ -72,9 +72,9 @@ class TelegramDownloadStreamRequestHandler implements RequestHandler
 
         // Amp's request middleware releases its slot as soon as the handler
         // returns a Response. Hold a separate permit through body disposal.
-        $release = app(BridgeTransferAdmission::class)->acquire(BridgeTransferAdmission::DOWNLOAD, $userId);
+        $release = app(WorkerTransferScheduler::class)->acquire(WorkerTransferScheduler::DOWNLOAD, $userId);
         if (is_int($release)) {
-            return BridgeTransferAdmission::rejected($release);
+            return WorkerTransferScheduler::rejected($release);
         }
         try {
             $response = app(VerifiedDownloadStream::class)->handle($driver, $file, $request, $range, $manifest);

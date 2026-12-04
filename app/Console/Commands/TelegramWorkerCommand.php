@@ -20,7 +20,6 @@ use App\Domains\Telegram\Runtime\WorkerLock;
 use danog\MadelineProto\API;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\File;
-use Illuminate\Support\Facades\Queue;
 use Revolt\EventLoop;
 use Throwable;
 
@@ -32,7 +31,7 @@ use Throwable;
  * A second concurrent instance refuses to start (Redis runtime lock).
  *
  * When MadelineProto is not configured (no credentials), the command still
- * runs a plain pop-loop so Bot-driver operations keep working.
+ * uses the same queue scheduler for Bot-driver operations.
  */
 class TelegramWorkerCommand extends Command
 {
@@ -154,14 +153,13 @@ class TelegramWorkerCommand extends Command
     }
 
     /**
-     * Bot-API-only mode: plain blocking pop loop (no MadelineProto).
+     * Bot-API-only mode: same scheduler, one job, no native TUS forwarding.
      */
     private function runPlainLoop(
         WorkerHealth $health,
         WorkerLock $lock,
         TelegramQueueConsumer $consumer,
     ): int {
-        $queue = (string) config('telegram.worker.queue', 'telegram');
         $intervalMs = (int) config('telegram.worker.pop_interval_ms', 500);
         $heartbeatEvery = max(1, (int) config('telegram.worker.heartbeat_interval_seconds', 15));
         $lastHeartbeat = 0;
@@ -171,20 +169,10 @@ class TelegramWorkerCommand extends Command
         $this->info('Telegram worker starting (Bot-API-only mode).');
 
         while (! $consumer->shouldExit()) {
-            $job = Queue::connection('redis')->pop($queue);
-
-            if ($job !== null) {
-                try {
-                    $job->fire();
-                } catch (Throwable $e) {
-                    $health->recordError($e);
-                    $this->error('Job failed: '.TelegramErrors::message($e->getMessage()));
-                }
+            if (RoxiEventHandler::$stopRequested && ! $consumer->isStopping()) {
+                return self::FAILURE;
             }
-
-            if (RoxiEventHandler::$stopRequested) {
-                return $consumer->isStopping() ? self::SUCCESS : self::FAILURE;
-            }
+            $consumer->tick(allowParts: false, limitOverride: 1);
             if (time() - $lastHeartbeat >= $heartbeatEvery) {
                 if (! $lock->refresh()) {
                     $this->error('Runtime lock lost; stopping the worker.');
@@ -195,7 +183,7 @@ class TelegramWorkerCommand extends Command
                 $lastHeartbeat = time();
             }
 
-            if (time() - $lastBotPoll >= 3) {
+            if (! $consumer->isStopping() && time() - $lastBotPoll >= 3) {
                 try {
                     app(PollBotUpdates::class)->handle();
                 } catch (Throwable $e) {
@@ -204,7 +192,7 @@ class TelegramWorkerCommand extends Command
                 $lastBotPoll = time();
             }
 
-            if (time() - $lastImportRecovery >= 60) {
+            if (! $consumer->isStopping() && time() - $lastImportRecovery >= 60) {
                 app(ReceiveTelegramImport::class)->recover();
                 $lastImportRecovery = time();
             }

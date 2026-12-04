@@ -5,13 +5,14 @@ namespace Tests\Feature\Telegram;
 use Amp\Http\Server\Driver\Client;
 use Amp\Http\Server\Request;
 use Amp\Http\Server\Response;
-use App\Domains\Telegram\Runtime\BridgeTransferAdmission;
 use App\Domains\Telegram\Runtime\MusicDiscoveryRequestHandler;
 use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\TelegramDownloadStreamRequestHandler;
+use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamBridge;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamRequestHandler;
 use App\Domains\Telegram\Runtime\TelegramWorkerStreamRequestHandler;
+use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use GuzzleHttp\Psr7\Uri;
 use Mockery;
 use Tests\TestCase;
@@ -56,8 +57,8 @@ final class TelegramWorkerStreamAdmissionTest extends TestCase
 
     public function test_shared_bridge_capacity_preserves_playback_and_upload_headroom_and_releases_idempotently(): void
     {
-        $admission = app(BridgeTransferAdmission::class);
-        $this->assertSame($admission, app(BridgeTransferAdmission::class));
+        $admission = app(WorkerTransferScheduler::class);
+        $this->assertSame($admission, app(WorkerTransferScheduler::class));
         $download = $admission::DOWNLOAD;
         $music = $admission::MUSIC;
         $upload = $admission::UPLOAD;
@@ -94,7 +95,7 @@ final class TelegramWorkerStreamAdmissionTest extends TestCase
 
     public function test_upload_session_retains_its_permit_until_producer_finishes_or_fails(): void
     {
-        $admission = app(BridgeTransferAdmission::class);
+        $admission = app(WorkerTransferScheduler::class);
         $bridge = app(TelegramUploadStreamBridge::class);
         $first = $admission->acquire($admission::UPLOAD, 1);
         $second = $admission->acquire($admission::UPLOAD, 2);
@@ -113,5 +114,46 @@ final class TelegramWorkerStreamAdmissionTest extends TestCase
         $this->assertInstanceOf(\Closure::class, $last);
         $replacement();
         $last();
+    }
+
+    public function test_worker_budget_reserves_every_transfer_class_and_weights_tus_parts(): void
+    {
+        config(['telegram.worker.transfer_budget' => 8, 'resumable-upload.parallel_parts' => 8]);
+        $scheduler = app(WorkerTransferScheduler::class);
+        $tus = $scheduler->acquireTus();
+        $this->assertSame(4, $tus['width']);
+        $this->assertNull($scheduler->acquireTus());
+        $queue = $scheduler->acquireQueue();
+        $this->assertInstanceOf(\Closure::class, $queue);
+        $this->assertNull($scheduler->acquireQueue());
+        $download = $scheduler->acquire($scheduler::DOWNLOAD, 1);
+        $music = $scheduler->acquire($scheduler::MUSIC, 1);
+        $upload = $scheduler->acquire($scheduler::UPLOAD, 1);
+        foreach ([$download, $music, $upload] as $permit) {
+            $this->assertInstanceOf(\Closure::class, $permit);
+        }
+        $this->assertSame(['download' => 1, 'upload' => 1, 'music' => 1, 'queue' => 1, 'tus' => 4], $scheduler->usage());
+        $this->assertSame(503, $scheduler->acquire($scheduler::DOWNLOAD, 2));
+        $tus['release']();
+        $tus['release']();
+        $next = $scheduler->acquire($scheduler::DOWNLOAD, 2);
+        $this->assertInstanceOf(\Closure::class, $next);
+        $this->assertSame(3, ($replacement = $scheduler->acquireTus())['width']);
+        foreach ([$queue, $download, $music, $upload, $next, $replacement['release']] as $release) {
+            $release();
+        }
+        $this->assertTrue($scheduler->isIdle());
+    }
+
+    public function test_stopping_worker_drains_bridge_permits_before_exit(): void
+    {
+        $scheduler = app(WorkerTransferScheduler::class);
+        $consumer = app(TelegramQueueConsumer::class);
+        $release = $scheduler->acquire($scheduler::MUSIC, 1);
+        $consumer->stop();
+        $this->assertTrue($consumer->isDrained());
+        $this->assertFalse($consumer->shouldExit());
+        $release();
+        $this->assertTrue($consumer->shouldExit());
     }
 }

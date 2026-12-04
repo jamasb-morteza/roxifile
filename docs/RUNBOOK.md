@@ -464,6 +464,40 @@ They cover real queue redelivery, ownership fencing, bounded dispatch/drain,
 parallel quota enforcement, concurrent Invite confirmation, yielding multipart
 HTTP, and HTTP → separate worker → authenticated byte-for-byte download.
 
+### Worker-wide transfer budget
+
+`TELEGRAM_WORKER_TRANSFER_BUDGET=12` (range 5–64) sets the single fenced
+worker's shared coordinator reservation budget. A bridge download, upload
+session or music stream and a Redis delivery each use one unit; a TUS
+forwarding window reserves up to its configured part width, further bounded
+by the durable per-account/global lease limits. Each inactive class keeps
+one unit of headroom. The six-slot bridge limit, 4/2/2 class caps, two
+streams per owner per class, and `TELEGRAM_MAX_CONCURRENT_OPERATIONS`
+continue to apply. Queue/TUS dispatch alternates when both are eligible;
+with only one coordinator slot a waiting bridge upload prefers its queue
+consumer. Bot-only mode uses one queue slot and no native TUS forwarding.
+
+This budget is not a count of physical Telegram RPCs, sockets, or a
+distributed limit. A bridge upload and its queue consumer each reserve a
+unit, intentionally counting both resources. Unused provisional TUS width
+is held conservatively through the window. Scheduler fairness is between
+classes; the Redis queue remains FIFO. Existing durable lease fencing and
+music-aware TUS adaptation are unchanged. Restart the worker gracefully
+and clear/rebuild any applicable config cache to apply changes.
+
+Run the isolated, synthetic upstream scheduler acceptance:
+
+```bash
+tests/Concurrency/run-worker-scheduler.sh
+python3 tests/Live/run-production-like.py --bridge-qa
+python3 tests/Live/run-production-like.py --stress
+```
+
+The first command launches private socket-only PostgreSQL/Redis and an
+ephemeral loopback worker bridge; it never binds the normal bridge address.
+The latter two use disposable real HTTP services and synthetic Telegram
+transport. No production data or Telegram credentials are used.
+
 Real Telegram roundtrip/login/restart smoke remains opt-in with a disposable
 account/session and small test file. It was not performed using production
 credentials. Browser playback/visual interaction is not covered by an installed

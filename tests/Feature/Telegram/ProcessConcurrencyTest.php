@@ -4,6 +4,7 @@ namespace Tests\Feature\Telegram;
 
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Contracts\TelegramStorageDriver;
 use App\Domains\Telegram\Data\TelegramUploadResult;
@@ -12,8 +13,10 @@ use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramWorkerStatus;
+use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\WorkerLock;
+use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use App\Domains\Telegram\Services\AmpTelegramHttpHandler;
 use App\Domains\Telegram\Services\RoxiProvisioningService;
 use App\Domains\Telegram\StorageManager;
@@ -182,6 +185,70 @@ class ProcessConcurrencyTest extends TestCase
         $this->assertTrue($consumer->isDrained());
         $this->assertSame(2, ConcurrentQueueProbe::$peak);
         $this->assertSame(1, Queue::connection('redis')->size($this->queueName));
+    }
+
+    public function test_scheduler_serves_tus_before_backlogged_redis_jobs_can_monopolize_the_worker(): void
+    {
+        $this->queueName = 'scheduler-'.$this->schema;
+        config([
+            'telegram.worker.queue' => $this->queueName,
+            'telegram.worker.max_concurrent_operations' => 1,
+            'telegram.worker.transfer_budget' => 6,
+            'resumable-upload.enabled' => true,
+            'resumable-upload.allow_plaintext' => true,
+            'resumable-upload.forward_enabled' => true,
+            'resumable-upload.parallel_parts' => 4,
+        ]);
+        $owner = User::factory()->create();
+        $connection = TelegramConnection::factory()->connected()->create([
+            'user_id' => $owner->id, 'telegram_account_id' => TelegramAccount::factory()->system()->create()->id,
+        ]);
+        $url = $this->actingAs($owner)->call('POST', '/files/tus', [], [], [], [
+            'HTTP_TUS_RESUMABLE' => '1.0.0', 'HTTP_UPLOAD_LENGTH' => '8',
+            'HTTP_UPLOAD_METADATA' => 'connection_id '.base64_encode((string) $connection->id).',filename '.base64_encode('scheduler.bin'),
+            'CONTENT_LENGTH' => '0',
+        ], '')->assertCreated()->headers->get('Location');
+        $this->call('PATCH', $url, [], [], [], [
+            'HTTP_TUS_RESUMABLE' => '1.0.0', 'HTTP_UPLOAD_OFFSET' => '0',
+            'CONTENT_TYPE' => 'application/offset+octet-stream', 'CONTENT_LENGTH' => '8',
+        ], 'abcdefgh')->assertNoContent();
+
+        $scheduler = app(WorkerTransferScheduler::class);
+        $held = [
+            $scheduler->acquire($scheduler::DOWNLOAD, $owner->id),
+            $scheduler->acquire($scheduler::MUSIC, $owner->id),
+        ];
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('sendWindow')->once()->andReturnUsing(function ($connection, $run) use ($scheduler): bool {
+            return $run(123456, -4, str_repeat('a', 64), function ($method, $args) use ($scheduler): bool {
+                $this->assertSame(2, $scheduler->usage()['tus']);
+                $this->assertSame(2, ResumableUpload::query()->sole()->telegram_lease_slots);
+                $this->assertSame('abcdefgh', $args['bytes']);
+
+                return true;
+            });
+        });
+        for ($i = 0; $i < 3; $i++) {
+            Queue::connection('redis')->push(new ConcurrentQueueProbe, '', $this->queueName);
+        }
+        $consumer = app(TelegramQueueConsumer::class);
+        $consumer->tick();
+        \Amp\delay(0.06);
+        $this->assertSame(2, Queue::connection('redis')->size($this->queueName));
+        $consumer->tick();
+        \Amp\delay(0.06);
+        $this->assertSame('parts_ready', ResumableUpload::query()->sole()->telegram_state);
+        $this->assertSame(2, Queue::connection('redis')->size($this->queueName));
+        $consumer->tick();
+        \Amp\delay(0.06);
+        $this->assertSame(1, Queue::connection('redis')->size($this->queueName));
+        $consumer->stop();
+        $this->assertFalse($consumer->shouldExit());
+        foreach ($held as $release) {
+            $release();
+        }
+        $this->assertTrue($consumer->shouldExit());
+        $this->assertTrue($scheduler->isIdle());
     }
 
     public function test_two_invite_codes_for_the_same_target_cannot_both_connect(): void

@@ -32,8 +32,10 @@ use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RuntimeNotAvailable;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\WorkerHealth;
+use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\RPCErrorException;
+use Illuminate\Contracts\Queue\Job;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
@@ -1534,6 +1536,72 @@ class TusIngressTest extends TestCase
         $this->assertSame(1, $calls);
         $this->assertTrue($consumer->isDrained());
         $this->assertSame('parts_ready', ResumableUpload::query()->sole()->telegram_state);
+    }
+
+    public function test_scheduler_alternates_queue_and_tus_with_a_single_coordinator_and_releases_capacity(): void
+    {
+        $this->enableForwarding();
+        config(['telegram.worker.max_concurrent_operations' => 1, 'telegram.worker.transfer_budget' => 5]);
+        $url = $this->createUpload()->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, 'abcdefgh')->assertNoContent();
+        $scheduler = app(WorkerTransferScheduler::class);
+        $order = [];
+        $this->fakePartTransport(function () use (&$order, $scheduler) {
+            $this->assertSame(1, $scheduler->usage()['tus']);
+            $order[] = 'tus';
+
+            return true;
+        });
+        $queue = \Mockery::mock(Job::class);
+        $queue->shouldReceive('fire')->twice()->andReturnUsing(function () use (&$order, $scheduler): void {
+            $this->assertSame(1, $scheduler->usage()['queue']);
+            $order[] = 'queue';
+        });
+        Queue::shouldReceive('connection')->with('redis')->twice()->andReturnSelf();
+        Queue::shouldReceive('pop')->twice()->andReturn($queue);
+        $consumer = app(TelegramQueueConsumer::class);
+        foreach (['queue', 'tus', 'queue'] as $expected) {
+            $consumer->tick();
+            $this->assertFalse($consumer->isDrained());
+            \Amp\delay(0.01);
+            $this->assertTrue($consumer->isDrained());
+            $this->assertSame($expected, end($order));
+            $this->assertTrue($scheduler->isIdle());
+        }
+        $this->assertSame(['queue', 'tus', 'queue'], $order);
+        $this->assertSame('parts_ready', ResumableUpload::query()->sole()->telegram_state);
+    }
+
+    public function test_scheduler_caps_durable_tus_claim_width_under_bridge_and_queue_load(): void
+    {
+        $this->enableForwarding();
+        config(['telegram.worker.transfer_budget' => 6, 'resumable-upload.parallel_parts' => 8]);
+        $part = PipelinedUploadSpool::PART_BYTES;
+        $url = $this->createUpload(2 * $part)->assertCreated()->headers->get('Location');
+        $this->patchBytes($url, 0, str_repeat('x', 2 * $part))->assertNoContent();
+        $scheduler = app(WorkerTransferScheduler::class);
+        $releases = [
+            $scheduler->acquire($scheduler::DOWNLOAD, 1),
+            $scheduler->acquire($scheduler::DOWNLOAD, 2),
+            $scheduler->acquire($scheduler::MUSIC, 1),
+            $scheduler->acquireQueue(),
+        ];
+        $reservation = $scheduler->acquireTus();
+        $this->assertSame(1, $reservation['width']);
+        $action = app(ForwardResumableUploadPart::class);
+        $claim = $action->claim($reservation['width']);
+        $this->assertNotNull($claim);
+        $this->assertSame(1, ResumableUpload::query()->sole()->telegram_lease_slots);
+        $this->assertSame(503, $scheduler->acquire($scheduler::DOWNLOAD, 3));
+        $upload = $scheduler->acquire($scheduler::UPLOAD, 1);
+        $this->assertInstanceOf(\Closure::class, $upload);
+        $this->assertSame(6, array_sum($scheduler->usage()));
+        // This fixture only claims; expiry remains the durable recovery path.
+        foreach ([...$releases, $upload, $reservation['release']] as $release) {
+            $release();
+        }
+        $this->assertTrue($scheduler->isIdle());
+        $this->assertNotNull(ResumableUpload::query()->sole()->telegram_lease_token);
     }
 
     public function test_big_file_part_uses_known_total_parts_and_does_not_wait_for_full_source(): void

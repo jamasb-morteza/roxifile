@@ -38,9 +38,9 @@ class MusicDiscoveryRequestHandler
                 if (! str_starts_with($scope, 'stream:')) {
                     return $this->musicRequest($request, $account, $scope);
                 }
-                $release = app(BridgeTransferAdmission::class)->acquire(BridgeTransferAdmission::MUSIC, $userId);
+                $release = app(WorkerTransferScheduler::class)->acquire(WorkerTransferScheduler::MUSIC, $userId);
                 if (is_int($release)) {
-                    return BridgeTransferAdmission::rejected($release);
+                    return WorkerTransferScheduler::rejected($release);
                 }
                 try {
                     $response = $this->musicRequest($request, $account, $scope);

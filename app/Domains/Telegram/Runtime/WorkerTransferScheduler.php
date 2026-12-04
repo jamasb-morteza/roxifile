@@ -1,0 +1,133 @@
+<?php
+
+namespace App\Domains\Telegram\Runtime;
+
+use Amp\Http\Server\Response;
+use Closure;
+use InvalidArgumentException;
+
+/**
+ * Admission for the single, fenced Telegram worker. Units are coordinator
+ * reservations (TUS reserves one per part), not physical MTProto sockets.
+ * Never wait for capacity while holding a database lease or a Redis job.
+ */
+final class WorkerTransferScheduler
+{
+    public const DOWNLOAD = 'download';
+
+    public const UPLOAD = 'upload';
+
+    public const MUSIC = 'music';
+
+    public const QUEUE = 'queue';
+
+    public const TUS = 'tus';
+
+    private const BRIDGE_LIMITS = [self::DOWNLOAD => 4, self::UPLOAD => 2, self::MUSIC => 2];
+
+    private const BRIDGE_TOTAL = 6;
+
+    private const PER_OWNER = 2;
+
+    private const KINDS = [self::DOWNLOAD, self::UPLOAD, self::MUSIC, self::QUEUE, self::TUS];
+
+    /** @var array<string, array<int, int>> */
+    private array $active = [];
+
+    public function acquire(string $kind, int $owner): Closure|int
+    {
+        if (! isset(self::BRIDGE_LIMITS[$kind]) || $owner < 1) {
+            throw new InvalidArgumentException('Invalid bridge transfer admission.');
+        }
+        if (($this->active[$kind][$owner] ?? 0) >= self::PER_OWNER) {
+            return 429;
+        }
+        $used = $this->usage();
+        $bridge = array_intersect_key($used, self::BRIDGE_LIMITS);
+        $total = array_sum($bridge);
+        if ($used[$kind] >= self::BRIDGE_LIMITS[$kind] || $total >= self::BRIDGE_TOTAL || $this->available($kind) < 1) {
+            return 503;
+        }
+        foreach ([self::MUSIC, self::UPLOAD] as $reserved) {
+            if ($kind !== $reserved && $total - $used[$reserved] >= self::BRIDGE_TOTAL - 1) {
+                return 503;
+            }
+        }
+
+        return $this->reserve($kind, $owner, 1);
+    }
+
+    /** Reserve before popping a job; release on empty queue or exception. */
+    public function acquireQueue(): ?Closure
+    {
+        return $this->available(self::QUEUE) > 0 ? $this->reserve(self::QUEUE, 0, 1) : null;
+    }
+
+    /** @return array{width:int,release:Closure}|null */
+    public function acquireTus(): ?array
+    {
+        if ($this->usage()[self::TUS] !== 0) {
+            return null;
+        }
+        $width = min(8, max(1, (int) config('resumable-upload.parallel_parts', 1)), $this->available(self::TUS));
+
+        return $width > 0 ? ['width' => $width, 'release' => $this->reserve(self::TUS, 0, $width)] : null;
+    }
+
+    /** @return array<string,int> */
+    public function usage(): array
+    {
+        $used = [];
+        foreach (self::KINDS as $kind) {
+            $used[$kind] = array_sum($this->active[$kind] ?? []);
+        }
+
+        return $used;
+    }
+
+    public function hasBridgeUpload(): bool
+    {
+        return $this->usage()[self::UPLOAD] > 0;
+    }
+
+    public function isIdle(): bool
+    {
+        return array_sum($this->usage()) === 0;
+    }
+
+    private function available(string $kind): int
+    {
+        $used = $this->usage();
+        $budget = max(count(self::KINDS), min(64, (int) config('telegram.worker.transfer_budget', 12)));
+        $headroom = 0;
+        foreach (self::KINDS as $other) {
+            if ($other !== $kind && $used[$other] === 0) {
+                $headroom++;
+            }
+        }
+
+        return max(0, $budget - array_sum($used) - $headroom);
+    }
+
+    private function reserve(string $kind, int $owner, int $units): Closure
+    {
+        $this->active[$kind][$owner] = ($this->active[$kind][$owner] ?? 0) + $units;
+        $released = false;
+
+        return function () use ($kind, $owner, $units, &$released): void {
+            if ($released) {
+                return;
+            }
+            $released = true;
+            $this->active[$kind][$owner] -= $units;
+            if ($this->active[$kind][$owner] === 0) {
+                unset($this->active[$kind][$owner]);
+            }
+        };
+    }
+
+    public static function rejected(int $status): Response
+    {
+        return new Response($status, ['Retry-After' => '5', 'Cache-Control' => 'no-store']);
+    }
+}

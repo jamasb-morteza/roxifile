@@ -10,11 +10,11 @@ use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
-use App\Domains\Telegram\Runtime\BridgeTransferAdmission;
 use App\Domains\Telegram\Runtime\MusicDialogList;
 use App\Domains\Telegram\Runtime\MusicDiscoveryCapability;
 use App\Domains\Telegram\Runtime\MusicDiscoveryRequestHandler;
 use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
+use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use GuzzleHttp\Psr7\Uri;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
@@ -122,7 +122,7 @@ class ChatMusicDiscoveryTest extends TestCase
     {
         $user = User::factory()->create();
         $account = $this->personal($user);
-        $admission = app(BridgeTransferAdmission::class);
+        $admission = app(WorkerTransferScheduler::class);
         $downloadReleases = [];
         foreach ([100, 100, 101, 101] as $owner) {
             $release = $admission->acquire($admission::DOWNLOAD, $owner);

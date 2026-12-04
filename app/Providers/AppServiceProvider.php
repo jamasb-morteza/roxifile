@@ -9,7 +9,6 @@ use App\Domains\Telegram\Contracts\TelegramDownloadStreamTransport;
 use App\Domains\Telegram\Contracts\TelegramPeerClient;
 use App\Domains\Telegram\Contracts\TelegramUploadStreamTransport;
 use App\Domains\Telegram\Contracts\TelegramWorkerLauncher;
-use App\Domains\Telegram\Runtime\BridgeTransferAdmission;
 use App\Domains\Telegram\Runtime\ConsoleTelegramWorkerLauncher;
 use App\Domains\Telegram\Runtime\MadelineProtoPeerClient;
 use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
@@ -20,6 +19,7 @@ use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamBridge;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamServer;
+use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use App\Domains\Telegram\Services\AmpTelegramHttpHandler;
 use App\Domains\Telegram\Services\WorkerTelegramDownloadStreamTransport;
 use App\Domains\Telegram\Services\WorkerTelegramUploadStreamTransport;
@@ -48,7 +48,7 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(PersonalTelegramSessionClient::class, MadelineProtoPersonalTelegramSessionClient::class);
         $this->app->scoped(RoxiLoginSessionClient::class, MadelineProtoRoxiLoginSessionClient::class);
         $this->app->singleton(PersonalTelegramRuntimeManager::class);
-        $this->app->singleton(BridgeTransferAdmission::class);
+        $this->app->singleton(WorkerTransferScheduler::class);
         $this->app->singleton(TelegramUploadStreamBridge::class);
         $this->app->singleton(TelegramUploadStreamServer::class);
 

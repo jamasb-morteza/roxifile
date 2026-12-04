@@ -61,13 +61,13 @@ final class ForwardResumableUploadPart
     }
 
     /** @return array{id: string, owner_id: int, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool}|null */
-    public function claim(): ?array
+    public function claim(?int $workerWidth = null): ?array
     {
-        if (! $this->enabled()) {
+        if (! $this->enabled() || ($workerWidth !== null && $workerWidth < 1)) {
             return null;
         }
 
-        return DB::transaction(function (): ?array {
+        return DB::transaction(function () use ($workerWidth): ?array {
             $capacity = $this->capacity->lockAndSnapshot();
             if ($capacity['remaining'] === 0) {
                 return null;
@@ -138,7 +138,7 @@ final class ForwardResumableUploadPart
 
                 return null;
             }
-            $width = min($this->configuredWidth(), $available);
+            $width = min($this->configuredWidth(), $available, $workerWidth ?? PHP_INT_MAX);
             // Start the monotonic attempt budget at claim time, not when
             // the consumer fiber eventually starts. The DB lease includes
             // a separate grace period for IPC cancellation and fencing.

@@ -53,6 +53,7 @@ return [
         'operation_lease_seconds' => (int) env('TELEGRAM_OPERATION_LEASE_SECONDS', 120),
         'drain_seconds' => (int) env('TELEGRAM_DRAIN_SECONDS', 60),
         'max_concurrent_operations' => (int) env('TELEGRAM_MAX_CONCURRENT_OPERATIONS', 4),
+        'transfer_budget' => (int) env('TELEGRAM_WORKER_TRANSFER_BUDGET', 12),
         'php_binary' => env('TELEGRAM_WORKER_PHP_BINARY', 'php'),
         'upload_bridge_address' => env('TELEGRAM_UPLOAD_BRIDGE_ADDRESS', '127.0.0.1:18751'),
         'upload_bridge_url' => env('TELEGRAM_UPLOAD_BRIDGE_URL', 'http://127.0.0.1:18751'),
