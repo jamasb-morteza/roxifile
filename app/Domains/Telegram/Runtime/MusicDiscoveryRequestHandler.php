@@ -35,7 +35,22 @@ class MusicDiscoveryRequestHandler
             if ($scope !== 'dialogs') {
                 $this->access->chat($user, $accountId, (int) explode(':', $scope)[1]);
 
-                return $this->musicRequest($request, $account, $scope);
+                if (! str_starts_with($scope, 'stream:')) {
+                    return $this->musicRequest($request, $account, $scope);
+                }
+                $release = app(BridgeTransferAdmission::class)->acquire(BridgeTransferAdmission::MUSIC, $userId);
+                if (is_int($release)) {
+                    return BridgeTransferAdmission::rejected($release);
+                }
+                try {
+                    $response = $this->musicRequest($request, $account, $scope);
+                    $response->onDispose($release);
+
+                    return $response;
+                } catch (Throwable $error) {
+                    $release();
+                    throw $error;
+                }
             }
             $chats = $account->is_system
                 ? $this->dialogs->read($this->roxi->getDialogIds(), $this->roxi->getInfo(...))

@@ -39,6 +39,7 @@ use App\Domains\Telegram\Runtime\TelegramDownloadStreamRequestHandler;
 use App\Domains\Telegram\Runtime\TelegramDownloadStreamToken;
 use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use App\Domains\Telegram\Runtime\TelegramUploadStreamServer;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use App\Domains\Telegram\StorageManager;
@@ -2197,11 +2198,145 @@ class EncryptedSharingIsolatedTest extends TestCase
         foreach ([$source, $copy] as $file) {
             $this->assertSame(64 + $plaintextSize + max(1, (int) ceil($plaintextSize / 1048576)) * 16, $file->size);
         }
-        if (getenv('ROXI_QA_DIRECT_STREAM') === '1') {
+        if (getenv('ROXI_QA_BRIDGE_CANCEL') === '1') {
+            $this->assertLiveBridgeCancellation($copy, $runtime);
+        } elseif (getenv('ROXI_QA_DIRECT_STREAM') === '1') {
             $this->assertLiveDirectStream($copy);
         }
         config(['encrypted-sharing.test_candidate' => false]);
         $this->getJson('/encrypted-grants')->assertNotFound();
+    }
+
+    public function test_live_bridge_cancellation_fixture(): void
+    {
+        if (getenv('ROXI_QA_BRIDGE_CANCEL') !== '1' || getenv('ROXI_QA_TRANSPORT') !== 'live') {
+            $this->markTestSkipped('Dedicated live bridge fixture required.');
+        }
+        $this->artisan('migrate', ['--force' => true])->assertSuccessful();
+        $state = getenv('ROXI_QA_SESSION_ROOT');
+        if (! is_string($state) || file_exists($state.'/pending.json')) {
+            throw new \RuntimeException('Dedicated QA session or cleanup required.');
+        }
+        $session = new QaMtprotoSession($state);
+        $runtime = null;
+        try {
+            // One synthetic encrypted block plus header/tag, spanning two
+            // transport verification blocks; no second publication is needed.
+            $plainSize = 524288;
+            $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, fixtureBytes: $plainSize + 80);
+            $chats = $session->destinations();
+            Storage::disk('local')->makeDirectory('telegram-download');
+            $runtime = new QaMtprotoRuntime($session, $chats, $state.'/pending.json', realpath(Storage::disk('local')->path('telegram-download')));
+            $this->app->instance(RoxiRuntime::class, $runtime);
+            $owner = User::factory()->create();
+            $connection = TelegramConnection::factory()->group()->create([
+                'user_id' => $owner->id, 'method' => 'invite', 'chat_username' => null,
+                'chat_id' => $chats['sender'], 'chat_type' => 'channel',
+            ]);
+            $name = (string) Str::uuid();
+            $header = 'ROXIF001'.random_bytes(32).pack('JJNN', $plainSize, $connection->id, 1048576, 0);
+            $cipher = openssl_encrypt(str_repeat('R', $plainSize), 'aes-256-gcm', random_bytes(32), OPENSSL_RAW_DATA, random_bytes(12), $tag, $header);
+            $this->assertIsString($cipher);
+            $bytes = $header.$cipher.$tag;
+            $size = strlen($bytes);
+            $this->assertSame($plainSize + 80, $size);
+            $uploaded = $runtime->uploadFromCallable(static fn (int $offset, int $length): string => substr($bytes, $offset, $length),
+                $size, 'application/octet-stream', $name, static fn () => null, false);
+            $result = $runtime->methodCallAsyncRead('messages.sendMedia', [
+                'peer' => $chats['sender'],
+                'media' => ['_' => 'inputMediaUploadedDocument', 'file' => $uploaded, 'mime_type' => 'application/octet-stream',
+                    'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => $name]]],
+                'random_id' => random_int(1, PHP_INT_MAX), 'message' => 'QA', 'entities' => [],
+            ]);
+            $file = File::factory()->uploaded()->create([
+                'user_id' => $owner->id, 'telegram_connection_id' => $connection->id, 'telegram_account_id' => $connection->telegram_account_id,
+                'telegram_chat_id' => $chats['sender'], 'telegram_message_id' => $result['id'], 'name' => $name,
+                'mime_type' => 'application/octet-stream', 'size' => $size, 'checksum' => hash('sha256', $bytes),
+                'encryption_header' => base64_encode($header),
+            ]);
+            $integrity = app(PreparedDownloadIntegrity::class);
+            FileOperation::factory()->create([
+                'user_id' => $owner->id, 'file_id' => $file->id, 'operation' => 'upload', 'status' => 'completed',
+                'metadata' => ['integrity_manifest' => $integrity->fromUploadedBlocks($file, array_map(
+                    static fn (string $block): string => hash('sha256', $block), str_split($bytes, PreparedDownloadIntegrity::BLOCK_BYTES),
+                ))],
+                'reserved_temp_bytes' => 0,
+            ]);
+            $this->assertLiveBridgeCancellation($file, $runtime, $bytes);
+        } finally {
+            try {
+                $runtime?->cleanup();
+            } finally {
+                $session->restoreTransport();
+            }
+        }
+    }
+
+    private function assertLiveBridgeCancellation(File $file, QaMtprotoRuntime $runtime, ?string $expected = null): void
+    {
+        if ($expected === null) {
+            $operation = FileOperation::query()->where('file_id', $file->id)->where('operation', 'download')
+                ->where('status', 'completed')->sole();
+            $expected = Storage::disk('local')->get($operation->metadata['downloaded_path']);
+        }
+        $this->assertSame($file->checksum, hash('sha256', $expected));
+        $listener = stream_socket_server('tcp://127.0.0.1:0');
+        $this->assertIsResource($listener);
+        $address = stream_socket_get_name($listener, false);
+        fclose($listener);
+        $old = config('telegram.worker.upload_bridge_address');
+        config(['telegram.worker.upload_bridge_address' => $address]);
+        $server = app(TelegramUploadStreamServer::class);
+        $server->start();
+        $headers = function (?string $range = null) use ($file, $address): string {
+            $expires = time() + 55;
+            $token = TelegramDownloadStreamToken::create($file->id, $file->user_id, $expires);
+
+            return "GET /files/{$file->id}/content HTTP/1.1\r\nHost: {$address}\r\nConnection: close\r\nX-Roxi-Download-User: {$file->user_id}\r\nX-Roxi-Download-Expires: {$expires}\r\nX-Roxi-Download-Capability: {$token}\r\n".($range === null ? '' : "Range: {$range}\r\n")."\r\n";
+        };
+        try {
+            $socket = \Amp\Socket\connect($address);
+            try {
+                $socket->write($headers());
+                $received = '';
+                $deadline = new TimeoutCancellation(90);
+                while (! str_contains($received, "\r\n\r\n") || strlen(explode("\r\n\r\n", $received, 2)[1]) < 32) {
+                    $chunk = $socket->read($deadline);
+                    $this->assertNotNull($chunk);
+                    $received .= $chunk;
+                }
+                [$head, $bytes] = explode("\r\n\r\n", $received, 2);
+                $this->assertStringStartsWith('HTTP/1.1 200', $head);
+                $this->assertSame(substr($expected, 0, strlen($bytes)), $bytes);
+                $this->assertLessThan($file->size, strlen($bytes));
+            } finally {
+                $socket->close();
+            }
+            $deadline = microtime(true) + 25;
+            while ($runtime->streamSettlements === [] && microtime(true) < $deadline) {
+                \Amp\delay(0.1);
+            }
+            $this->assertSame(['cancelled'], $runtime->streamSettlements, 'Actual remote RPC did not settle on client disconnect.');
+            $socket = \Amp\Socket\connect($address);
+            try {
+                $socket->write($headers('bytes=-9'));
+                $received = '';
+                $deadline = new TimeoutCancellation(90);
+                while (($chunk = $socket->read($deadline)) !== null) {
+                    $received .= $chunk;
+                }
+                [$head, $bytes] = explode("\r\n\r\n", $received, 2);
+                $this->assertStringStartsWith('HTTP/1.1 206', $head);
+                $this->assertSame(substr($expected, -9), $bytes);
+            } finally {
+                $socket->close();
+            }
+            $this->assertSame(['cancelled', 'completed'], $runtime->streamSettlements);
+            fwrite(STDERR, "PASS live MTProto over actual Amp HTTP socket: client disconnect, remote RPC settlement, next verified range.\n");
+        } finally {
+            $server->stop();
+            config(['telegram.worker.upload_bridge_address' => $old]);
+        }
     }
 
     private function assertLiveDirectStream(File $file): void

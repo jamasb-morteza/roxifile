@@ -2,15 +2,23 @@
 
 namespace Tests\Feature;
 
+use Amp\Http\Server\Driver\Client;
+use Amp\Http\Server\Request;
+use Amp\Http\Server\Response;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Enums\TelegramAccountStatus;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\BridgeTransferAdmission;
 use App\Domains\Telegram\Runtime\MusicDialogList;
 use App\Domains\Telegram\Runtime\MusicDiscoveryCapability;
+use App\Domains\Telegram\Runtime\MusicDiscoveryRequestHandler;
+use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
+use GuzzleHttp\Psr7\Uri;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
+use Revolt\EventLoop;
 use Tests\TestCase;
 
 class ChatMusicDiscoveryTest extends TestCase
@@ -108,5 +116,47 @@ class ChatMusicDiscoveryTest extends TestCase
             ['id' => '-1000000000004', 'name' => 'Channel', 'type' => 'channel'],
             ['id' => '-1000000000005', 'name' => 'Supergroup', 'type' => 'supergroup'],
         ], $chats);
+    }
+
+    public function test_worker_playback_uses_shared_admission_and_disposal_restores_headroom(): void
+    {
+        $user = User::factory()->create();
+        $account = $this->personal($user);
+        $admission = app(BridgeTransferAdmission::class);
+        $downloadReleases = [];
+        foreach ([100, 100, 101, 101] as $owner) {
+            $release = $admission->acquire($admission::DOWNLOAD, $owner);
+            $this->assertInstanceOf(\Closure::class, $release);
+            $downloadReleases[] = $release;
+        }
+        $this->mock(PersonalTelegramRuntimeManager::class)
+            ->shouldReceive('musicOperation')->twice()->withArgs(fn (TelegramAccount $selected, callable $operation) => $selected->id === $account->id)
+            ->andReturnUsing(fn () => new Response(206, [], 'music'));
+        $handler = app(MusicDiscoveryRequestHandler::class);
+        $scope = 'stream:123:456';
+        $expires = time() + 55;
+        $request = new Request(\Mockery::mock(Client::class), 'GET',
+            new Uri("http://127.0.0.1/music/accounts/{$account->id}/chats/123/tracks/456"), [
+                'X-Roxi-Music-User' => (string) $user->id,
+                'X-Roxi-Music-Expires' => (string) $expires,
+                'X-Roxi-Music-Capability' => MusicDiscoveryCapability::create($account->id, $user->id, $expires, $scope),
+            ]);
+        $stream = $handler->handleRequest($request, $account->id, $scope);
+        $this->assertSame(206, $stream->getStatus());
+        $busy = $handler->handleRequest($request, $account->id, $scope);
+        $this->assertSame(503, $busy->getStatus());
+        $this->assertSame('5', $busy->getHeader('retry-after'));
+        $upload = $admission->acquire($admission::UPLOAD, $user->id);
+        $this->assertInstanceOf(\Closure::class, $upload);
+        $this->assertSame('music', $stream->getBody()->read());
+        unset($stream);
+        EventLoop::run();
+        $replacement = $handler->handleRequest($request, $account->id, $scope);
+        $this->assertSame(206, $replacement->getStatus());
+        unset($replacement);
+        EventLoop::run();
+        foreach ([...$downloadReleases, $upload] as $release) {
+            $release();
+        }
     }
 }

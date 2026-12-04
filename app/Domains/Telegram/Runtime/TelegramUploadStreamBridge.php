@@ -7,13 +7,21 @@ class TelegramUploadStreamBridge
     /** @var array<int, TelegramUploadStreamSession> */
     private array $sessions = [];
 
-    public function begin(int $operationId, int $expectedBytes): TelegramUploadStreamSession
+    /** @var array<int, \Closure> */
+    private array $releases = [];
+
+    public function begin(int $operationId, int $expectedBytes, ?\Closure $release = null): TelegramUploadStreamSession
     {
         if ($operationId < 1 || $expectedBytes < 1 || isset($this->sessions[$operationId])) {
             throw new TelegramUploadStreamException('The upload stream session is invalid or already active.');
         }
 
-        return $this->sessions[$operationId] = new TelegramUploadStreamSession($expectedBytes);
+        $session = $this->sessions[$operationId] = new TelegramUploadStreamSession($expectedBytes);
+        if ($release !== null) {
+            $this->releases[$operationId] = $release;
+        }
+
+        return $session;
     }
 
     public function consume(int $operationId): TelegramUploadContent
@@ -30,6 +38,9 @@ class TelegramUploadStreamBridge
     public function finish(int $operationId): void
     {
         unset($this->sessions[$operationId]);
+        $release = $this->releases[$operationId] ?? null;
+        unset($this->releases[$operationId]);
+        $release?->__invoke();
     }
 
     public function fail(int $operationId, \Throwable $error): void

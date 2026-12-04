@@ -16,13 +16,6 @@ use Throwable;
 
 class TelegramDownloadStreamRequestHandler implements RequestHandler
 {
-    private const MAX_ACTIVE = 4;
-
-    private const MAX_PER_OWNER = 2;
-
-    /** @var array<int, int> */
-    private array $active = [];
-
     public function __construct(private readonly StorageManager $storageManager) {}
 
     public function handleRequest(Request $request): Response
@@ -79,23 +72,10 @@ class TelegramDownloadStreamRequestHandler implements RequestHandler
 
         // Amp's request middleware releases its slot as soon as the handler
         // returns a Response. Hold a separate permit through body disposal.
-        if (($this->active[$userId] ?? 0) >= self::MAX_PER_OWNER) {
-            return new Response(429, ['Retry-After' => '5', 'Cache-Control' => 'no-store']);
+        $release = app(BridgeTransferAdmission::class)->acquire(BridgeTransferAdmission::DOWNLOAD, $userId);
+        if (is_int($release)) {
+            return BridgeTransferAdmission::rejected($release);
         }
-        if (array_sum($this->active) >= self::MAX_ACTIVE) {
-            return new Response(503, ['Retry-After' => '5', 'Cache-Control' => 'no-store']);
-        }
-        $this->active[$userId] = ($this->active[$userId] ?? 0) + 1;
-        $released = false;
-        $release = function () use ($userId, &$released): void {
-            if ($released) {
-                return;
-            }
-            $released = true;
-            if (--$this->active[$userId] === 0) {
-                unset($this->active[$userId]);
-            }
-        };
         try {
             $response = app(VerifiedDownloadStream::class)->handle($driver, $file, $request, $range, $manifest);
             $response->onDispose($release);

@@ -2,9 +2,11 @@
 
 namespace Tests\Live;
 
+use Amp\ByteStream\Pipe;
 use Amp\Cancellation;
 use Amp\Http\Server\Request;
 use Amp\Http\Server\Response;
+use Amp\NullCancellation;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use danog\MadelineProto\MTProtoTools\ResponseInfo;
 use RuntimeException;
@@ -50,6 +52,9 @@ final class QaMtprotoRuntime extends RoxiRuntime
     private array $digests = [];
 
     private int $injectedFailures = 0;
+
+    /** @var list<string> */
+    public array $streamSettlements = [];
 
     public function __construct(
         private readonly QaMtprotoClient $transport,
@@ -246,6 +251,26 @@ final class QaMtprotoRuntime extends RoxiRuntime
         $body = '';
         if ($info->shouldServe()) {
             [$start, $end] = $info->getServeRange();
+            if (getenv('ROXI_QA_BRIDGE_CANCEL') === '1') {
+                $pipe = new Pipe(512 * 1024);
+                $source = $pipe->getSource();
+                $sink = $pipe->getSink();
+                $response = new Response($info->getCode(), $info->getHeaders(), $source);
+                $response->onDispose($source->close(...));
+                $cancel = $cancellation ?? new NullCancellation;
+                \Amp\async(function () use ($media, $start, $end, $sink, $cancel): void {
+                    try {
+                        $this->streamSettlements[] = $this->transport->downloadRangeStream($media, $start, $end, $sink, $cancel);
+                    } catch (\Throwable $error) {
+                        $this->streamSettlements[] = 'failed';
+                        fwrite(STDERR, 'QA live stream failed: '.$error::class."\n");
+                    } finally {
+                        $sink->close();
+                    }
+                })->ignore();
+
+                return $response;
+            }
             $body = $this->transport->downloadRange($media, $start, $end);
         }
 

@@ -2,7 +2,12 @@
 
 namespace Tests\Live;
 
+use Amp\ByteStream\WritableStream;
+use Amp\Cancellation;
+use Amp\CancelledException;
+use Amp\CompositeCancellation;
 use Amp\TimeoutCancellation;
+use Amp\TimeoutException;
 use App\Domains\Telegram\Actions\ProbeTelegramProxy;
 use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
@@ -571,6 +576,70 @@ final class QaMtprotoSession implements QaMtprotoClient
         fwrite(STDERR, "QA real Telegram range: offset={$start}, bytes=".strlen($bytes)."\n");
 
         return $bytes;
+    }
+
+    /** Stream only the allowlisted remote fixture, keeping the IPC future until it settles. */
+    public function downloadRangeStream(array $media, int $start, int $end, WritableStream $sink, Cancellation $cancellation): string
+    {
+        if (getenv('ROXI_QA_BRIDGE_CANCEL') !== '1' || getenv('ROXI_QA_DIRECT_STREAM') !== '1'
+            || getenv('ROXI_QA_TRANSPORT') !== 'live' || getenv('APP_ENV') !== 'testing'
+            || $start < 0 || $end <= $start || $end - $start > QaMtprotoRuntime::MAX_FIXTURE_BYTES
+            || ! $this->api->isIpc() || $this->api->getSessionName() !== $this->root.'/session') {
+            throw new RuntimeException('Unexpected live bridge stream fixture.');
+        }
+        $client = Client::giveInstanceBySession($this->api->getSessionName());
+        if (! $client instanceof Client) {
+            throw new RuntimeException('Missing dedicated QA IPC client.');
+        }
+        $received = 0;
+        $callbackCancelled = false;
+        $deadline = new MadelineProtoTransferDeadline($this->attemptSeconds);
+        $cancel = new CompositeCancellation($cancellation, $deadline);
+        $read = static function (string $chunk, int $offset) use ($sink, $cancel, $cancellation, &$callbackCancelled, &$received, $start, $end): int {
+            try {
+                $cancel->throwIfRequested();
+                if ($offset !== $start + $received || strlen($chunk) > $end - $offset) {
+                    throw new RuntimeException('Unexpected stream range bytes.');
+                }
+                $sink->write($chunk);
+                $received += strlen($chunk);
+                // Controlled callback pacing, not a network throughput benchmark.
+                // Make the first verified block observable before the next RPC.
+                if ($received < $end - $start) {
+                    delay(1, cancellation: $cancel);
+                }
+
+                return strlen($chunk);
+            } catch (\Throwable $error) {
+                $callbackCancelled = $cancellation->isRequested();
+                throw $error;
+            }
+        };
+        $parameters = [$media, &$read, null, false, $start, $end, 512 * 1024, $deadline];
+        $wrapper = Wrapper::create($parameters, $client->getSession(), $client->getLogger());
+        $wrapper->wrap($read, false);
+        try {
+            // Do not cancel the local await: the remote RPC must acknowledge
+            // cancellation or the test cannot assert that its work settled.
+            async(fn () => $client->__call('downloadToCallable', $wrapper))
+                ->await(new TimeoutCancellation($this->attemptSeconds + 10));
+            if ($received !== $end - $start) {
+                throw new RuntimeException('Remote stream ended incomplete.');
+            }
+            fwrite(STDERR, "QA live stream RPC completed bytes={$received}\n");
+
+            return 'completed';
+        } catch (\Throwable $error) {
+            if (! $callbackCancelled || ! $cancellation->isRequested() || $received === 0 || $received >= $end - $start
+                || $error instanceof CancelledException && $error->getPrevious() instanceof TimeoutException) {
+                throw $error;
+            }
+            // The awaited IPC call returned an exception from the remote side,
+            // not merely cancellation of the local response read.
+            fwrite(STDERR, "QA live stream RPC cancelled bytes={$received} of ".($end - $start)."\n");
+
+            return 'cancelled';
+        }
     }
 
     /** Diagnostic only: the pinned QA proxy, never a production profile. */

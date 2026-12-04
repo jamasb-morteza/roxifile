@@ -30,8 +30,12 @@ class TransferChatMusic
         } catch (ConnectionException) {
             abort(503, 'Telegram worker is unavailable.');
         }
-        abort_if($response->status() === 404, 404);
-        abort_unless($response->successful() || ($stream && $response->status() === 416), 503, 'Telegram music is unavailable.');
+        if (! $response->successful() && ! ($stream && $response->status() === 416)) {
+            $response->toPsrResponse()->getBody()->close();
+            abort_if($response->status() === 404, 404);
+            $retry = in_array($response->status(), [429, 503], true) && $response->header('Retry-After') !== '';
+            abort(503, 'Telegram music is unavailable.', $retry ? ['Retry-After' => '5'] : []);
+        }
 
         return $response;
     }
@@ -54,9 +58,16 @@ class TransferChatMusic
             }
         }
 
-        return response()->stream(static function () use ($body, $head): void {
+        if ($head) {
+            $body->close();
+
+            return response('', $response->status(), $headers);
+        }
+
+        return response()->stream(static function () use ($body): void {
+            $previousIgnoreUserAbort = ignore_user_abort(true);
             try {
-                while (! $head && ! $body->eof() && ! connection_aborted()) {
+                while (! $body->eof() && ! connection_aborted()) {
                     $chunk = $body->read(65536);
                     if ($chunk === '') {
                         break;
@@ -69,6 +80,7 @@ class TransferChatMusic
                 }
             } finally {
                 $body->close();
+                ignore_user_abort((bool) $previousIgnoreUserAbort);
             }
         }, $response->status(), $headers);
     }

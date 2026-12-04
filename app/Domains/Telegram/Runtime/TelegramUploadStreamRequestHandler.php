@@ -46,10 +46,20 @@ class TelegramUploadStreamRequestHandler implements RequestHandler
 
         $request->getBody()->increaseSizeLimit($size);
 
+        $release = app(BridgeTransferAdmission::class)->acquire(BridgeTransferAdmission::UPLOAD, $operation->user_id);
+        if (is_int($release)) {
+            return BridgeTransferAdmission::rejected($release);
+        }
         try {
-            $session = $this->bridge->begin($operationId, $size);
+            // The permit follows the producer session beyond HTTP ingress.
+            $session = $this->bridge->begin($operationId, $size, $release);
         } catch (TelegramUploadStreamException) {
+            $release();
+
             return new Response(HttpStatus::CONFLICT);
+        } catch (Throwable $error) {
+            $release();
+            throw $error;
         }
 
         $bridge = $this->bridge;
