@@ -19,6 +19,7 @@ use Illuminate\Support\Carbon;
  * @property Carbon|null $last_successful_operation_at
  * @property string|null $last_error
  * @property Carbon|null $last_error_at
+ * @property array<string, mixed>|null $transfer_snapshot
  * @property int $reconnect_count
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
@@ -26,6 +27,8 @@ use Illuminate\Support\Carbon;
 class TelegramWorkerStatus extends Model
 {
     protected $table = 'telegram_worker_status';
+
+    protected $hidden = ['transfer_snapshot'];
 
     /**
      * Whether the worker heartbeat is fresh enough to count as running
@@ -46,6 +49,7 @@ class TelegramWorkerStatus extends Model
     {
         return [
             'pid' => 'integer',
+            'transfer_snapshot' => 'array',
             'roxi_connected' => 'boolean',
             'session_loaded' => 'boolean',
             'started_at' => 'datetime',

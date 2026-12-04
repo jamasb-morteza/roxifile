@@ -17,6 +17,7 @@ use App\Domains\Telegram\Runtime\FairTelegramQueue;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamBridge;
+use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use App\Domains\Telegram\Services\AmpTelegramHttpHandler;
@@ -280,6 +281,18 @@ class ProcessConcurrencyTest extends TestCase
             $this->assertSame($second->user_id, $selected['owner']);
             $this->assertSame(1, $selected['job']->attempts());
             $this->assertSame(140, $queue->pendingSize($this->queueName));
+            config(['telegram.worker.queue' => $this->queueName]);
+            app(WorkerHealth::class)->heartbeat(true, true);
+            $snapshot = TelegramWorkerStatus::findOrFail(1)->transfer_snapshot;
+            $this->assertSame(['ready' => 140, 'delayed' => 0, 'reserved' => 1], $snapshot['queue_depth']);
+            $this->assertSame(1, $snapshot['fairness']['selected']);
+            $this->assertSame(1, $snapshot['fairness']['owner_blocked_polls']);
+            $this->assertTrue($snapshot['fairness']['sample_fresh']);
+            $owners = collect($snapshot['fairness']['owners'])->keyBy('owner_id');
+            $this->assertSame($snapshot['fairness']['sample_size'] - 1, $owners[$first->user_id]['blocked']);
+            $this->assertSame(1, $owners[$second->user_id]['ready']);
+            $this->assertSame(0, $owners[$second->user_id]['blocked']);
+
             $this->assertSame(1, $queue->reservedSize($this->queueName));
             $this->assertSame(0, json_decode($queue->getConnection()->lindex($key, 0), true)['attempts']);
             $selected['job']->delete();

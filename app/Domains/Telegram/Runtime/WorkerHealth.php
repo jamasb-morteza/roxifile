@@ -32,6 +32,7 @@ class WorkerHealth
             'roxi_connected' => false,
             'last_error' => null,
             'last_error_at' => null,
+            'transfer_snapshot' => null,
         ])->save();
     }
 
@@ -49,6 +50,7 @@ class WorkerHealth
             'hostname' => gethostname() ?: 'unknown',
             'last_heartbeat_at' => Carbon::now(),
             'last_activity_at' => Carbon::now(),
+            'transfer_snapshot' => json_encode(app(WorkerTransferTelemetry::class)->snapshot(), JSON_THROW_ON_ERROR),
             'roxi_connected' => $roxiConnected,
             'session_loaded' => $sessionLoaded,
         ]);
@@ -87,6 +89,7 @@ class WorkerHealth
             'roxi_connected' => false,
             'session_loaded' => false,
             'last_heartbeat_at' => null,
+            'transfer_snapshot' => null,
         ]);
     }
 

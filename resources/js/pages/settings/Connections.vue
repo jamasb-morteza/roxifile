@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import CardInfoPopover from '@/components/CardInfoPopover.vue';
+import TransferMonitor, { type TransferMonitorSnapshot } from '@/components/TransferMonitor.vue';
 import RoxiSystemConnection from '@/components/RoxiSystemConnection.vue';
 import InputError from '@/components/InputError.vue';
 import * as routes from '@/routes/settings/connections';
@@ -51,6 +52,7 @@ function startWorker(): void {
 
 type WorkerHealth = {
     running: boolean;
+    transfer_monitor?: TransferMonitorSnapshot | null;
     login_in_progress?: boolean;
     runtime_locked?: boolean;
     roxi_connected?: boolean;
@@ -250,6 +252,7 @@ function remove(): void {
                 </template>
             </RoxiSystemConnection>
         </div>
+        <TransferMonitor :snapshot="health?.transfer_monitor ?? null" :running="health?.running ?? false" :unavailable="healthError" />
         <Card class="gap-3 py-3">
             <CardHeader class="px-4">
                 <div class="flex flex-wrap items-center justify-between gap-2">

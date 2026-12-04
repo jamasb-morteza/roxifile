@@ -8,10 +8,11 @@ use App\Domains\Telegram\Models\TelegramWorkerStatus;
 use App\Domains\Telegram\Runtime\TelegramErrors;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 
 class TelegramWorkerStatusController
 {
-    public function __invoke(AuthenticateRoxiTelegramAccount $roxiLogin): JsonResponse
+    public function __invoke(AuthenticateRoxiTelegramAccount $roxiLogin, Request $request): JsonResponse
     {
         $status = TelegramWorkerStatus::query()->find(1);
         $lockState = [
@@ -19,8 +20,11 @@ class TelegramWorkerStatusController
             'runtime_locked' => WorkerLock::isHeld((string) config('telegram.worker.lock', 'roxi-runtime')),
         ];
 
+        $admin = $request->user()?->can('administer-telegram-connections') === true;
+        $monitor = $admin ? ['transfer_monitor' => $status?->isRunning() ? $status->transfer_snapshot : null] : [];
         if ($status === null) {
-            return response()->json(['running' => false, 'flagged_files' => 0, ...$lockState]);
+            return response()->json(['running' => false, 'flagged_files' => 0, ...$lockState, ...$monitor])
+                ->header('Cache-Control', 'private, no-store');
         }
 
         $running = $status->isRunning();
@@ -33,6 +37,7 @@ class TelegramWorkerStatusController
 
         return response()->json([
             'running' => $running,
+            ...$monitor,
             ...$lockState,
             'roxi_connected' => $running && (bool) $status->roxi_connected,
             'session_loaded' => $running && (bool) $status->session_loaded,
@@ -46,6 +51,6 @@ class TelegramWorkerStatusController
             'last_error_at' => $status->last_error_at?->toIso8601String(),
             'reconnect_count' => $status->reconnect_count,
             'flagged_files' => $flaggedFiles,
-        ]);
+        ])->header('Cache-Control', 'private, no-store');
     }
 }

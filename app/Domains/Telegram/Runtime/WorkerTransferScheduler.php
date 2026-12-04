@@ -34,6 +34,46 @@ final class WorkerTransferScheduler
     /** @var array<string, array<int, int>> */
     private array $active = [];
 
+    /** Fixed-cardinality counters, reset on worker restart. */
+    private array $pressure = [];
+
+    private array $admissions = [];
+
+    private function deny(string $kind, string $reason, int $status): int
+    {
+        $key = $kind.'.'.$reason;
+        $this->pressure[$key] = ($this->pressure[$key] ?? 0) + 1;
+
+        return $status;
+    }
+
+    public function snapshot(): array
+    {
+        $used = $this->usage();
+        $owners = array_filter($this->queueOwners, static fn (int $owner): bool => $owner > 0, ARRAY_FILTER_USE_KEY);
+        $limits = [...self::BRIDGE_LIMITS,
+            self::QUEUE => max(1, (int) config('telegram.worker.max_concurrent_operations', 4)),
+            self::TUS => min(8, max(1, (int) config('resumable-upload.parallel_parts', 1)))];
+        $available = [];
+        foreach ($limits as $kind => $limit) {
+            $available[$kind] = max(0, min($limit - $used[$kind], $this->available($kind)));
+        }
+
+        return [
+            'budget' => $this->budget(),
+            'used' => array_sum($used),
+            'free' => max(0, $this->budget() - array_sum($used)),
+            'classes' => $used,
+            'class_limits' => $limits,
+            'class_budget_headroom' => $available,
+            'queue_active_owners' => count($owners),
+            'queue_max_active_per_owner' => max([0, ...array_values($owners)]),
+            'queue_owner_limit' => max(1, min(8, (int) config('telegram.worker.max_queue_per_owner', 2))),
+            'reservation_attempts_granted' => (object) $this->admissions,
+            'backpressure' => (object) $this->pressure,
+        ];
+    }
+
     public function acquire(string $kind, int $owner): Closure|int
     {
         if (! isset(self::BRIDGE_LIMITS[$kind]) || $owner < 1) {
@@ -44,17 +84,17 @@ final class WorkerTransferScheduler
             $ownerBridgeUnits += $this->active[$bridgeKind][$owner] ?? 0;
         }
         if (($this->active[$kind][$owner] ?? 0) >= self::PER_OWNER || $ownerBridgeUnits >= 4) {
-            return 429;
+            return $this->deny($kind, 'owner_limit', 429);
         }
         $used = $this->usage();
         $bridge = array_intersect_key($used, self::BRIDGE_LIMITS);
         $total = array_sum($bridge);
         if ($used[$kind] >= self::BRIDGE_LIMITS[$kind] || $total >= self::BRIDGE_TOTAL || $this->available($kind) < 1) {
-            return 503;
+            return $this->deny($kind, 'capacity', 503);
         }
         foreach ([self::MUSIC, self::UPLOAD] as $reserved) {
             if ($kind !== $reserved && $total - $used[$reserved] >= self::BRIDGE_TOTAL - 1) {
-                return 503;
+                return $this->deny($kind, 'reserved_headroom', 503);
             }
         }
 
@@ -64,7 +104,13 @@ final class WorkerTransferScheduler
     /** Reserve before popping a job; release on empty queue or exception. */
     public function acquireQueue(): ?Closure
     {
-        return $this->available(self::QUEUE) > 0 ? $this->reserve(self::QUEUE, 0, 1) : null;
+        if ($this->available(self::QUEUE) < 1) {
+            $this->deny(self::QUEUE, 'capacity', 503);
+
+            return null;
+        }
+
+        return $this->reserve(self::QUEUE, 0, 1);
     }
 
     /** Count only running deliveries, not the provisional pop permit. */
@@ -104,7 +150,13 @@ final class WorkerTransferScheduler
         }
         $width = min(8, max(1, (int) config('resumable-upload.parallel_parts', 1)), $this->available(self::TUS));
 
-        return $width > 0 ? ['width' => $width, 'release' => $this->reserve(self::TUS, 0, $width)] : null;
+        if ($width < 1) {
+            $this->deny(self::TUS, 'capacity', 503);
+
+            return null;
+        }
+
+        return ['width' => $width, 'release' => $this->reserve(self::TUS, 0, $width)];
     }
 
     /** @return array<string,int> */
@@ -131,7 +183,7 @@ final class WorkerTransferScheduler
     private function available(string $kind): int
     {
         $used = $this->usage();
-        $budget = max(count(self::KINDS), min(64, (int) config('telegram.worker.transfer_budget', 12)));
+        $budget = $this->budget();
         $headroom = 0;
         foreach (self::KINDS as $other) {
             if ($other !== $kind && $used[$other] === 0) {
@@ -142,9 +194,15 @@ final class WorkerTransferScheduler
         return max(0, $budget - array_sum($used) - $headroom);
     }
 
+    private function budget(): int
+    {
+        return max(count(self::KINDS), min(64, (int) config('telegram.worker.transfer_budget', 12)));
+    }
+
     private function reserve(string $kind, int $owner, int $units): Closure
     {
         $this->active[$kind][$owner] = ($this->active[$kind][$owner] ?? 0) + $units;
+        $this->admissions[$kind] = ($this->admissions[$kind] ?? 0) + 1;
         $released = false;
 
         return function () use ($kind, $owner, $units, &$released): void {

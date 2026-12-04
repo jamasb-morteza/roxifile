@@ -7,8 +7,10 @@ use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramWorkerStatus;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerLock;
+use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Queue;
 use Tests\TestCase;
 
 class HealthStatusTest extends TestCase
@@ -168,5 +170,45 @@ class HealthStatusTest extends TestCase
             ->assertJsonPath('login_in_progress', false)
             ->assertJsonPath('runtime_locked', true);
         $other->release();
+    }
+
+    public function test_scheduler_snapshot_is_admin_only_and_tracks_capacity_and_pressure(): void
+    {
+        $scheduler = app(WorkerTransferScheduler::class);
+        $release = $scheduler->acquire($scheduler::DOWNLOAD, 1);
+        $second = $scheduler->acquire($scheduler::DOWNLOAD, 1);
+        $this->assertSame(429, $scheduler->acquire($scheduler::DOWNLOAD, 1));
+        $health = app(WorkerHealth::class);
+        $health->heartbeat(true, true);
+        $admin = User::factory()->superAdmin()->create();
+
+        $this->actingAs($admin)->getJson('/telegram/worker-status')->assertOk()
+            ->assertJsonPath('transfer_monitor.version', 1)
+            ->assertJsonPath('transfer_monitor.used', 2)
+            ->assertJsonPath('transfer_monitor.classes.download', 2)
+            ->assertJsonStructure(['transfer_monitor' => ['backpressure' => ['download.owner_limit']]])
+            ->assertJsonPath('transfer_monitor.fairness.sample_fresh', false)
+            ->assertJsonPath('transfer_monitor.queue_depth', null);
+        $this->assertSame(1, TelegramWorkerStatus::findOrFail(1)->transfer_snapshot['backpressure']['download.owner_limit']);
+        $this->assertArrayNotHasKey('transfer_snapshot', TelegramWorkerStatus::findOrFail(1)->toArray());
+        $this->actingAs(User::factory()->create())->getJson('/telegram/worker-status')->assertOk()
+            ->assertJsonMissingPath('transfer_monitor');
+        $release();
+        $second();
+        $health->heartbeat(true, true);
+        $this->actingAs($admin)->getJson('/telegram/worker-status')->assertOk()
+            ->assertJsonPath('transfer_monitor.used', 0);
+        $this->travel(46)->seconds();
+        $this->getJson('/telegram/worker-status')->assertOk()->assertJsonPath('transfer_monitor', null);
+    }
+
+    public function test_queue_telemetry_failure_does_not_invalidate_heartbeat(): void
+    {
+        Queue::shouldReceive('connection')->with('redis')->andThrow(new \RuntimeException('private-redis-detail'));
+        app(WorkerHealth::class)->heartbeat(true, true);
+
+        $this->actingAs(User::factory()->superAdmin()->create())->getJson('/telegram/worker-status')->assertOk()
+            ->assertJsonPath('running', true)->assertJsonPath('transfer_monitor.queue_depth', null)
+            ->assertDontSee('private-redis-detail');
     }
 }

@@ -46,6 +46,73 @@ final class FairTelegramQueue
 
     private int $urgentBurst = 0;
 
+    private int $selected = 0;
+
+    private int $blockedPolls = 0;
+
+    private int $ownerBlockedCandidates = 0;
+
+    private int $lastWait = 0;
+
+    private int $maxWait = 0;
+
+    private int $visibleOldestAge = 0;
+
+    private int $visibleOwners = 0;
+
+    private int $visibleBlocked = 0;
+
+    private int $sampleSize = 0;
+
+    private ?string $sampledAt = null;
+
+    /** @var list<array{owner_id:int,ready:int,blocked:int,oldest_age_seconds:int}> */
+    private array $ownerSample = [];
+
+    public function snapshot(): array
+    {
+        return [
+            'selected' => $this->selected,
+            'owner_blocked_polls' => $this->blockedPolls,
+            'owner_blocked_candidate_observations' => $this->ownerBlockedCandidates,
+            'last_selected_age_seconds' => $this->selected > 0 ? $this->lastWait : null,
+            'max_selected_age_seconds' => $this->selected > 0 ? $this->maxWait : null,
+            'sample_size' => $this->sampleSize,
+            'visible_owners' => $this->visibleOwners,
+            'visible_owner_blocked' => $this->visibleBlocked,
+            'visible_oldest_age_seconds' => $this->sampleSize > 0 ? $this->visibleOldestAge : null,
+            'sampled_at' => $this->sampledAt,
+            'owners' => $this->ownerSample,
+        ];
+    }
+
+    private function observe(array $candidates, array $eligible): void
+    {
+        $this->sampledAt = now()->toIso8601String();
+        $this->sampleSize = count($candidates);
+        $this->visibleOwners = count(array_unique(array_filter(array_column($candidates, 'owner'))));
+        $this->visibleBlocked = count($candidates) - count($eligible);
+        $this->ownerBlockedCandidates += $this->visibleBlocked;
+        $this->visibleOldestAge = max([0, ...array_map(static fn (array $candidate): int => $candidate['created'] > 0 ? max(0, now()->timestamp - $candidate['created']) : 0, $candidates)]);
+        $owners = [];
+        $eligibleIndexes = array_fill_keys(array_column($eligible, 'index'), true);
+        foreach ($candidates as $candidate) {
+            $owner = $candidate['owner'];
+            if ($owner < 1) {
+                continue;
+            }
+            $owners[$owner] ??= ['owner_id' => $owner, 'ready' => 0, 'blocked' => 0, 'oldest_age_seconds' => 0];
+            $owners[$owner]['ready']++;
+            $owners[$owner]['blocked'] += isset($eligibleIndexes[$candidate['index']]) ? 0 : 1;
+            $owners[$owner]['oldest_age_seconds'] = max($owners[$owner]['oldest_age_seconds'], $candidate['created'] > 0 ? max(0, now()->timestamp - $candidate['created']) : 0);
+        }
+        usort($owners, static fn (array $a, array $b): int => [$b['oldest_age_seconds'], $a['owner_id']] <=> [$a['oldest_age_seconds'], $b['owner_id']]);
+        $this->ownerSample = array_slice($owners, 0, 8);
+        if ($candidates !== [] && $eligible === []) {
+            $this->blockedPolls++;
+        }
+    }
+
     public static function registerPayloadHook(): void
     {
         Queue::createPayloadUsing(static function ($connection, $queue, $payload): array {
@@ -81,6 +148,7 @@ final class FairTelegramQueue
         $head = $redis->lrange($key, 0, self::WINDOW - 1);
         if ($head === []) {
             $this->cursor = self::WINDOW;
+            $this->observe([], []);
 
             return null;
         }
@@ -93,6 +161,7 @@ final class FairTelegramQueue
         $this->cursor = count($tail) === self::WINDOW ? $this->cursor + self::WINDOW : self::WINDOW;
         $candidates = $this->classify(array_merge($head, $tail));
         $eligible = array_values(array_filter($candidates, fn (array $candidate): bool => $scheduler->canRunQueueOwner($candidate['owner'])));
+        $this->observe($candidates, $eligible);
         if ($eligible === []) {
             return null;
         }
@@ -143,6 +212,10 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
             return null;
         }
         $this->lastOwner = $chosen['owner'];
+        $this->selected++;
+        $this->lastWait = $chosen['created'] > 0 ? max(0, now()->timestamp - $chosen['created']) : 0;
+        $this->maxWait = max($this->maxWait, $this->lastWait);
+
         $this->urgentBurst = $chosen['urgent'] ? min(2, $this->urgentBurst + 1) : 0;
         if ($queue instanceof \Laravel\Horizon\RedisQueue) {
             event((new JobReserved($result[1]))

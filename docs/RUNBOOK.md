@@ -491,6 +491,27 @@ back to FIFO after 30 seconds of visible wait. A user can hold at most
 four combined bridge streams. These are bounded selection policies, not
 hard wait-time promises; jobs already running are not preempted.
 
+### Transfer monitoring
+
+Super Admin > Settings > Connections displays worker capacity, Redis queue
+depth, class reservations, admission pressure and a bounded fairness sample.
+Apply both `2026_12_04_070000_add_resumable_tenant_dispatch_order` and
+`2026_12_04_080000_add_transfer_snapshot_to_worker_status` before restarting
+the updated worker. The latter is a nullable JSON column on the singleton
+worker status row; each owned heartbeat replaces the snapshot. No queue
+payloads, credentials or filenames are retained. The existing status API
+returns detailed metrics only for super admins and is private/no-store.
+The browser polls every ten seconds; offline/expired worker data is hidden.
+
+Interpret free budget as unreserved coordinator units, not immediately
+admissible sockets. TUS units are reserved parts, Redis units include
+provisional reservations, and background capacity checks contribute to
+backpressure counters. A queue depth of null means unavailable, not zero.
+Job age includes retries; fairness is a bounded selection sample (up to
+128 candidates, eight oldest visible owners), suppressed after 45s. A
+sampled age of at least two minutes is a risk signal, not proof of starvation.
+Counters reset on restart; there is no historical series or external alert.
+
 TUS selects the least recently dispatched owner before the oldest file
 turn, using the indexed `telegram_dispatch_order` column. Apply migration
 `2026_12_04_070000_add_resumable_tenant_dispatch_order` before starting the
