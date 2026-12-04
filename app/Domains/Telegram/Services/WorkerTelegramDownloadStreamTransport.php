@@ -38,16 +38,28 @@ class WorkerTelegramDownloadStreamTransport implements TelegramDownloadStreamTra
         }
 
         $status = $workerResponse->status();
+        $body = $workerResponse->toPsrResponse()->getBody();
+
+        if ($status === 429 || ($status === 503 && $workerResponse->header('Retry-After') !== '')) {
+            $body->close();
+
+            return response()->json(['message' => 'The Telegram download bridge is busy. Retry later.'], $status, [
+                'Retry-After' => '5', 'Cache-Control' => 'private, no-store',
+            ]);
+        }
 
         if ($status === 501) {
+            $body->close();
+
             return response()->json(['message' => 'This Telegram method requires a prepared download.'], 501);
         }
 
         if ($status >= 500 || in_array($status, [401, 403], true)) {
+            $body->close();
+
             return response()->json(['message' => 'The Telegram worker could not stream this file. Retry the download.'], 502);
         }
 
-        $body = $workerResponse->toPsrResponse()->getBody();
         $headers = [
             'Cache-Control' => 'private, no-store',
             'Content-Security-Policy' => "sandbox; default-src 'none'",
@@ -60,6 +72,12 @@ class WorkerTelegramDownloadStreamTransport implements TelegramDownloadStreamTra
             if ($value !== '') {
                 $headers[$header] = $value;
             }
+        }
+
+        if ($data->head) {
+            $body->close();
+
+            return response('', $status, $headers);
         }
 
         return response()->stream(static function () use ($body): void {

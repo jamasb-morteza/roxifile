@@ -18,6 +18,7 @@ import urllib.request
 sys.dont_write_bytecode = True
 parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
+parser.add_argument("--bridge-qa", action="store_true", help="Bounded isolated socket bridge and admission QA")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
 parser.add_argument("--share-recovery", action="store_true", help="Inject one synthetic share download failure")
@@ -49,6 +50,8 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.bridge_qa and any(value for name, value in vars(args).items() if name != "bridge_qa"):
+    parser.error("Bridge QA is a standalone synthetic local fixture")
 if args.share_recovery and (not args.share_qa or args.live):
     parser.error("Share recovery requires synthetic share QA")
 if args.share_qa and any(value for name, value in vars(args).items() if name not in ("share_qa", "share_recovery", "live")):
@@ -239,6 +242,13 @@ try:
         "TELEGRAM_CONTENTS_ENCRYPTION_ENABLED":"true","TELEGRAM_MAX_CONCURRENT_OPERATIONS":"1","TELEGRAM_MAX_ATTEMPTS":"3","TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS":"75","TELEGRAM_UPLOAD_BRIDGE_URL":"http://127.0.0.1:1",
         "CHROME_BIN":shutil.which("chromium"),"BCRYPT_ROUNDS":"4",
     })
+    if args.bridge_qa:
+        bridge = port()
+        while bridge in ports:
+            bridge = port()
+        env.update(ROXI_QA_BRIDGE="1", TELEGRAM_UPLOAD_BRIDGE_ADDRESS=f"127.0.0.1:{bridge}",
+                   TELEGRAM_UPLOAD_BRIDGE_URL=f"http://127.0.0.1:{bridge}", TELEGRAM_UPLOAD_BRIDGE_TIMEOUT_SECONDS="60",
+                   TELEGRAM_MAX_TEMP_USER_BYTES=str(2*1024*1024))
     if args.workspace_qa or args.request_qa or args.copy_qa or args.share_qa:
         env.update(ROXI_QA_WORKSPACE="1", TELEGRAM_MAX_USER_BYTES="128", TELEGRAM_MAX_TEMP_USER_BYTES="128", TELEGRAM_UPLOAD_RETRY_MODE="all")
     if args.playlist_qa:
@@ -409,6 +419,19 @@ try:
             raise RuntimeError("Private notification queue worker exited")
         success = True
         print("Real-service workspace notifications PASSED", flush=True)
+        raise SystemExit(0)
+    if args.bridge_qa:
+        from production_like_bridge import run_bridge
+        worker = start("worker", ["php", "tests/Live/production-like-bridge-worker.php"])
+        wait_for(lambda:(root/"ready.json").is_file(),worker,30,"Private socket bridge")
+        config = json.loads((root/"ready.json").read_text())
+        (root/"ready.json").unlink()
+        run_bridge(root, f"http://127.0.0.1:{http}", bridge, config, env["APP_KEY"])
+        (root/"stop").touch()
+        if worker.wait(timeout=30) != 0:
+            raise RuntimeError("Private bridge worker invariant failed")
+        success = True
+        print("Production-like HTTP bridge and resource admission PASSED", flush=True)
         raise SystemExit(0)
     worker = start("worker",["php","tests/Live/production-like-stress-worker.php" if args.stress else "tests/Live/production-like-worker.php"])
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")

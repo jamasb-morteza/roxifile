@@ -153,6 +153,26 @@ class TelegramStreamDownloadTest extends TestCase
             ->assertJsonPath('message', 'The Telegram worker could not stream this file. Retry the download.');
     }
 
+    public function test_proxy_preserves_busy_status_and_retry_after_without_forwarding_worker_details(): void
+    {
+        $file = $this->storedFile();
+        Http::preventStrayRequests();
+        Http::fake([
+            $this->workerContentUrl($file) => Http::sequence()
+                ->push('private worker detail', 429, ['Retry-After' => '5'])
+                ->push('private worker detail', 503, ['Retry-After' => '5']),
+        ]);
+
+        foreach ([429, 503] as $status) {
+            $this->actingAs($file->user)->getJson("/files/{$file->id}/stream-download")
+                ->assertStatus($status)->assertHeader('Retry-After', '5')
+                ->assertHeader('Cache-Control', 'no-store, private')
+                ->assertJsonPath('message', 'The Telegram download bridge is busy. Retry later.')
+                ->assertDontSee('private worker detail');
+        }
+        Http::assertSentCount(2);
+    }
+
     public function test_bot_and_personal_methods_keep_the_prepared_download_fallback(): void
     {
         Http::preventStrayRequests();
