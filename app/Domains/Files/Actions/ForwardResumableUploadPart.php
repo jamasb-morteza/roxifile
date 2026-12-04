@@ -31,6 +31,7 @@ use App\Domains\Telegram\Runtime\PartTiming;
 use App\Domains\Telegram\Runtime\PersonalSessionActivity;
 use App\Domains\Telegram\Runtime\PersonalSessionBusy;
 use App\Domains\Telegram\Runtime\TransferMeasurement;
+use App\Domains\Telegram\Runtime\TransferRouteHealth;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\RPCErrorException;
@@ -119,8 +120,27 @@ final class ForwardResumableUploadPart
             }
             // Persist dispatch order separately from updated_at (PATCH/ACK
             // writes must not reset scheduling priority). New ingress joins the tail.
-            $upload = $query->orderByRaw('(SELECT COALESCE(MAX(served.telegram_dispatch_order), 0) FROM resumable_uploads AS served WHERE served.user_id = resumable_uploads.user_id)')
-                ->orderBy('telegram_claim_order')->orderBy('updated_at')->orderBy('id')->lockForUpdate()->first();
+            $query->orderByRaw('(SELECT COALESCE(MAX(served.telegram_dispatch_order), 0) FROM resumable_uploads AS served WHERE served.user_id = resumable_uploads.user_id)')
+                ->orderBy('telegram_claim_order')->orderBy('updated_at')->orderBy('id');
+            $routeHealth = app(TransferRouteHealth::class);
+            $scope = null;
+            $upload = null;
+            // Do not claim or increment attempts for an open route. Skip
+            // blocked accounts for this bounded selection pass; re-evaluate
+            // configured route on the next poll (including proxy edits).
+            for ($scan = 0; $scan < 32; $scan++) {
+                $candidate = (clone $query)->lockForUpdate()->first();
+                if ($candidate === null) {
+                    break;
+                }
+                $scope = app(AdaptiveWorkerCapacity::class)->adaptive()
+                    ? $routeHealth->scope(TelegramConnection::query()->find($candidate->telegram_connection_id)) : null;
+                if ($routeHealth->allows($scope)) {
+                    $upload = $candidate;
+                    break;
+                }
+                $query->where('telegram_account_id', '!=', $candidate->telegram_account_id);
+            }
             if ($upload === null) {
                 return null;
             }
@@ -142,6 +162,9 @@ final class ForwardResumableUploadPart
                 return null;
             }
             $width = min($this->configuredWidth(), $available, $workerWidth ?? PHP_INT_MAX);
+            if ($routeHealth->recovering($scope)) {
+                $width = 1;
+            }
             // Start the monotonic attempt budget at claim time, not when
             // the consumer fiber eventually starts. The DB lease includes
             // a separate grace period for IPC cancellation and fencing.
@@ -173,10 +196,12 @@ final class ForwardResumableUploadPart
         $deadline = $claim['deadline'];
         $timing = PartTiming::make();
         $successful = false;
+        $scope = null;
         try {
             $deadline->throwIfRequested();
             [$connection, $windowMode, $reservedWidth] = $timing->measure('initial_authorization', fn () => $this->withOwned($claim,
                 fn (ResumableUpload $upload, TelegramConnection $connection): array => [$connection, $upload->telegram_window_mode, $upload->telegram_lease_slots]));
+            $scope = app(AdaptiveWorkerCapacity::class)->adaptive() ? app(TransferRouteHealth::class)->scope($connection) : null;
             $width = max(1, min($this->configuredWidth(), $reservedWidth));
             if ($windowMode || $width > 1) {
                 $timing->measure('window_total', fn () => $this->forwardWindow($claim, $connection, $width));
@@ -262,7 +287,7 @@ final class ForwardResumableUploadPart
                     : ($error instanceof RuntimeException && $error->getMessage() === 'Telegram part attempt budget exhausted.'
                         ? new RetryDecision(retryable: false, delaySeconds: null, kind: 'attempts_exhausted')
                         : ErrorClassifier::classify($error)));
-            $this->recordTransportFailure($claim, $error, $decision->kind);
+            $this->recordTransportFailure($claim, $error, $decision->kind, $scope);
             DB::transaction(function () use ($claim, $decision, $recovery, $redirect, $error): void {
                 $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                     ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
@@ -295,7 +320,7 @@ final class ForwardResumableUploadPart
             });
         } finally {
             if ($successful) {
-                app(AdaptiveWorkerCapacity::class)->success();
+                app(TransferRouteHealth::class)->success($scope);
             }
             $timing->report('coordinator', $successful);
         }
@@ -453,9 +478,11 @@ final class ForwardResumableUploadPart
     private function forwardPublication(array $claim): void
     {
         $deadline = $claim['deadline'];
+        $scope = null;
         try {
             $deadline->throwIfRequested();
             $connection = $this->withOwned($claim, fn (ResumableUpload $upload, TelegramConnection $connection) => $connection);
+            $scope = app(AdaptiveWorkerCapacity::class)->adaptive() ? app(TransferRouteHealth::class)->scope($connection) : null;
             $result = $this->transport->publication($connection, function (int $self, int $dc, string $route, callable $rpc) use ($claim, $deadline): bool {
                 $prepared = $this->withOwned($claim, function (ResumableUpload $upload, TelegramConnection $connection) use ($self, $dc, $route, $deadline): array {
                     $deadline->throwIfRequested();
@@ -580,9 +607,10 @@ final class ForwardResumableUploadPart
             if (! $result) {
                 throw new RuntimeException('Publication not yet confirmed.');
             }
+            app(TransferRouteHealth::class)->success($scope);
         } catch (Throwable $error) {
             if ($this->drainIpcBeforeRelease($claim)) {
-                $this->handlePublicationFailure($claim, $error);
+                $this->handlePublicationFailure($claim, $error, $scope);
             }
         }
     }
@@ -779,10 +807,10 @@ final class ForwardResumableUploadPart
     }
 
     /** @param array{id: string, owner_id: int, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool} $claim */
-    private function handlePublicationFailure(array $claim, Throwable $error): void
+    private function handlePublicationFailure(array $claim, Throwable $error, ?array $scope): void
     {
         $error = $this->applyMediaDcPin($error);
-        $this->recordTransportFailure($claim, $error, ErrorClassifier::classify($error)->kind);
+        $this->recordTransportFailure($claim, $error, ErrorClassifier::classify($error)->kind, $scope);
         DB::transaction(function () use ($claim, $error): void {
             $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                 ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
@@ -823,13 +851,13 @@ final class ForwardResumableUploadPart
     }
 
     /** @param array{id: string, owner_id: int, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool} $claim */
-    private function recordTransportFailure(array $claim, Throwable $error, string $kind): void
+    private function recordTransportFailure(array $claim, Throwable $error, string $kind, ?array $scope): void
     {
         $chain = [];
         for ($cause = $error; $cause !== null && count($chain) < 6; $cause = $cause->getPrevious()) {
             $chain[] = $cause::class;
         }
-        app(AdaptiveWorkerCapacity::class)->failure($kind);
+        app(TransferRouteHealth::class)->exception($scope, $error);
         // Never log exception messages, traces, RPC arguments or session paths.
         try {
             Log::warning('Native Telegram transfer attempt failed', [

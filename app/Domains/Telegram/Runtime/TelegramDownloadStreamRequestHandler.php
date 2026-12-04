@@ -70,6 +70,12 @@ class TelegramDownloadStreamRequestHandler implements RequestHandler
             return new Response(HttpStatus::NOT_IMPLEMENTED);
         }
 
+        $health = app(TransferRouteHealth::class);
+        $scope = app(AdaptiveWorkerCapacity::class)->adaptive() ? $health->scope($file->connection) : null;
+        if (! $health->allows($scope)) {
+            return new Response(503, ['Retry-After' => (string) $health->remaining($scope), 'Cache-Control' => 'no-store']);
+        }
+
         // Amp's request middleware releases its slot as soon as the handler
         // returns a Response. Hold a separate permit through body disposal.
         $release = app(WorkerTransferScheduler::class)->acquire(WorkerTransferScheduler::DOWNLOAD, $userId);
@@ -77,12 +83,12 @@ class TelegramDownloadStreamRequestHandler implements RequestHandler
             return WorkerTransferScheduler::rejected($release);
         }
         try {
-            $response = app(VerifiedDownloadStream::class)->handle($driver, $file, $request, $range, $manifest);
+            $response = app(VerifiedDownloadStream::class)->handle($driver, $file, $request, $range, $manifest, $scope);
             $response->onDispose($release);
 
             return $response;
         } catch (Throwable $error) {
-            app(AdaptiveWorkerCapacity::class)->failure(ErrorClassifier::classify($error)->kind);
+            $health->exception($scope, $error);
             $release();
 
             return new Response(HttpStatus::BAD_GATEWAY);

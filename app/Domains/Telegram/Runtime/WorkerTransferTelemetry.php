@@ -49,6 +49,7 @@ final class WorkerTransferTelemetry
             ...$this->scheduler->snapshot(),
             'queue_depth' => $queueDepth,
             'measurement' => app(TransferMeasurement::class)->snapshot(),
+            'route_health' => app(TransferRouteHealth::class)->snapshot(),
             'fairness' => $fairness,
         ];
     }

@@ -9,9 +9,11 @@ use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Contracts\TelegramStorageDriver;
 use App\Domains\Telegram\Data\TelegramUploadResult;
 use App\Domains\Telegram\Drivers\FakeTelegramStorageDriver;
+use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Models\TelegramWorkerStatus;
 use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\FairTelegramQueue;
@@ -19,6 +21,7 @@ use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamBridge;
 use App\Domains\Telegram\Runtime\TransferMeasurement;
+use App\Domains\Telegram\Runtime\TransferRouteHealth;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
@@ -387,6 +390,52 @@ class ProcessConcurrencyTest extends TestCase
         } finally {
             $bridge->finish($upload->id);
         }
+    }
+
+    public function test_fair_redis_route_circuit_keeps_healthy_proxy_eligible_without_consuming_blocked_attempt(): void
+    {
+        $this->freezeTime();
+        $this->queueName = 'route-health-'.$this->schema;
+        $firstProxy = TelegramProxy::factory()->create(['host' => 'first.test']);
+        $secondProxy = TelegramProxy::factory()->create(['host' => 'second.test']);
+        $connections = [];
+        foreach ([$firstProxy, $secondProxy] as $proxy) {
+            $account = TelegramAccount::factory()->bot()->create();
+            $connections[] = TelegramConnection::factory()->connected()->create([
+                'user_id' => $account->user_id, 'telegram_account_id' => $account->id,
+                'method' => TelegramMethod::Bot, 'telegram_proxy_id' => $proxy->id,
+            ]);
+        }
+        $queue = Queue::connection('redis');
+        $ids = [];
+        foreach ($connections as $connection) {
+            $operation = FileOperation::factory()->create(['user_id' => $connection->user_id,
+                'telegram_connection_id' => $connection->id, 'telegram_account_id' => $connection->telegram_account_id,
+                'operation' => 'download']);
+            $ids[] = $queue->push(new TelegramOperationJob($operation->id), '', $this->queueName);
+        }
+        $policy = app(AdaptiveWorkerCapacity::class);
+        $policy->setMode('adaptive');
+        $health = app(TransferRouteHealth::class);
+        $scope = $health->scope($connections[0]);
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+        $scheduler = app(WorkerTransferScheduler::class);
+        $selector = app(FairTelegramQueue::class);
+        $selected = $selector->pop($queue, $this->queueName, $scheduler);
+        $this->assertSame($ids[1], $selected['job']->getJobId());
+        $selected['job']->delete();
+        $this->assertNull($selector->pop($queue, $this->queueName, $scheduler));
+        $this->assertSame('closed', $policy->state());
+        $this->assertSame(1, $queue->pendingSize($this->queueName));
+        $this->assertSame(0, json_decode($queue->getConnection()->lindex($queue->getQueue($this->queueName), 0), true)['attempts']);
+        $this->travel(30)->seconds();
+        $selected = $selector->pop($queue, $this->queueName, $scheduler);
+        $this->assertSame($ids[0], $selected['job']->getJobId());
+        $this->assertSame(1, $selected['job']->attempts());
+        $selected['job']->delete();
+        $this->assertSame(0, $queue->size($this->queueName));
     }
 
     public function test_fair_redis_live_bridge_priority_is_bounded_and_other_tenants_receive_a_turn(): void

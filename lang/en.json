@@ -1426,5 +1426,14 @@
   "PHP memory pressure": "PHP memory pressure",
   "Existing transfers and protected lanes may exceed the adaptive target.": "Existing transfers and protected lanes may exceed the adaptive target.",
   "Coordinator limit": "Coordinator limit",
-  "TUS width limit": "TUS width limit"
+  "TUS width limit": "TUS width limit",
+  "Transfer route health": "Transfer route health",
+  "Observed route faults do not prove a proxy failure. Personal sessions are tracked separately.": "Observed route faults do not prove a proxy failure. Personal sessions are tracked separately.",
+  "Tracked routes": "Tracked routes",
+  "Account cooldowns": "Account cooldowns",
+  "Authorization faults": "Authorization faults",
+  "DC redirects / conflicts": "DC redirects / conflicts",
+  "Route available": "Route available",
+  "Route circuit open": "Route circuit open",
+  "Recent route faults": "Recent route faults"
 }

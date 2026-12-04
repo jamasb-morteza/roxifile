@@ -13,7 +13,7 @@ use App\Domains\Telegram\Contracts\TelegramDownloadStreamDriver;
 final class VerifiedDownloadStream
 {
     /** Fetch aligned blocks; expose only bytes from blocks verified against the recorded manifest. */
-    public function handle(TelegramDownloadStreamDriver $driver, File $file, Request $request, ?string $range, array $manifest): Response
+    public function handle(TelegramDownloadStreamDriver $driver, File $file, Request $request, ?string $range, array $manifest, ?array $scope = null): Response
     {
         $size = $file->size;
         $blockSize = PreparedDownloadIntegrity::BLOCK_BYTES;
@@ -40,7 +40,7 @@ final class VerifiedDownloadStream
             return new Response(502);
         }
         if ($request->getMethod() !== 'HEAD') {
-            $stream = new ReadableIterableStream((function () use ($body, $manifest, $first, $last, $size, $blockSize, $start, $end): \Generator {
+            $stream = new ReadableIterableStream((function () use ($body, $manifest, $first, $last, $size, $blockSize, $start, $end, $scope): \Generator {
                 $buffer = '';
                 try {
                     for ($index = $first; $index <= $last; $index++) {
@@ -66,9 +66,9 @@ final class VerifiedDownloadStream
                         app(TransferMeasurement::class)->bytes('download', $length);
                         yield substr($block, $from - $offset, $to - $from + 1);
                     }
-                    app(AdaptiveWorkerCapacity::class)->success();
+                    app(TransferRouteHealth::class)->success($scope);
                 } catch (\Throwable $error) {
-                    app(AdaptiveWorkerCapacity::class)->failure(ErrorClassifier::classify($error)->kind);
+                    app(TransferRouteHealth::class)->exception($scope, $error);
                     throw $error;
                 } finally {
                     $body->close();

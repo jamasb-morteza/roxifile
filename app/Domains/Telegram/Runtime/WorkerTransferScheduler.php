@@ -128,6 +128,11 @@ final class WorkerTransferScheduler
         $this->deny(self::QUEUE, 'circuit_open', 503);
     }
 
+    public function recordQueueRoutePressure(): void
+    {
+        $this->deny(self::QUEUE, 'route_circuit_open', 503);
+    }
+
     public function acquireQueue(): ?Closure
     {
         if ($this->available(self::QUEUE) < 1) {

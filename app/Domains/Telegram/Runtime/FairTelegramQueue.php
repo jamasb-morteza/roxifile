@@ -171,6 +171,12 @@ final class FairTelegramQueue
                 $scheduler->recordQueueCircuitPressure();
             }
         }
+        $health = app(TransferRouteHealth::class);
+        $before = count($eligible);
+        $eligible = array_values(array_filter($eligible, static fn (array $candidate): bool => ! $candidate['bulk'] || $candidate['urgent'] || $health->allows($candidate['scope'])));
+        if (count($eligible) < $before) {
+            $scheduler->recordQueueRoutePressure();
+        }
         if ($eligible === []) {
             return null;
         }
@@ -235,7 +241,7 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
         return ['job' => new RedisJob(app(), $queue, $result[0], $result[1], $queue->getConnectionName(), $name), 'owner' => $chosen['owner']];
     }
 
-    /** @return list<array{raw:string,owner:int,interactive:bool,urgent:bool,bulk:bool,index:int,created:int}> */
+    /** @return list<array{raw:string,owner:int,interactive:bool,urgent:bool,bulk:bool,scope:?array,index:int,created:int}> */
     private function classify(array $payloads): array
     {
         $references = [];
@@ -253,8 +259,13 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
                 $references[$index] = $reference;
             }
         }
+        $adaptive = app(AdaptiveWorkerCapacity::class)->adaptive();
         $operations = $ids['operation'] === [] ? collect() : FileOperation::query()->whereIn('id', array_unique($ids['operation']))
-            ->get(['id', 'user_id', 'operation'])->keyBy('id');
+            ->get(['id', 'user_id', 'operation', 'telegram_connection_id'])->keyBy('id');
+        if ($adaptive && $operations->isNotEmpty()) {
+            $operations->load('connection.account');
+        }
+        $scopes = [];
         $connections = $ids['connection'] === [] ? collect() : TelegramConnection::withTrashed()->whereIn('id', array_unique($ids['connection']))
             ->pluck('user_id', 'id');
         $accounts = $ids['account'] === [] ? collect() : TelegramAccount::withTrashed()->whereIn('id', array_unique($ids['account']))
@@ -276,10 +287,19 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
                 'account' => $accounts->get($id),
                 default => null,
             };
+            $scope = null;
+            if ($adaptive && $operation?->telegram_connection_id !== null) {
+                $connectionId = $operation->telegram_connection_id;
+                if (! array_key_exists($connectionId, $scopes)) {
+                    $scopes[$connectionId] = app(TransferRouteHealth::class)->scope($operation->connection);
+                }
+                $scope = $scopes[$connectionId];
+            }
             $candidates[] = ['raw' => $raw, 'owner' => max(0, (int) $owner),
                 'interactive' => $kind === 'connection' || $kind === 'account' || $operation?->operation->value === 'download',
                 'urgent' => $operation !== null && $operation->operation->value === 'upload' && $bridge->hasSession($id),
                 'bulk' => in_array($operation?->operation->value, ['upload', 'download', 'copy'], true),
+                'scope' => $scope,
                 'index' => $index, 'created' => $created[$index]];
         }
 

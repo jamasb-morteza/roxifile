@@ -21,6 +21,14 @@ export type TransferMonitorSnapshot = {
     reservation_attempts_granted: Record<string, number>;
     backpressure: Record<string, number>;
     queue_depth: { ready: number; delayed: number; reserved: number } | null;
+    route_health?: {
+        routes: { route: string; transport: string; state: 'closed' | 'open' | 'recovering'; cooldown_seconds: number; last_fault: string | null; last_success_at: number | null; recent_failures: number }[];
+        tracked_routes: number;
+        account_cooldowns: number;
+        authorization_faults: number;
+        dc_redirects: number;
+        dc_conflicts: number;
+    };
     fairness: {
         selected: number;
         owner_blocked_polls: number;
@@ -53,6 +61,7 @@ const pressureReasons: Partial<Record<string, TranslationKey>> = {
     reserved_headroom: 'Reserved headroom',
     circuit_open: 'Bulk circuit open',
     adaptive_limit: 'Adaptive capacity limit',
+    route_circuit_open: 'Route circuit open',
 };
 const states: Record<string, TranslationKey> = { manual: 'Manual capacity', closed: 'Adaptive capacity', open: 'Bulk circuit open', recovering: 'Gradual recovery' };
 const snapshot = computed(() => props.running && !props.unavailable && props.snapshot?.version === 1 ? props.snapshot : null);
@@ -154,6 +163,20 @@ const age = (value: number | null | undefined): string => value == null ? '—' 
                             <span>{{ entry.kind ? t(entry.kind) : '—' }} · {{ entry.reason ? t(entry.reason) : '—' }}</span><span class="tabular-nums">{{ number(entry.count) }}</span>
                         </div>
                         <p class="text-muted-foreground">{{ t('Counts admission decisions, including background capacity checks; not unique failed transfers.') }}</p>
+                    </div>
+                </div>
+                <div v-if="snapshot.route_health && snapshot.adaptive?.mode === 'adaptive'" class="space-y-2" data-test="monitor-routes">
+                    <h3 class="font-medium">{{ t('Transfer route health') }}</h3>
+                    <p class="text-muted-foreground">{{ t('Observed route faults do not prove a proxy failure. Personal sessions are tracked separately.') }}</p>
+                    <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                        <div class="rounded-md border p-2"><dt>{{ t('Tracked routes') }}</dt><dd class="font-semibold tabular-nums">{{ number(snapshot.route_health.tracked_routes) }}</dd></div>
+                        <div class="rounded-md border p-2"><dt>{{ t('Account cooldowns') }}</dt><dd class="font-semibold tabular-nums">{{ number(snapshot.route_health.account_cooldowns) }}</dd></div>
+                        <div class="rounded-md border p-2"><dt>{{ t('Authorization faults') }}</dt><dd class="font-semibold tabular-nums">{{ number(snapshot.route_health.authorization_faults) }}</dd></div>
+                        <div class="rounded-md border p-2"><dt>{{ t('DC redirects / conflicts') }}</dt><dd class="font-semibold tabular-nums">{{ number(snapshot.route_health.dc_redirects) }} / {{ number(snapshot.route_health.dc_conflicts) }}</dd></div>
+                    </dl>
+                    <div v-for="route in snapshot.route_health.routes" :key="route.route" class="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2">
+                        <span class="font-mono" dir="ltr">{{ route.transport }} · {{ route.route }}</span>
+                        <span>{{ t(route.state === 'closed' ? 'Route available' : route.state === 'open' ? 'Route circuit open' : 'Gradual recovery') }} · {{ number(route.recent_failures) }} {{ t('Recent route faults') }}<template v-if="route.cooldown_seconds"> · {{ number(route.cooldown_seconds) }} s</template></span>
                     </div>
                 </div>
             </template>

@@ -106,7 +106,7 @@ class TelegramOperationProcessor
                     if ($source instanceof SharedChatCopySource) {
                         app(DownloadSharedChatTrack::class)->handle($source, Storage::disk('local')->path($staging));
                     } else {
-                        $this->storageManager->for($source->connection)->download($source, Storage::disk('local')->path($staging));
+                        app(TransferRouteHealth::class)->run($source->connection, fn () => $this->storageManager->for($source->connection)->download($source, Storage::disk('local')->path($staging)));
                     }
                 } catch (Throwable $error) {
                     if (! $shared) {
@@ -199,29 +199,31 @@ class TelegramOperationProcessor
 
             $measuredBytes = 0;
             try {
-                $result = $driver->upload(
-                    $operation,
-                    $file,
-                    $content,
-                    function (int $bytes, int $total) use ($operation, $file, &$measuredBytes): void {
-                        $observed = max($measuredBytes, min($file->size, max(0, $bytes)));
-                        app(TransferMeasurement::class)->bytes('upload', $observed - $measuredBytes);
-                        $measuredBytes = $observed;
-                        $progress = $total > 0 ? (int) floor($bytes / $total * 100) : 0;
+                $result = app(TransferRouteHealth::class)->run($file->connection, function () use ($driver, $operation, $file, $content, &$measuredBytes) {
+                    return $driver->upload(
+                        $operation,
+                        $file,
+                        $content,
+                        function (int $bytes, int $total) use ($operation, $file, &$measuredBytes): void {
+                            $observed = max($measuredBytes, min($file->size, max(0, $bytes)));
+                            app(TransferMeasurement::class)->bytes('upload', $observed - $measuredBytes);
+                            $measuredBytes = $observed;
+                            $progress = $total > 0 ? (int) floor($bytes / $total * 100) : 0;
 
-                        $snapshot = $this->lease->mutate($operation->id, function (FileOperation $current) use ($progress): void {
-                            if (empty($current->metadata['upload_result']) && ! empty($current->metadata['cancel_requested_at'])) {
-                                throw new \DomainException('Transfer cancellation requested.');
-                            }
-                            $current->update(['progress' => min($progress, 99)]);
-                        });
-                        broadcast(new FileUploadProgress($snapshot));
-                    },
-                );
+                            $snapshot = $this->lease->mutate($operation->id, function (FileOperation $current) use ($progress): void {
+                                if (empty($current->metadata['upload_result']) && ! empty($current->metadata['cancel_requested_at'])) {
+                                    throw new \DomainException('Transfer cancellation requested.');
+                                }
+                                $current->update(['progress' => min($progress, 99)]);
+                            });
+                            broadcast(new FileUploadProgress($snapshot));
+                        },
+                    );
+                });
                 // Some transports report only intermediate progress. A
                 // successful result establishes the remaining payload bytes.
                 app(TransferMeasurement::class)->bytes('upload', max(0, $file->size - $measuredBytes));
-                app(AdaptiveWorkerCapacity::class)->success();
+
             } finally {
                 $content->close();
                 $this->uploadStreams->finish($operation->id);
@@ -297,15 +299,14 @@ class TelegramOperationProcessor
         $driver = $this->storageManager->for($file->connection);
 
         try {
-            $driver->download(
+            app(TransferRouteHealth::class)->run($file->connection, fn () => $driver->download(
                 $file,
                 Storage::disk('local')->path($destination),
-            );
+            ));
             $absolute = Storage::disk('local')->path($destination);
             $baseline = $this->downloadIntegrity->manifest($file);
             $manifest = $this->downloadIntegrity->assertValid($file, $absolute, $baseline);
             app(TransferMeasurement::class)->bytes('download', $file->size);
-            app(AdaptiveWorkerCapacity::class)->success();
             $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($destination, $manifest, $baseline): void {
                 if (! empty($current->metadata['cancel_requested_at'])) {
                     throw new \DomainException('Transfer cancellation requested.');

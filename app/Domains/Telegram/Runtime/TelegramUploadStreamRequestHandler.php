@@ -44,6 +44,12 @@ class TelegramUploadStreamRequestHandler implements RequestHandler
             return new Response(HttpStatus::LENGTH_REQUIRED);
         }
 
+        $health = app(TransferRouteHealth::class);
+        $scope = app(AdaptiveWorkerCapacity::class)->adaptive() ? $health->scope($operation->file->connection) : null;
+        if (! $health->allows($scope)) {
+            return new Response(503, ['Retry-After' => (string) $health->remaining($scope), 'Cache-Control' => 'no-store']);
+        }
+
         $request->getBody()->increaseSizeLimit($size);
 
         $release = app(WorkerTransferScheduler::class)->acquire(WorkerTransferScheduler::UPLOAD, $operation->user_id);

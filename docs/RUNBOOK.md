@@ -575,6 +575,33 @@ or an exclusive per-proxy probe. Use Manual to disable this policy.
 Live tuning, route-specific isolation, and host-wide resource telemetry
 remain separate operational work.
 
+### Route-specific fault isolation
+
+With Adaptive selected, payload transport failures are scoped to their
+observed route rather than reducing the entire worker budget. Bot API
+uses resolved proxy configuration, native Roxi/Invite uses its shared
+session route, Personal isolates each account/configuration. Route IDs
+are opaque HMAC prefixes; they do not prove which network component failed.
+Three network/timeout faults in 30s open that route for 30s. Two successful
+operations on that route after cooldown close it; a new fault reopens it.
+New bridge admissions and known queued destination routes respect cooldown;
+TUS skips blocked accounts and restricts recovering claim width to one.
+Existing uploads drain; existing leases/checkpoints are not reset. Flood
+wait/rate limit affects the account, not other accounts on its proxy.
+The local admission cooldown is capped at 300s; per-operation retry dates
+remain authoritative. DC redirects and authorization failures are not
+proxy network faults. The existing DC pin and generation fences remain.
+
+Settings > Connections > Transfer monitoring shows up to 32 observed
+route states, account cooldown count and separate fault diagnostics.
+State resets on worker restart. Manual mode bypasses adaptive route
+admission. No automatic proxy substitution or direct fallback. For a
+proxy edit, follow existing session restart/reconnect procedures; a new
+configuration fingerprint is not proof that existing IPC applied it.
+Personal IPC effective-route attribution, live fault injection, per-DC
+circuit admission, source-side queue preflight, music fault feedback and
+distributed health persistence remain separate work.
+
 TUS selects the least recently dispatched owner before the oldest file
 turn, using the indexed `telegram_dispatch_order` column. Apply migration
 `2026_12_04_070000_add_resumable_tenant_dispatch_order` before starting the

@@ -1426,5 +1426,14 @@
   "PHP memory pressure": "فشار حافظه PHP",
   "Existing transfers and protected lanes may exceed the adaptive target.": "انتقال‌های موجود و مسیرهای محفوظ ممکن است از هدف تطبیقی فراتر روند.",
   "Coordinator limit": "سقف هماهنگ‌کننده",
-  "TUS width limit": "سقف قطعات هم‌زمان TUS"
+  "TUS width limit": "سقف قطعات هم‌زمان TUS",
+  "Transfer route health": "سلامت مسیر انتقال",
+  "Observed route faults do not prove a proxy failure. Personal sessions are tracked separately.": "خطاهای مشاهده‌شده مسیر، خرابی قطعی پروکسی را ثابت نمی‌کنند. نشست‌های شخصی جداگانه پایش می‌شوند.",
+  "Tracked routes": "مسیرهای پایش‌شده",
+  "Account cooldowns": "حساب‌های در انتظار بازیابی",
+  "Authorization faults": "خطاهای احراز هویت",
+  "DC redirects / conflicts": "تغییر / تضاد DC",
+  "Route available": "مسیر مجاز",
+  "Route circuit open": "توقف موقت مسیر",
+  "Recent route faults": "خطاهای اخیر مسیر"
 }

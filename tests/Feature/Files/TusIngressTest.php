@@ -20,6 +20,7 @@ use App\Domains\Identity\Actions\DeleteUserProfile;
 use App\Domains\Identity\Models\User;
 use App\Domains\Identity\Services\OfflineScope;
 use App\Domains\Telegram\Actions\ManageTelegramConnection;
+use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
@@ -33,6 +34,7 @@ use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RuntimeNotAvailable;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\TransferMeasurement;
+use App\Domains\Telegram\Runtime\TransferRouteHealth;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use danog\MadelineProto\FileRedirect;
@@ -1311,6 +1313,36 @@ class TusIngressTest extends TestCase
         $this->assertFileExists($this->spoolPath($record).'/payload');
     }
 
+    public function test_tus_route_circuit_skips_blocked_account_and_claims_healthy_account_without_extra_attempts(): void
+    {
+        $this->enableForwarding();
+        $this->freezeTime();
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $health = app(TransferRouteHealth::class);
+        $personal = TelegramConnection::factory()->connected()->create([
+            'method' => TelegramMethod::Personal,
+        ]);
+        $first = ResumableUpload::factory()->create([
+            'telegram_connection_id' => $this->connection->id, 'length' => 8, 'offset' => 8, 'state' => 'received',
+            'updated_at' => now()->subMinutes(2),
+        ]);
+        $other = ResumableUpload::factory()->create([
+            'telegram_connection_id' => $personal->id, 'length' => 8, 'offset' => 8, 'state' => 'received',
+        ]);
+        $scope = $health->scope($this->connection);
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+
+        $claim = app(ForwardResumableUploadPart::class)->claim();
+
+        $this->assertSame($other->id, $claim['id']);
+        $this->assertSame(0, $first->fresh()->telegram_attempts);
+        $this->assertNull($first->fresh()->telegram_lease_token);
+        $this->assertSame(1, $other->fresh()->telegram_attempts);
+        $this->assertSame('closed', app(AdaptiveWorkerCapacity::class)->state());
+    }
+
     public function test_adaptive_circuit_from_real_tus_failure_preserves_durable_retry_and_resumes_after_cooldown(): void
     {
         $this->enableForwarding();
@@ -1346,8 +1378,11 @@ class TusIngressTest extends TestCase
                 $this->travel($delay + 1)->seconds();
             }
         }
-        $this->assertSame('open', $policy->state());
-        $this->assertNull($scheduler->acquireTus());
+        $routeHealth = app(TransferRouteHealth::class);
+        $scope = $routeHealth->scope($this->connection);
+        $this->assertSame('closed', $policy->state());
+        $this->assertFalse($routeHealth->allows($scope));
+        $this->assertNull($action->claim());
         $this->assertSame(3, ResumableUpload::query()->sole()->telegram_attempts);
         $this->travel(31)->seconds();
         $reservation = $scheduler->acquireTus();
