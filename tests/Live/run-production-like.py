@@ -20,6 +20,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
+parser.add_argument("--share-qa", action="store_true", help="Isolated file and folder sharing browser acceptance")
 parser.add_argument("--playlist-qa", action="store_true", help="Isolated shared playlist playback fixture")
 parser.add_argument("--copy-qa", action="store_true", help="Isolated independent library copy browser fixture")
 parser.add_argument("--copy-recovery", action="store_true", help="Inject one synthetic copy download failure")
@@ -47,6 +48,8 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.share_qa and any(value for name, value in vars(args).items() if name not in ("share_qa", "live")):
+    parser.error("Share QA accepts only optional --live")
 if args.playlist_qa and any(value for name, value in vars(args).items() if name not in ("playlist_qa", "live")):
     parser.error("Playlist QA accepts only optional --live")
 if args.copy_recovery and (not args.copy_qa or args.live):
@@ -233,10 +236,12 @@ try:
         "TELEGRAM_CONTENTS_ENCRYPTION_ENABLED":"true","TELEGRAM_MAX_CONCURRENT_OPERATIONS":"1","TELEGRAM_MAX_ATTEMPTS":"3","TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS":"75","TELEGRAM_UPLOAD_BRIDGE_URL":"http://127.0.0.1:1",
         "CHROME_BIN":shutil.which("chromium"),"BCRYPT_ROUNDS":"4",
     })
-    if args.workspace_qa or args.request_qa or args.copy_qa:
+    if args.workspace_qa or args.request_qa or args.copy_qa or args.share_qa:
         env.update(ROXI_QA_WORKSPACE="1", TELEGRAM_MAX_USER_BYTES="128", TELEGRAM_MAX_TEMP_USER_BYTES="128", TELEGRAM_UPLOAD_RETRY_MODE="all")
     if args.playlist_qa:
         env.update(ROXI_QA_WORKSPACE="1", ROXI_QA_PLAYLIST="1", TELEGRAM_MAX_USER_BYTES="65536", TELEGRAM_MAX_TEMP_USER_BYTES="65536", TELEGRAM_UPLOAD_RETRY_MODE="all")
+    if args.share_qa:
+        env.update(ROXI_QA_SHARE="1")
     if args.copy_qa:
         env.update(ROXI_QA_COPY="1", ROXI_QA_COPY_RECOVERY="1" if args.copy_recovery else "0")
     if args.request_qa:
@@ -416,6 +421,23 @@ try:
             raise RuntimeError("Private playlist worker failed")
         success = True
         print("Real-service shared playlist QA PASSED (transport="+("live" if args.live else "synthetic")+")", flush=True)
+        raise SystemExit(0)
+    if args.share_qa:
+        from production_like_stress import Client, HttpMetrics
+        origin = f"http://127.0.0.1:{http}"
+        clients = {role: Client(origin, config["identities"][role], config["credentials"][role], HttpMetrics()) for role in ("sender", "recipient", "foreign")}
+        run(["node", "tests/Live/production-like-share-browser.mjs"], input=json.dumps({
+            "origin": origin, "workspace": config["workspace"], "identities": config["identities"],
+            "email": config["credentials"]["recipient"]["email"],
+            "sessions": {role: client.headers for role, client in clients.items()},
+        }), text=True, timeout=240)
+        (root/"browser-passed").touch()
+        (root/"stop").touch()
+        worker.wait(timeout=120)
+        if worker.returncode != 0:
+            raise RuntimeError("Private share worker failed")
+        success = True
+        print("Real-service file sharing QA PASSED (transport="+("live" if args.live else "synthetic")+")", flush=True)
         raise SystemExit(0)
     if args.copy_qa:
         from production_like_stress import Client, HttpMetrics

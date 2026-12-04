@@ -32,6 +32,7 @@ $direction = getenv('ROXI_QA_INTERRUPT_DIRECTION') ?: null;
 $workspaceQa = getenv('ROXI_QA_WORKSPACE') === '1';
 $requestQa = getenv('ROXI_QA_REQUEST') === '1';
 $copyQa = getenv('ROXI_QA_COPY') === '1';
+$shareQa = getenv('ROXI_QA_SHARE') === '1';
 $playlistQa = getenv('ROXI_QA_PLAYLIST') === '1';
 $copyRecovery = $copyQa && getenv('ROXI_QA_COPY_RECOVERY') === '1';
 $requestRecovery = $requestQa && getenv('ROXI_QA_REQUEST_RECOVERY') === '1';
@@ -77,6 +78,11 @@ try {
         $movable = Directory::factory()->forParent($rootFolder)->create(['name' => 'QA movable']);
         $outside = Directory::factory()->create(['user_id' => $owner->id, 'name' => 'QA outside']);
         $workspace = ['id' => $workspace, 'root' => $rootFolder->id, 'restricted' => $restricted->id, 'open' => $open->id, 'movable' => $movable->id, 'outside' => $outside->id];
+        if ($shareQa) {
+            for ($i = 1; $i <= 51; $i++) {
+                Directory::factory()->forParent($open)->create(['name' => sprintf('QA page %02d', $i)]);
+            }
+        }
         if ($copyQa) {
             $destination = Directory::factory()->create(['user_id' => $identities['recipient']['userId'], 'name' => 'QA library', 'path' => 'QA library']);
             $workspace['destination'] = $destination->id;
@@ -114,7 +120,21 @@ try {
     if (! $consumer->isDrained() || Queue::connection('redis')->size('telegram') !== 0) {
         throw new RuntimeException('QA queue did not drain.');
     }
-    if ($playlistQa && is_file($root.'/browser-passed')) {
+    if ($shareQa && is_file($root.'/browser-passed')) {
+        $file = File::query()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
+        $digest = hash('sha256', QaMtprotoRuntime::WORKSPACE_BYTES);
+        $share = DB::table('file_shares')->where('name', 'QA public file')->sole();
+        $folderShare = DB::table('file_shares')->where('name', 'QA updated folder')->sole();
+        if ($file->checksum !== $digest || $runtime->downloadedDigest((int) $file->telegram_chat_id) !== $digest
+            || FileOperation::query()->where('file_id', $file->id)->where('status', 'completed')->count() !== 2
+            || $share->revoked_at === null || (int) $share->download_count !== 1
+            || DB::table('file_share_events')->where('file_share_id', $share->id)->where('event', 'preview')->count() !== 1
+            || (int) $folderShare->download_count !== 1 || $folderShare->permission !== 'downloader'
+            || DB::table('file_share_events')->where('file_share_id', $folderShare->id)->where('event', 'download')->count() !== 1) {
+            throw new RuntimeException('File sharing persisted invariants failed.');
+        }
+        fwrite(STDERR, "Share verified: exact fixture digest, one charged preview and one independent folder download, matching audits and revoked link.\n");
+    } elseif ($playlistQa && is_file($root.'/browser-passed')) {
         $file = File::query()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::PLAYLIST_NAME)->sole();
         $digest = hash('sha256', QaMtprotoRuntime::playlistBytes());
         if ($file->checksum !== $digest || $runtime->downloadedDigest((int) $file->telegram_chat_id) !== $digest
