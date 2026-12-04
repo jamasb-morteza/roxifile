@@ -51,6 +51,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
         // Do not call the ordinary session() with new settings until the old
         // client is detached, its destructor completed and vendor lock free.
         $assertOwnership();
+        $this->factory->stagePersonalHandoff($this->sessions[$sessionName], $old, $next, $sessionName, $expectedSelf, $deadline, $activity, $assertOwnership);
         $this->factory->disconnectPersonal($this->sessions[$sessionName], $sessionName, $deadline, $activity);
         $oldApi = \WeakReference::create($this->sessions[$sessionName]);
         unset($this->sessions[$sessionName], $this->activeProxyHashes[$sessionName], $this->activeProxyConfigs[$sessionName]);
@@ -58,7 +59,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
         if ($oldApi->get() !== null) {
             throw new RuntimeException('Personal IPC client did not detach.');
         }
-        $this->factory->stopDirtyPersonal($old, $sessionName, $expectedSelf, $deadline, $assertOwnership);
+        $this->factory->stopDirtyPersonal($next, $sessionName, $expectedSelf, $deadline, $assertOwnership);
         $this->factory->assertPersonalStopped($sessionName);
         $assertOwnership();
         $deadline->throwIfRequested();

@@ -33,6 +33,7 @@ parser.add_argument("--workspace-notifications", action="store_true", help="Isol
 parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--tus-live-recovery", action="store_true")
+parser.add_argument("--tus-proxy-handoff", action="store_true", help="Dedicated live Personal IPC route handoff after controlled primary cut")
 parser.add_argument("--tus-live-publication", action="store_true")
 parser.add_argument("--tus-parallel-recovery", action="store_true")
 parser.add_argument("--tus-adaptive-recovery", action="store_true", help="Live V3 recovery with actual admitted-width checkpoint")
@@ -70,6 +71,10 @@ if args.workspace_qa and any(value for name, value in vars(args).items() if name
     parser.error("Workspace QA accepts only optional --live")
 if args.workspace_notifications and any(value for name, value in vars(args).items() if name != "workspace_notifications"):
     parser.error("Workspace notifications is a standalone local fixture")
+if args.tus_proxy_handoff:
+    if any(value for name, value in vars(args).items() if name != "tus_proxy_handoff"):
+        parser.error("Proxy handoff is a standalone dedicated live fixture")
+    args.tus_live_recovery = True
 if args.tus_adaptive_recovery:
     if args.tus_stuck_recovery or args.tus_live_publication or args.tus_publication or args.tus_cleanup or args.tus_drain or args.tus_rollout or args.tus_generation:
         parser.error("Adaptive recovery is a separate live part fixture")
@@ -282,6 +287,9 @@ try:
                    ROXI_TUS_PART_TIMEOUT_SECONDS="10", ROXI_TUS_MAX_PART_ATTEMPTS="5")
         if args.tus_live_recovery:
             env.update(ROXI_QA_TUS_LIVE_RECOVERY="1", ROXI_QA_PERSONAL="1", ROXI_QA_PIPELINE="7", ROXI_TUS_PART_TIMEOUT_SECONDS="90", ROXI_TUS_AUTO_RECONNECT_ENABLED="true")
+        if args.tus_proxy_handoff:
+            env.update(ROXI_QA_TUS_PROXY_HANDOFF="1", ROXI_TUS_PERSONAL_PROXY_HANDOFF_ENABLED="true",
+                       ROXI_TUS_AUTO_RECONNECT_ENABLED="false", ROXI_TUS_PART_TIMEOUT_SECONDS="60")
         if args.tus_dirty_recovery:
             env.update(ROXI_QA_TUS_DIRTY_RECOVERY="1")
         if args.tus_parallel_recovery:

@@ -56,6 +56,11 @@ def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
             raise RuntimeError("Invalid fixture JSON; private diagnostics retained") from error
 
     accounts = invoke(["php","tests/Live/production-like-tus-fixture.php","seed"])
+    handoff = env.get("ROXI_QA_TUS_PROXY_HANDOFF") == "1"
+    if handoff:
+        relay = start("handoff-relays", ["python3", "tests/Live/qa-proxy-handoff-relay.py"])
+        wait_for(lambda: (root/"handoff-relays.json").is_file(), relay, 10, "Private proxy relays")
+
     owner, foreign = [Client(origin,row["identity"],row["credentials"],HttpMetrics()) for row in accounts]
     context = accounts[0]["identity"]
     material = invoke(["node","tests/Live/production-like-tus-crypto.mjs","generate"],{"context":context})
@@ -185,6 +190,30 @@ def recover_tus(root, env, origin, run, start, wait_for, restart_web=None):
         wait_for(lambda:head()==(PART,PART,"waiting"),worker,100 if live else 15,"First committed ACK")
         first=inspect()
         check(first["file_id"] and first["digests"]==[hashlib.sha256(ciphertext[:PART]).hexdigest()],"First ACK checkpoint differs")
+        if handoff:
+            (root/"cut-primary").touch()
+            wait_for(lambda: (root/"primary-cut.json").is_file(), relay, 10, "Real primary TCP cut")
+            (root/"open-primary-circuit").touch()
+            wait_for(lambda: (root/"primary-circuit-open").is_file(), worker, 10, "Injected route fault evidence")
+            check(patch(path,PART,ciphertext[PART:])[0]==204, "Remaining ingress failed")
+            wait_for(lambda: inspect()["telegram_state"] in ("parts_ready","failed","needs_review"), worker, 120, "Handoff transfer terminal checkpoint")
+            done=inspect()
+            check(done["telegram_state"]=="parts_ready", "Handoff failed closed: "+str(done["error"]))
+            check(done["generation"]==first["generation"]+1 and done["file_id"]!=first["file_id"]
+                  and done["generation_reason"]=="route_changed" and done["offset"]==done["acked"]==len(ciphertext)
+                  and done["source_digests"]==[hashlib.sha256(ciphertext[i:i+PART]).hexdigest() for i in range(0,len(ciphertext),PART)],
+                  "Handoff generation or source checkpoint mismatch")
+            check((root/"verified-handoff-stop").is_file() and (root/"verified-handoff-start").is_file(),
+                  "Missing actual IPC handoff verification")
+            (root/"verify-remote").touch()
+            wait_for(lambda:(root/"verified-remote").is_file(),worker,120,"Remote document verified")
+            check((root/"remote-result").read_bytes()==ciphertext,"Remote ciphertext mismatch")
+            traffic=json.loads((root/"handoff-relay-traffic.json").read_text())
+            check(traffic["fallback"]["up"]>0 and traffic["fallback"]["down"]>0,"No actual fallback traffic")
+            print("Live handoff SHA256 verified; generation replay, old IPC shutdown and fallback traffic verified; circuit faults injected after real TCP cut.",flush=True)
+            (root/"stop").touch()
+            check(worker.wait(timeout=45)==0,"Handoff worker cleanup failed")
+            return
         if music:
             (root/"start-music").touch()
             wait_for(lambda:(root/"music-active").is_file(),worker,240,"Live audio range started")

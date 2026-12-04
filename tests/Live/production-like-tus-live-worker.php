@@ -9,7 +9,11 @@ use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Telegram\Contracts\PersonalTelegramSessionClient;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
+use App\Domains\Telegram\Models\TelegramWorkerSettings;
+use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\MadelineProtoFactory;
+use App\Domains\Telegram\Runtime\MadelineProtoIpcTransfer;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
 use App\Domains\Telegram\Runtime\MadelineProtoTransferDeadline;
@@ -20,9 +24,13 @@ use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\TrackedPersonalMusicStream;
+use App\Domains\Telegram\Runtime\TransferRouteHealth;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use danog\MadelineProto\API;
+use danog\MadelineProto\Ipc\Client;
+use danog\MadelineProto\Logger;
 use danog\MadelineProto\Settings;
+use danog\MadelineProto\Settings\Database\Memory;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 use Psr\Log\NullLogger;
@@ -68,16 +76,43 @@ try {
         throw new RuntimeException('Prior QA cleanup unresolved.');
     }
     $connection = TelegramConnection::query()->findOrFail($upload->telegram_connection_id);
-    $factory = new class($name, (int) $connection->chat_id) extends MadelineProtoFactory
+    $handoff = getenv('ROXI_QA_TUS_PROXY_HANDOFF') === '1';
+    $qaGuard = null;
+    if ($handoff) {
+        $qaGuard = new QaMtprotoSession($state);
+        $ports = json_decode(file_get_contents($root.'/handoff-relays.json'), true, flags: JSON_THROW_ON_ERROR);
+        $fallback = TelegramProxy::factory()->create(['host' => '127.0.0.1', 'port' => $ports['fallback']]);
+        $primary = TelegramProxy::factory()->create(['host' => '127.0.0.1', 'port' => $ports['primary'], 'fallback_proxy_id' => $fallback->id]);
+        $connection->update(['telegram_proxy_id' => $primary->id]);
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        TelegramWorkerSettings::query()->forceCreate(['id' => 1, 'resource_mode' => 'adaptive']);
+    }
+
+    $factory = new class($name, (int) $connection->chat_id, $handoff) extends MadelineProtoFactory
     {
         private ?QaMtprotoSession $qa = null;
 
-        public function __construct(private readonly string $allowed, private readonly int $self) {}
+        public function __construct(private readonly string $allowed, private readonly int $self, private readonly bool $handoff) {}
 
         public function makePersonal(array $config, string $session): API
         {
             if ($session !== $this->allowed || file_get_contents($session.'.roxi-activity') !== "active\n") {
                 throw new RuntimeException('Expected fenced QA session.');
+            }
+            if ($this->handoff) {
+                if (! PersonalSessionFence::daemonStopped($session)) {
+                    throw new RuntimeException('Handoff factory requires stopped daemon.');
+                }
+                $api = new API($session, $this->buildPersonal($config, $session));
+                $self = $api->getSelf();
+                $qa = json_decode(file_get_contents(dirname($session).'/config.json'), true, flags: JSON_THROW_ON_ERROR);
+                if (! $api->isIpc() || $api->getSessionName() !== $session || $api->getAuthorization() !== API::LOGGED_IN
+                    || ($self['id'] ?? null) !== $this->self || ($self['bot'] ?? false) || empty($self['username'])
+                    || hash_equals($qa['protected_username_hash'], hash('sha256', strtolower($self['username'])))) {
+                    throw new RuntimeException('Unexpected dedicated QA IPC identity.');
+                }
+
+                return $api;
             }
             // No connection or RPC before the real fence has acquired ownership.
             $qa = new QaMtprotoSession(dirname($session));
@@ -101,6 +136,23 @@ try {
                 throw new RuntimeException('Unexpected QA identity.');
             }
 
+            if ($this->handoff) {
+                $ports = json_decode(file_get_contents(ProductionLikeIsolation::root().'/handoff-relays.json'), true, flags: JSON_THROW_ON_ERROR);
+                $proxy = $config['proxy_config'] ?? [];
+                if (($proxy['type'] ?? null) !== 'socks5' || ($proxy['host'] ?? null) !== '127.0.0.1'
+                    || ! in_array($proxy['port'] ?? null, $ports, true)) {
+                    throw new RuntimeException('Unapproved handoff relay.');
+                }
+                $settings = (new Settings)->setConnection(QaMtprotoSession::networkSettings($proxy['port']));
+                $settings->getAppInfo()->setApiId($qa['app_id'])->setApiHash($qa['api_hash'])->setShowPrompt(false)->setDeviceModel('RoxiFile isolated handoff QA');
+                $settings->setDb(new Memory);
+                $settings->getLogger()->setType(Logger::FILE_LOGGER)->setExtra(dirname($session).'/madeline-qa.log')->setLevel(Logger::NOTICE);
+                $settings->getRpc()->setFloodTimeout(5)->setRpcDropTimeout(120);
+                $settings->getFiles()->setUploadParallelChunks(1)->setDownloadParallelChunks(1);
+
+                return $settings;
+            }
+
             return (new Settings)->setConnection(QaMtprotoSession::networkSettings($qa['proxy_port']));
         }
 
@@ -108,6 +160,22 @@ try {
         {
             parent::stopDirtyPersonal($config, $session, $expectedSelf, $deadline, $assertOwnership);
             touch(ProductionLikeIsolation::root().'/automatic-dirty-recovered');
+        }
+
+        public function assertPersonalStopped(string $session): void
+        {
+            parent::assertPersonalStopped($session);
+            if ($this->handoff) {
+                touch(ProductionLikeIsolation::root().'/verified-handoff-stop');
+            }
+        }
+
+        public function verifyPersonalHandoff(API $api, array $config, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity, callable $assertOwnership): void
+        {
+            parent::verifyPersonalHandoff($api, $config, $session, $expectedSelf, $deadline, $activity, $assertOwnership);
+            if ($this->handoff) {
+                touch(ProductionLikeIsolation::root().'/verified-handoff-start');
+            }
         }
 
         public function qa(): QaMtprotoSession
@@ -311,7 +379,7 @@ try {
 
         private function crashBarrier(array $record, MadelineProtoTransferDeadline $deadline, string $expected): void
         {
-            if ($this->publication || $record['part'] !== 1 || $this->resume) {
+            if (getenv('ROXI_QA_TUS_PROXY_HANDOFF') === '1' || $this->publication || $record['part'] !== 1 || $this->resume) {
                 return;
             }
             if (file_get_contents($this->name.'.roxi-activity') !== $expected
@@ -443,20 +511,41 @@ try {
             });
             touch($root.'/verified-publication');
         }
+        if ($handoff && is_file($root.'/open-primary-circuit') && ! is_file($root.'/primary-circuit-open') && $consumer->isDrained()) {
+            $row = ResumableUpload::query()->sole();
+            if ($row->telegram_acked_bytes !== 524288 || ! is_file($root.'/primary-cut.json')) {
+                throw new RuntimeException('Expected real first ACK and TCP cut.');
+            }
+            $health = app(TransferRouteHealth::class);
+            $scope = $health->scope($connection->fresh());
+            // Explicit QA injection isolates the real handoff from the
+            // unrelated timing of the three-error detection threshold.
+            foreach (['network', 'timeout', 'network'] as $fault) {
+                $health->failure($scope, $fault);
+            }
+            if ($health->allows($scope)) {
+                throw new RuntimeException('Primary circuit did not open.');
+            }
+            touch($root.'/primary-circuit-open');
+        }
         if (is_file($root.'/verify-remote') && ! is_file($root.'/verified-remote') && $consumer->isDrained()) {
             $row = ResumableUpload::query()->sole();
             if ($row->telegram_state !== 'parts_ready' || file_get_contents($name.'.roxi-activity') !== "clean\n") {
                 throw new RuntimeException('Missing completed checkpoint or clean session handoff.');
             }
             $bytes = file_get_contents($root.'/storage/app/private/tus-spool/'.$row->id.'/payload');
-            $qa = $factory->qa();
+            $qa = $handoff ? null : $factory->qa();
             $manager->partOperation($connection->account, function (API $api, PersonalSessionActivity $activity) use ($transport, $row, $bytes, $qa, $root, $connection): bool {
-                return $transport->sendViaApi($api, function ($self, $dc, $route, $rpc) use ($row, $bytes, $qa, $root): bool {
+                return $transport->sendViaApi($api, function ($self, $dc, $route, $rpc) use ($row, $bytes, $qa, $root, $api): bool {
                     $media = $rpc('messages.uploadMedia', ['peer' => ['_' => 'inputPeerSelf'], 'media' => [
                         '_' => 'inputMediaUploadedDocument', 'file' => ['_' => 'inputFile', 'id' => $row->telegram_file_id, 'parts' => count($row->telegram_part_digests), 'name' => 'qa-recovered.bin', 'md5_checksum' => md5($bytes)],
                         'mime_type' => 'application/octet-stream', 'attributes' => [['_' => 'documentAttributeFilename', 'file_name' => 'qa-recovered.bin']],
                     ]], abs($dc));
-                    $qa->download($media, $root.'/remote-result');
+                    if ($qa === null) {
+                        MadelineProtoIpcTransfer::forApi($api)->download($media, $root.'/remote-result', new MadelineProtoTransferDeadline(90));
+                    } else {
+                        $qa->download($media, $root.'/remote-result');
+                    }
 
                     return true;
                 }, new MadelineProtoTransferDeadline(180), (int) $connection->chat_id, true, $activity);
@@ -478,6 +567,29 @@ try {
             touch($root.'/verified-remote');
         }
         \Amp\delay(0.1);
+    }
+    if ($handoff) {
+        // Stop only the verified dedicated daemon; no remote message was sent.
+        $manager->partOperation($connection->account, function (API $api) use ($name): bool {
+            $ipc = Client::giveInstanceBySession($name);
+            if (! $ipc instanceof Client) {
+                throw new RuntimeException('Expected dedicated IPC client.');
+            }
+            $configuration = json_decode(file_get_contents(dirname($name).'/config.json'), true, flags: JSON_THROW_ON_ERROR);
+            $settings = QaMtprotoSession::networkSettings($configuration['proxy_port']);
+            $deadline = new MadelineProtoTransferDeadline(30);
+            \Amp\async(fn () => $ipc->__call('updateSettings', [$settings]))->await($deadline);
+            if ($api->getSettings()->getConnection()->getProxies() !== $settings->getProxies()) {
+                throw new RuntimeException('Dedicated QA route restoration mismatch.');
+            }
+            \Amp\async(fn () => $ipc->__call('serialize', []))->await($deadline);
+            $ipc->stopIpcServer();
+            while (! PersonalSessionFence::daemonStopped($name)) {
+                \Amp\delay(.25, cancellation: $deadline);
+            }
+
+            return true;
+        }, allowTemporaryReconnect: false);
     }
     $browserServer?->stop();
     $consumer->stop();

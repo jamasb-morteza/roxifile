@@ -208,6 +208,32 @@ class MadelineProtoFactory
         }
     }
 
+    /**
+     * The vendor IPC runner boots from persisted settings before the new API
+     * wrapper can apply its constructor settings. Stage the approved route
+     * while the old authenticated daemon is exclusively fenced and idle.
+     * An uncertain update/serialization must quarantine the session.
+     */
+    public function stagePersonalHandoff(API $api, array $old, array $next, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity, callable $assertOwnership): void
+    {
+        $assertOwnership();
+        $this->verifyRecoveredPersonal($api, $old, $session, $expectedSelf, $deadline, $activity);
+        $client = Client::giveInstanceBySession($session);
+        if (! $client instanceof Client) {
+            throw new RuntimeNotAvailable('Personal IPC temporarily unavailable.');
+        }
+        $settings = $this->buildPersonal($next, $session)->getConnection();
+        $call = static fn (string $method, array $args = []): mixed => MadelineProtoPartTransport::awaitIpcCall(fn () => $client->__call($method, $args), $deadline, $activity);
+        $assertOwnership();
+        $call('updateSettings', [$settings]);
+        $this->verifyRecoveredPersonal($api, $next, $session, $expectedSelf, $deadline, $activity);
+        $assertOwnership();
+        $call('serialize');
+        $this->verifyRecoveredPersonal($api, $next, $session, $expectedSelf, $deadline, $activity);
+        $assertOwnership();
+        $deadline->throwIfRequested();
+    }
+
     /** Disable the old client's automatic reconnect before raw IPC shutdown. */
     public function disconnectPersonal(API $api, string $session, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity): void
     {

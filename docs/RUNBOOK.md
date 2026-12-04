@@ -623,7 +623,8 @@ music route feedback, polling failover and distributed health remain open.
 ### Experimental Personal MTProto session handoff
 
 `ROXI_TUS_PERSONAL_PROXY_HANDOFF_ENABLED=false` is the default. Do not
-enable on the main worker until isolated two-approved-proxy live QA passes.
+enable on the main worker until independent-route, in-flight detection and
+live failback acceptance passes. Bounded same-upstream relay QA passed.
 With the flag and Adaptive enabled, the existing explicit named primary
 profile's fallback is also authorized for Personal temporary-part transfers.
 Only an already-owned, idle fenced session may initiate switching; mixed
@@ -633,11 +634,15 @@ prevent it. Publication cannot initiate a switch. Failback is considered on
 a later temporary part; a healthy fallback generation is not interrupted.
 A 30-second local reconnect/handoff cooldown applies.
 
-The worker detaches the old vendor client, waits for its destructor,
-verifies the old session and route through shutdown-only IPC, confirms
-vendor lock release, starts the same session using the approved config,
-and checks cached route/identity, live self and authorized DC before
-payload. A failed verification leaves a dirty fence and quarantines the
+The worker first verifies the old session identity and settings, stages
+only the approved Connection settings under the already-owned exclusive
+idle fence, verifies the new route, explicitly serializes via IPC and
+rechecks ownership and identity. The pinned MadelineProto daemon uses
+persisted settings at startup, before constructor settings are applied.
+The worker then detaches the old vendor client, waits for its destructor,
+verifies the staged route through shutdown-only IPC, confirms vendor lock
+release, starts the same session using the approved config, and checks
+cached route/identity, live self and authorized DC before payload. A failed verification leaves a dirty fence and quarantines the
 session. Route changes start a new Telegram generation and preserve
 ingress offset and original digests; previously ACKed Telegram parts may
 need replay. Do not manually clear fences or replay uncertain publication.
@@ -852,3 +857,23 @@ test archives are removed on success; on failure private diagnostics
 are retained. No actual Telegram session, production database or user
 file is backed up or restored. Production RPO/RTO and off-host escrow
 still require a separate authorized drill.
+
+The standalone live handoff fixture is:
+
+```sh
+python3 tests/Live/run-production-like.py --tus-proxy-handoff
+```
+
+It uses the dedicated QA session and two run-local TCP relay routes through
+its configured SOCKS5 upstream. It cuts the primary only after one real
+part ACK, explicitly injects the three route faults, and verifies actual
+daemon replacement, new generation, full encrypted source digest and
+remote download (no sendMedia). A successful run restores the original
+QA proxy and stops the daemon. A failed run preserves private diagnostics
+under its printed QA root. If boot fails because a serialized QA route
+points at a discarded relay, restore only that exact authorized loopback
+relay to the original QA upstream after confirming worker/QA ownership
+locks and daemon state, then use verified dedicated QA-only recovery to
+restore the original settings and stop the daemon; never edit serialized
+auth state or clear fence markers. This fixture is not a production failover
+procedure or proof of independent providers or mid-RPC fault detection.
