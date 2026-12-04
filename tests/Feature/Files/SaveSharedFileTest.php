@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Files;
 
+use App\Domains\Files\Actions\SaveSharedFile;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
@@ -14,6 +15,7 @@ use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use App\Domains\Telegram\StorageManager;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Tests\TestCase;
@@ -208,6 +210,79 @@ class SaveSharedFileTest extends TestCase
         $this->actingAs($this->owner)->deleteJson($members.'/'.$this->recipient->id)->assertNoContent();
         $this->assertSame('failed', $this->runCopy($copy['operation_id'])->status->value);
         $this->assertSame([], $this->sourceDriver->calls);
+    }
+
+    public function test_cancelled_copy_releases_reservation_and_retry_reuses_original_grant(): void
+    {
+        $share = $this->share(['download_limit' => 1]);
+        $path = $share['url'].'/files/'.$this->file->id.'/save';
+        $data = $this->payload();
+        $copy = $this->actingAs($this->recipient)->postJson($path, $data)->assertAccepted()->json();
+        $operation = FileOperation::query()->findOrFail($copy['operation_id']);
+        $this->actingAs($this->owner)->postJson('/file-operations/'.$operation->id.'/cancel')->assertForbidden();
+        $this->actingAs($this->recipient)->postJson('/file-operations/'.$operation->id.'/cancel')->assertAccepted();
+        $this->assertSame('cancelled', $operation->fresh()->status->value);
+        $this->assertSame(0, $operation->fresh()->reserved_temp_bytes);
+        $this->assertSame('cancelled', $this->runCopy($operation->id)->status->value);
+        $this->assertSame([], $this->sourceDriver->calls);
+        $this->postJson('/file-operations/'.$operation->id.'/retry')->assertAccepted();
+        $this->assertSame(7, $operation->fresh()->reserved_temp_bytes);
+        $this->assertSame('completed', $this->runCopy($operation->id)->status->value);
+        $this->assertSame(0, $operation->fresh()->reserved_temp_bytes);
+        $this->assertDatabaseCount('shared_file_copies', 1);
+        $this->assertDatabaseHas('file_shares', ['id' => $share['id'], 'download_count' => 1]);
+    }
+
+    public function test_source_removal_and_destination_disconnection_stop_pending_copy(): void
+    {
+        $share = $this->share();
+        $path = $share['url'].'/files/'.$this->file->id.'/save';
+        $first = $this->actingAs($this->recipient)->postJson($path, $this->payload(['name' => 'first.txt']))->assertAccepted()->json();
+        $this->file->delete();
+        $this->assertSame('failed', $this->runCopy($first['operation_id'])->status->value);
+        $this->file->restore();
+        $second = $this->postJson($path, $this->payload(['name' => 'second.txt']))->assertAccepted()->json();
+        $this->destination->update(['status' => 'disconnected']);
+        $this->assertSame('failed', $this->runCopy($second['operation_id'])->status->value);
+        $this->assertSame([], $this->sourceDriver->calls);
+        $this->assertSame([], $this->destinationDriver->calls);
+        $this->assertSame(0, FileOperation::query()->whereIn('id', [$first['operation_id'], $second['operation_id']])->sum('reserved_temp_bytes'));
+    }
+
+    public function test_copy_endpoints_protect_sensitive_responses_and_redact_unexpected_errors(): void
+    {
+        $share = $this->share();
+        $path = $share['url'].'/files/'.$this->file->id.'/save';
+        $this->actingAs($this->recipient)->getJson('/shared-copy-options')->assertOk()
+            ->assertHeader('Cache-Control', 'no-store, private')->assertHeader('Referrer-Policy', 'no-referrer')
+            ->assertHeader('X-Content-Type-Options', 'nosniff')->assertHeader('X-Frame-Options', 'DENY');
+        $this->postJson($path, $this->payload(['connection_id' => $this->source->id]))->assertNotFound()
+            ->assertHeader('Cache-Control', 'no-store, private')->assertHeader('Referrer-Policy', 'no-referrer');
+        $secret = 'synthetic-private-copy-exception-detail';
+        config(['app.debug' => true]);
+        Log::spy();
+        $this->mock(SaveSharedFile::class, fn ($mock) => $mock->shouldReceive('fromLink')->once()->andThrow(new \RuntimeException($secret)));
+        $this->postJson($path, $this->payload())->assertStatus(500)
+            ->assertExactJson(['message' => 'Sharing operation failed.'])->assertDontSee($secret)
+            ->assertHeader('Cache-Control', 'no-store, private');
+        Log::shouldHaveReceived('error')->once()->with('Sharing operation failed.', ['exception_type' => \RuntimeException::class]);
+        $this->assertDatabaseCount('shared_file_copies', 0);
+        Queue::assertNothingPushed();
+    }
+
+    public function test_temporary_quota_and_bot_limits_roll_back_transfer_charge(): void
+    {
+        $share = $this->share();
+        $path = $share['url'].'/files/'.$this->file->id.'/save';
+        config(['telegram.storage.max_temp_user_bytes' => 6]);
+        $this->actingAs($this->recipient)->postJson($path, $this->payload())->assertUnprocessable();
+        config(['telegram.storage.max_temp_user_bytes' => 30 * 1024 ** 2]);
+        $this->destination->update(['method' => 'bot']);
+        $this->file->update(['size' => 21 * 1024 ** 2]);
+        $this->postJson($path, $this->payload())->assertUnprocessable();
+        $this->assertDatabaseCount('shared_file_copies', 0);
+        $this->assertDatabaseHas('file_shares', ['id' => $share['id'], 'download_count' => 0]);
+        Queue::assertNothingPushed();
     }
 
     public function test_folder_scope_rechecks_real_ancestry_and_source_content_integrity(): void

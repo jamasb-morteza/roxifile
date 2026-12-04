@@ -168,8 +168,13 @@ final class QaMtprotoRuntime extends RoxiRuntime
     {
         $permitted = $this->media;
         $this->media = null;
+        $parent = realpath(dirname($path));
+        $copyStaging = getenv('ROXI_QA_COPY') === '1' && getenv('ROXI_QA_REAL_SERVICES') === '1'
+            && getenv('APP_ENV') === 'testing'
+            && $parent === dirname($this->downloadRoot).'/telegram-upload'
+            && preg_match('/^[0-9A-HJKMNP-TV-Z]{26}$/iD', basename($path)) === 1;
         if ($permitted === null || $permitted['media'] !== $media
-            || realpath(dirname($path)) !== $this->downloadRoot || file_exists($path) || is_link($path)) {
+            || ($parent !== $this->downloadRoot && ! $copyStaging) || file_exists($path) || is_link($path)) {
             throw new RuntimeException('Unexpected QA download or staging path.');
         }
         $this->transport->download($media, $path);

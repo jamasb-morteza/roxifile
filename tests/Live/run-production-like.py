@@ -20,6 +20,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
+parser.add_argument("--copy-qa", action="store_true", help="Isolated independent library copy browser fixture")
+parser.add_argument("--copy-recovery", action="store_true", help="Inject one synthetic copy download failure")
 parser.add_argument("--request-qa", action="store_true", help="Isolated real browser public file request candidate; optionally --live")
 parser.add_argument("--request-recovery", action="store_true", help="Inject one pre-publication upload failure in the synthetic file request fixture")
 parser.add_argument("--workspace-qa", action="store_true", help="Isolated real browser workspace release candidate; optionally --live")
@@ -44,6 +46,10 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.copy_recovery and (not args.copy_qa or args.live):
+    parser.error("Copy recovery requires synthetic copy QA")
+if args.copy_qa and any(value for name, value in vars(args).items() if name not in ("copy_qa", "copy_recovery", "live")):
+    parser.error("Copy QA accepts only optional --live or --copy-recovery")
 if args.request_recovery and (not args.request_qa or args.live):
     parser.error("Request recovery requires --request-qa with synthetic transport")
 if args.request_qa and any(value for name, value in vars(args).items() if name not in ("request_qa", "request_recovery", "live")):
@@ -224,8 +230,10 @@ try:
         "TELEGRAM_CONTENTS_ENCRYPTION_ENABLED":"true","TELEGRAM_MAX_CONCURRENT_OPERATIONS":"1","TELEGRAM_MAX_ATTEMPTS":"3","TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS":"75","TELEGRAM_UPLOAD_BRIDGE_URL":"http://127.0.0.1:1",
         "CHROME_BIN":shutil.which("chromium"),"BCRYPT_ROUNDS":"4",
     })
-    if args.workspace_qa or args.request_qa:
+    if args.workspace_qa or args.request_qa or args.copy_qa:
         env.update(ROXI_QA_WORKSPACE="1", TELEGRAM_MAX_USER_BYTES="128", TELEGRAM_MAX_TEMP_USER_BYTES="128", TELEGRAM_UPLOAD_RETRY_MODE="all")
+    if args.copy_qa:
+        env.update(ROXI_QA_COPY="1", ROXI_QA_COPY_RECOVERY="1" if args.copy_recovery else "0")
     if args.request_qa:
         env.update(ROXI_QA_REQUEST="1", ROXI_QA_REQUEST_RECOVERY="1" if args.request_recovery else "0")
     if args.grant_race:
@@ -393,6 +401,22 @@ try:
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")
     config = json.loads((root/"ready.json").read_text())
     (root/"ready.json").unlink()
+    if args.copy_qa:
+        from production_like_stress import Client, HttpMetrics
+        origin = f"http://127.0.0.1:{http}"
+        clients = {role: Client(origin, config["identities"][role], config["credentials"][role], HttpMetrics()) for role in ("sender", "recipient")}
+        run(["node", "tests/Live/production-like-copy-browser.mjs"], input=json.dumps({
+            "origin": origin, "workspace": config["workspace"], "identities": config["identities"],
+            "sessions": {role: client.headers for role, client in clients.items()},
+        }), text=True, timeout=240)
+        (root/"browser-passed").touch()
+        (root/"stop").touch()
+        worker.wait(timeout=120)
+        if worker.returncode != 0:
+            raise RuntimeError("Private copy worker failed")
+        success = True
+        print("Real-service library copy QA PASSED (transport="+("live" if args.live else "synthetic")+")", flush=True)
+        raise SystemExit(0)
     if args.request_qa:
         from production_like_stress import Client, HttpMetrics
         origin = f"http://127.0.0.1:{http}"

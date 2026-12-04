@@ -31,8 +31,10 @@ $live = getenv('ROXI_QA_TRANSPORT') === 'live';
 $direction = getenv('ROXI_QA_INTERRUPT_DIRECTION') ?: null;
 $workspaceQa = getenv('ROXI_QA_WORKSPACE') === '1';
 $requestQa = getenv('ROXI_QA_REQUEST') === '1';
+$copyQa = getenv('ROXI_QA_COPY') === '1';
+$copyRecovery = $copyQa && getenv('ROXI_QA_COPY_RECOVERY') === '1';
 $requestRecovery = $requestQa && getenv('ROXI_QA_REQUEST_RECOVERY') === '1';
-if ($requestRecovery && $live) {
+if (($requestRecovery || $copyRecovery) && $live) {
     throw new RuntimeException('Request recovery injection requires synthetic transport.');
 }
 $session = null;
@@ -53,7 +55,7 @@ try {
         $chats = ['sender' => -1000000000101, 'recipient' => -1000000000102];
         $journal = $root.'/pending.json';
     }
-    $runtime = new QaMtprotoRuntime($session ?? new QaSyntheticMtprotoClient(failFirstUpload: $requestRecovery), $chats, $journal, realpath(Storage::disk('local')->path('telegram-download')));
+    $runtime = new QaMtprotoRuntime($session ?? new QaSyntheticMtprotoClient(failFirstUpload: $requestRecovery, failFirstDownload: $copyRecovery), $chats, $journal, realpath(Storage::disk('local')->path('telegram-download')));
     $app->instance(RoxiRuntime::class, $runtime);
     $identities = [];
     $credentials = [];
@@ -74,6 +76,10 @@ try {
         $movable = Directory::factory()->forParent($rootFolder)->create(['name' => 'QA movable']);
         $outside = Directory::factory()->create(['user_id' => $owner->id, 'name' => 'QA outside']);
         $workspace = ['id' => $workspace, 'root' => $rootFolder->id, 'restricted' => $restricted->id, 'open' => $open->id, 'movable' => $movable->id, 'outside' => $outside->id];
+        if ($copyQa) {
+            $destination = Directory::factory()->create(['user_id' => $identities['recipient']['userId'], 'name' => 'QA library', 'path' => 'QA library']);
+            $workspace['destination'] = $destination->id;
+        }
         $password = bin2hex(random_bytes(24));
         $foreign = User::factory()->create(['email' => 'foreign@qa.invalid', 'password' => Hash::make($password)]);
         $identities['foreign'] = ['userId' => $foreign->id];
@@ -107,7 +113,28 @@ try {
     if (! $consumer->isDrained() || Queue::connection('redis')->size('telegram') !== 0) {
         throw new RuntimeException('QA queue did not drain.');
     }
-    if ($requestQa && is_file($root.'/browser-passed')) {
+    if ($copyQa && is_file($root.'/browser-passed')) {
+        $source = File::withTrashed()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
+        $copy = File::query()->where('user_id', $identities['recipient']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
+        $operation = FileOperation::query()->where('file_id', $copy->id)->where('operation', 'copy')->sole();
+        $grant = DB::table('shared_file_copies')->where('file_operation_id', $operation->id)->sole();
+        $share = DB::table('file_shares')->where('id', $grant->file_share_id)->sole();
+        $digest = hash('sha256', QaMtprotoRuntime::WORKSPACE_BYTES);
+        if (! $source->trashed() || $share->revoked_at === null || (int) $share->download_count !== 1
+            || $copy->directory_id !== $workspace['destination'] || $source->telegram_chat_id === $copy->telegram_chat_id
+            || $copy->checksum !== $digest || $source->checksum !== $digest
+            || $runtime->downloadedDigest((int) $source->telegram_chat_id) !== $digest
+            || $runtime->downloadedDigest((int) $copy->telegram_chat_id) !== $digest
+            || $copy->status->value !== 'uploaded' || $operation->status->value !== 'completed'
+            || $operation->reserved_temp_bytes !== 0 || ! empty($operation->metadata['temp_path'])
+            || $operation->attempts !== ($copyRecovery ? 2 : 1)
+            || DB::table('shared_file_copies')->count() !== 1
+            || FileOperation::query()->where('file_id', $copy->id)->where('status', 'completed')->count() !== 2
+            || FileOperation::query()->where('file_id', $source->id)->where('operation', 'upload')->where('status', 'completed')->count() !== 1) {
+            throw new RuntimeException('Independent copy persisted invariants failed.');
+        }
+        fwrite(STDERR, "Independent copy verified: distinct owners/chats, source trashed, share revoked, both digests match, one grant, cleared staging and expected attempts.\n");
+    } elseif ($requestQa && is_file($root.'/browser-passed')) {
         $file = File::query()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
         $digest = hash('sha256', QaMtprotoRuntime::WORKSPACE_BYTES);
         $receipt = DB::table('file_request_submissions')->where('file_id', $file->id)->sole();

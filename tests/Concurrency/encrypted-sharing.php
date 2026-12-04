@@ -152,8 +152,11 @@ function runOperation(array $job): array
             $request = Request::create('/', 'POST');
             if ($job['mode'] === 'copy') {
                 $request->setUserResolver(fn () => User::findOrFail($job['recipient']));
+                if (isset($job['max_bytes'])) {
+                    config(['telegram.storage.max_user_bytes' => $job['max_bytes']]);
+                }
                 app(SaveSharedFile::class)->fromLink($request, $job['token'], $job['file'],
-                    new SaveSharedFileData($job['destination'], null, 'copy.txt', $job['request']));
+                    new SaveSharedFileData($job['destination'], null, $job['name'] ?? 'copy.txt', $job['request']));
             } else {
                 app(AccessFileShare::class)->download($job['token'], $request, $job['file'], $job['mode'] === 'preview');
             }
@@ -233,6 +236,8 @@ function runOperation(array $job): array
         });
 
         return ['status' => $result === false ? 422 : 200];
+    } catch (InvalidArgumentException $e) {
+        return ['status' => 422];
     } catch (ValidationException $e) {
         return ['status' => 422];
     } catch (HttpExceptionInterface $e) {
@@ -357,6 +362,37 @@ check((int) DB::table('file_shares')->where('id', $plainShare['id'])->value('dow
     && DB::table('file_share_events')->where('file_share_id', $plainShare['id'])->whereIn('event', ['preview', 'download', 'save_requested'])->count() === 1,
     'Plain share permit or audit count differs.');
 pass('plain share last permit: preview, download and accepted copy race atomically, one charge and audit');
+
+// A dedicated recipient avoids assumptions about the winning operation above.
+$copyRecipient = User::factory()->create();
+$copyDestination = TelegramConnection::factory()->connected()->create(['user_id' => $copyRecipient->id, 'encryption_mode' => 'none']);
+$copySettings = ['name' => 'Copy concurrency', 'kind' => 'files', 'file_ids' => [$plainFile->id], 'audience' => 'link', 'permission' => 'downloader'];
+$copyShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData([...$copySettings, 'download_limit' => 1]));
+$copyJob = [...$plainJob, 'mode' => 'copy', 'token' => basename($copyShare['url']), 'recipient' => $copyRecipient->id,
+    'destination' => $copyDestination->id, 'request' => uuid(), 'name' => 'deduplicated.txt'];
+$copyLock = fn () => User::query()->whereKey($plainOwner->id)->lockForUpdate()->first();
+check(race(array_fill(0, 4, $copyJob), $copyLock) === [200, 200, 200, 200], 'Concurrent idempotent copy failed.');
+check(DB::table('shared_file_copies')->where('recipient_id', $copyRecipient->id)->count() === 1
+    && (int) DB::table('file_shares')->where('id', $copyShare['id'])->value('download_count') === 1
+    && FileOperation::query()->where('user_id', $copyRecipient->id)->where('operation', 'copy')->count() === 1,
+    'Idempotent copy created duplicate charge or operation.');
+pass('copy: four identical UUID submissions produce one grant, one charge and one operation');
+$quotaShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData($copySettings));
+$quotaJob = [...$copyJob, 'token' => basename($quotaShare['url']), 'max_bytes' => 14];
+check(race([
+    [...$quotaJob, 'request' => uuid(), 'name' => 'quota-a.txt'],
+    [...$quotaJob, 'request' => uuid(), 'name' => 'quota-b.txt'],
+], $copyLock) === [200, 422], 'Recipient quota oversubscribed.');
+check((int) File::query()->where('user_id', $copyRecipient->id)->sum('size') === 14
+    && (int) DB::table('file_shares')->where('id', $quotaShare['id'])->value('download_count') === 1,
+    'Failed quota reservation charged a transfer.');
+pass('copy: recipient quota reservation is atomic and failed reservation rolls back source charge');
+$revokeShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData($copySettings));
+$revokeJob = [...$copyJob, 'token' => basename($revokeShare['url']), 'request' => uuid(), 'name' => 'revoked.txt'];
+check(race([$revokeJob], fn () => app(ManageFileShares::class)->revoke($plainOwner, $revokeShare['id'])) === [404],
+    'Revocation did not fence waiting copy reservation.');
+check(DB::table('shared_file_copies')->where('file_share_id', $revokeShare['id'])->count() === 0, 'Revoked copy left a grant.');
+pass('copy: committed share revocation fences a waiting reservation');
 
 $requestOwner = User::factory()->create();
 $requestConnection = TelegramConnection::factory()->connected()->create(['user_id' => $requestOwner->id, 'encryption_mode' => 'none']);
