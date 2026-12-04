@@ -58,5 +58,14 @@
     }
     buttons.forEach((button,index)=>button.addEventListener('click',()=>play(index)));
     document.getElementById('previous').addEventListener('click',()=>play(current-1));document.getElementById('next').addEventListener('click',()=>play(current+1));
-    for(const media of [audio,video])media.addEventListener('ended',()=>play(current+1));
+    for(const media of [audio,video]){
+        media.addEventListener('error',()=>{
+            if(!media.hidden&&media.hasAttribute('src')&&media.error){
+                message.textContent={{ Illuminate\Support\Js::from(__('Access denied or file unavailable.')) }};
+            }
+        });
+        media.addEventListener('ended',()=>{
+            if(!media.hidden&&media.ended)void play(current+1);
+        });
+    }
 </script></body></html>

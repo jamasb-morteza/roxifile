@@ -8,12 +8,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from production_like_stress import Client, HttpMetrics, check
 
 NAME = "roxifile-playlist-qa.wav"
 WAV = b"RIFF" + struct.pack("<I", 8036) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8) + b"data" + struct.pack("<I", 8000) + bytes([128]) * 8000
 
-def run_playlist(origin, config):
+def run_playlist(origin, config, run_browser, root):
     check(re.fullmatch(r"http://127\.0\.0\.1:\d+", origin) is not None, "Private HTTP origin required")
     clients = {role: Client(origin, config["identities"][role], config["credentials"][role], HttpMetrics()) for role in ("sender", "recipient", "foreign")}
     owner, listener, foreign = (clients[r] for r in ("sender", "recipient", "foreign"))
@@ -86,7 +87,18 @@ def run_playlist(origin, config):
         check(response.status==200 and response.read()==WAV, "Complete guest stream content mismatch")
     with opener.open(urllib.request.Request(origin+stream, headers={"Range":"bytes=-32"})) as response:
         check(response.status==206 and response.headers["Content-Range"]=="bytes 8012-8043/8044" and response.read()==WAV[-32:], "Suffix range mismatch")
-    call(owner, route, "DELETE", expected=204)
+    def revoke_after_playback():
+        for _ in range(600):
+            if (root/"guest-player-ready").is_file():
+                call(owner, route, "DELETE", expected=204)
+                (root/"guest-player-revoked").touch()
+                return
+            time.sleep(.05)
+        raise RuntimeError("Guest player did not reach playback checkpoint")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        revocation = pool.submit(revoke_after_playback)
+        run_browser(["node", "tests/Live/production-like-guest-player.mjs", origin+guest], timeout=60)
+        revocation.result()
     for path in (guest, stream, route+"/cover"):
         try:
             with opener.open(origin+path):

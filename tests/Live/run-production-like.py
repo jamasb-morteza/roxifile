@@ -408,7 +408,7 @@ try:
     (root/"ready.json").unlink()
     if args.playlist_qa:
         from production_like_playlist import run_playlist
-        run_playlist(f"http://127.0.0.1:{http}", config)
+        run_playlist(f"http://127.0.0.1:{http}", config, run, root)
         (root/"browser-passed").touch()
         (root/"stop").touch()
         worker.wait(timeout=120)
