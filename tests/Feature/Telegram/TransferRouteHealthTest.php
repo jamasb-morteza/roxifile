@@ -8,7 +8,10 @@ use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\TransferRouteHealth;
+use danog\MadelineProto\Settings\Connection;
+use danog\MadelineProto\Stream\Proxy\SocksProxy;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 final class TransferRouteHealthTest extends TestCase
@@ -104,5 +107,87 @@ final class TransferRouteHealthTest extends TestCase
         $other = TelegramConnection::factory()->connected()->create(['method' => TelegramMethod::Personal, 'telegram_proxy_id' => $proxy->id]);
         $this->assertNotSame($health->scope($personal)['route'], $health->scope($other)['route']);
         $this->assertNotSame($health->scope($personal)['route'], $health->scope($roxi)['route']);
+    }
+
+    public function test_durable_route_and_account_state_is_restored_and_only_approved_fallback_is_selected(): void
+    {
+        $this->freezeTime();
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $primary = TelegramProxy::factory()->create(['host' => 'primary.test', 'username' => 'private-user', 'password' => 'private-password']);
+        $fallback = TelegramProxy::factory()->create(['host' => 'fallback.test']);
+        $third = TelegramProxy::factory()->create(['host' => 'third.test']);
+        $primary->update(['fallback_proxy_id' => $fallback->id]);
+        $fallback->update(['fallback_proxy_id' => $third->id]);
+        $connection = $this->bot($primary);
+        $health = app(TransferRouteHealth::class);
+        $scope = $health->scope($connection);
+        $this->assertSame('primary.test', $health->botSelection($connection)['proxy']['host']);
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+
+        // Recreate the service to model a worker restart (real database).
+        $restored = new TransferRouteHealth;
+        $this->assertFalse($restored->allows($scope));
+        $this->assertSame('fallback.test', $restored->botSelection($connection)['proxy']['host']);
+        $this->assertSame('fallback.test', $restored->runBot($connection, fn ($proxy) => $proxy['host']));
+        $this->assertSame(1, $restored->snapshot()['fallback_selections']);
+        $this->assertTrue($restored->snapshot()['persistence_available']);
+        $saved = DB::table('telegram_route_health_state')->where('id', 1)->value('state');
+        $this->assertStringNotContainsString('private-password', $saved);
+        $this->assertStringNotContainsString('primary.test', $saved);
+        $this->assertStringNotContainsString('fallback.test', $saved);
+
+        $restored->failure($scope, 'flood_wait', 45);
+        $restarted = new TransferRouteHealth;
+        $this->assertFalse($restarted->allows($restarted->botSelection($connection)['scope']));
+        $this->assertFalse($restarted->botSelection($connection)['fallback'], 'Account cooldown cannot be bypassed.');
+        $this->travel(45)->seconds();
+        $this->assertSame('primary.test', $restarted->botSelection($connection)['proxy']['host']);
+        // Only one primary recovery operation at a time; a new request
+        // during that operation can take the explicit fallback.
+        $restarted->runBot($connection, function ($proxy) use ($restarted, $connection): void {
+            $this->assertSame('primary.test', $proxy['host']);
+            $this->assertSame('fallback.test', $restarted->botSelection($connection)['proxy']['host']);
+        });
+        $this->assertTrue($restarted->recovering($scope));
+        $restarted->runBot($connection, fn ($proxy) => $proxy['host']);
+        $this->assertFalse($restarted->recovering($scope));
+        $this->assertFalse((new TransferRouteHealth)->recovering($scope));
+
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $restarted->failure($scope, $fault);
+        }
+        $alternate = $restarted->botSelection($connection)['scope'];
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $restarted->failure($alternate, $fault);
+        }
+        $this->assertFalse($restarted->allows($restarted->botSelection($connection)['scope']));
+        $this->assertFalse($restarted->botSelection($connection)['fallback'], 'Do not traverse fallback chains.');
+        app(AdaptiveWorkerCapacity::class)->setMode('manual');
+        $this->assertSame('primary.test', $restarted->botSelection($connection)['proxy']['host']);
+        $connection->update(['proxy_bypass' => true]);
+        $this->assertNull($restarted->botSelection($connection->fresh())['proxy']);
+    }
+
+    public function test_personal_ipc_observation_reports_mismatch_without_exposing_proxy_settings(): void
+    {
+        $this->freezeTime();
+        $proxy = TelegramProxy::factory()->create(['host' => 'expected.test', 'username' => 'fixture-user', 'password' => 'fixture-secret']);
+        $connection = TelegramConnection::factory()->connected()->create(['method' => TelegramMethod::Personal, 'telegram_proxy_id' => $proxy->id]);
+        $health = app(TransferRouteHealth::class);
+        $settings = (new Connection)->setRetry(false)->addProxy(
+            SocksProxy::class,
+            ['address' => 'expected.test', 'port' => 1080, 'username' => 'fixture-user', 'password' => 'fixture-secret'],
+        );
+        $health->observePersonal($connection, $settings);
+        $this->assertTrue($health->snapshot()['personal_observations'][0]['matches_config']);
+        $health->observePersonal($connection, new Connection);
+        $snapshot = $health->snapshot();
+        $this->assertFalse($snapshot['personal_observations'][0]['matches_config']);
+        $this->assertStringNotContainsString('fixture-secret', json_encode($snapshot, JSON_THROW_ON_ERROR));
+        $this->assertStringNotContainsString('expected.test', json_encode($snapshot, JSON_THROW_ON_ERROR));
+        $this->travel(301)->seconds();
+        $this->assertSame([], $health->snapshot()['personal_observations']);
     }
 }

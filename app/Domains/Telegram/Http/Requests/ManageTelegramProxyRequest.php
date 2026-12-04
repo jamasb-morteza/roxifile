@@ -36,6 +36,7 @@ class ManageTelegramProxyRequest extends FormRequest
             'username' => ['nullable', 'required_with:password', 'string', 'max:255'],
             'password' => ['nullable', 'required_with:username', 'string', 'max:1024'],
             'clear_credentials' => ['sometimes', 'boolean'],
+            'fallback_proxy_id' => ['sometimes', 'nullable', 'integer', 'exists:telegram_proxies,id', Rule::notIn([$proxy instanceof TelegramProxy ? $proxy->id : 0])],
         ];
     }
 
@@ -45,6 +46,8 @@ class ManageTelegramProxyRequest extends FormRequest
             $this->validated('name'), $this->validated('type'), $this->validated('host'),
             (int) $this->validated('port'), $this->validated('username'), $this->validated('password'),
             $this->boolean('clear_credentials'),
+            $this->validated('fallback_proxy_id') === null ? null : (int) $this->validated('fallback_proxy_id'),
+            array_key_exists('fallback_proxy_id', $this->validated()),
         );
     }
 }

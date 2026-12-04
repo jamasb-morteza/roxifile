@@ -10,9 +10,14 @@ use App\Domains\Telegram\Drivers\BotTelegramStorageDriver;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
+use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\OperationLease;
 use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use App\Domains\Telegram\Runtime\TelegramUploadContent;
+use App\Domains\Telegram\Runtime\TransferRouteHealth;
+use App\Domains\Telegram\Services\TelegramBotApi;
+use GuzzleHttp\Psr7\Response;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Http;
@@ -395,5 +400,63 @@ class BotTelegramStorageDriverTest extends TestCase
         $this->assertSame('needs_review', $operation->status->value);
         $this->assertSame(9001, $operation->metadata['partial_upload_result']['message_id']);
         $this->assertNotSame('uploaded', $operation->file->status->value);
+    }
+
+    public function test_download_pins_one_approved_fallback_client_for_lookup_and_payload(): void
+    {
+        $this->freezeTime();
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $primary = TelegramProxy::factory()->create(['host' => 'primary.test']);
+        $fallback = TelegramProxy::factory()->create(['host' => 'fallback.test']);
+        $primary->update(['fallback_proxy_id' => $fallback->id]);
+        $this->connection->update(['telegram_proxy_id' => $primary->id]);
+        $health = app(TransferRouteHealth::class);
+        $scope = $health->scope($this->connection);
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+        $api = \Mockery::mock(TelegramBotApi::class);
+        $selected = \Mockery::mock(TelegramBotApi::class);
+        $api->shouldReceive('forResolvedProxy')->once()->with($fallback->proxyConfig())->andReturn($selected);
+        $selected->shouldReceive('call')->once()->with(self::TOKEN, 'getFile', ['file_id' => $this->file->telegram_file_id])
+            ->andReturn(new \Illuminate\Http\Client\Response(new Response(200, [], '{"ok":true,"result":{"file_path":"documents/fixture.txt"}}')));
+        $destination = Storage::disk('local')->path('fallback-fixture.txt');
+        $selected->shouldReceive('download')->once()->with(self::TOKEN, 'documents/fixture.txt', $destination)
+            ->andReturnUsing(function () use ($destination): void {
+                file_put_contents($destination, 'exact fixture');
+            });
+        (new BotTelegramStorageDriver($api))->download($this->file->fresh(), $destination);
+        $this->assertSame('exact fixture', file_get_contents($destination));
+        $this->assertSame(1, $health->snapshot()['fallback_selections']);
+    }
+
+    public function test_ambiguous_bot_send_is_never_replayed_on_fallback(): void
+    {
+        $this->freezeTime();
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $primary = TelegramProxy::factory()->create(['host' => 'primary.test']);
+        $fallback = TelegramProxy::factory()->create(['host' => 'fallback.test']);
+        $primary->update(['fallback_proxy_id' => $fallback->id]);
+        $this->connection->update(['telegram_proxy_id' => $primary->id]);
+        $health = app(TransferRouteHealth::class);
+        $scope = $health->scope($this->connection);
+        $health->failure($scope, 'network');
+        $health->failure($scope, 'timeout');
+        Http::preventStrayRequests();
+        Http::fake(['api.telegram.org/bot'.self::TOKEN.'/sendDocument' => Http::failedConnection()]);
+        Queue::fake([TelegramOperationJob::class]);
+        $response = $this->actingAs($this->user)->postJson('/files/upload', [
+            'connection_id' => $this->connection->id,
+            'file' => UploadedFile::fake()->createWithContent('uncertain.txt', 'fixture only'),
+        ])->assertAccepted();
+        $operationId = $response->json('operation_id');
+        (new TelegramOperationJob($operationId))->handle(app(TelegramOperationProcessor::class));
+        $operation = FileOperation::query()->findOrFail($operationId);
+        $this->assertSame('needs_review', $operation->status->value);
+        $this->assertNotEmpty($operation->metadata['send_started_at']);
+        $this->assertTrue($health->botSelection($this->connection)['fallback']);
+        (new TelegramOperationJob($operationId))->handle(app(TelegramOperationProcessor::class));
+        $this->assertSame('needs_review', $operation->fresh()->status->value);
+        $this->assertSame(0, $health->snapshot()['fallback_selections']);
     }
 }

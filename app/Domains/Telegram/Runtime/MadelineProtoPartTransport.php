@@ -77,6 +77,9 @@ class MadelineProtoPartTransport
                     $dc = $policy->initial($authorized);
                     MediaDcObservation::record($connection, $authorized);
                     $settings = $timing->measure('settings_ipc', fn () => $call('getSettings', []));
+                    if ($connection !== null) {
+                        app(TransferRouteHealth::class)->observePersonal($connection, $settings->getConnection());
+                    }
                     $route = $this->route($settings->getConnection(), $api->getSessionName(), $authorized, $dc, $policy);
                     $result = $operation($self['id'], $dc, $route,
                         fn (string $method, array $args, int $target): bool => $timing->measureSample(
@@ -170,6 +173,9 @@ class MadelineProtoPartTransport
                 MediaDcObservation::record($connection, $authorized);
             }
             $settings = $timing->measure('settings_ipc', fn () => $call('getSettings', []));
+            if ($connection !== null) {
+                app(TransferRouteHealth::class)->observePersonal($connection, $settings->getConnection());
+            }
             $route = $this->route($settings->getConnection(), $api->getSessionName(), $authorized, $dc, $policy);
             if ($publication) {
                 return $prepare($self['id'], $dc, $route, fn (string $method, array $args, int $target): mixed => $call('methodCallAsyncRead', [$method, $this->publicationArguments($method, $args, $deadline), $method === 'messages.uploadMedia' ? abs($policy->check(-abs($target), $dc)) : self::partDc($target)])) === true;

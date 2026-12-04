@@ -24,6 +24,10 @@ export type TransferMonitorSnapshot = {
     route_health?: {
         routes: { route: string; transport: string; state: 'closed' | 'open' | 'recovering'; cooldown_seconds: number; last_fault: string | null; last_success_at: number | null; recent_failures: number }[];
         tracked_routes: number;
+        persistence_available?: boolean;
+        fallback_selections?: number;
+        personal_observations?: { route: string; applied: string; matches_config: boolean; at: number }[];
+
         account_cooldowns: number;
         authorization_faults: number;
         dc_redirects: number;
@@ -168,12 +172,19 @@ const age = (value: number | null | undefined): string => value == null ? '—' 
                 <div v-if="snapshot.route_health && snapshot.adaptive?.mode === 'adaptive'" class="space-y-2" data-test="monitor-routes">
                     <h3 class="font-medium">{{ t('Transfer route health') }}</h3>
                     <p class="text-muted-foreground">{{ t('Observed route faults do not prove a proxy failure. Personal sessions are tracked separately.') }}</p>
+                    <p v-if="snapshot.route_health.persistence_available === false" role="status" class="text-amber-700 dark:text-amber-300">{{ t('Route health persistence unavailable.') }}</p>
+                    <p>{{ t('Fallback transfer selections') }}: {{ number(snapshot.route_health.fallback_selections) }}</p>
+
                     <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4">
                         <div class="rounded-md border p-2"><dt>{{ t('Tracked routes') }}</dt><dd class="font-semibold tabular-nums">{{ number(snapshot.route_health.tracked_routes) }}</dd></div>
                         <div class="rounded-md border p-2"><dt>{{ t('Account cooldowns') }}</dt><dd class="font-semibold tabular-nums">{{ number(snapshot.route_health.account_cooldowns) }}</dd></div>
                         <div class="rounded-md border p-2"><dt>{{ t('Authorization faults') }}</dt><dd class="font-semibold tabular-nums">{{ number(snapshot.route_health.authorization_faults) }}</dd></div>
                         <div class="rounded-md border p-2"><dt>{{ t('DC redirects / conflicts') }}</dt><dd class="font-semibold tabular-nums">{{ number(snapshot.route_health.dc_redirects) }} / {{ number(snapshot.route_health.dc_conflicts) }}</dd></div>
                     </dl>
+                    <div v-for="observation in snapshot.route_health.personal_observations ?? []" :key="observation.route" class="flex flex-wrap justify-between gap-2 rounded-md border p-2">
+                        <span dir="ltr" class="font-mono">IPC · {{ observation.applied }}</span>
+                        <span>{{ t(observation.matches_config ? 'IPC settings match configuration' : 'IPC settings differ from configuration') }}</span>
+                    </div>
                     <div v-for="route in snapshot.route_health.routes" :key="route.route" class="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2">
                         <span class="font-mono" dir="ltr">{{ route.transport }} · {{ route.route }}</span>
                         <span>{{ t(route.state === 'closed' ? 'Route available' : route.state === 'open' ? 'Route circuit open' : 'Gradual recovery') }} · {{ number(route.recent_failures) }} {{ t('Recent route faults') }}<template v-if="route.cooldown_seconds"> · {{ number(route.cooldown_seconds) }} s</template></span>

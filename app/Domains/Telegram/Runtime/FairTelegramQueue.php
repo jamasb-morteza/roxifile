@@ -291,7 +291,7 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
             if ($adaptive && $operation?->telegram_connection_id !== null) {
                 $connectionId = $operation->telegram_connection_id;
                 if (! array_key_exists($connectionId, $scopes)) {
-                    $scopes[$connectionId] = app(TransferRouteHealth::class)->scope($operation->connection);
+                    $scopes[$connectionId] = app(TransferRouteHealth::class)->admissionScope($operation->connection);
                 }
                 $scope = $scopes[$connectionId];
             }

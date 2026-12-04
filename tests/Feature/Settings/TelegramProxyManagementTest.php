@@ -8,6 +8,7 @@ use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
+use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use App\Domains\Telegram\Runtime\MadelineProtoFactory;
 use App\Domains\Telegram\Services\TelegramProxyResolver;
 use danog\MadelineProto\Stream\Proxy\SocksProxy;
@@ -51,6 +52,40 @@ class TelegramProxyManagementTest extends TestCase
         $this->assertNull($proxy->fresh()->username);
         $this->delete(route('settings.proxies.destroy', $proxy))->assertSessionHasNoErrors();
         $this->assertNull($proxy->fresh());
+    }
+
+    public function test_worker_default_always_uses_fixed_singleton_id_even_when_sequence_has_advanced(): void
+    {
+        // Simulate older installations with a stray settings row. The
+        // singleton must not depend on an auto-increment sequence.
+        TelegramWorkerSettings::query()->forceCreate([
+            'id' => 99, 'proxy_type' => 'socks5', 'proxy_host' => 'unrelated.test', 'proxy_port' => 1080,
+        ]);
+        $proxy = TelegramProxy::factory()->create();
+        app(ManageTelegramProxies::class)->setDefault($proxy->id);
+        $this->assertDatabaseHas('telegram_worker_settings', ['id' => 1, 'telegram_proxy_id' => $proxy->id]);
+        $this->assertDatabaseHas('telegram_worker_settings', ['id' => 99, 'proxy_host' => 'unrelated.test']);
+        $this->assertSame($proxy->proxyConfig(), app(TelegramProxyResolver::class)->workerDefault());
+    }
+
+    public function test_admin_assigns_explicit_fallback_preserves_it_on_legacy_edit_and_prevents_referenced_deletion(): void
+    {
+        $this->withoutVite()->actingAs(User::factory()->superAdmin()->create())->withSession(['auth.password_confirmed_at' => time()]);
+        $primary = TelegramProxy::factory()->create(['name' => 'Primary']);
+        $fallback = TelegramProxy::factory()->create(['name' => 'Fallback']);
+        $data = ['name' => 'Primary', 'type' => 'socks5', 'host' => 'primary.test', 'port' => 1080];
+        $this->patchJson(route('settings.proxies.update', $primary), [...$data, 'fallback_proxy_id' => $primary->id])->assertUnprocessable();
+        $this->patch(route('settings.proxies.update', $primary), [...$data, 'fallback_proxy_id' => $fallback->id])->assertSessionHasNoErrors();
+        $this->assertSame($fallback->id, $primary->fresh()->fallback_proxy_id);
+        $this->patch(route('settings.proxies.update', $primary), $data)->assertSessionHasNoErrors();
+        $this->assertSame($fallback->id, $primary->fresh()->fallback_proxy_id);
+        $this->get(route('settings.proxies.index'))->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('proxies.0.fallback_for_count', 1)->where('proxies.1.fallback_proxy_id', $fallback->id));
+        $this->delete(route('settings.proxies.destroy', $fallback))->assertSessionHasErrors('proxy');
+        $this->patch(route('settings.proxies.update', $primary), [...$data, 'fallback_proxy_id' => null])->assertSessionHasNoErrors();
+        $this->assertNull($primary->fresh()->fallback_proxy_id);
+        $this->delete(route('settings.proxies.destroy', $fallback))->assertSessionHasNoErrors();
+        $this->assertNull($fallback->fresh());
     }
 
     public function test_proxy_management_is_admin_only_and_requires_password_confirmation(): void

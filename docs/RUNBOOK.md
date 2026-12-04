@@ -594,13 +594,31 @@ proxy network faults. The existing DC pin and generation fences remain.
 
 Settings > Connections > Transfer monitoring shows up to 32 observed
 route states, account cooldown count and separate fault diagnostics.
-State resets on worker restart. Manual mode bypasses adaptive route
-admission. No automatic proxy substitution or direct fallback. For a
-proxy edit, follow existing session restart/reconnect procedures; a new
-configuration fingerprint is not proof that existing IPC applied it.
-Personal IPC effective-route attribution, live fault injection, per-DC
-circuit admission, source-side queue preflight, music fault feedback and
-distributed health persistence remain separate work.
+Route/account cooldown state now persists in a bounded singleton table.
+Manual mode bypasses adaptive route admission. Apply migration
+`2026_12_04_110000_add_proxy_failover_and_route_health_state` before
+starting updated services. In Settings > Proxies > Edit proxy, assign an
+explicit Bot transfer fallback proxy (or None). In Adaptive mode only,
+Bot file transfers can choose that one named alternate when the primary
+circuit is open or a recovery operation is already in flight. The primary
+is tried again after cooldown, one recovering operation at a time; two
+successes close it. Account cooldown is checked first and never bypassed.
+No fallback chains, automatic direct routing, or active-transfer route
+switching. A selected client is pinned through getFile and download;
+ambiguous sendDocument is still Needs Review, never replayed on fallback.
+
+Route faults and recovery transitions persist immediately; other successes
+and counts flush on heartbeat. History uses existing minute sampling and
+retention, shows opaque route summaries and sampled open circuit count.
+If persistence is unavailable, the worker retains local advisory state;
+restart after fixing an initial read failure to restore durable state.
+The state table is not a distributed ownership fence. No credentials enter
+health history. Personal TUS shows advisory applied IPC settings fingerprint
+and configuration match for up to five minutes, not actual socket routing.
+For MTProto proxy changes, continue to use existing session restart/reconnect
+procedures and preserve generation fences; automatic MTProto failover is
+not enabled. Live fault injection, per-DC admission, source queue preflight,
+music route feedback, polling failover and distributed health remain open.
 
 TUS selects the least recently dispatched owner before the oldest file
 turn, using the indexed `telegram_dispatch_order` column. Apply migration

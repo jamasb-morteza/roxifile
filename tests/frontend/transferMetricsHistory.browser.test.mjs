@@ -39,7 +39,7 @@ test('transfer history renders gaps, alerts, percentiles and range switching in 
                     import '/resources/css/app.css';
                     import History from '/resources/js/components/TransferMetricsHistory.vue';
                     const at = Math.floor(Date.now()/60000)*60;
-                    const point = {at,online:true,utilization:90,queue:{ready:140,delayed:2,reserved:1},rates:{upload:1024,download:2048},retry_per_minute:6,selected_age_seconds:{p50:5,p95:60,p99:120},selected_age_count:24,alerts:['pressure']};
+                    const point = {at,online:true,utilization:90,queue:{ready:140,delayed:2,reserved:1},rates:{upload:1024,download:2048},retry_per_minute:6,route_health:{routes:[{state:'open'}],tracked_routes:2},selected_age_seconds:{p50:5,p95:60,p99:120},selected_age_count:24,alerts:['pressure']};
                     const points = [{...point,at:at-180,utilization:20},{...point,at:at-60,utilization:null,rates:{upload:null,download:null}},point];
                     window.calls=[];window.historyFail=false;window.stale=false;
                     window.fetch=async (url,options={})=>{
@@ -122,6 +122,8 @@ test('transfer history renders gaps, alerts, percentiles and range switching in 
         assert.equal(await evaluate("document.querySelector('[data-test=history-percentiles]').innerText.includes('120')"), true);
         assert.equal(await evaluate("document.querySelector('[data-test=history-chart-utilization] g path').getAttribute('d').match(/M/g).length"), 2);
         assert.equal(await evaluate("document.querySelector('[data-test=history-chart-rates]').innerText.includes('2 KiB/s')"), true);
+        assert.equal(await evaluate("document.querySelector('[data-test=history-chart-routes]').innerText.includes('Open circuits in sample: 1')"),true);
+
         assert.deepEqual(await evaluate('window.calls'),[60]);
         await evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='6 hours').click()");
         await waitFor('window.calls.length===2 && window.calls[1]===360');

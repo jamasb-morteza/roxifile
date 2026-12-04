@@ -38,6 +38,9 @@ test('compact proxy cards keep probing accessible and move management into info 
     assert.match(proxies, /data-test="proxy-probe-summary"/);
     assert.match(proxies, /<CardInfoPopover :title="proxy\?\.name \?\? 'No Proxy'"[\s\S]*?data-test="proxy-probe-results"[\s\S]*?setDefault\(proxy\?\.id \?\? null\)[\s\S]*?edit\(proxy\)[\s\S]*?removal = proxy[\s\S]*?<\/CardInfoPopover>/);
     assert.match(proxies, /proxy\.connections_count > 0 \|\| default_proxy_id === proxy\.id/);
+    assert.match(proxies, /\(proxy\.fallback_for_count \?\? 0\) > 0/);
+    assert.match(proxies, /v-model="form\.fallback_proxy_id"/);
+
 });
 
 test('proxy packet probe requests bounded extended diagnostics and shows results', () => {

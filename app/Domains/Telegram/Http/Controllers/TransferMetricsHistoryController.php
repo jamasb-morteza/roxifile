@@ -20,7 +20,7 @@ final class TransferMetricsHistoryController
             $m = json_decode($row->metrics, true, flags: JSON_THROW_ON_ERROR);
 
             return ['at' => (int) $row->bucket, 'online' => $m['online'], 'utilization' => $m['utilization'],
-                'queue' => $m['queue'], 'rates' => $m['rates'], 'retry_per_minute' => $m['retry_per_minute'],
+                'queue' => $m['queue'], 'route_health' => $m['route_health'] ?? null, 'rates' => $m['rates'], 'retry_per_minute' => $m['retry_per_minute'],
                 'selected_age_seconds' => $m['measurement']['selected_age_seconds'] ?? null,
                 'selected_age_count' => $m['measurement']['selected_age_count'] ?? null,
                 'alerts' => $m['alerts'], 'unknown' => $m['unknown'] ?? []];

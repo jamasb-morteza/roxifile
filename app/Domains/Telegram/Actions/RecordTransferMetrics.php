@@ -65,12 +65,18 @@ final class RecordTransferMetrics
                 }
             }
         }
+        $routeHealth = $fresh ? ($snapshot['route_health'] ?? null) : null;
+        // Only the sanitized public route summaries, never IPC fingerprints.
+        if (is_array($routeHealth)) {
+            unset($routeHealth['personal_observations']);
+        }
         // Only aggregate counters; never retain owner IDs, payloads, errors or session data.
         $metrics = [
             'online' => $online, 'observed' => $fresh ? $observed : null,
             'generation' => $generation, 'measurement' => $measurement,
             'utilization' => $utilization,
             'queue' => $fresh ? ($snapshot['queue_depth'] ?? null) : null,
+            'route_health' => $routeHealth,
             'rates' => $rates, 'retry_per_minute' => $retryRate,
             'streaks' => $streaks, 'alerts' => $alerts, 'unknown' => $unknown, 'open_alerts' => $open,
         ];

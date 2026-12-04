@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
 /**
+ * @property int|null $fallback_proxy_id
  * @property int $id
  * @property string $name
  * @property string $type
@@ -29,7 +30,7 @@ class TelegramProxy extends Model
     /** @return array<string, string> */
     protected function casts(): array
     {
-        return ['port' => 'integer', 'username' => 'encrypted', 'password' => 'encrypted'];
+        return ['port' => 'integer', 'fallback_proxy_id' => 'integer', 'username' => 'encrypted', 'password' => 'encrypted'];
     }
 
     /** @return array{type: string, host: string, port: int, username?: string, password?: string} */

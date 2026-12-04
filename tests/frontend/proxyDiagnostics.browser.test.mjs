@@ -66,7 +66,7 @@ test('proxy diagnostics renders multilayer results and reloadable history in EN/
                     };
                     const localeKey=ref(0);
                     window.remountFa=()=>{document.documentElement.lang='fa';document.documentElement.dir='rtl';document.documentElement.classList.add('dark');localeKey.value++};
-                    createApp({render:()=>h(Proxies,{key:localeKey.value,proxies:[{id:7,name:'QA SOCKS',type:'socks5',host:'127.0.0.1',port:2080,credentials_configured:false,connections_count:0}],default_proxy_id:7,legacy_default_configured:false})}).mount('#app');
+                    createApp({render:()=>h(Proxies,{key:localeKey.value,proxies:[{id:7,name:'QA SOCKS',type:'socks5',host:'127.0.0.1',port:2080,credentials_configured:false,connections_count:0,fallback_proxy_id:8},{id:8,name:'QA Fallback',type:'socks5',host:'127.0.0.1',port:2081,credentials_configured:false,connections_count:0,fallback_for_count:1}],default_proxy_id:7,legacy_default_configured:false})}).mount('#app');
                     window.ready=true;
                     </script></body></html>`));
                 });
@@ -132,6 +132,13 @@ test('proxy diagnostics renders multilayer results and reloadable history in EN/
         }
         await send('Page.navigate', {url:`http://127.0.0.1:${server.httpServer.address().port}/__proxy_test`},sessionId);
         await waitFor('window.ready === true');
+        assert.equal(await evaluate("document.body.innerText.includes('Fallback proxy: QA Fallback')"),true);
+        await evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.innerText.includes('Add proxy')).click()");
+        await waitFor("!!document.querySelector('#proxy-fallback')");
+        assert.equal(await evaluate("Array.from(document.querySelector('#proxy-fallback').options).some(o=>o.text==='QA Fallback')"),true);
+        await evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='Cancel').click()");
+        await waitFor("!document.querySelector('#proxy-fallback')");
+
         await evaluate("document.querySelectorAll('[data-test=proxy-probe-button]')[1].click()");
         await waitFor("document.querySelector('[data-test=proxy-destination-summary]')?.innerText.includes('2/3')");
         assert.deepEqual(await evaluate('window.calls[0]'),{method:'POST',body:{telegram_proxy_id:7,include_packets:true},csrf:'fixture token'});
@@ -154,7 +161,7 @@ test('proxy diagnostics renders multilayer results and reloadable history in EN/
         await evaluate("window.historyFail=true; document.querySelector('[aria-label=\"Refresh probe history\"]').click()");
         await waitFor("document.querySelector('[data-test=proxy-history]').innerText.includes('Unable to load probe history.')");
         await evaluate("window.historyFail=false;window.remountFa()");
-        await waitFor("document.querySelectorAll('[data-test=proxy-probe-button]').length === 2");
+        await waitFor("document.querySelectorAll('[data-test=proxy-probe-button]').length === 3");
         await evaluate("document.querySelectorAll('[data-test=proxy-probe-button]')[1].click()");
         await waitFor("!!document.querySelector('[data-test=proxy-destination-summary]')");
         await evaluate("document.querySelector('[data-test=card-info-trigger][aria-label=\"QA SOCKS\"]').click()");

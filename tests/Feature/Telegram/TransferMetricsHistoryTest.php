@@ -4,8 +4,14 @@ namespace Tests\Feature\Telegram;
 
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Actions\RecordTransferMetrics;
+use App\Domains\Telegram\Models\TelegramAccount;
+use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
+use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use App\Domains\Telegram\Models\TelegramWorkerStatus;
+use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\TransferMeasurement;
+use App\Domains\Telegram\Runtime\TransferRouteHealth;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -169,6 +175,33 @@ final class TransferMetricsHistoryTest extends TestCase
         $record->handle();
         Log::shouldHaveReceived('info')->once()
             ->with('Telegram transfer monitoring alert cleared.', ['kind' => 'pressure']);
+    }
+
+    public function test_route_history_retains_only_safe_summary_and_no_ipc_observations(): void
+    {
+        $this->travelTo(now()->startOfMinute());
+        $policy = app(AdaptiveWorkerCapacity::class);
+        TelegramWorkerSettings::query()->forceCreate(['id' => 1, 'resource_mode' => 'adaptive']);
+        $policy->setMode('adaptive');
+        $proxy = TelegramProxy::factory()->create(['host' => 'private-route.test', 'username' => 'private-fixture', 'password' => 'fixture-secret']);
+        $account = TelegramAccount::factory()->bot()->create();
+        $connection = TelegramConnection::factory()->connected()->create([
+            'method' => 'bot', 'telegram_account_id' => $account->id, 'user_id' => $account->user_id, 'telegram_proxy_id' => $proxy->id,
+        ]);
+        $health = app(TransferRouteHealth::class);
+        $scope = $health->scope($connection);
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+        app(WorkerHealth::class)->heartbeat(true, true);
+        app(RecordTransferMetrics::class)->handle();
+
+        $this->actingAs(User::factory()->superAdmin()->create())->withSession(['auth.password_confirmed_at' => now()->timestamp])
+            ->getJson(self::URL)->assertOk()
+            ->assertJsonPath('points.0.route_health.routes.0.state', 'open')
+            ->assertJsonPath('points.0.route_health.routes.0.route', substr($scope['route'], 0, 12))
+            ->assertJsonMissingPath('points.0.route_health.personal_observations')
+            ->assertDontSee('private-route.test')->assertDontSee('fixture-secret');
     }
 
     public function test_retention_prunes_only_expired_samples_in_bounded_batches(): void

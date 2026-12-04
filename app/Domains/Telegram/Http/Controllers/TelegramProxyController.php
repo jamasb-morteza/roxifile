@@ -27,6 +27,8 @@ class TelegramProxyController
             'proxies' => TelegramProxy::query()->orderBy('name')->get()->map(fn (TelegramProxy $proxy): array => [
                 'id' => $proxy->id, 'name' => $proxy->name, 'type' => $proxy->type,
                 'host' => $proxy->host, 'port' => $proxy->port,
+                'fallback_proxy_id' => $proxy->fallback_proxy_id,
+                'fallback_for_count' => TelegramProxy::query()->where('fallback_proxy_id', $proxy->id)->count(),
                 'credentials_configured' => filled($proxy->username) || filled($proxy->password),
                 'connections_count' => TelegramConnection::withTrashed()->where('telegram_proxy_id', $proxy->id)->count(),
             ]),

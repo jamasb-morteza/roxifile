@@ -14,7 +14,7 @@ import CardInfoPopover from '@/components/CardInfoPopover.vue';
 import InputError from '@/components/InputError.vue';
 import * as routes from '@/routes/settings/proxies';
 
-type ProxyProfile = { id: number; name: string; type: 'socks5' | 'http'; host: string; port: number; credentials_configured: boolean; connections_count: number };
+type ProxyProfile = { id: number; name: string; type: 'socks5' | 'http'; host: string; port: number; credentials_configured: boolean; connections_count: number; fallback_proxy_id?: number | null; fallback_for_count?: number };
 const props = defineProps<{ proxies: ProxyProfile[]; default_proxy_id: number | null; legacy_default_configured: boolean }>();
 defineOptions({ layout: { breadcrumbs: [{ title: 'Proxies', href: routes.index() }] } });
 
@@ -22,7 +22,7 @@ const { t, direction } = useLocalization();
 const open = ref(false);
 const selected = ref<ProxyProfile | null>(null);
 const removal = ref<ProxyProfile | null>(null);
-const form = useForm({ name: '', type: 'socks5' as ProxyProfile['type'], host: '', port: 1080, username: '', password: '', clear_credentials: false });
+const form = useForm({ name: '', type: 'socks5' as ProxyProfile['type'], host: '', port: 1080, username: '', password: '', clear_credentials: false, fallback_proxy_id: null as number | null });
 const defaultForm = useForm({ telegram_proxy_id: props.default_proxy_id });
 const deleteForm = useForm({ proxy: '' });
 
@@ -132,6 +132,7 @@ function edit(proxy: ProxyProfile | null = null): void {
         form.type = proxy.type;
         form.host = proxy.host;
         form.port = proxy.port;
+        form.fallback_proxy_id = proxy.fallback_proxy_id ?? null;
     }
     open.value = true;
 }
@@ -329,8 +330,8 @@ function remove(): void {
                                             <Button size="sm" variant="ghost" class="justify-start" :disabled="probing !== null" @click="probe(proxy?.id ?? null)"><Activity class="size-4" /> {{ t('Ping and packet test') }}</Button>
                                             <template v-if="proxy">
                                                 <Button size="sm" variant="ghost" class="justify-start" :disabled="probing === probeKey(proxy.id)" @click="close(); edit(proxy)"><Pencil class="size-4" /> Edit proxy</Button>
-                                                <Button size="sm" variant="ghost" class="text-destructive justify-start" :disabled="probing === probeKey(proxy.id) || proxy.connections_count > 0 || default_proxy_id === proxy.id" @click="close(); deleteForm.clearErrors(); removal = proxy"><Trash2 class="size-4" /> Delete proxy</Button>
-                                                <p v-if="proxy.connections_count > 0 || default_proxy_id === proxy.id" class="text-muted-foreground text-xs">Only unused, non-default profiles can be deleted.</p>
+                                                <Button size="sm" variant="ghost" class="text-destructive justify-start" :disabled="probing === probeKey(proxy.id) || proxy.connections_count > 0 || default_proxy_id === proxy.id || (proxy.fallback_for_count ?? 0) > 0" @click="close(); deleteForm.clearErrors(); removal = proxy"><Trash2 class="size-4" /> Delete proxy</Button>
+                                                <p v-if="proxy.connections_count > 0 || default_proxy_id === proxy.id || (proxy.fallback_for_count ?? 0) > 0" class="text-muted-foreground text-xs">Only unused, non-default profiles can be deleted.</p>
                                             </template>
                                         </div>
                                     </div>
@@ -340,6 +341,8 @@ function remove(): void {
                         <div class="flex flex-wrap items-center gap-1.5">
                             <Badge variant="outline">{{ proxy?.type === 'socks5' ? 'SOCKS5' : proxy?.type === 'http' ? 'HTTP CONNECT' : 'Direct' }}</Badge>
                             <Badge v-if="isDefault(proxy?.id ?? null)"><Star class="size-3" /> Default</Badge>
+                            <span v-if="proxy?.fallback_proxy_id" class="text-muted-foreground text-xs">{{ t('Fallback proxy') }}: {{ proxies.find(item => item.id === proxy?.fallback_proxy_id)?.name ?? '—' }}</span>
+
                             <span v-if="proxy" class="text-muted-foreground flex items-center gap-1 text-xs" title="Assigned connections" :aria-label="proxy.connections_count + ' assigned connections'"><Link2 class="size-3" /> {{ proxy.connections_count }}</span>
                             <KeyRound v-if="proxy?.credentials_configured" class="text-muted-foreground size-3" aria-label="Authentication configured" />
                         </div>
@@ -375,6 +378,15 @@ function remove(): void {
                     <div class="grid gap-2 sm:grid-cols-[1fr_7rem]">
                         <div class="grid gap-2"><Label for="proxy-host">Host</Label><Input id="proxy-host" v-model="form.host" required /><InputError :message="form.errors.host" /></div>
                         <div class="grid gap-2"><Label for="proxy-port">Port</Label><Input id="proxy-port" v-model.number="form.port" type="number" min="1" max="65535" required /><InputError :message="form.errors.port" /></div>
+                    </div>
+                    <div class="grid gap-2">
+                        <Label for="proxy-fallback">{{ t('Bot transfer fallback proxy') }}</Label>
+                        <select id="proxy-fallback" v-model="form.fallback_proxy_id" class="border-input bg-background h-10 rounded-md border px-3 text-sm">
+                            <option :value="null">{{ t('No automatic fallback') }}</option>
+                            <option v-for="candidate in proxies.filter(item => item.id !== selected?.id)" :key="candidate.id" :value="candidate.id">{{ candidate.name }}</option>
+                        </select>
+                        <InputError :message="form.errors.fallback_proxy_id" />
+                        <p class="text-muted-foreground text-xs">{{ t('Adaptive Bot file transfers only. MTProto requires a controlled session handoff. No direct fallback.') }}</p>
                     </div>
                     <label v-if="selected?.credentials_configured" class="flex items-center gap-2 text-sm"><input v-model="form.clear_credentials" type="checkbox" /> Remove saved credentials</label>
                     <template v-if="!form.clear_credentials">

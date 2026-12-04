@@ -438,6 +438,39 @@ class ProcessConcurrencyTest extends TestCase
         $this->assertSame(0, $queue->size($this->queueName));
     }
 
+    public function test_fair_redis_admits_approved_bot_fallback_after_restoring_route_state(): void
+    {
+        $this->freezeTime();
+        $this->queueName = 'fallback-'.$this->schema;
+        $primary = TelegramProxy::factory()->create(['host' => 'primary.test']);
+        $fallback = TelegramProxy::factory()->create(['host' => 'fallback.test']);
+        $primary->update(['fallback_proxy_id' => $fallback->id]);
+        $account = TelegramAccount::factory()->bot()->create();
+        $connection = TelegramConnection::factory()->connected()->create([
+            'user_id' => $account->user_id, 'telegram_account_id' => $account->id,
+            'method' => TelegramMethod::Bot, 'telegram_proxy_id' => $primary->id,
+        ]);
+        $operation = FileOperation::factory()->create(['user_id' => $connection->user_id,
+            'telegram_connection_id' => $connection->id, 'telegram_account_id' => $account->id, 'operation' => 'download']);
+        $queue = Queue::connection('redis');
+        $id = $queue->push(new TelegramOperationJob($operation->id), '', $this->queueName);
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $health = app(TransferRouteHealth::class);
+        $scope = $health->scope($connection);
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+        $restored = new TransferRouteHealth;
+        app()->instance(TransferRouteHealth::class, $restored);
+        $this->assertFalse($restored->allows($scope));
+        $this->assertSame('fallback.test', $restored->botSelection($connection)['proxy']['host']);
+        $selected = app(FairTelegramQueue::class)->pop($queue, $this->queueName, app(WorkerTransferScheduler::class));
+        $this->assertSame($id, $selected['job']->getJobId());
+        $this->assertSame(1, $selected['job']->attempts());
+        $selected['job']->delete();
+        $this->assertSame(0, $queue->size($this->queueName));
+    }
+
     public function test_fair_redis_live_bridge_priority_is_bounded_and_other_tenants_receive_a_turn(): void
     {
         $this->queueName = 'bridge-fair-'.$this->schema;

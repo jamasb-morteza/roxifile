@@ -13,6 +13,7 @@ use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\BotApiException;
 use App\Domains\Telegram\Runtime\OperationLease;
 use App\Domains\Telegram\Runtime\TelegramUploadContent;
+use App\Domains\Telegram\Runtime\TransferRouteHealth;
 use App\Domains\Telegram\Services\TelegramBotApi;
 use App\Domains\Telegram\Services\TelegramMetadataProjection;
 
@@ -27,16 +28,20 @@ class BotTelegramStorageDriver implements TelegramStorageDriver
             throw new \RuntimeException('The storage connection has no verified chat.');
         }
         $caption = app(TelegramMetadataProjection::class)->caption($file, TelegramMetadataProjection::BOT_CAPTION_LIMIT);
-        $operation = app(OperationLease::class)->beginSend($operation->id);
         try {
-            $response = $this->api->forConnection($file->connection)->call(
-                $this->token($file->account),
-                'sendDocument',
-                ['chat_id' => $chatId, 'caption' => $caption],
-                $content,
-                $file->name,
-                $onProgress,
-            );
+            $response = app(TransferRouteHealth::class)->runBot($file->connection, function (?array $proxy) use ($operation, $file, $chatId, $caption, $content, $onProgress) {
+                $api = $this->api->forResolvedProxy($proxy);
+                app(OperationLease::class)->beginSend($operation->id);
+
+                return $api->call(
+                    $this->token($file->account),
+                    'sendDocument',
+                    ['chat_id' => $chatId, 'caption' => $caption],
+                    $content,
+                    $file->name,
+                    $onProgress,
+                );
+            });
         } catch (BotApiException $e) {
             if ($e->httpStatus !== 0) {
                 app(OperationLease::class)->updateMetadata($operation->id, ['send_started_at' => null]);
@@ -63,12 +68,15 @@ class BotTelegramStorageDriver implements TelegramStorageDriver
 
     public function download(File $file, string $destinationPath): void
     {
-        $response = $this->api->forConnection($file->connection)->call($this->token($file->account), 'getFile', ['file_id' => $file->telegram_file_id]);
-        $path = $response->json('result.file_path');
-        if (! is_string($path)) {
-            throw new \RuntimeException('Telegram did not return a downloadable file path.');
-        }
-        $this->api->forConnection($file->connection)->download($this->token($file->account), $path, $destinationPath);
+        app(TransferRouteHealth::class)->runBot($file->connection, function (?array $proxy) use ($file, $destinationPath): void {
+            $api = $this->api->forResolvedProxy($proxy);
+            $response = $api->call($this->token($file->account), 'getFile', ['file_id' => $file->telegram_file_id]);
+            $path = $response->json('result.file_path');
+            if (! is_string($path)) {
+                throw new \RuntimeException('Telegram did not return a downloadable file path.');
+            }
+            $api->download($this->token($file->account), $path, $destinationPath);
+        });
     }
 
     public function delete(File $file): void

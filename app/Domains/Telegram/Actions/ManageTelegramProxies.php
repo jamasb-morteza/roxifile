@@ -20,8 +20,17 @@ class ManageTelegramProxies
                 $proxy->username = $data->clearCredentials ? null : $data->username;
                 $proxy->password = $data->clearCredentials ? null : $data->password;
             }
+            if ($data->updateFallback) {
+                if ($data->fallbackProxyId !== null) {
+                    if ($proxy->exists && $proxy->id === $data->fallbackProxyId) {
+                        throw ValidationException::withMessages(['fallback_proxy_id' => 'A proxy cannot be its own fallback.']);
+                    }
+                    TelegramProxy::query()->lockForUpdate()->findOrFail($data->fallbackProxyId);
+                }
+                $proxy->fallback_proxy_id = $data->fallbackProxyId;
+            }
             $proxy->save();
-        });
+        }, 3);
     }
 
     public function delete(TelegramProxy $proxy): void
@@ -29,8 +38,9 @@ class ManageTelegramProxies
         DB::transaction(function () use ($proxy): void {
             $proxy = TelegramProxy::query()->lockForUpdate()->findOrFail($proxy->id);
             if (TelegramConnection::withTrashed()->where('telegram_proxy_id', $proxy->id)->exists()
-                || TelegramWorkerSettings::query()->where('telegram_proxy_id', $proxy->id)->exists()) {
-                throw ValidationException::withMessages(['proxy' => 'Remove this proxy from its connections and worker default before deleting it.']);
+                || TelegramWorkerSettings::query()->where('telegram_proxy_id', $proxy->id)->exists()
+                || TelegramProxy::query()->where('fallback_proxy_id', $proxy->id)->exists()) {
+                throw ValidationException::withMessages(['proxy' => 'Remove this proxy from its connections, fallback assignments and worker default before deleting it.']);
             }
             $proxy->delete();
         });
@@ -42,7 +52,7 @@ class ManageTelegramProxies
             if ($proxyId !== null) {
                 TelegramProxy::query()->lockForUpdate()->findOrFail($proxyId);
             }
-            $settings = TelegramWorkerSettings::query()->firstOrNew(['id' => 1]);
+            $settings = TelegramWorkerSettings::lockedSingleton();
             $settings->forceFill([
                 'telegram_proxy_id' => $proxyId, 'proxy_type' => null, 'proxy_host' => null,
                 'proxy_port' => null, 'proxy_username' => null, 'proxy_password' => null,

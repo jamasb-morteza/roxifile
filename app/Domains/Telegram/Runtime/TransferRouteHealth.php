@@ -4,8 +4,14 @@ namespace App\Domains\Telegram\Runtime;
 
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
+use App\Domains\Telegram\Models\TelegramWorkerSettings;
 use App\Domains\Telegram\Services\TelegramProxyResolver;
 use danog\MadelineProto\FileRedirect;
+use danog\MadelineProto\Settings\Connection;
+use danog\MadelineProto\Stream\Proxy\HttpProxy;
+use danog\MadelineProto\Stream\Proxy\SocksProxy;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 /**
@@ -26,6 +32,159 @@ final class TransferRouteHealth
     private int $dcConflicts = 0;
 
     private int $authorizationFaults = 0;
+
+    private bool $loaded = false;
+
+    private bool $dirty = false;
+
+    private bool $persistenceAvailable = false;
+
+    private bool $writeFailed = false;
+
+    private int $fallbackSelections = 0;
+
+    private array $botProbes = [];
+
+    private array $personalObservations = [];
+
+    private function restore(): void
+    {
+        if ($this->loaded) {
+            return;
+        }
+        try {
+            $raw = DB::table('telegram_route_health_state')->where('id', 1)->value('state');
+            $saved = $raw === null ? [] : json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+            $now = now()->timestamp;
+            $this->routes = array_slice(array_filter($saved['routes'] ?? [], static fn (array $state): bool => $state['at'] >= $now - 600 || $state['until'] > $now), -self::LIMIT, null, true);
+            $this->accounts = array_slice(array_filter($saved['accounts'] ?? [], static fn (array $state): bool => $state['until'] > $now), -self::LIMIT, null, true);
+            $this->fallbackSelections = (int) ($saved['fallback_selections'] ?? 0);
+            $this->persistenceAvailable = true;
+        } catch (Throwable) {
+            // A rolling migration or storage outage must not disrupt existing
+            // transfers. Do not overwrite unread durable state.
+        }
+        $this->loaded = true;
+    }
+
+    public function persist(): void
+    {
+        $this->restore();
+        if (! $this->dirty || ! $this->persistenceAvailable) {
+            return;
+        }
+        try {
+            DB::table('telegram_route_health_state')->upsert([[
+                'id' => 1,
+                'state' => json_encode(['routes' => $this->routes, 'accounts' => $this->accounts, 'fallback_selections' => $this->fallbackSelections], JSON_THROW_ON_ERROR),
+                'updated_at' => now(),
+            ]], ['id'], ['state', 'updated_at']);
+            $this->dirty = false;
+            $this->writeFailed = false;
+        } catch (Throwable) {
+            $this->writeFailed = true;
+            // Retry on a subsequent heartbeat; retain local observations.
+        }
+    }
+
+    private function accountKey(int $account): string
+    {
+        return hash_hmac('sha256', 'account:'.$account, (string) config('app.key'));
+    }
+
+    private function botScope(TelegramConnection $connection, ?array $proxy): array
+    {
+        if ($proxy !== null) {
+            ksort($proxy);
+        }
+
+        return ['route' => hash_hmac('sha256', serialize(['bot', $proxy]), (string) config('app.key')),
+            'transport' => 'bot', 'account' => (int) $connection->telegram_account_id];
+    }
+
+    /** Resolve at most one explicitly approved fallback. Never follow a chain
+     * or select a direct connection when a configured proxy is unavailable.
+     *
+     * @return array{proxy:?array,scope:?array,fallback:bool}
+     */
+    public function botSelection(?TelegramConnection $connection): array
+    {
+        $profile = null;
+        if ($connection?->proxy_bypass) {
+            $proxy = null;
+        } else {
+            // Resolve the profile and its fallback from the same primary
+            // selection. Do not reread a potentially changed worker default.
+            $settings = $connection?->telegram_proxy_id === null ? TelegramWorkerSettings::query()->find(1) : null;
+            $id = $connection?->telegram_proxy_id ?? $settings?->telegram_proxy_id;
+            $profile = $id === null ? null : TelegramProxy::query()->findOrFail($id);
+            $proxy = $profile === null ? $settings?->proxyConfig() : $profile->proxyConfig();
+        }
+        $scope = $connection === null ? null : $this->botScope($connection, $proxy);
+        $primary = ['proxy' => $proxy, 'scope' => $scope, 'fallback' => false];
+        if ($connection === null || $connection->method !== TelegramMethod::Bot || $connection->proxy_bypass
+            || $proxy === null || ! app(AdaptiveWorkerCapacity::class)->adaptive()) {
+            return $primary;
+        }
+        $this->restore();
+        if (($this->accounts[$this->accountKey($scope['account'])]['until'] ?? 0) > now()->timestamp) {
+            return $primary;
+        }
+        if ($this->allows($scope) && ! isset($this->botProbes[$scope['route']])) {
+            return $primary;
+        }
+        $fallback = $profile?->fallback_proxy_id === null ? null : TelegramProxy::query()->find($profile->fallback_proxy_id);
+        if ($fallback === null || $fallback->id === $profile->id) {
+            return $primary;
+        }
+        $alternate = $fallback->proxyConfig();
+        $alternateScope = $this->botScope($connection, $alternate);
+        if ($alternateScope['route'] === $scope['route'] || ! $this->allows($alternateScope) || isset($this->botProbes[$alternateScope['route']])) {
+            return $primary;
+        }
+
+        return ['proxy' => $alternate, 'scope' => $alternateScope, 'fallback' => true];
+    }
+
+    public function admissionScope(?TelegramConnection $connection): ?array
+    {
+        try {
+            return $connection?->method === TelegramMethod::Bot ? $this->botSelection($connection)['scope'] : $this->scope($connection);
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
+    /** One immutable selected client per transfer. No retry or replay inside this wrapper. */
+    public function runBot(?TelegramConnection $connection, callable $operation): mixed
+    {
+        $selection = $this->botSelection($connection);
+        $scope = $selection['scope'];
+        if (! $this->allows($scope)) {
+            throw new RuntimeNotAvailable('Telegram route temporarily unavailable.');
+        }
+        $probe = $this->recovering($scope);
+        if ($probe) {
+            $this->botProbes[$scope['route']] = true;
+        }
+        if ($selection['fallback']) {
+            $this->fallbackSelections++;
+            $this->dirty = true;
+        }
+        try {
+            $result = $operation($selection['proxy']);
+            $this->success($scope);
+
+            return $result;
+        } catch (Throwable $error) {
+            $this->exception($scope, $error);
+            throw $error;
+        } finally {
+            if ($probe) {
+                unset($this->botProbes[$scope['route']]);
+            }
+        }
+    }
 
     /** @return array{route:string,transport:string,account:int}|null */
     public function scope(?TelegramConnection $connection): ?array
@@ -73,24 +232,34 @@ final class TransferRouteHealth
             return true;
         }
 
-        return $this->remaining($scope) === 0;
+        return $this->remaining($scope) === 0 && ! isset($this->botProbes[$scope['route']]);
     }
 
     public function remaining(array $scope): int
     {
+        $this->restore();
+
         return max(0, ($this->routes[$scope['route']]['until'] ?? 0) - now()->timestamp,
-            ($this->accounts[$scope['account']]['until'] ?? 0) - now()->timestamp);
+            ($this->accounts[$this->accountKey($scope['account'])]['until'] ?? 0) - now()->timestamp);
     }
 
     public function recovering(?array $scope): bool
     {
-        return $scope !== null && app(AdaptiveWorkerCapacity::class)->adaptive()
-            && ($this->routes[$scope['route']]['recovering'] ?? false);
+        if ($scope === null || ! app(AdaptiveWorkerCapacity::class)->adaptive()) {
+            return false;
+        }
+        $this->restore();
+
+        return $this->routes[$scope['route']]['recovering'] ?? false;
     }
 
     /** Wrap only the transport operation, not local validation or publication bookkeeping. */
     public function run(?TelegramConnection $connection, callable $operation): mixed
     {
+        // Bot driver pins and observes the exact selected client itself.
+        if ($connection?->method === TelegramMethod::Bot) {
+            return $operation();
+        }
         $scope = app(AdaptiveWorkerCapacity::class)->adaptive() ? $this->scope($connection) : null;
         try {
             $result = $operation();
@@ -127,6 +296,7 @@ final class TransferRouteHealth
         if ($scope === null || ! app(AdaptiveWorkerCapacity::class)->adaptive()) {
             return;
         }
+        $this->restore();
         $now = now()->timestamp;
         if ($kind === 'unauthorized') {
             $this->authorizationFaults++;
@@ -134,8 +304,10 @@ final class TransferRouteHealth
             return;
         }
         if (in_array($kind, ['flood_wait', 'rate_limit'], true)) {
-            $prior = $this->accounts[$scope['account']]['until'] ?? 0;
-            $this->remember($this->accounts, $scope['account'], ['until' => max($prior, $now + max(1, min(300, $delay))), 'kind' => $kind, 'at' => $now]);
+            $account = $this->accountKey($scope['account']);
+            $prior = $this->accounts[$account]['until'] ?? 0;
+            $this->remember($this->accounts, $account, ['until' => max($prior, $now + max(1, min(300, $delay))), 'kind' => $kind, 'at' => $now]);
+            $this->persist();
 
             return;
         }
@@ -153,6 +325,7 @@ final class TransferRouteHealth
             $state['recovering'] = true;
         }
         $this->remember($this->routes, $route, $state);
+        $this->persist();
     }
 
     public function success(?array $scope): void
@@ -161,8 +334,10 @@ final class TransferRouteHealth
         if ($scope === null || ! app(AdaptiveWorkerCapacity::class)->adaptive()) {
             return;
         }
+        $this->restore();
         $route = $scope['route'];
         $state = $this->routes[$route] ?? ['transport' => $scope['transport'], 'failures' => [], 'until' => 0, 'recovering' => false, 'successes' => 0, 'kind' => null];
+        $wasRecovering = $state['recovering'];
         if ($state['until'] > now()->timestamp) {
             return;
         }
@@ -174,15 +349,61 @@ final class TransferRouteHealth
             $state['until'] = 0;
         }
         $this->remember($this->routes, $route, $state);
+        if ($wasRecovering) {
+            $this->persist();
+        }
+    }
+
+    /** Advisory settings returned by the authenticated IPC session, not a
+     * guarantee about its currently connected sockets. No extra IPC calls.
+     */
+    public function observePersonal(TelegramConnection $connection, Connection $settings): void
+    {
+        if ($connection->method !== TelegramMethod::Personal) {
+            return;
+        }
+        try {
+            $scope = $this->scope($connection);
+            if ($scope === null) {
+                return;
+            }
+            $configured = app(TelegramProxyResolver::class)->forAccount($connection->account);
+            $expected = $configured === null ? [] : [
+                ($configured['type'] === 'socks5' ? SocksProxy::class : HttpProxy::class) => [[
+                    'address' => $configured['host'], 'port' => $configured['port'],
+                    ...array_intersect_key($configured, array_flip(['username', 'password'])),
+                ]],
+            ];
+            $actual = $settings->getProxies();
+            $this->rememberObservation($scope['route'], [
+                'route' => substr($scope['route'], 0, 12),
+                'applied' => substr(hash_hmac('sha256', serialize($actual), (string) config('app.key')), 0, 12),
+                'matches_config' => $actual == $expected && ($configured === null || ! $settings->getRetry()),
+                'at' => now()->timestamp,
+            ]);
+        } catch (Throwable) {
+            // Diagnostics must not change admission, ACKs or generation identity.
+        }
+    }
+
+    private function rememberObservation(string $route, array $observation): void
+    {
+        unset($this->personalObservations[$route]);
+        if (count($this->personalObservations) >= self::LIMIT) {
+            unset($this->personalObservations[array_key_first($this->personalObservations)]);
+        }
+        $this->personalObservations[$route] = $observation;
     }
 
     public function snapshot(): array
     {
+        $this->restore();
         $now = now()->timestamp;
         $rows = [];
         foreach ($this->routes as $route => $state) {
             if ($state['at'] < $now - 600 && $state['until'] <= $now) {
                 unset($this->routes[$route]);
+                $this->dirty = true;
 
                 continue;
             }
@@ -195,6 +416,7 @@ final class TransferRouteHealth
         foreach ($this->accounts as $account => $state) {
             if ($state['until'] <= $now) {
                 unset($this->accounts[$account]);
+                $this->dirty = true;
             } else {
                 $cooldowns++;
             }
@@ -202,7 +424,12 @@ final class TransferRouteHealth
 
         usort($rows, static fn (array $a, array $b): int => [($a['state'] === 'closed' ? 1 : 0), -$a['cooldown_seconds'], -($a['last_success_at'] ?? 0)] <=> [($b['state'] === 'closed' ? 1 : 0), -$b['cooldown_seconds'], -($b['last_success_at'] ?? 0)]);
 
-        return ['routes' => array_slice($rows, 0, 32), 'tracked_routes' => count($rows), 'account_cooldowns' => $cooldowns,
+        $this->personalObservations = array_filter($this->personalObservations, static fn (array $row): bool => $row['at'] >= $now - 300);
+        $this->persist();
+
+        return ['persistence_available' => $this->persistenceAvailable && ! $this->writeFailed,
+            'personal_observations' => array_slice(array_values($this->personalObservations), -16), 'fallback_selections' => $this->fallbackSelections,
+            'routes' => array_slice($rows, 0, 32), 'tracked_routes' => count($rows), 'account_cooldowns' => $cooldowns,
             'authorization_faults' => $this->authorizationFaults, 'dc_redirects' => $this->dcRedirects, 'dc_conflicts' => $this->dcConflicts];
     }
 
@@ -213,5 +440,6 @@ final class TransferRouteHealth
             unset($entries[array_key_first($entries)]);
         }
         $entries[$key] = $state;
+        $this->dirty = true;
     }
 }

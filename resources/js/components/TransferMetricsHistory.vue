@@ -13,6 +13,7 @@ type Point = {
     queue: { ready: number; delayed: number; reserved: number } | null;
     rates: { upload: number | null; download: number | null };
     retry_per_minute: number | null;
+    route_health?: { routes: { state: string }[]; tracked_routes: number; fallback_selections?: number } | null;
     selected_age_seconds: { p50: number | null; p95: number | null; p99: number | null } | null;
     selected_age_count: number | null;
     alerts: string[];
@@ -72,6 +73,10 @@ const charts = [
         { label: 'Ready jobs' as const, read: (p: Point) => p.queue?.ready, color: 'var(--primary)' },
         { label: 'Delayed jobs' as const, read: (p: Point) => p.queue?.delayed, color: '#d97706' },
         { label: 'Reserved jobs' as const, read: (p: Point) => p.queue?.reserved, color: '#0d9488' },
+    ] },
+    { key: 'routes', label: 'Route health history' as const, suffix: '', max: 0, series: [
+        { label: 'Tracked routes' as const, read: (p: Point) => p.route_health?.tracked_routes, color: 'var(--primary)' },
+        { label: 'Open circuits in sample' as const, read: (p: Point) => p.route_health?.routes.filter(r => r.state === 'open').length, color: '#d97706' },
     ] },
     { key: 'rates', label: 'Observed transfer rate' as const, suffix: ' KiB/s', max: 0, series: [
         { label: 'Upload' as const, read: (p: Point) => p.rates.upload == null ? null : p.rates.upload / 1024, color: '#d97706' },

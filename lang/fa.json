@@ -1435,5 +1435,15 @@
   "DC redirects / conflicts": "تغییر / تضاد DC",
   "Route available": "مسیر مجاز",
   "Route circuit open": "توقف موقت مسیر",
-  "Recent route faults": "خطاهای اخیر مسیر"
+  "Recent route faults": "خطاهای اخیر مسیر",
+  "Bot transfer fallback proxy": "پروکسی جایگزین انتقال Bot",
+  "No automatic fallback": "بدون جایگزین خودکار",
+  "Adaptive Bot file transfers only. MTProto requires a controlled session handoff. No direct fallback.": "فقط انتقال فایل Bot در حالت تطبیقی. MTProto به تغییر کنترل‌شده نشست نیاز دارد. اتصال مستقیم جایگزین نمی‌شود.",
+  "Fallback proxy": "پروکسی جایگزین",
+  "Route health persistence unavailable.": "ذخیره‌سازی سلامت مسیر در دسترس نیست.",
+  "Fallback transfer selections": "انتخاب مسیر جایگزین برای انتقال",
+  "IPC settings match configuration": "تنظیمات IPC با پیکربندی مطابق است",
+  "IPC settings differ from configuration": "تنظیمات IPC با پیکربندی تفاوت دارد",
+  "Route health history": "تاریخچه سلامت مسیر",
+  "Open circuits in sample": "مدارهای باز در نمونه"
 }

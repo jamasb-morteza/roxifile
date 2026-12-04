@@ -1435,5 +1435,15 @@
   "DC redirects / conflicts": "DC redirects / conflicts",
   "Route available": "Route available",
   "Route circuit open": "Route circuit open",
-  "Recent route faults": "Recent route faults"
+  "Recent route faults": "Recent route faults",
+  "Bot transfer fallback proxy": "Bot transfer fallback proxy",
+  "No automatic fallback": "No automatic fallback",
+  "Adaptive Bot file transfers only. MTProto requires a controlled session handoff. No direct fallback.": "Adaptive Bot file transfers only. MTProto requires a controlled session handoff. No direct fallback.",
+  "Fallback proxy": "Fallback proxy",
+  "Route health persistence unavailable.": "Route health persistence unavailable.",
+  "Fallback transfer selections": "Fallback transfer selections",
+  "IPC settings match configuration": "IPC settings match configuration",
+  "IPC settings differ from configuration": "IPC settings differ from configuration",
+  "Route health history": "Route health history",
+  "Open circuits in sample": "Open circuits in sample"
 }

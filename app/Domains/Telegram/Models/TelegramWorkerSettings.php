@@ -31,6 +31,14 @@ class TelegramWorkerSettings extends Model
         ];
     }
 
+    /** Must be called in a transaction. The database sequence is not the singleton ID. */
+    public static function lockedSingleton(): self
+    {
+        static::query()->insertOrIgnore(['id' => 1, 'created_at' => now(), 'updated_at' => now()]);
+
+        return static::query()->lockForUpdate()->findOrFail(1);
+    }
+
     /** @return array<string, mixed>|null */
     public function proxyConfig(): ?array
     {

@@ -12,5 +12,7 @@ final readonly class ManageTelegramProxyData
         public ?string $username,
         public ?string $password,
         public bool $clearCredentials = false,
+        public ?int $fallbackProxyId = null,
+        public bool $updateFallback = false,
     ) {}
 }

@@ -33,6 +33,12 @@ class TelegramBotApi
         return new self(new AmpTelegramHttpHandler(app(TelegramProxyResolver::class)->byId($proxyId, $proxyBypass), false));
     }
 
+    /** @param array<string, mixed>|null $proxy */
+    public function forResolvedProxy(?array $proxy): self
+    {
+        return new self(new AmpTelegramHttpHandler($proxy, false));
+    }
+
     /** @param array<string, mixed> $data */
     public function call(
         #[\SensitiveParameter] string $token,
