@@ -22,6 +22,7 @@ import AppLogo from '@/components/AppLogo.vue';
 import NavFooter from '@/components/NavFooter.vue';
 import NavMain from '@/components/NavMain.vue';
 import NavUser from '@/components/NavUser.vue';
+import WorkspaceNotifications from '@/components/WorkspaceNotifications.vue';
 import {
     Sidebar,
     SidebarContent,
@@ -210,6 +211,9 @@ const footerNavItems = computed<NavItem[]>(() => [
         </SidebarContent>
 
         <SidebarFooter>
+            <SidebarMenu v-if="page.props.auth.user?.email_verified_at">
+                <SidebarMenuItem><WorkspaceNotifications :key="page.props.auth.user.id" :user-id="page.props.auth.user.id" /></SidebarMenuItem>
+            </SidebarMenu>
             <NavFooter :items="footerNavItems" />
             <NavUser />
         </SidebarFooter>

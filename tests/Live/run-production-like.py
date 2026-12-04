@@ -20,6 +20,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
+parser.add_argument("--workspace-notifications", action="store_true", help="Isolated authenticated HTTP and real Reverb workspace notifications")
 parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
 parser.add_argument("--tus-live-recovery", action="store_true")
@@ -40,6 +41,8 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.workspace_notifications and any(value for name, value in vars(args).items() if name != "workspace_notifications"):
+    parser.error("Workspace notifications is a standalone local fixture")
 if args.tus_adaptive_recovery:
     if args.tus_stuck_recovery or args.tus_live_publication or args.tus_publication or args.tus_cleanup or args.tus_drain or args.tus_rollout or args.tus_generation:
         parser.error("Adaptive recovery is a separate live part fixture")
@@ -355,6 +358,23 @@ try:
                     restart_web=restart_tus_web if args.tus_rollout else None)
         success = True
         print("Real-service native tus worker recovery PASSED", flush=True)
+        raise SystemExit(0)
+    if args.workspace_notifications:
+        from production_like_stress import Client, HttpMetrics
+        fixture = json.loads(run(["php", "tests/Live/production-like-workspace-notices.php"], capture_output=True, text=True, timeout=30).stdout)
+        origin = f"http://127.0.0.1:{http}"
+        clients = {role: Client(origin, fixture[role], fixture[role]["credentials"], HttpMetrics()) for role in ("owner", "recipient")}
+        queue = start("worker", ["php", "artisan", "queue:work", "redis", "--queue=default", "--sleep=1", "--tries=1", "--timeout=45", "--no-interaction"])
+        run(["node", "tests/Live/production-like-workspace-notices.mjs"], input=json.dumps({
+            "origin": origin, "reverb": f"ws://127.0.0.1:{reverb}/app/{key}?protocol=7&client=js&version=8.4.0",
+            "workspace": fixture["workspace"], "recipientEmail": fixture["recipient"]["credentials"]["email"],
+            "owner": {"id": fixture["owner"]["userId"], "headers": clients["owner"].headers},
+            "recipient": {"id": fixture["recipient"]["userId"], "headers": clients["recipient"].headers},
+        }), text=True, timeout=65)
+        if queue.poll() is not None:
+            raise RuntimeError("Private notification queue worker exited")
+        success = True
+        print("Real-service workspace notifications PASSED", flush=True)
         raise SystemExit(0)
     worker = start("worker",["php","tests/Live/production-like-stress-worker.php" if args.stress else "tests/Live/production-like-worker.php"])
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")

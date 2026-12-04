@@ -46,6 +46,7 @@ use App\Domains\Files\Http\Controllers\UpdateTagController;
 use App\Domains\Files\Http\Controllers\UploadFileController;
 use App\Domains\Files\Http\Controllers\UploadProtectedGrantCopyController;
 use App\Domains\Files\Http\Controllers\WorkspaceController;
+use App\Domains\Files\Http\Controllers\WorkspaceNotificationController;
 use App\Domains\Identity\Services\OfflineScope;
 use App\Domains\Media\Http\Controllers\ChatMusicDiscoveryController;
 use App\Domains\Media\Http\Controllers\ChatMusicPlaylistController;
@@ -143,6 +144,13 @@ Route::middleware(['auth'])->group(function (): void {
     Route::patch('media/tracks/{file}', [MediaLibraryController::class, 'track'])->name('media.tracks.update');
 
     Route::post('media/tracks/{file}/playback', [MediaLibraryController::class, 'playback'])->name('media.tracks.playback');
+
+    Route::prefix('workspace-notifications')->middleware([RequireVerifiedSharingAccount::class, ProtectSharingResponse::class, 'throttle:60,1,workspace-notifications'])->name('workspace-notifications.')->group(function (): void {
+        Route::get('/', [WorkspaceNotificationController::class, 'index'])->name('index');
+        Route::post('read-all', [WorkspaceNotificationController::class, 'readAll'])->name('read-all');
+        Route::post('{notification}/read', [WorkspaceNotificationController::class, 'read'])->whereUuid('notification')->name('read');
+        Route::put('preferences', [WorkspaceNotificationController::class, 'preferences'])->name('preferences');
+    });
 
     Route::prefix('workspaces')->middleware(RequireVerifiedSharingAccount::class)->name('workspaces.')->group(function (): void {
         Route::get('/', [WorkspaceController::class, 'index'])->name('index');

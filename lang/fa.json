@@ -1322,5 +1322,15 @@
   "invitation_created": "دعوت‌نامه ایجاد شد",
   "invitation_accepted": "دعوت پذیرفته شد",
   "invitation_declined": "دعوت رد شد",
-  "invitation_revoked": "دعوت لغو شد"
+  "invitation_revoked": "دعوت لغو شد",
+  "Workspace notification": "اعلان فضای کاری",
+  "Workspace notifications": "اعلان‌های فضای کاری",
+  "You have new workspace activity. Sign in to view your notifications.": "فعالیت جدیدی در فضای کاری شما ثبت شده است. برای مشاهده اعلان‌ها وارد حساب شوید.",
+  "Open workspaces": "باز کردن فضاهای کاری",
+  "Recent workspace activity. Open workspaces to view details you can access.": "فعالیت‌های اخیر فضای کاری. برای مشاهده جزئیات مجاز، فضای کاری را باز کنید.",
+  "Mark all as read": "علامت‌گذاری همه به‌عنوان خوانده‌شده",
+  "Could not refresh notifications. Try again.": "تازه‌سازی اعلان‌ها ممکن نبود. دوباره تلاش کنید.",
+  "No workspace notifications yet.": "هنوز اعلانی برای فضای کاری وجود ندارد.",
+  "Email me about workspace invitations": "ارسال اعلان ایمیلی دعوت‌های فضای کاری",
+  "Email notifications are optional and require configured mail delivery. File and comment contents are never included.": "اعلان ایمیلی اختیاری است و نیاز به تنظیم سرویس ایمیل دارد. محتوای فایل‌ها و دیدگاه‌ها هرگز ارسال نمی‌شود."
 }

@@ -41,7 +41,7 @@ return Application::configure(basePath: dirname(__DIR__))
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $sharingSurface = static fn (Request $request): bool => $request->is(
-            's/*/quota', 'workspaces/*/files/*/comments', 'workspaces/invitations/*', 'workspaces/*/invitations/*',
+            'workspace-notifications', 'workspace-notifications/*', 's/*/quota', 'workspaces/*/files/*/comments', 'workspaces/invitations/*', 'workspaces/*/invitations/*',
             'encrypted-grants', 'encrypted-grants/*', 'encrypted-collections', 'encrypted-collections/*',
             'settings/sharing-devices', 'settings/sharing-devices/*', 'settings/trusted-recipients', 'settings/trusted-recipients/*',
         );

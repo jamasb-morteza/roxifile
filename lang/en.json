@@ -1322,5 +1322,15 @@
   "invitation_created": "Invitation created",
   "invitation_accepted": "Invitation accepted",
   "invitation_declined": "Invitation declined",
-  "invitation_revoked": "Invitation revoked"
+  "invitation_revoked": "Invitation revoked",
+  "Workspace notification": "Workspace notification",
+  "Workspace notifications": "Workspace notifications",
+  "You have new workspace activity. Sign in to view your notifications.": "You have new workspace activity. Sign in to view your notifications.",
+  "Open workspaces": "Open workspaces",
+  "Recent workspace activity. Open workspaces to view details you can access.": "Recent workspace activity. Open workspaces to view details you can access.",
+  "Mark all as read": "Mark all as read",
+  "Could not refresh notifications. Try again.": "Could not refresh notifications. Try again.",
+  "No workspace notifications yet.": "No workspace notifications yet.",
+  "Email me about workspace invitations": "Email me about workspace invitations",
+  "Email notifications are optional and require configured mail delivery. File and comment contents are never included.": "Email notifications are optional and require configured mail delivery. File and comment contents are never included."
 }

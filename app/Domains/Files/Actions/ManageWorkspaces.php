@@ -4,6 +4,7 @@ namespace App\Domains\Files\Actions;
 
 use App\Domains\Files\Data\CreateDirectoryData;
 use App\Domains\Files\Models\Directory;
+use App\Domains\Files\Services\WorkspaceNotifications;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Closure;
@@ -15,7 +16,7 @@ class ManageWorkspaces
 {
     public const ROLES = ['viewer', 'downloader', 'uploader', 'editor', 'manager', 'owner'];
 
-    public function __construct(private readonly CreateDirectory $directories) {}
+    public function __construct(private readonly CreateDirectory $directories, private readonly WorkspaceNotifications $notifications) {}
 
     public function permits(string $role, string $minimum): bool
     {
@@ -177,7 +178,7 @@ class ManageWorkspaces
                 'role' => $data['role'], 'state' => 'pending', 'expires_at' => now()->addDays(7),
                 'created_at' => now(), 'updated_at' => now(),
             ]);
-            $this->event($id, $actor->id, 'invitation_created');
+            $this->event($id, $actor->id, 'invitation_created', invitation: $invitation);
 
             return $invitation;
         });
@@ -231,7 +232,7 @@ class ManageWorkspaces
             DB::table('workspace_invitations')->where('id', $invitation)->update([
                 'state' => $decision === 'accept' ? 'accepted' : 'declined', 'responded_at' => now(), 'updated_at' => now(),
             ]);
-            $this->event($workspace->id, $actor->id, $decision === 'accept' ? 'invitation_accepted' : 'invitation_declined');
+            $this->event($workspace->id, $actor->id, $decision === 'accept' ? 'invitation_accepted' : 'invitation_declined', invitation: $invitation);
         }, 3);
     }
 
@@ -285,9 +286,10 @@ class ManageWorkspaces
         });
     }
 
-    public function event(int $id, int $actor, string $event, ?int $file = null, ?string $body = null): void
+    public function event(int $id, int $actor, string $event, ?int $file = null, ?string $body = null, ?int $invitation = null): void
     {
         DB::table('workspace_events')->insert(['workspace_id' => $id, 'actor_id' => $actor, 'event' => $event, 'file_id' => $file, 'body' => $body, 'created_at' => now()]);
+        $this->notifications->record($id, $actor, $event, $invitation);
     }
 
     public function comment(User $actor, int $id, string $body): void

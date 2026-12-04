@@ -36,3 +36,5 @@ Schedule::command('telegram:cleanup-accounts')->everyMinute()->onOneServer()->wi
 Schedule::command('horizon:snapshot')->everyFiveMinutes()->onOneServer()->withoutOverlapping();
 
 Schedule::command('files:cleanup-resumable-uploads')->everyFiveMinutes()->onOneServer()->withoutOverlapping();
+
+Schedule::command('workspaces:prune-notifications')->hourly()->onOneServer()->withoutOverlapping();

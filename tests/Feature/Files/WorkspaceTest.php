@@ -3,18 +3,27 @@
 namespace Tests\Feature\Files;
 
 use App\Domains\Files\Actions\EnsureStorageCapacity;
+use App\Domains\Files\Actions\ManageWorkspaces;
+use App\Domains\Files\Events\WorkspaceNotificationsChanged;
+use App\Domains\Files\Jobs\DeliverWorkspaceNotification;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Notifications\WorkspaceActivityMail;
+use App\Domains\Files\Services\WorkspaceNotifications;
 use App\Domains\Identity\Models\User;
+use App\Domains\Identity\Services\AuthenticationMail;
 use App\Domains\Telegram\Actions\SendTelegramUploadStream;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Inertia\Testing\AssertableInertia;
 use Tests\TestCase;
 
@@ -65,6 +74,115 @@ class WorkspaceTest extends TestCase
             'telegram_connection_id' => $this->connection->id, 'telegram_account_id' => $this->connection->telegram_account_id,
             'name' => 'report.pdf', 'mime_type' => 'application/pdf', 'size' => 7, ...$attributes,
         ]);
+    }
+
+    public function test_workspace_notification_retention_does_not_remove_other_notifications(): void
+    {
+        $recipient = $this->member('viewer');
+        $notice = app(WorkspaceNotifications::class)->query($recipient)->sole();
+        DB::table('notifications')->where('id', $notice->id)->update(['created_at' => now()->subDays(91)]);
+        $other = (string) Str::uuid();
+        DB::table('notifications')->insert([
+            'id' => $other, 'type' => 'unrelated', 'notifiable_type' => $recipient->getMorphClass(),
+            'notifiable_id' => $recipient->id, 'data' => '{}', 'created_at' => now()->subDays(100), 'updated_at' => now(),
+        ]);
+        $this->artisan('workspaces:prune-notifications')->assertSuccessful();
+        $this->assertDatabaseMissing('notifications', ['id' => $notice->id]);
+        $this->assertDatabaseHas('notifications', ['id' => $other]);
+        $this->assertSame(1, app(WorkspaceNotifications::class)->query($this->owner)->count());
+    }
+
+    public function test_workspace_notification_private_channel_signs_only_verified_owner(): void
+    {
+        config(['broadcasting.default' => 'reverb',
+            'broadcasting.connections.reverb.key' => 'fixture-key',
+            'broadcasting.connections.reverb.secret' => 'fixture-secret',
+            'broadcasting.connections.reverb.app_id' => 'fixture-app']);
+        require base_path('routes/channels.php');
+        $actor = User::factory()->create();
+        $other = User::factory()->create();
+        $payload = ['socket_id' => '123.456', 'channel_name' => 'private-workspace-notifications.'.$actor->id];
+        $this->actingAs($actor)->postJson('/broadcasting/auth', $payload)->assertOk()->assertJsonStructure(['auth']);
+        $this->actingAs($other)->postJson('/broadcasting/auth', $payload)->assertForbidden();
+        $unverified = User::factory()->unverified()->create();
+        $this->actingAs($unverified)->postJson('/broadcasting/auth', [...$payload, 'channel_name' => 'private-workspace-notifications.'.$unverified->id])->assertForbidden();
+    }
+
+    public function test_workspace_notification_inbox_is_account_scoped_and_contains_no_private_content(): void
+    {
+        $recipient = User::factory()->create();
+        $stranger = User::factory()->create();
+        $invite = $this->postJson($this->url('/members'), ['email' => $recipient->email, 'role' => 'viewer'])->assertAccepted()->json('id');
+        $this->getJson('/workspace-notifications')->assertExactJson(['notifications' => [], 'unread' => 0, 'email_enabled' => false]);
+        $this->actingAs($recipient);
+        $notice = $this->getJson('/workspace-notifications')->assertOk()->assertHeader('Cache-Control', 'no-store, private')
+            ->assertJsonPath('unread', 1)->assertJsonPath('email_enabled', false)->assertJsonPath('notifications.0.kind', 'invitation_created')
+            ->assertJsonMissingPath('notifications.0.workspace')->assertJsonMissingPath('notifications.0.invitation')->json('notifications.0.id');
+        $this->actingAs($stranger)->postJson('/workspace-notifications/'.$notice.'/read')->assertNotFound();
+        $this->postJson('/workspace-notifications/read-all')->assertNoContent();
+        $this->actingAs($recipient)->getJson('/workspace-notifications')->assertJsonPath('unread', 1);
+        $this->postJson('/workspace-notifications/'.$notice.'/read')->assertNoContent();
+        $this->postJson('/workspace-notifications/'.$notice.'/read')->assertNoContent();
+        $this->putJson('/workspace-notifications/preferences', ['email_enabled' => true])->assertNoContent();
+        $this->getJson('/workspace-notifications')->assertJsonPath('unread', 0)->assertJsonPath('email_enabled', true);
+        $this->postJson('/workspaces/invitations/'.$invite.'/respond', ['decision' => 'accept'])->assertNoContent();
+        $this->postJson('/workspaces/invitations/'.$invite.'/respond', ['decision' => 'accept'])->assertNoContent();
+        $this->actingAs($this->owner)->getJson('/workspace-notifications')->assertJsonCount(1, 'notifications')->assertJsonPath('notifications.0.kind', 'invitation_accepted')->assertJsonPath('email_enabled', false);
+        $file = $this->file();
+        $this->postJson($this->url('/files/'.$file->id.'/comments'), ['body' => 'PRIVATE COMMENT TEXT'])->assertCreated();
+        $this->actingAs($recipient)->getJson('/workspace-notifications')->assertJsonPath('unread', 1)->assertJsonCount(2, 'notifications')->assertDontSee('PRIVATE COMMENT TEXT');
+        $this->postJson('/workspace-notifications/read-all')->assertNoContent();
+        $this->getJson('/workspace-notifications')->assertJsonPath('unread', 0);
+        $this->actingAs(User::factory()->unverified()->create())->getJson('/workspace-notifications')->assertForbidden();
+        $this->putJson('/workspace-notifications/preferences', ['email_enabled' => true])->assertForbidden();
+    }
+
+    public function test_notification_delivery_rechecks_authorization_and_email_is_opt_in_and_once(): void
+    {
+        $recipient = User::factory()->create(['workspace_email_notifications' => false]);
+        $id = $this->postJson($this->url('/members'), ['email' => $recipient->email, 'role' => 'viewer'])->assertAccepted()->json('id');
+        $notices = app(WorkspaceNotifications::class);
+        $notice = $notices->query($recipient)->sole();
+        $job = new DeliverWorkspaceNotification($recipient->id, $notice->id);
+        Event::fake([WorkspaceNotificationsChanged::class]);
+        Notification::fake();
+        $mail = $this->mock(AuthenticationMail::class, function ($mock): void {
+            $mock->shouldReceive('available')->andReturn(true);
+            $mock->shouldReceive('send')->once()->andReturnUsing(fn ($callback) => $callback());
+        });
+        $job->handle($notices, $mail);
+        Notification::assertNothingSent();
+        Event::assertDispatched(WorkspaceNotificationsChanged::class, function ($event) use ($recipient): bool {
+            return $event->broadcastOn()[0]->name === 'private-workspace-notifications.'.$recipient->id && $event->broadcastWith() === ['refresh' => true];
+        });
+        $recipient->forceFill(['workspace_email_notifications' => true])->save();
+        $job->handle($notices, $mail);
+        $job->handle($notices, $mail);
+        Notification::assertSentToTimes($recipient, WorkspaceActivityMail::class, 1);
+        $this->assertNotNull($notice->fresh()->email_attempted_at);
+        $this->deleteJson($this->url('/invitations/'.$id))->assertNoContent();
+        $this->assertFalse($notices->eligible($recipient->fresh(), $notice->data));
+        $job->handle($notices, $mail);
+        Notification::assertSentToTimes($recipient, WorkspaceActivityMail::class, 1);
+        Event::assertDispatchedTimes(WorkspaceNotificationsChanged::class, 3);
+    }
+
+    public function test_notification_and_workspace_event_rollback_together(): void
+    {
+        $recipient = $this->member('viewer');
+        $before = DB::table('notifications')->count();
+        $events = DB::table('workspace_events')->count();
+        try {
+            DB::transaction(function (): void {
+                app(ManageWorkspaces::class)->comment($this->owner, $this->workspace, 'rolled back');
+                throw new \RuntimeException('rollback fixture');
+            });
+        } catch (\RuntimeException $error) {
+            $this->assertSame('rollback fixture', $error->getMessage());
+        }
+        $this->assertSame($before, DB::table('notifications')->count());
+        $this->assertSame($events, DB::table('workspace_events')->count());
+        $this->assertSame(1, app(WorkspaceNotifications::class)->query($recipient)->count());
     }
 
     public function test_invitation_requires_recipient_acceptance_and_replay_cannot_restore_revoked_membership(): void

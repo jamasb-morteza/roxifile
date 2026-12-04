@@ -75,6 +75,7 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
             'is_super_admin' => 'boolean',
+            'workspace_email_notifications' => 'boolean',
             'connection_limit' => 'integer',
             'personal_telegram_account_limit' => 'integer',
             'two_factor_confirmed_at' => 'datetime',
