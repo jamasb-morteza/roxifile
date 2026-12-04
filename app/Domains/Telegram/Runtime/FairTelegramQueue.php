@@ -215,6 +215,7 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
         $this->selected++;
         $this->lastWait = $chosen['created'] > 0 ? max(0, now()->timestamp - $chosen['created']) : 0;
         $this->maxWait = max($this->maxWait, $this->lastWait);
+        app(TransferMeasurement::class)->selected($chosen['created'] > 0 ? $this->lastWait : null, (int) json_decode($result[1], true)['attempts'] > 1);
 
         $this->urgentBurst = $chosen['urgent'] ? min(2, $this->urgentBurst + 1) : 0;
         if ($queue instanceof \Laravel\Horizon\RedisQueue) {

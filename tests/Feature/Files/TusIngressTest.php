@@ -31,6 +31,7 @@ use App\Domains\Telegram\Runtime\PersonalSessionFence;
 use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RuntimeNotAvailable;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use App\Domains\Telegram\Runtime\TransferMeasurement;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use danog\MadelineProto\FileRedirect;
@@ -1303,6 +1304,7 @@ class TusIngressTest extends TestCase
         $this->assertSame('upload.saveFilePart', $calls[1]['method']);
         $this->assertSame('parts_ready', $record->fresh()->telegram_state);
         $this->assertSame($part + 17, $record->fresh()->telegram_acked_bytes);
+        $this->assertSame($part + 17, app(TransferMeasurement::class)->snapshot()['bytes']['upload']);
         $this->assertDatabaseCount('files', 0);
         $this->assertDatabaseCount('file_operations', 0);
         $this->assertFileExists($this->spoolPath($record).'/payload');

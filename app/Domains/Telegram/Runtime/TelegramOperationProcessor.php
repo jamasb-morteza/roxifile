@@ -197,12 +197,16 @@ class TelegramOperationProcessor
                 ? $this->uploadStreams->consume($operation->id)
                 : $this->localUploadContent($tempPath, $file->size);
 
+            $measuredBytes = 0;
             try {
                 $result = $driver->upload(
                     $operation,
                     $file,
                     $content,
-                    function (int $bytes, int $total) use ($operation): void {
+                    function (int $bytes, int $total) use ($operation, $file, &$measuredBytes): void {
+                        $observed = max($measuredBytes, min($file->size, max(0, $bytes)));
+                        app(TransferMeasurement::class)->bytes('upload', $observed - $measuredBytes);
+                        $measuredBytes = $observed;
                         $progress = $total > 0 ? (int) floor($bytes / $total * 100) : 0;
 
                         $snapshot = $this->lease->mutate($operation->id, function (FileOperation $current) use ($progress): void {
@@ -214,6 +218,9 @@ class TelegramOperationProcessor
                         broadcast(new FileUploadProgress($snapshot));
                     },
                 );
+                // Some transports report only intermediate progress. A
+                // successful result establishes the remaining payload bytes.
+                app(TransferMeasurement::class)->bytes('upload', max(0, $file->size - $measuredBytes));
             } finally {
                 $content->close();
                 $this->uploadStreams->finish($operation->id);
@@ -296,6 +303,7 @@ class TelegramOperationProcessor
             $absolute = Storage::disk('local')->path($destination);
             $baseline = $this->downloadIntegrity->manifest($file);
             $manifest = $this->downloadIntegrity->assertValid($file, $absolute, $baseline);
+            app(TransferMeasurement::class)->bytes('download', $file->size);
             $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($destination, $manifest, $baseline): void {
                 if (! empty($current->metadata['cancel_requested_at'])) {
                     throw new \DomainException('Transfer cancellation requested.');

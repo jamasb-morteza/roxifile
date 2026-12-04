@@ -20,6 +20,7 @@ use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamBridge;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamServer;
+use App\Domains\Telegram\Runtime\TransferMeasurement;
 use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use App\Domains\Telegram\Services\AmpTelegramHttpHandler;
 use App\Domains\Telegram\Services\WorkerTelegramDownloadStreamTransport;
@@ -51,6 +52,7 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(PersonalTelegramRuntimeManager::class);
         $this->app->singleton(WorkerTransferScheduler::class);
         $this->app->singleton(FairTelegramQueue::class);
+        $this->app->singleton(TransferMeasurement::class);
         $this->app->singleton(TelegramUploadStreamBridge::class);
         $this->app->singleton(TelegramUploadStreamServer::class);
 

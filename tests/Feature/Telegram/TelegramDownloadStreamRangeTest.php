@@ -13,6 +13,7 @@ use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Drivers\RoxiTelegramStorageDriver;
 use App\Domains\Telegram\Runtime\TelegramDownloadStreamRequestHandler;
 use App\Domains\Telegram\Runtime\TelegramDownloadStreamToken;
+use App\Domains\Telegram\Runtime\TransferMeasurement;
 use App\Domains\Telegram\StorageManager;
 use GuzzleHttp\Psr7\Uri;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -189,6 +190,7 @@ class TelegramDownloadStreamRangeTest extends TestCase
         $this->assertSame('bb', $response->getBody()->read());
         $this->assertSame('ta', $response->getBody()->read());
         $this->assertNull($response->getBody()->read());
+        $this->assertSame($block + 4, app(TransferMeasurement::class)->snapshot()['bytes']['download']);
     }
 
     #[DataProvider('badStreamBodies')]

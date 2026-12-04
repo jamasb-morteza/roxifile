@@ -63,6 +63,7 @@ final class VerifiedDownloadStream
                         }
                         $from = max($start, $offset);
                         $to = min($end, $offset + $length - 1);
+                        app(TransferMeasurement::class)->bytes('download', $length);
                         yield substr($block, $from - $offset, $to - $from + 1);
                     }
                 } finally {

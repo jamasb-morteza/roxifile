@@ -17,6 +17,7 @@ use App\Domains\Telegram\Runtime\FairTelegramQueue;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
 use App\Domains\Telegram\Runtime\TelegramUploadStreamBridge;
+use App\Domains\Telegram\Runtime\TransferMeasurement;
 use App\Domains\Telegram\Runtime\WorkerHealth;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
@@ -345,6 +346,9 @@ class ProcessConcurrencyTest extends TestCase
         $this->assertSame(2, $selected['job']->attempts());
         $selected['job']->delete();
         $this->assertSame(0, $queue->size($this->queueName));
+        $measurement = app(TransferMeasurement::class)->snapshot();
+        $this->assertSame(2, $measurement['retry_deliveries']);
+        $this->assertSame(5, $measurement['selected_age_count']);
     }
 
     public function test_fair_redis_live_bridge_priority_is_bounded_and_other_tenants_receive_a_turn(): void

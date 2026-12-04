@@ -38,3 +38,6 @@ Schedule::command('horizon:snapshot')->everyFiveMinutes()->onOneServer()->withou
 Schedule::command('files:cleanup-resumable-uploads')->everyFiveMinutes()->onOneServer()->withoutOverlapping();
 
 Schedule::command('workspaces:prune-notifications')->hourly()->onOneServer()->withoutOverlapping();
+
+Schedule::command('telegram:transfer-metrics')->everyMinute()->onOneServer()->withoutOverlapping();
+Schedule::command('telegram:transfer-metrics --prune')->hourly()->onOneServer()->withoutOverlapping();

@@ -11,6 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import CardInfoPopover from '@/components/CardInfoPopover.vue';
 import TransferMonitor, { type TransferMonitorSnapshot } from '@/components/TransferMonitor.vue';
+import TransferMetricsHistory from '@/components/TransferMetricsHistory.vue';
 import RoxiSystemConnection from '@/components/RoxiSystemConnection.vue';
 import InputError from '@/components/InputError.vue';
 import * as routes from '@/routes/settings/connections';
@@ -253,6 +254,7 @@ function remove(): void {
             </RoxiSystemConnection>
         </div>
         <TransferMonitor :snapshot="health?.transfer_monitor ?? null" :running="health?.running ?? false" :unavailable="healthError" />
+        <TransferMetricsHistory />
         <Card class="gap-3 py-3">
             <CardHeader class="px-4">
                 <div class="flex flex-wrap items-center justify-between gap-2">

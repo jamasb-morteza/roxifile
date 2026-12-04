@@ -13,6 +13,7 @@ use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramOperationProcessor;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use App\Domains\Telegram\Runtime\TransferMeasurement;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
@@ -83,6 +84,9 @@ class RoxiStorageRoundtripTest extends TestCase
         $this->postJson('/files/'.$file->id.'/prepare-download')->assertAccepted();
         $download = $this->get('/files/'.$file->id.'/download')->assertOk();
         $this->assertSame($bytes, $download->streamedContent());
+        $measurement = app(TransferMeasurement::class)->snapshot();
+        $this->assertSame(strlen($bytes), $measurement['bytes']['upload']);
+        $this->assertSame(strlen($bytes), $measurement['bytes']['download']);
     }
 
     #[TestWith([3])]

@@ -47,6 +47,7 @@ final class WorkerTransferTelemetry
             'observed_at' => now()->toIso8601String(),
             ...$this->scheduler->snapshot(),
             'queue_depth' => $queueDepth,
+            'measurement' => app(TransferMeasurement::class)->snapshot(),
             'fairness' => $fairness,
         ];
     }

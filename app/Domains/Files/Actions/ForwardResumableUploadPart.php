@@ -29,6 +29,7 @@ use App\Domains\Telegram\Runtime\NativeIpcRecoveryRequired;
 use App\Domains\Telegram\Runtime\PartTiming;
 use App\Domains\Telegram\Runtime\PersonalSessionActivity;
 use App\Domains\Telegram\Runtime\PersonalSessionBusy;
+use App\Domains\Telegram\Runtime\TransferMeasurement;
 use danog\DialogId\DialogId;
 use danog\MadelineProto\FileRedirect;
 use danog\MadelineProto\RPCErrorException;
@@ -223,7 +224,7 @@ final class ForwardResumableUploadPart
                 throw new RuntimeException('Telegram part temporarily unavailable.');
             }
             $deadline->throwIfRequested();
-            $timing->measure('ack_checkpoint', fn () => $this->withOwned($claim, function (ResumableUpload $upload): void {
+            $ackBytes = $timing->measure('ack_checkpoint', fn () => $this->withOwned($claim, function (ResumableUpload $upload): int {
                 $offset = $upload->telegram_acked_bytes;
                 $length = min(PipelinedUploadSpool::PART_BYTES, $upload->length - $offset);
                 $digest = $upload->telegram_pending_digest;
@@ -238,7 +239,10 @@ final class ForwardResumableUploadPart
                     'telegram_state' => $next === $upload->length ? 'parts_ready' : 'waiting',
                     'telegram_pending_digest' => null, 'telegram_attempts' => 0, 'telegram_error' => null,
                     'telegram_available_at' => null, 'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
+
+                return $length;
             }));
+            app(TransferMeasurement::class)->bytes('upload', $ackBytes);
             $successful = true;
         } catch (Throwable $error) {
             if (! $this->drainIpcBeforeRelease($claim)) {
@@ -340,6 +344,7 @@ final class ForwardResumableUploadPart
                     $deadline->throwIfRequested();
                     $this->withOwned($claim, fn (ResumableUpload $upload) => $this->ledger->acknowledge($upload, $request));
                     $ackBytes += strlen($request['args']['bytes']);
+                    app(TransferMeasurement::class)->bytes('upload', strlen($request['args']['bytes']));
                 });
             }
             // Never use fail-fast await: retain ownership until every

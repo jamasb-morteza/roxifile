@@ -510,7 +510,43 @@ backpressure counters. A queue depth of null means unavailable, not zero.
 Job age includes retries; fairness is a bounded selection sample (up to
 128 candidates, eight oldest visible owners), suppressed after 45s. A
 sampled age of at least two minutes is a risk signal, not proof of starvation.
-Counters reset on restart; there is no historical series or external alert.
+Counters reset on restart; history is retained independently of the worker.
+
+### Transfer metrics history and alerts
+
+Apply `2026_12_04_090000_create_telegram_transfer_metrics` after the two
+previous scheduler migrations, build frontend assets and restart the worker
+and web runtime gracefully. Ensure `php artisan schedule:work` (or a cron
+invoking `schedule:run`) is active; a stopped scheduler cannot detect its
+own outage. The minute command is idempotent and skips if its migration
+is missing. Manual sample/prune commands:
+
+```bash
+php artisan telegram:transfer-metrics
+php artisan telegram:transfer-metrics --prune
+```
+
+The history endpoint requires Super Admin and recent password confirmation.
+Use 1-hour or 6-hour charts. A minute has at most one row; default retention
+is 7 days (~10,080 rows), configured by `TELEGRAM_METRICS_RETENTION_DAYS`
+(clamped 1–30). Hourly pruning deletes at most 2,000 expired rows.
+No owner IDs, session data or queue command payloads enter history.
+
+Rates derive from measured upload callbacks and successful completion,
+committed TUS ACKs, verified prepared downloads and aligned direct-download
+blocks. They are interval payload averages, not network throughput; retries
+may repeat bytes and prepared completion can be bursty. Music and shared-copy
+source downloads are excluded. Gaps or changed worker identity yield null
+rates. P50/P95/P99 are upper bounds of a fixed histogram of selected Redis
+job age since original creation, including delayed retries, since worker
+start; unknown/overflow returns null. Not exact ready-list waiting time.
+
+Three adjacent positive minute samples open an alert: offline, >=85%
+utilization with ready backlog, sampled possible starvation, or >=5 Redis
+retry deliveries/min. Missing metrics are unknown, not recovery. Open/clear
+transitions go to Laravel logs; the dashboard shows current evaluated alerts.
+No email/webhook delivery, distributed aggregation or scheduler self-watchdog.
+Monitor the scheduler service separately if external availability matters.
 
 TUS selects the least recently dispatched owner before the oldest file
 turn, using the indexed `telegram_dispatch_order` column. Apply migration
