@@ -32,6 +32,11 @@ final class PersonalSessionFence
         return false;
     }
 
+    public function isOwned(): bool
+    {
+        return is_resource($this->owner);
+    }
+
     public function begin(): void
     {
         if ($this->owner === null) {

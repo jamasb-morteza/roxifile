@@ -620,6 +620,36 @@ procedures and preserve generation fences; automatic MTProto failover is
 not enabled. Live fault injection, per-DC admission, source queue preflight,
 music route feedback, polling failover and distributed health remain open.
 
+### Experimental Personal MTProto session handoff
+
+`ROXI_TUS_PERSONAL_PROXY_HANDOFF_ENABLED=false` is the default. Do not
+enable on the main worker until isolated two-approved-proxy live QA passes.
+With the flag and Adaptive enabled, the existing explicit named primary
+profile's fallback is also authorized for Personal temporary-part transfers.
+Only an already-owned, idle fenced session may initiate switching; mixed
+account routes, direct fallback, outstanding native futures, music activity,
+uncertain legacy calls, account cooldown and unresolved TUS publication
+prevent it. Publication cannot initiate a switch. Failback is considered on
+a later temporary part; a healthy fallback generation is not interrupted.
+A 30-second local reconnect/handoff cooldown applies.
+
+The worker detaches the old vendor client, waits for its destructor,
+verifies the old session and route through shutdown-only IPC, confirms
+vendor lock release, starts the same session using the approved config,
+and checks cached route/identity, live self and authorized DC before
+payload. A failed verification leaves a dirty fence and quarantines the
+session. Route changes start a new Telegram generation and preserve
+ingress offset and original digests; previously ACKed Telegram parts may
+need replay. Do not manually clear fences or replay uncertain publication.
+On cold worker restart, a live prior IPC is not attached with new settings
+(the vendor constructor queues an update). Use existing verified dirty
+recovery if eligible, or operator-confirmed graceful daemon shutdown.
+Disabling the feature while a fallback session is still running may also
+require controlled shutdown before returning to the primary. No automatic
+central Roxi/Invite change, cold orphan alternate adoption, or guarantee
+of availability for an unresolved channel. No changes were made to live
+proxy settings or DC policy during candidate validation.
+
 TUS selects the least recently dispatched owner before the oldest file
 turn, using the indexed `telegram_dispatch_order` column. Apply migration
 `2026_12_04_070000_add_resumable_tenant_dispatch_order` before starting the

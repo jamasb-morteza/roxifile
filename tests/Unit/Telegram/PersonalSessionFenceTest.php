@@ -110,6 +110,64 @@ final class PersonalSessionFenceTest extends TestCase
         }
     }
 
+    public function test_proxy_handoff_requires_already_owned_idle_fence_and_blocks_new_activity(): void
+    {
+        $session = $this->session();
+        $activity = new PersonalSessionActivity(new PersonalSessionFence($session));
+        $this->assertFalse($activity->handoffIfIdle(fn () => $this->fail('Unowned session changed.')));
+        $first = $activity->enter();
+        $native = $activity->retainNativeCall();
+        $first();
+        $this->assertFalse($activity->handoffIfIdle(fn () => $this->fail('Outstanding future ignored.')));
+        $native();
+        [$daemon, $pipes] = $this->daemon($session);
+        $this->assertTrue($activity->handoffIfIdle(function () use ($session, $activity, $daemon, $pipes): void {
+            $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
+            $this->assertBusy(new PersonalSessionFence($session));
+            try {
+                $activity->enter();
+                $this->fail('Another operation entered during handoff.');
+            } catch (PersonalSessionBusy) {
+                $this->assertTrue(true);
+            }
+            $this->assertFalse(PersonalSessionFence::daemonStopped($session));
+            $this->stop($daemon, $pipes);
+            $this->assertTrue(PersonalSessionFence::daemonStopped($session));
+        }));
+        $this->assertSame("clean\n", file_get_contents($session.'.roxi-activity'));
+        $this->assertFalse($activity->handoffIfIdle(fn () => $this->fail('Handoff cooldown ignored.')));
+        $activity->enter()();
+    }
+
+    public function test_uncertain_handoff_keeps_dirty_marker_and_quarantines_only_that_session(): void
+    {
+        $session = $this->session();
+        $activity = new PersonalSessionActivity(new PersonalSessionFence($session));
+        $activity->enter()();
+        try {
+            $activity->handoffIfIdle(static fn () => throw new RuntimeException('Fixture identity mismatch.'));
+            $this->fail('Handoff failure swallowed.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('Fixture identity mismatch.', $error->getMessage());
+        }
+        $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
+        $this->assertFalse($activity->handoffIfIdle(fn () => $this->fail('Second unsafe handoff.')));
+        (new PersonalSessionActivity(new PersonalSessionFence($this->session('unaffected'))))->enter()();
+        $this->expectException(RuntimeNotAvailable::class);
+        $activity->enter();
+    }
+
+    public function test_unknown_legacy_outcome_inhibits_handoff_even_with_no_active_futures(): void
+    {
+        $session = $this->session();
+        $activity = new PersonalSessionActivity(new PersonalSessionFence($session));
+        $release = $activity->enter();
+        $activity->inhibitReconnect();
+        $release();
+        $this->assertFalse($activity->handoffIfIdle(fn () => $this->fail('Unknown publication outcome ignored.')));
+        $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
+    }
+
     public function test_worker_sigkill_retains_uncertain_marker_until_old_daemon_releases_its_lock(): void
     {
         $session = $this->session();

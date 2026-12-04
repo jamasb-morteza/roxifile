@@ -133,8 +133,11 @@ final class ForwardResumableUploadPart
                 if ($candidate === null) {
                     break;
                 }
+                $repairCandidate = $candidate->telegram_state === 'parts_ready' && $candidate->publication_started_at === null
+                    && ($candidate->telegram_started_at?->lte($cutoff) || $candidate->telegram_recovery_reason !== null);
+                $temporary = ! ($publicationEnabled && ! $repairCandidate && in_array($candidate->telegram_state, ['parts_ready', 'finalizing', 'reconciling'], true));
                 $scope = app(AdaptiveWorkerCapacity::class)->adaptive()
-                    ? $routeHealth->scope(TelegramConnection::query()->find($candidate->telegram_connection_id)) : null;
+                    ? $routeHealth->personalAdmissionScope(TelegramConnection::query()->find($candidate->telegram_connection_id), $temporary) : null;
                 if ($routeHealth->allows($scope)) {
                     $upload = $candidate;
                     break;
@@ -287,6 +290,9 @@ final class ForwardResumableUploadPart
                     : ($error instanceof RuntimeException && $error->getMessage() === 'Telegram part attempt budget exhausted.'
                         ? new RetryDecision(retryable: false, delaySeconds: null, kind: 'attempts_exhausted')
                         : ErrorClassifier::classify($error)));
+            if (isset($connection) && $connection->method === TelegramMethod::Personal && app(TransferRouteHealth::class)->personalHandoffEnabled()) {
+                $scope = app(TransferRouteHealth::class)->scope($connection);
+            }
             $this->recordTransportFailure($claim, $error, $decision->kind, $scope);
             DB::transaction(function () use ($claim, $decision, $recovery, $redirect, $error): void {
                 $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
@@ -320,6 +326,9 @@ final class ForwardResumableUploadPart
             });
         } finally {
             if ($successful) {
+                if (isset($connection) && $connection->method === TelegramMethod::Personal && app(TransferRouteHealth::class)->personalHandoffEnabled()) {
+                    $scope = app(TransferRouteHealth::class)->scope($connection);
+                }
                 app(TransferRouteHealth::class)->success($scope);
             }
             $timing->report('coordinator', $successful);

@@ -6,6 +6,8 @@ return [
     'publication_enabled' => (bool) env('ROXI_TUS_PUBLICATION_ENABLED', false),
     'auto_reconnect_enabled' => (bool) env('ROXI_TUS_AUTO_RECONNECT_ENABLED', false),
     'auto_dirty_recovery_enabled' => (bool) env('ROXI_TUS_AUTO_DIRTY_RECOVERY_ENABLED', false),
+    // Experimental: only already-owned, drained personal IPC sessions.
+    'personal_proxy_handoff_enabled' => (bool) env('ROXI_TUS_PERSONAL_PROXY_HANDOFF_ENABLED', false),
     // Worker recycle is separately opt-in and requires dirty-session recovery.
     'auto_stuck_recovery_enabled' => (bool) env('ROXI_TUS_AUTO_STUCK_RECOVERY_ENABLED', false),
     'ipc_drain_max_seconds' => (int) env('ROXI_TUS_IPC_DRAIN_MAX_SECONDS', 60),

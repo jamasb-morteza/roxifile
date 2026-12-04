@@ -2,7 +2,9 @@
 
 namespace App\Domains\Telegram\Runtime;
 
+use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Telegram\Enums\TelegramMethod;
+use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Models\TelegramWorkerSettings;
@@ -146,6 +148,106 @@ final class TransferRouteHealth
         return ['proxy' => $alternate, 'scope' => $alternateScope, 'fallback' => true];
     }
 
+    public function personalHandoffEnabled(): bool
+    {
+        return (bool) config('resumable-upload.personal_proxy_handoff_enabled')
+            && app(AdaptiveWorkerCapacity::class)->adaptive();
+    }
+
+    /** Keep the existing personal scope fingerprint for compatibility. */
+    private function personalScope(TelegramAccount $account, ?array $proxy): array
+    {
+        return ['route' => hash_hmac('sha256', serialize(['personal', ['account' => $account->id, 'configured' => $proxy]]), (string) config('app.key')),
+            'transport' => 'personal', 'account' => (int) $account->id];
+    }
+
+    /**
+     * The fallback is authorized by the explicit primary profile and the
+     * separate experimental worker flag. A legacy/mixed account is ineligible.
+     * Only a temporary part may request a handoff; publication keeps the
+     * already selected route. Never switch merely because a primary recovered
+     * while a healthy temporary generation is still in progress.
+     *
+     * @return array{proxy:?array,scope:array,handoff:bool}
+     */
+    public function personalSelection(TelegramAccount $account, ?array $known, bool $temporary): array
+    {
+        $primary = app(TelegramProxyResolver::class)->forAccount($account);
+        $selection = ['proxy' => $primary, 'scope' => $this->personalScope($account, $primary), 'handoff' => false];
+        if (! $this->personalHandoffEnabled() || $known === null || $known['proxy'] === null || $primary === null) {
+            return $selection;
+        }
+        $choices = $account->connections()->distinct()->get(['telegram_proxy_id', 'proxy_bypass']);
+        if ($choices->count() !== 1 || $choices->first()->proxy_bypass) {
+            return $selection;
+        }
+        $id = $choices->first()->telegram_proxy_id ?? TelegramWorkerSettings::query()->whereKey(1)->value('telegram_proxy_id');
+        $profile = $id === null ? null : TelegramProxy::query()->find($id);
+        if ($profile === null || $profile->proxyConfig() !== $primary) {
+            return $selection;
+        }
+        $fallback = $profile->fallback_proxy_id === null ? null : TelegramProxy::query()->find($profile->fallback_proxy_id);
+        $alternate = $fallback?->proxyConfig();
+        if ($alternate === $primary) {
+            $alternate = null;
+        }
+        $current = $known['proxy'];
+        $active = ['proxy' => $current, 'scope' => $this->personalScope($account, $current), 'handoff' => false];
+        $approved = $current === $primary || ($alternate !== null && $current === $alternate);
+        // No route change in publication or other legacy operations. A
+        // revoked fallback will instead hit the existing mismatch fence.
+        if (! $temporary) {
+            return $approved ? $active : $selection;
+        }
+        if (ResumableUpload::query()->where('telegram_account_id', $account->id)
+            ->whereNotNull('publication_started_at')->whereNull('publication_file_id')->exists()) {
+            return $approved ? $active : $selection;
+        }
+        // Account cooldown must never be evaded by route choice.
+        $this->restore();
+        if (($this->accounts[$this->accountKey((int) $account->id)]['until'] ?? 0) > now()->timestamp) {
+            return $approved ? $active : $selection;
+        }
+        if (! $approved) {
+            // Explicit operator change to a named primary, not an arbitrary
+            // alternate. The old route must still be verified before stop.
+            return [...$selection, 'handoff' => $this->allows($selection['scope'])];
+        }
+        if ($current === $primary) {
+            if ($this->allows($selection['scope']) || $alternate === null) {
+                return $selection;
+            }
+            $alternateScope = $this->personalScope($account, $alternate);
+
+            return $this->allows($alternateScope) ? ['proxy' => $alternate, 'scope' => $alternateScope, 'handoff' => true] : $selection;
+        }
+        $busyGeneration = ResumableUpload::query()->where('telegram_account_id', $account->id)
+            ->whereIn('state', ['receiving', 'received'])->whereNotNull('telegram_file_id')
+            ->whereIn('telegram_state', ['waiting', 'forwarding', 'retrying', 'parts_ready', 'finalizing', 'reconciling'])->exists();
+        if ($this->allows($selection['scope']) && (! $busyGeneration || ! $this->allows($active['scope']))) {
+            return [...$selection, 'handoff' => true];
+        }
+
+        return $active;
+    }
+
+    public function personalAdmissionScope(?TelegramConnection $connection, bool $temporary): ?array
+    {
+        if ($connection?->method !== TelegramMethod::Personal || ! $this->personalHandoffEnabled()) {
+            return $this->scope($connection);
+        }
+        try {
+            $account = $connection->account;
+            if ($account === null) {
+                return null;
+            }
+
+            return $this->personalSelection($account, app(PersonalTelegramRuntimeManager::class)->knownProxy($account), $temporary)['scope'];
+        } catch (Throwable) {
+            return $this->scope($connection);
+        }
+    }
+
     public function admissionScope(?TelegramConnection $connection): ?array
     {
         try {
@@ -208,7 +310,8 @@ final class TransferRouteHealth
                 // Personal IPC may be fenced or retain a previous applied
                 // route. Keep its failure domain account-local rather than
                 // falsely opening another account's configured proxy.
-                $proxy = ['account' => $connection->telegram_account_id, 'configured' => $resolver->forAccount($connection->account)];
+                $known = $this->personalHandoffEnabled() ? app(PersonalTelegramRuntimeManager::class)->knownProxy($connection->account) : null;
+                $proxy = ['account' => $connection->telegram_account_id, 'configured' => $known === null ? $resolver->forAccount($connection->account) : $known['proxy']];
             } else {
                 $proxy = $resolver->forConnection($connection);
             }
@@ -354,6 +457,30 @@ final class TransferRouteHealth
         }
     }
 
+    public function matchesPersonalProxy(Connection $settings, ?array $configured): bool
+    {
+        $expected = $configured === null ? [] : [
+            ($configured['type'] === 'socks5' ? SocksProxy::class : HttpProxy::class) => [[
+                'address' => $configured['host'], 'port' => $configured['port'],
+                ...array_intersect_key($configured, array_flip(['username', 'password'])),
+            ]],
+        ];
+
+        return $settings->getProxies() == $expected && ($configured === null || ! $settings->getRetry());
+    }
+
+    /** Refuse a stale daemon in the opt-in path before any payload/publication RPC. */
+    public function assertPersonalRoute(TelegramConnection $connection, Connection $settings): void
+    {
+        if (! $this->personalHandoffEnabled()) {
+            return;
+        }
+        $known = app(PersonalTelegramRuntimeManager::class)->knownProxy($connection->account);
+        if ($known === null || ! $this->matchesPersonalProxy($settings, $known['proxy'])) {
+            throw new PersonalSessionBusy;
+        }
+    }
+
     /** Advisory settings returned by the authenticated IPC session, not a
      * guarantee about its currently connected sockets. No extra IPC calls.
      */
@@ -368,17 +495,12 @@ final class TransferRouteHealth
                 return;
             }
             $configured = app(TelegramProxyResolver::class)->forAccount($connection->account);
-            $expected = $configured === null ? [] : [
-                ($configured['type'] === 'socks5' ? SocksProxy::class : HttpProxy::class) => [[
-                    'address' => $configured['host'], 'port' => $configured['port'],
-                    ...array_intersect_key($configured, array_flip(['username', 'password'])),
-                ]],
-            ];
+
             $actual = $settings->getProxies();
             $this->rememberObservation($scope['route'], [
                 'route' => substr($scope['route'], 0, 12),
                 'applied' => substr(hash_hmac('sha256', serialize($actual), (string) config('app.key')), 0, 12),
-                'matches_config' => $actual == $expected && ($configured === null || ! $settings->getRetry()),
+                'matches_config' => $this->matchesPersonalProxy($settings, $configured),
                 'at' => now()->timestamp,
             ]);
         } catch (Throwable) {

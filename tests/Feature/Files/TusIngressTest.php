@@ -24,12 +24,14 @@ use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\NativeIpcRecoveryRequired;
 use App\Domains\Telegram\Runtime\PersonalSessionActivity;
 use App\Domains\Telegram\Runtime\PersonalSessionBusy;
 use App\Domains\Telegram\Runtime\PersonalSessionFence;
+use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\RoxiEventHandler;
 use App\Domains\Telegram\Runtime\RuntimeNotAvailable;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
@@ -1311,6 +1313,41 @@ class TusIngressTest extends TestCase
         $this->assertDatabaseCount('files', 0);
         $this->assertDatabaseCount('file_operations', 0);
         $this->assertFileExists($this->spoolPath($record).'/payload');
+    }
+
+    public function test_tus_personal_approved_fallback_allows_claim_without_resetting_ingress(): void
+    {
+        $this->enableForwarding();
+        $this->freezeTime();
+        config(['resumable-upload.personal_proxy_handoff_enabled' => true]);
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $primary = TelegramProxy::factory()->create(['host' => 'primary.test']);
+        $fallback = TelegramProxy::factory()->create(['host' => 'fallback.test']);
+        $primary->update(['fallback_proxy_id' => $fallback->id]);
+        $personal = TelegramConnection::factory()->connected()->create([
+            'method' => TelegramMethod::Personal, 'telegram_proxy_id' => $primary->id,
+        ]);
+        $record = ResumableUpload::factory()->create([
+            'telegram_connection_id' => $personal->id, 'length' => 8, 'offset' => 8, 'state' => 'received',
+        ]);
+        $manager = $this->mock(PersonalTelegramRuntimeManager::class);
+        $manager->shouldReceive('knownProxy')->with(\Mockery::on(fn ($account) => $account->is($personal->account)))
+            ->andReturn(['proxy' => $primary->proxyConfig()]);
+        $health = app(TransferRouteHealth::class);
+        $scope = $health->personalSelection($personal->account, ['proxy' => $primary->proxyConfig()], true)['scope'];
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+        $health->failure($scope, 'flood_wait', 5);
+        $action = app(ForwardResumableUploadPart::class);
+        $this->assertNull($action->claim());
+        $this->assertSame(0, $record->fresh()->telegram_attempts);
+        $this->travel(5)->seconds();
+        $claim = $action->claim();
+        $this->assertSame($record->id, $claim['id']);
+        $this->assertSame(8, $record->fresh()->offset);
+        $this->assertSame(0, $record->fresh()->telegram_acked_bytes);
+        $this->assertSame(1, $record->fresh()->telegram_attempts);
     }
 
     public function test_tus_route_circuit_skips_blocked_account_and_claims_healthy_account_without_extra_attempts(): void

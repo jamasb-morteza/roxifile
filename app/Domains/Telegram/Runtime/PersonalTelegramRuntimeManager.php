@@ -70,7 +70,9 @@ class PersonalTelegramRuntimeManager
             throw new RuntimeNotAvailable('Personal part runtime not available.');
         }
 
-        return $this->sessions->partOperation($this->configuredSessionName($account), $operation, $expectedSelf, $deadline, $allowTemporaryReconnect);
+        $name = $this->configuredSessionName($account, $allowTemporaryReconnect && $expectedSelf !== null && $expectedSelf > 0 && $deadline !== null, true);
+
+        return $this->sessions->partOperation($name, $operation, $expectedSelf, $deadline, $allowTemporaryReconnect);
     }
 
     public function musicOperation(TelegramAccount $account, callable $operation): mixed
@@ -97,11 +99,24 @@ class PersonalTelegramRuntimeManager
         $this->sessions->verify($this->configuredSessionName($account));
     }
 
-    private function configuredSessionName(TelegramAccount $account): string
+    public function knownProxy(TelegramAccount $account): ?array
+    {
+        return $this->sessions instanceof MadelineProtoPersonalTelegramSessionClient
+            ? $this->sessions->knownProxy($this->sessionNameFor($account)) : null;
+    }
+
+    private function configuredSessionName(TelegramAccount $account, bool $temporary = false, bool $part = false): string
     {
         $name = $this->sessionNameFor($account);
         if ($this->sessions instanceof MadelineProtoPersonalTelegramSessionClient) {
-            $this->sessions->configureProxy($name, app(TelegramProxyResolver::class)->forAccount($account));
+            $health = app(TransferRouteHealth::class);
+            $selection = $health->personalHandoffEnabled()
+                ? $health->personalSelection($account, $this->sessions->knownProxy($name), $temporary)
+                : ['proxy' => app(TelegramProxyResolver::class)->forAccount($account), 'handoff' => false];
+            if ($part && isset($selection['scope']) && ! $health->allows($selection['scope'])) {
+                throw new PersonalSessionBusy;
+            }
+            $this->sessions->configureProxy($name, $selection['proxy'], $selection['handoff']);
         }
 
         return $name;

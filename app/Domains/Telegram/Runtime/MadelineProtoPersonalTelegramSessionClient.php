@@ -24,6 +24,58 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
     /** @var array<string, string> */
     private array $activeProxyHashes = [];
 
+    /** @var array<string, array<string, mixed>|null> */
+    private array $activeProxyConfigs = [];
+
+    /** @var array<string, bool> */
+    private array $handoffAllowed = [];
+
+    /** @return array{proxy:?array}|null */
+    public function knownProxy(string $sessionName): ?array
+    {
+        return isset($this->sessions[$sessionName]) && array_key_exists($sessionName, $this->activeProxyConfigs)
+            ? ['proxy' => $this->activeProxyConfigs[$sessionName]] : null;
+    }
+
+    private function handoff(string $sessionName, int $expectedSelf, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity): void
+    {
+        $old = config('telegram');
+        $old['proxy_config'] = $this->activeProxyConfigs[$sessionName];
+        $next = config('telegram');
+        $next['proxy_config'] = $this->proxies[$sessionName] ?? null;
+        $assertOwnership = static function (): void {
+            if (RoxiEventHandler::$stopRequested || RoxiEventHandler::$lock === null || ! RoxiEventHandler::$lock->refresh()) {
+                throw new RuntimeNotAvailable('Personal IPC worker runtime not available.');
+            }
+        };
+        // Do not call the ordinary session() with new settings until the old
+        // client is detached, its destructor completed and vendor lock free.
+        $assertOwnership();
+        $this->factory->disconnectPersonal($this->sessions[$sessionName], $sessionName, $deadline, $activity);
+        $oldApi = \WeakReference::create($this->sessions[$sessionName]);
+        unset($this->sessions[$sessionName], $this->activeProxyHashes[$sessionName], $this->activeProxyConfigs[$sessionName]);
+        $this->factory->finalizePersonalDisconnect($deadline, $activity);
+        if ($oldApi->get() !== null) {
+            throw new RuntimeException('Personal IPC client did not detach.');
+        }
+        $this->factory->stopDirtyPersonal($old, $sessionName, $expectedSelf, $deadline, $assertOwnership);
+        $this->factory->assertPersonalStopped($sessionName);
+        $assertOwnership();
+        $deadline->throwIfRequested();
+        // Another fiber may change the configured route while the stop yields.
+        if (($this->proxies[$sessionName] ?? null) !== $next['proxy_config']) {
+            throw new RuntimeException('Personal handoff configuration changed.');
+        }
+        $api = MadelineProtoPartTransport::awaitIpcCall(fn () => $this->factory->makePersonal($next, $sessionName), $deadline, $activity);
+        $this->factory->verifyPersonalHandoff($api, $next, $sessionName, $expectedSelf, $deadline, $activity, $assertOwnership);
+        if (($this->proxies[$sessionName] ?? null) !== $next['proxy_config']) {
+            throw new RuntimeException('Personal handoff configuration changed.');
+        }
+        $this->sessions[$sessionName] = $api;
+        $this->activeProxyConfigs[$sessionName] = $next['proxy_config'];
+        $this->activeProxyHashes[$sessionName] = hash('sha256', serialize($next['proxy_config']));
+    }
+
     /** @var array<string, PersonalSessionActivity> */
     private array $activities = [];
 
@@ -31,7 +83,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
 
     private function activity(string $sessionName): PersonalSessionActivity
     {
-        return $this->activities[$sessionName] ??= (config('resumable-upload.auto_reconnect_enabled') || config('resumable-upload.auto_dirty_recovery_enabled') || PersonalSessionFence::exists($sessionName))
+        return $this->activities[$sessionName] ??= (config('resumable-upload.auto_reconnect_enabled') || config('resumable-upload.auto_dirty_recovery_enabled') || config('resumable-upload.personal_proxy_handoff_enabled') || PersonalSessionFence::exists($sessionName))
             ? new PersonalSessionActivity(new PersonalSessionFence($sessionName), static function (): void {
                 if (RoxiEventHandler::$stopRequested || RoxiEventHandler::$lock === null || ! RoxiEventHandler::$lock->refresh()) {
                     throw new RuntimeNotAvailable('Personal IPC worker runtime not available.');
@@ -41,9 +93,13 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
     }
 
     /** @param array<string, mixed>|null $proxy */
-    public function configureProxy(string $sessionName, ?array $proxy): void
+    public function configureProxy(string $sessionName, ?array $proxy, bool $allowHandoff = false): void
     {
+        if (($this->activities[$sessionName] ?? null)?->isExclusive()) {
+            throw new PersonalSessionBusy;
+        }
         $this->proxies[$sessionName] = $proxy;
+        $this->handoffAllowed[$sessionName] = $allowHandoff;
     }
 
     /** @return PersonalTelegramLoginOutcome|array{svg: string, expiry: int} */
@@ -279,6 +335,25 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
         // uncertain transport outcome. Publication must retain that inhibition.
         $eligible = $allowTemporaryReconnect && $expectedSelf !== null && $expectedSelf > 0 && $deadline !== null
             && config('resumable-upload.auto_reconnect_enabled');
+        $known = $this->knownProxy($sessionName);
+        $configured = $this->proxies[$sessionName] ?? null;
+        if ($known !== null && $known['proxy'] !== $configured
+            && $allowTemporaryReconnect && $expectedSelf !== null && $expectedSelf > 0 && $deadline !== null
+            && config('resumable-upload.personal_proxy_handoff_enabled')
+            && ($this->handoffAllowed[$sessionName] ?? false)
+            && app(AdaptiveWorkerCapacity::class)->adaptive()
+            && $known['proxy'] !== null && $configured !== null) {
+            $this->handoffAllowed[$sessionName] = false;
+            if (! $activity->handoffIfIdle(fn () => $this->handoff($sessionName, $expectedSelf, $deadline, $activity))) {
+                throw new PersonalSessionBusy;
+            }
+        }
+        if ($known !== null && $this->knownProxy($sessionName)['proxy'] !== $configured
+            && config('resumable-upload.personal_proxy_handoff_enabled')) {
+            // No permission to switch (publication, disabled alternate,
+            // cooldown or direct route). Preserve the generation and attempts.
+            throw new PersonalSessionBusy;
+        }
         $recoveredDirty = false;
         if ($expectedSelf !== null && $expectedSelf > 0 && $deadline !== null
             && config('resumable-upload.auto_dirty_recovery_enabled')) {
@@ -292,7 +367,7 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
                 $config['proxy_config'] = $this->proxies[$sessionName] ?? null;
                 $assertOwnership();
                 $this->factory->stopDirtyPersonal($config, $sessionName, $expectedSelf, $deadline, $assertOwnership);
-                unset($this->sessions[$sessionName], $this->activeProxyHashes[$sessionName]);
+                unset($this->sessions[$sessionName], $this->activeProxyHashes[$sessionName], $this->activeProxyConfigs[$sessionName]);
             });
         }
         if ($eligible && ! RoxiEventHandler::$stopRequested && RoxiEventHandler::$lock !== null) {
@@ -323,7 +398,8 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
                 }
 
                 return $operation($api, $activity);
-            }, temporaryPart: $eligible, deadline: $deadline);
+            }, temporaryPart: $eligible || ($allowTemporaryReconnect && $expectedSelf !== null && $expectedSelf > 0 && $deadline !== null
+                && app(TransferRouteHealth::class)->personalHandoffEnabled()), deadline: $deadline);
             if ($eligible && $result) {
                 $activity->recovered();
             }
@@ -467,8 +543,18 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
             throw new PersonalTelegramLoginException('temporary', true, 30);
         }
 
+        if (! isset($this->sessions[$sessionName]) && config('resumable-upload.personal_proxy_handoff_enabled')) {
+            // The pinned vendor API constructor queues updateSettings when
+            // attaching to a live daemon. Do not silently change a cold
+            // session. Dirty recovery may first prove shutdown; otherwise
+            // an operator must stop the previous IPC instance.
+            if (! PersonalSessionFence::daemonStopped($sessionName)) {
+                throw new PersonalSessionBusy;
+            }
+        }
         $api = $this->sessions[$sessionName] ??= $this->factory->makePersonal($config, $sessionName);
         $this->activeProxyHashes[$sessionName] = $fingerprint;
+        $this->activeProxyConfigs[$sessionName] = $config['proxy_config'];
 
         return $api;
     }

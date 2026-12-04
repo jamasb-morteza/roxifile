@@ -72,14 +72,13 @@ class MadelineProtoPartTransport
                     if (! is_array($self) || ! is_int($self['id'] ?? null) || $self['id'] <= 0 || $self['id'] !== $connection->chat_id) {
                         throw new RuntimeException('Personal transfer identity mismatch.');
                     }
+                    $settings = $timing->measure('settings_ipc', fn () => $call('getSettings', []));
+                    app(TransferRouteHealth::class)->observePersonal($connection, $settings->getConnection());
+                    app(TransferRouteHealth::class)->assertPersonalRoute($connection, $settings->getConnection());
                     $authorized = $timing->measure('authorized_dc_rpc', fn () => self::resolveIpcMediaDc($call, $deadline));
                     $policy = MediaDcPolicy::configured();
                     $dc = $policy->initial($authorized);
                     MediaDcObservation::record($connection, $authorized);
-                    $settings = $timing->measure('settings_ipc', fn () => $call('getSettings', []));
-                    if ($connection !== null) {
-                        app(TransferRouteHealth::class)->observePersonal($connection, $settings->getConnection());
-                    }
                     $route = $this->route($settings->getConnection(), $api->getSessionName(), $authorized, $dc, $policy);
                     $result = $operation($self['id'], $dc, $route,
                         fn (string $method, array $args, int $target): bool => $timing->measureSample(
@@ -166,15 +165,16 @@ class MadelineProtoPartTransport
                 || $self['id'] <= 0 || $self['id'] !== $expectedSelf) {
                 throw new RuntimeException('Personal transfer identity mismatch.');
             }
+            $settings = $timing->measure('settings_ipc', fn () => $call('getSettings', []));
+            if ($connection !== null) {
+                app(TransferRouteHealth::class)->observePersonal($connection, $settings->getConnection());
+                app(TransferRouteHealth::class)->assertPersonalRoute($connection, $settings->getConnection());
+            }
             $authorized = $timing->measure('authorized_dc_rpc', fn () => self::resolveIpcMediaDc($call, $deadline));
             $policy = MediaDcPolicy::configured();
             $dc = $policy->initial($authorized);
             if ($connection !== null) {
                 MediaDcObservation::record($connection, $authorized);
-            }
-            $settings = $timing->measure('settings_ipc', fn () => $call('getSettings', []));
-            if ($connection !== null) {
-                app(TransferRouteHealth::class)->observePersonal($connection, $settings->getConnection());
             }
             $route = $this->route($settings->getConnection(), $api->getSessionName(), $authorized, $dc, $policy);
             if ($publication) {

@@ -47,6 +47,11 @@ final class PersonalSessionActivity
     /** @param (Closure(): void)|null $assertOwnership */
     public function __construct(private readonly ?PersonalSessionFence $fence = null, private readonly ?Closure $assertOwnership = null) {}
 
+    public function isExclusive(): bool
+    {
+        return $this->exclusive;
+    }
+
     public function isFenced(): bool
     {
         return $this->fence !== null;
@@ -279,6 +284,37 @@ final class PersonalSessionActivity
     public function awaitingDrain(): bool
     {
         return $this->pending && ! $this->inhibited && $this->active !== 0;
+    }
+
+    /**
+     * A route change needs stronger evidence than a regular reconnect:
+     * this process must already own the durable fence, and every producer,
+     * native future and legacy operation must be settled.
+     */
+    public function handoffIfIdle(callable $handoff): bool
+    {
+        if (! $this->fence?->isOwned() || $this->inhibited || $this->quarantined
+            || $this->active !== 0 || $this->exclusive || $this->musicPressure()
+            || hrtime(true) < $this->nextRestartAt) {
+            return false;
+        }
+        $this->assertOwnership?->__invoke();
+        $release = $this->retain();
+        $this->exclusive = true;
+        $this->nextRestartAt = hrtime(true) + 30_000_000_000;
+        try {
+            $handoff();
+            $this->assertOwnership?->__invoke();
+            $this->resetAdaptiveEvidence();
+            $this->recovered();
+
+            return true;
+        } catch (Throwable $error) {
+            $this->quarantine();
+            throw $error;
+        } finally {
+            $release();
+        }
     }
 
     /** Restart is synchronous from the caller's perspective but may yield. */

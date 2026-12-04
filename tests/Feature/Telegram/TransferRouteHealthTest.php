@@ -2,11 +2,14 @@
 
 namespace Tests\Feature\Telegram;
 
+use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Telegram\Enums\TelegramMethod;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramProxy;
 use App\Domains\Telegram\Runtime\AdaptiveWorkerCapacity;
+use App\Domains\Telegram\Runtime\PersonalSessionBusy;
+use App\Domains\Telegram\Runtime\PersonalTelegramRuntimeManager;
 use App\Domains\Telegram\Runtime\TransferRouteHealth;
 use danog\MadelineProto\Settings\Connection;
 use danog\MadelineProto\Stream\Proxy\SocksProxy;
@@ -189,5 +192,106 @@ final class TransferRouteHealthTest extends TestCase
         $this->assertStringNotContainsString('expected.test', json_encode($snapshot, JSON_THROW_ON_ERROR));
         $this->travel(301)->seconds();
         $this->assertSame([], $health->snapshot()['personal_observations']);
+    }
+
+    public function test_personal_handoff_uses_only_explicit_fallback_and_keeps_generation_pinned_until_safe_failback(): void
+    {
+        $this->freezeTime();
+        config(['resumable-upload.personal_proxy_handoff_enabled' => true]);
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $primary = TelegramProxy::factory()->create(['host' => 'primary.test']);
+        $fallback = TelegramProxy::factory()->create(['host' => 'fallback.test']);
+        $primary->update(['fallback_proxy_id' => $fallback->id]);
+        $connection = TelegramConnection::factory()->connected()->create([
+            'method' => TelegramMethod::Personal, 'telegram_proxy_id' => $primary->id,
+        ]);
+        $account = $connection->account;
+        $health = app(TransferRouteHealth::class);
+        $knownPrimary = ['proxy' => $primary->proxyConfig()];
+        $knownFallback = ['proxy' => $fallback->proxyConfig()];
+        $scope = $health->personalSelection($account, $knownPrimary, true)['scope'];
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+
+        $cold = $health->personalSelection($account, null, true);
+        $this->assertFalse($cold['handoff']);
+        $this->assertFalse($health->allows($cold['scope']));
+        $selected = $health->personalSelection($account, $knownPrimary, true);
+        $this->assertTrue($selected['handoff']);
+        $this->assertSame($fallback->proxyConfig(), $selected['proxy']);
+        $this->assertTrue($health->allows($selected['scope']));
+        $this->assertNotSame($scope['route'], $selected['scope']['route']);
+        $this->assertFalse($health->personalSelection($account, $knownPrimary, false)['handoff']);
+        $this->assertSame($primary->proxyConfig(), $health->personalSelection($account, $knownPrimary, false)['proxy']);
+
+        $generation = ResumableUpload::factory()->create([
+            'telegram_connection_id' => $connection->id, 'telegram_file_id' => 123,
+            'telegram_state' => 'waiting', 'state' => 'receiving',
+        ]);
+        $this->travel(30)->seconds();
+        $this->assertSame($fallback->proxyConfig(), $health->personalSelection($account, $knownFallback, true)['proxy']);
+        $this->assertFalse($health->personalSelection($account, $knownFallback, true)['handoff']);
+        $this->assertSame($fallback->proxyConfig(), $health->personalSelection($account, $knownFallback, false)['proxy']);
+
+        $generation->forceFill(['telegram_state' => 'published'])->save();
+        $this->assertTrue($health->personalSelection($account, $knownFallback, true)['handoff']);
+        $this->assertSame($primary->proxyConfig(), $health->personalSelection($account, $knownFallback, true)['proxy']);
+        config(['resumable-upload.personal_proxy_handoff_enabled' => false]);
+        $this->assertFalse($health->personalSelection($account, $knownFallback, true)['handoff']);
+    }
+
+    public function test_personal_handoff_never_bypasses_account_cooldown_or_unconfirmed_publication(): void
+    {
+        $this->freezeTime();
+        config(['resumable-upload.personal_proxy_handoff_enabled' => true]);
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $primary = TelegramProxy::factory()->create();
+        $fallback = TelegramProxy::factory()->create(['host' => 'fallback.test']);
+        $primary->update(['fallback_proxy_id' => $fallback->id]);
+        $connection = TelegramConnection::factory()->connected()->create([
+            'method' => TelegramMethod::Personal, 'telegram_proxy_id' => $primary->id,
+        ]);
+        $account = $connection->account;
+        $health = app(TransferRouteHealth::class);
+        $known = ['proxy' => $primary->proxyConfig()];
+        $scope = $health->personalSelection($account, $known, true)['scope'];
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+        $health->failure($scope, 'flood_wait', 5);
+        $this->assertFalse($health->personalSelection($account, $known, true)['handoff']);
+        $this->travel(5)->seconds();
+        $uncertain = ResumableUpload::factory()->create([
+            'telegram_connection_id' => $connection->id, 'publication_started_at' => now(),
+            'telegram_state' => 'needs_review', 'publication_file_id' => null,
+        ]);
+        $this->assertFalse($health->personalSelection($account, $known, true)['handoff']);
+        $this->assertSame($primary->proxyConfig(), $health->personalSelection($account, $known, true)['proxy']);
+        $uncertain->delete();
+        $this->assertTrue($health->personalSelection($account, $known, true)['handoff']);
+
+        $connection->update(['proxy_bypass' => true, 'telegram_proxy_id' => null]);
+        $direct = $health->personalSelection($account, $known, true);
+        $this->assertNull($direct['proxy']);
+        $this->assertFalse($direct['handoff']);
+    }
+
+    public function test_personal_transport_rejects_stale_ipc_settings_before_payload_when_handoff_enabled(): void
+    {
+        config(['resumable-upload.personal_proxy_handoff_enabled' => true]);
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $connection = TelegramConnection::factory()->connected()->create(['method' => TelegramMethod::Personal]);
+        $expected = ['type' => 'socks5', 'host' => 'fixture.test', 'port' => 1080];
+        $manager = \Mockery::mock(PersonalTelegramRuntimeManager::class);
+        $manager->shouldReceive('knownProxy')->twice()->with(\Mockery::on(fn ($actual) => $actual->is($connection->account)))->andReturn(['proxy' => $expected]);
+        app()->instance(PersonalTelegramRuntimeManager::class, $manager);
+        $health = app(TransferRouteHealth::class);
+        $settings = (new Connection)->setRetry(false)->addProxy(
+            SocksProxy::class, ['address' => 'fixture.test', 'port' => 1080],
+        );
+        $health->assertPersonalRoute($connection, $settings);
+        $this->expectException(PersonalSessionBusy::class);
+        $health->assertPersonalRoute($connection, new Connection);
     }
 }

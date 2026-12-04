@@ -208,6 +208,57 @@ class MadelineProtoFactory
         }
     }
 
+    /** Disable the old client's automatic reconnect before raw IPC shutdown. */
+    public function disconnectPersonal(API $api, string $session, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity): void
+    {
+        $call = static fn (callable $rpc): mixed => MadelineProtoPartTransport::awaitIpcCall($rpc, $deadline, $activity);
+        if (! $api->isIpc() || $call($api->getSessionName(...)) !== $session) {
+            throw new RuntimeException('Unexpected personal IPC session.');
+        }
+        $client = Client::giveInstanceBySession($session);
+        if (! $client instanceof Client) {
+            throw new RuntimeNotAvailable('Personal IPC temporarily unavailable.');
+        }
+        $call($client->disconnect(...));
+    }
+
+    /** Complete the old API destructor before creating a replacement client. */
+    public function finalizePersonalDisconnect(MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity): void
+    {
+        MadelineProtoPartTransport::awaitIpcCall(API::finalize(...), $deadline, $activity);
+    }
+
+    public function assertPersonalStopped(string $session): void
+    {
+        if (! PersonalSessionFence::daemonStopped($session)) {
+            throw new PersonalSessionBusy;
+        }
+    }
+
+    /** Verify live self and the authorized DC before admitting a payload RPC. */
+    public function verifyPersonalHandoff(API $api, array $config, string $session, int $expectedSelf, MadelineProtoTransferDeadline $deadline, PersonalSessionActivity $activity, callable $assertOwnership): void
+    {
+        $assertOwnership();
+        $this->verifyRecoveredPersonal($api, $config, $session, $expectedSelf, $deadline, $activity);
+        $client = Client::giveInstanceBySession($session);
+        if (! $client instanceof Client) {
+            throw new RuntimeNotAvailable('Personal IPC temporarily unavailable.');
+        }
+        $call = static fn (string $method, array $args): mixed => MadelineProtoPartTransport::awaitIpcCall(fn () => $client->__call($method, $args), $deadline, $activity);
+        $users = $call('methodCallAsyncRead', ['users.getUsers', [
+            'id' => [['_' => 'inputUserSelf']],
+            'specialMethodType' => SpecialMethodType::USER_RELATED,
+            'cancellation' => $deadline, 'timeout' => max(0.001, $deadline->remainingSeconds()), 'floodWaitLimit' => 0,
+        ], null]);
+        if (($users[0]['id'] ?? null) !== $expectedSelf || ($users[0]['bot'] ?? false)) {
+            throw new RuntimeException('Personal handoff live identity mismatch.');
+        }
+        $authorized = MadelineProtoPartTransport::resolveIpcMediaDc($call, $deadline);
+        MediaDcPolicy::configured()->initial($authorized);
+        $assertOwnership();
+        $deadline->throwIfRequested();
+    }
+
     protected function reconnectRoute(Connection $settings): string
     {
         return hash('sha256', serialize([$settings->getProxies(), $settings->getRetry(), $settings->getProtocol(),
