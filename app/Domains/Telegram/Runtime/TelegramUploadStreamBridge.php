@@ -24,6 +24,11 @@ class TelegramUploadStreamBridge
         return $session;
     }
 
+    public function hasSession(int $operationId): bool
+    {
+        return isset($this->sessions[$operationId]);
+    }
+
     public function consume(int $operationId): TelegramUploadContent
     {
         $session = $this->sessions[$operationId] ?? null;

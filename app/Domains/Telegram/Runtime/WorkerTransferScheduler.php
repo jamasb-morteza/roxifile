@@ -39,7 +39,11 @@ final class WorkerTransferScheduler
         if (! isset(self::BRIDGE_LIMITS[$kind]) || $owner < 1) {
             throw new InvalidArgumentException('Invalid bridge transfer admission.');
         }
-        if (($this->active[$kind][$owner] ?? 0) >= self::PER_OWNER) {
+        $ownerBridgeUnits = 0;
+        foreach (array_keys(self::BRIDGE_LIMITS) as $bridgeKind) {
+            $ownerBridgeUnits += $this->active[$bridgeKind][$owner] ?? 0;
+        }
+        if (($this->active[$kind][$owner] ?? 0) >= self::PER_OWNER || $ownerBridgeUnits >= 4) {
             return 429;
         }
         $used = $this->usage();
@@ -61,6 +65,35 @@ final class WorkerTransferScheduler
     public function acquireQueue(): ?Closure
     {
         return $this->available(self::QUEUE) > 0 ? $this->reserve(self::QUEUE, 0, 1) : null;
+    }
+
+    /** Count only running deliveries, not the provisional pop permit. */
+    private array $queueOwners = [];
+
+    public function queueOwnerUsage(int $owner): int
+    {
+        return $this->queueOwners[$owner] ?? 0;
+    }
+
+    public function canRunQueueOwner(int $owner): bool
+    {
+        return $this->queueOwnerUsage($owner) < max(1, min(8, (int) config('telegram.worker.max_queue_per_owner', 2)));
+    }
+
+    public function retainQueueOwner(int $owner): Closure
+    {
+        $this->queueOwners[$owner] = $this->queueOwnerUsage($owner) + 1;
+        $released = false;
+
+        return function () use ($owner, &$released): void {
+            if ($released) {
+                return;
+            }
+            $released = true;
+            if (--$this->queueOwners[$owner] === 0) {
+                unset($this->queueOwners[$owner]);
+            }
+        };
     }
 
     /** @return array{width:int,release:Closure}|null */

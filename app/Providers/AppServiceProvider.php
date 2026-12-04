@@ -10,6 +10,7 @@ use App\Domains\Telegram\Contracts\TelegramPeerClient;
 use App\Domains\Telegram\Contracts\TelegramUploadStreamTransport;
 use App\Domains\Telegram\Contracts\TelegramWorkerLauncher;
 use App\Domains\Telegram\Runtime\ConsoleTelegramWorkerLauncher;
+use App\Domains\Telegram\Runtime\FairTelegramQueue;
 use App\Domains\Telegram\Runtime\MadelineProtoPeerClient;
 use App\Domains\Telegram\Runtime\MadelineProtoPersonalTelegramSessionClient;
 use App\Domains\Telegram\Runtime\MadelineProtoRoxiLoginSessionClient;
@@ -49,6 +50,7 @@ class AppServiceProvider extends ServiceProvider
         $this->app->scoped(RoxiLoginSessionClient::class, MadelineProtoRoxiLoginSessionClient::class);
         $this->app->singleton(PersonalTelegramRuntimeManager::class);
         $this->app->singleton(WorkerTransferScheduler::class);
+        $this->app->singleton(FairTelegramQueue::class);
         $this->app->singleton(TelegramUploadStreamBridge::class);
         $this->app->singleton(TelegramUploadStreamServer::class);
 
@@ -71,6 +73,7 @@ class AppServiceProvider extends ServiceProvider
         );
 
         $this->configureDefaults();
+        FairTelegramQueue::registerPayloadHook();
 
         // Super admin is the only role allowed to boot the Telegram runtime
         // (settings page worker start). Bootstrap the first super admin via

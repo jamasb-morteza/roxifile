@@ -156,4 +156,27 @@ final class TelegramWorkerStreamAdmissionTest extends TestCase
         $release();
         $this->assertTrue($consumer->shouldExit());
     }
+
+    public function test_one_owner_cannot_monopolize_all_bridge_classes(): void
+    {
+        $scheduler = app(WorkerTransferScheduler::class);
+        $held = [
+            $scheduler->acquire($scheduler::DOWNLOAD, 1),
+            $scheduler->acquire($scheduler::DOWNLOAD, 1),
+            $scheduler->acquire($scheduler::MUSIC, 1),
+            $scheduler->acquire($scheduler::UPLOAD, 1),
+        ];
+        foreach ($held as $release) {
+            $this->assertInstanceOf(\Closure::class, $release);
+        }
+        $this->assertSame(429, $scheduler->acquire($scheduler::MUSIC, 1));
+        $otherMusic = $scheduler->acquire($scheduler::MUSIC, 2);
+        $otherUpload = $scheduler->acquire($scheduler::UPLOAD, 2);
+        $this->assertInstanceOf(\Closure::class, $otherMusic);
+        $this->assertInstanceOf(\Closure::class, $otherUpload);
+        foreach ([...$held, $otherMusic, $otherUpload] as $release) {
+            $release();
+        }
+        $this->assertTrue($scheduler->isIdle());
+    }
 }

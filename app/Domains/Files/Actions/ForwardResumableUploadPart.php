@@ -117,7 +117,8 @@ final class ForwardResumableUploadPart
             }
             // Persist dispatch order separately from updated_at (PATCH/ACK
             // writes must not reset scheduling priority). New ingress joins the tail.
-            $upload = $query->orderBy('telegram_claim_order')->orderBy('updated_at')->orderBy('id')->lockForUpdate()->first();
+            $upload = $query->orderByRaw('(SELECT COALESCE(MAX(served.telegram_dispatch_order), 0) FROM resumable_uploads AS served WHERE served.user_id = resumable_uploads.user_id)')
+                ->orderBy('telegram_claim_order')->orderBy('updated_at')->orderBy('id')->lockForUpdate()->first();
             if ($upload === null) {
                 return null;
             }
@@ -146,7 +147,8 @@ final class ForwardResumableUploadPart
             $token = (string) Str::uuid();
             $upload->forceFill(['telegram_state' => 'forwarding', 'telegram_lease_token' => $token,
                 'telegram_lease_expires_at' => now()->addSeconds($this->timeout() + 30),
-                'telegram_lease_slots' => $width, 'telegram_claim_order' => $this->capacity->nextOrder($capacity['sequence']),
+                'telegram_lease_slots' => $width, 'telegram_claim_order' => ($order = $this->capacity->nextOrder($capacity['sequence'])),
+                'telegram_dispatch_order' => $order,
                 'telegram_attempts' => $upload->telegram_attempts + 1])->save();
 
             return ['id' => $upload->id, 'owner_id' => (int) $upload->user_id, 'token' => $token, 'deadline' => $deadline];
@@ -432,7 +434,8 @@ final class ForwardResumableUploadPart
             'publication_random_id' => $upload->publication_random_id ?? random_int(1, PHP_INT_MAX),
             'publication_attempts' => $upload->publication_attempts + 1,
             'telegram_lease_token' => $token, 'telegram_lease_expires_at' => now()->addSeconds($this->timeout() + 30),
-            'telegram_lease_slots' => 1, 'telegram_claim_order' => $this->capacity->nextOrder($capacity['sequence'])])->save();
+            'telegram_lease_slots' => 1, 'telegram_claim_order' => ($order = $this->capacity->nextOrder($capacity['sequence'])),
+            'telegram_dispatch_order' => $order])->save();
 
         return ['id' => $upload->id, 'owner_id' => (int) $upload->user_id, 'token' => $token, 'deadline' => $deadline, 'publication' => true];
     }

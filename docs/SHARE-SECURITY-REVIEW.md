@@ -31,6 +31,8 @@ Untrusted guests know or attempt to guess a share token; authenticated outsiders
 
 - Global worker admission follow-up: shared weighted 12-unit budget across bridge, Redis and TUS with class headroom; queue/TUS alternating dispatch, bounded durable TUS width and drain. Private PostgreSQL HTTP 209/4970 and PostgreSQL/Redis process tests 3/25 passed; real HTTP synthetic bridge passed; eight-owner synthetic stress completed 42 upload/download pairs with 126 deduplicated prepare requests and crash/ambiguous-send fencing. Single-worker coordinator bounds only; no new live Telegram validation or independent pentest.
 
+- Multi-tenant scheduling follow-up: bounded Redis lookahead with atomic native-format reservation, per-owner cap and aged/urgent priority, durable TUS owner ordering and combined bridge owner cap. Private PostgreSQL HTTP 211/4985, Redis/PostgreSQL process 6/54, focused 141/2775 and isolated bridge/stress passed. No live mixed-workload test or independent penetration test; large backlog cost and distributed scheduling remain open.
+
 ## Remaining release gates
 
 Independent manual penetration testing with separate reviewer; dedicated Bot live QA; combined Octane/native MTProto cancellation, pre-first-byte cancellation and live proxy changes; sustained distributed abuse/resource pressure (repeated disk hashing, bandwidth, multi-worker/queue/TUS and bridge coordination); broad browser/security headers and gateway log/referrer review; independent encryption and key lifecycle review. Imported files with no original trusted checksum are observation-based, not proof of initial authenticity. No claim that critical/high findings are absent until independent review is complete. Keep SHARE-QA-03 open.

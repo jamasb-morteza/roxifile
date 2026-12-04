@@ -13,8 +13,10 @@ use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use App\Domains\Telegram\Models\TelegramAccount;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Models\TelegramWorkerStatus;
+use App\Domains\Telegram\Runtime\FairTelegramQueue;
 use App\Domains\Telegram\Runtime\MadelineProtoPartTransport;
 use App\Domains\Telegram\Runtime\TelegramQueueConsumer;
+use App\Domains\Telegram\Runtime\TelegramUploadStreamBridge;
 use App\Domains\Telegram\Runtime\WorkerLock;
 use App\Domains\Telegram\Runtime\WorkerTransferScheduler;
 use App\Domains\Telegram\Services\AmpTelegramHttpHandler;
@@ -249,6 +251,116 @@ class ProcessConcurrencyTest extends TestCase
         }
         $this->assertTrue($consumer->shouldExit());
         $this->assertTrue($scheduler->isIdle());
+    }
+
+    public function test_fair_redis_selection_bypasses_saturated_tenant_without_consuming_attempts_and_scans_beyond_head(): void
+    {
+        $this->queueName = 'fair-'.$this->schema;
+        $first = FileOperation::factory()->create(['operation' => 'upload']);
+        $second = FileOperation::factory()->create(['operation' => 'download']);
+        $queue = Queue::connection('redis');
+        for ($i = 0; $i < 140; $i++) {
+            $queue->push(new TelegramOperationJob($first->id), '', $this->queueName);
+        }
+        $queue->push(new TelegramOperationJob($second->id), '', $this->queueName);
+        $key = $queue->getQueue($this->queueName);
+        $raw = $queue->getConnection()->lindex($key, 0);
+        $this->assertSame(['kind' => 'operation', 'id' => $first->id], json_decode($raw, true)['roxi_schedule']);
+        // Emulate pre-rollout envelopes: do not rely on new hints for fairness.
+        $legacy = json_decode($raw, true);
+        unset($legacy['roxi_schedule']);
+        $queue->getConnection()->lset($key, 0, json_encode($legacy, JSON_THROW_ON_ERROR));
+        $scheduler = app(WorkerTransferScheduler::class);
+        $selector = app(FairTelegramQueue::class);
+        $one = $scheduler->retainQueueOwner($first->user_id);
+        $two = $scheduler->retainQueueOwner($first->user_id);
+        try {
+            $this->assertNull($selector->pop($queue, $this->queueName, $scheduler));
+            $selected = $selector->pop($queue, $this->queueName, $scheduler);
+            $this->assertSame($second->user_id, $selected['owner']);
+            $this->assertSame(1, $selected['job']->attempts());
+            $this->assertSame(140, $queue->pendingSize($this->queueName));
+            $this->assertSame(1, $queue->reservedSize($this->queueName));
+            $this->assertSame(0, json_decode($queue->getConnection()->lindex($key, 0), true)['attempts']);
+            $selected['job']->delete();
+        } finally {
+            $one();
+            $two();
+        }
+        $selected = $selector->pop($queue, $this->queueName, $scheduler);
+        $this->assertSame($first->user_id, $selected['owner']);
+        $this->assertSame(1, $selected['job']->attempts());
+        $selected['job']->delete();
+        $this->assertSame(139, $queue->size($this->queueName));
+    }
+
+    public function test_fair_redis_priority_ages_bulk_work_and_preserves_delayed_and_reserved_recovery(): void
+    {
+        $this->queueName = 'priority-'.$this->schema;
+        config(['queue.connections.redis.retry_after' => 5]);
+        $owner = User::factory()->create();
+        $bulk = FileOperation::factory()->create(['user_id' => $owner->id, 'operation' => 'upload']);
+        $interactive = FileOperation::factory()->create(['user_id' => $owner->id, 'operation' => 'download']);
+        $queue = Queue::connection('redis');
+        $selector = app(FairTelegramQueue::class);
+        $scheduler = app(WorkerTransferScheduler::class);
+        $this->freezeTime();
+        $bulkId = $queue->push(new TelegramOperationJob($bulk->id), '', $this->queueName);
+        $interactiveId = $queue->push(new TelegramOperationJob($interactive->id), '', $this->queueName);
+        $selected = $selector->pop($queue, $this->queueName, $scheduler);
+        $this->assertSame($interactiveId, $selected['job']->getJobId());
+        $selected['job']->release(60);
+        $this->assertSame(1, $queue->delayedSize($this->queueName));
+        $this->travel(31)->seconds();
+        $newId = $queue->push(new TelegramOperationJob($interactive->id), '', $this->queueName);
+        $selected = $selector->pop($queue, $this->queueName, $scheduler);
+        $this->assertSame($bulkId, $selected['job']->getJobId(), 'Aged bulk must not be overtaken.');
+        $this->assertSame(1, $selected['job']->attempts());
+        // Simulate process loss: leave the reserved delivery to expire.
+        $this->travel(6)->seconds();
+        $selected = $selector->pop($queue, $this->queueName, $scheduler);
+        $this->assertSame($newId, $selected['job']->getJobId());
+        $selected['job']->delete();
+        $selected = $selector->pop($queue, $this->queueName, $scheduler);
+        $this->assertSame($bulkId, $selected['job']->getJobId());
+        $this->assertSame(2, $selected['job']->attempts());
+        $selected['job']->delete();
+        $this->assertNull($selector->pop($queue, $this->queueName, $scheduler));
+        $this->travel(25)->seconds();
+        $selected = $selector->pop($queue, $this->queueName, $scheduler);
+        $this->assertSame($interactiveId, $selected['job']->getJobId());
+        $this->assertSame(2, $selected['job']->attempts());
+        $selected['job']->delete();
+        $this->assertSame(0, $queue->size($this->queueName));
+    }
+
+    public function test_fair_redis_live_bridge_priority_is_bounded_and_other_tenants_receive_a_turn(): void
+    {
+        $this->queueName = 'bridge-fair-'.$this->schema;
+        $owner = User::factory()->create();
+        $other = User::factory()->create();
+        $bulk = FileOperation::factory()->create(['user_id' => $other->id, 'operation' => 'download']);
+        $upload = FileOperation::factory()->create(['user_id' => $owner->id, 'operation' => 'upload']);
+        $queue = Queue::connection('redis');
+        $bulkId = $queue->push(new TelegramOperationJob($bulk->id), '', $this->queueName);
+        $urgentIds = [];
+        for ($i = 0; $i < 3; $i++) {
+            $urgentIds[] = $queue->push(new TelegramOperationJob($upload->id), '', $this->queueName);
+        }
+        $bridge = app(TelegramUploadStreamBridge::class);
+        $bridge->begin($upload->id, 8);
+        $scheduler = app(WorkerTransferScheduler::class);
+        $selector = app(FairTelegramQueue::class);
+        try {
+            foreach ([$urgentIds[0], $urgentIds[1], $bulkId, $urgentIds[2]] as $id) {
+                $selected = $selector->pop($queue, $this->queueName, $scheduler);
+                $this->assertSame($id, $selected['job']->getJobId());
+                $selected['job']->delete();
+            }
+        } finally {
+            $bridge->finish($upload->id);
+        }
+        $this->assertSame(0, $queue->size($this->queueName));
     }
 
     public function test_two_invite_codes_for_the_same_target_cannot_both_connect(): void

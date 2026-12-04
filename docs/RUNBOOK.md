@@ -480,9 +480,23 @@ consumer. Bot-only mode uses one queue slot and no native TUS forwarding.
 This budget is not a count of physical Telegram RPCs, sockets, or a
 distributed limit. A bridge upload and its queue consumer each reserve a
 unit, intentionally counting both resources. Unused provisional TUS width
-is held conservatively through the window. Scheduler fairness is between
-classes; the Redis queue remains FIFO. Existing durable lease fencing and
-music-aware TUS adaptation are unchanged. Restart the worker gracefully
+is held conservatively through the window. Scheduler fairness is between classes and known job owners. The existing
+Redis ready, delayed, reserved and notify keys are retained. The fair
+selector examines the first 64 entries and a rotating window of up to
+64 additional entries, prioritizes less-active owners and cycles owner IDs.
+`TELEGRAM_MAX_QUEUE_PER_OWNER=2` (range 1–8) caps running Redis deliveries
+per owner. Unknown/system jobs share a lane. Live bridge uploads may take
+two successive turns before ordinary eligible work; interactive jobs age
+back to FIFO after 30 seconds of visible wait. A user can hold at most
+four combined bridge streams. These are bounded selection policies, not
+hard wait-time promises; jobs already running are not preempted.
+
+TUS selects the least recently dispatched owner before the oldest file
+turn, using the indexed `telegram_dispatch_order` column. Apply migration
+`2026_12_04_070000_add_resumable_tenant_dispatch_order` before starting the
+new worker. It is additive, backfills approximate prior service history,
+and does not change existing lease tokens. Existing durable lease fencing
+and music-aware TUS adaptation are unchanged. Restart the worker gracefully
 and clear/rebuild any applicable config cache to apply changes.
 
 Run the isolated, synthetic upstream scheduler acceptance:

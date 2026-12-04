@@ -3,6 +3,7 @@
 namespace App\Domains\Telegram\Runtime;
 
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
+use Illuminate\Queue\RedisQueue;
 use Illuminate\Support\Facades\Queue;
 use Throwable;
 
@@ -81,7 +82,18 @@ class TelegramQueueConsumer
             return false;
         }
         try {
-            $job = Queue::connection('redis')->pop((string) config('telegram.worker.queue', 'telegram'));
+            $queue = Queue::connection('redis');
+            $name = (string) config('telegram.worker.queue', 'telegram');
+            $owner = null;
+            if ($queue instanceof RedisQueue) {
+                $selected = app(FairTelegramQueue::class)->pop($queue, $name, $this->scheduler);
+                $job = $selected['job'] ?? null;
+                $owner = $selected['owner'] ?? null;
+            } else {
+                // In-process queue doubles and the sync test adapter keep
+                // their native semantics.
+                $job = $queue->pop($name);
+            }
         } catch (Throwable $error) {
             $release();
             throw $error;
@@ -91,8 +103,9 @@ class TelegramQueueConsumer
 
             return false;
         }
+        $ownerRelease = $owner === null ? static fn () => null : $this->scheduler->retainQueueOwner($owner);
         $this->activeJobs++;
-        async(function () use ($job, $release): void {
+        async(function () use ($job, $release, $ownerRelease): void {
             try {
                 $job->fire();
             } catch (Throwable $error) {
@@ -100,6 +113,7 @@ class TelegramQueueConsumer
                 $job->fail(new \RuntimeException(TelegramErrors::message($error->getMessage())));
             } finally {
                 $this->activeJobs--;
+                $ownerRelease();
                 $release();
             }
         })->ignore();

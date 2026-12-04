@@ -751,6 +751,30 @@ class TusIngressTest extends TestCase
         $this->assertArrayNotHasKey('telegram_lease_slots', $blocked->fresh()->toArray());
     }
 
+    public function test_tus_dispatch_rotates_owners_before_files_and_new_ingress_does_not_count_as_service(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.parallel_parts' => 1]);
+        $other = TelegramConnection::factory()->connected()->create([
+            'telegram_account_id' => $this->connection->telegram_account_id,
+        ]);
+        $make = fn ($connection, $age) => ResumableUpload::factory()->create([
+            'telegram_connection_id' => $connection->id, 'length' => 8, 'offset' => 8, 'state' => 'received',
+            'updated_at' => now()->subMinutes($age),
+        ]);
+        $first = $make($this->connection, 4);
+        $second = $make($this->connection, 3);
+        $third = $make($other, 2);
+        $action = app(ForwardResumableUploadPart::class);
+        $this->assertSame($first->id, $action->claim()['id']);
+        $this->assertGreaterThan(0, $first->fresh()->telegram_dispatch_order);
+        $this->assertSame(0, $second->fresh()->telegram_dispatch_order);
+        $this->assertSame($third->id, $action->claim()['id']);
+        $this->assertGreaterThan($first->fresh()->telegram_dispatch_order, $third->fresh()->telegram_dispatch_order);
+        $this->assertSame($second->id, $action->claim()['id']);
+        $this->assertGreaterThan($third->fresh()->telegram_dispatch_order, $second->fresh()->telegram_dispatch_order);
+    }
+
     public function test_forward_window_never_exceeds_reserved_width_and_dispatches_oldest_unserved_upload(): void
     {
         $this->enableForwarding();

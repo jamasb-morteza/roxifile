@@ -53,6 +53,7 @@ use Illuminate\Support\Carbon;
  * @property array<int, string>|null $telegram_part_digests
  * @property string|null $telegram_pending_digest
  * @property int $telegram_lease_slots
+ * @property int $telegram_dispatch_order
  * @property int $telegram_claim_order
  * @property string|null $telegram_lease_token
  * @property Carbon|null $telegram_lease_expires_at
@@ -74,7 +75,7 @@ class ResumableUpload extends Model
         'publication_random_id', 'publication_started_at', 'publication_document_id', 'publication_mime', 'publication_candidate_message_id', 'publication_message_id',
         'telegram_file_id', 'telegram_self_id', 'telegram_dc', 'telegram_route', 'telegram_part_digests',
         'telegram_source_digests', 'telegram_authorized_media_dc', 'telegram_redirect_dc', 'telegram_recovery_reason',
-        'telegram_window_mode', 'telegram_pending_digest', 'telegram_lease_slots', 'telegram_claim_order', 'telegram_lease_token', 'telegram_lease_expires_at'];
+        'telegram_window_mode', 'telegram_pending_digest', 'telegram_lease_slots', 'telegram_claim_order', 'telegram_dispatch_order', 'telegram_lease_token', 'telegram_lease_expires_at'];
 
     /** The receipt is written atomically with the registered file and operation. */
     public function hasConfirmedPublication(): bool
@@ -98,7 +99,7 @@ class ResumableUpload extends Model
             'telegram_authorized_media_dc' => 'integer', 'telegram_redirect_dc' => 'integer',
             'telegram_window_mode' => 'boolean', 'telegram_acked_bytes' => 'integer', 'telegram_file_id' => 'integer', 'telegram_self_id' => 'integer',
             'telegram_dc' => 'integer', 'telegram_part_digests' => 'array', 'telegram_attempts' => 'integer',
-            'telegram_lease_slots' => 'integer', 'telegram_claim_order' => 'integer',
+            'telegram_lease_slots' => 'integer', 'telegram_claim_order' => 'integer', 'telegram_dispatch_order' => 'integer',
             'telegram_started_at' => 'datetime', 'telegram_lease_expires_at' => 'datetime', 'telegram_available_at' => 'datetime',
         ];
     }

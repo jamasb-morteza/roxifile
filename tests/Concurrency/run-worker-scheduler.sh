@@ -40,6 +40,6 @@ env -i PATH="$PATH" HOME="$root/app/home" TMPDIR="$root/app/tmp" APP_BASE_PATH="
   DB_CONNECTION=sqlite DB_DATABASE=:memory: DB_URL= DB_HOST=test-database-disabled DB_USERNAME= DB_PASSWORD= \
   TELEGRAM_APP_ID= TELEGRAM_API_HASH= TELEGRAM_DB_HOST=test-database-disabled TELEGRAM_DB_DATABASE=qa-disabled TELEGRAM_DB_USERNAME= TELEGRAM_DB_PASSWORD= TELEGRAM_UPLOAD_BRIDGE_ADDRESS="127.0.0.1:$bridge_port" TELEGRAM_UPLOAD_BRIDGE_URL="http://127.0.0.1:$bridge_port" \
   LOG_CHANNEL=stderr php -d variables_order=EGPCS vendor/bin/phpunit --configuration "$root/app/phpunit.xml" --do-not-cache-result \
-  --filter 'test_(scheduler_serves_tus_before_backlogged_redis_jobs_can_monopolize_the_worker|queue_consumer_enforces_the_limit_and_drains_before_stopping|bot_only_worker_renews_ownership_during_a_job_and_drains_after_sigterm)' \
+  --filter 'test_(fair_redis_.*|scheduler_serves_tus_before_backlogged_redis_jobs_can_monopolize_the_worker|queue_consumer_enforces_the_limit_and_drains_before_stopping|bot_only_worker_renews_ownership_during_a_job_and_drains_after_sigterm)' \
   tests/Feature/Telegram/ProcessConcurrencyTest.php
 
