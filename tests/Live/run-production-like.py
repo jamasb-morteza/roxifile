@@ -20,6 +20,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--interrupt-upload", action="store_true")
 parser.add_argument("--stress", action="store_true")
+parser.add_argument("--workspace-qa", action="store_true", help="Isolated real browser workspace release candidate; optionally --live")
 parser.add_argument("--workspace-notifications", action="store_true", help="Isolated authenticated HTTP and real Reverb workspace notifications")
 parser.add_argument("--tus-ingress", action="store_true")
 parser.add_argument("--tus-recovery", action="store_true")
@@ -41,6 +42,8 @@ parser.add_argument("--resilience", action="store_true")
 parser.add_argument("--grant-race", action="store_true")
 parser.add_argument("--backup-recovery", action="store_true")
 args = parser.parse_args()
+if args.workspace_qa and any(value for name, value in vars(args).items() if name not in ("workspace_qa", "live")):
+    parser.error("Workspace QA accepts only optional --live")
 if args.workspace_notifications and any(value for name, value in vars(args).items() if name != "workspace_notifications"):
     parser.error("Workspace notifications is a standalone local fixture")
 if args.tus_adaptive_recovery:
@@ -215,6 +218,8 @@ try:
         "TELEGRAM_CONTENTS_ENCRYPTION_ENABLED":"true","TELEGRAM_MAX_CONCURRENT_OPERATIONS":"1","TELEGRAM_MAX_ATTEMPTS":"3","TELEGRAM_TRANSFER_ATTEMPT_TIMEOUT_SECONDS":"75","TELEGRAM_UPLOAD_BRIDGE_URL":"http://127.0.0.1:1",
         "CHROME_BIN":shutil.which("chromium"),"BCRYPT_ROUNDS":"4",
     })
+    if args.workspace_qa:
+        env.update(ROXI_QA_WORKSPACE="1", TELEGRAM_MAX_USER_BYTES="128", TELEGRAM_MAX_TEMP_USER_BYTES="128", TELEGRAM_UPLOAD_RETRY_MODE="all")
     if args.grant_race:
         # Reuse the already-built assets. CSP restricts connections to the
         # isolated app and Reverb origin, not the compiled production endpoint.
@@ -380,6 +385,25 @@ try:
     wait_for(lambda:(root/"ready.json").is_file(),worker,120,"Telegram queue worker")
     config = json.loads((root/"ready.json").read_text())
     (root/"ready.json").unlink()
+    if args.workspace_qa:
+        from production_like_stress import Client, HttpMetrics
+        origin = f"http://127.0.0.1:{http}"
+        clients = {role: Client(origin, config["identities"][role], config["credentials"][role], HttpMetrics()) for role in ("sender", "recipient", "foreign")}
+        queue = start("notifications", ["php", "artisan", "queue:work", "redis", "--queue=default", "--sleep=1", "--tries=1", "--timeout=45", "--no-interaction"])
+        run(["node", "tests/Live/production-like-workspace-browser.mjs"], input=json.dumps({
+            "origin": origin, "workspace": config["workspace"], "identities": config["identities"],
+            "email": config["credentials"]["recipient"]["email"],
+            "sessions": {role: client.headers for role, client in clients.items()},
+        }), text=True, timeout=240)
+        (root/"browser-passed").touch()
+        (root/"stop").touch()
+        worker.wait(timeout=120)
+        if worker.returncode != 0 or queue.poll() is not None:
+            raise RuntimeError("Private workspace worker failed")
+        print((root/"storage/logs/worker.log").read_text(errors="replace").splitlines()[-1], flush=True)
+        success = True
+        print("Real-service workspace QA PASSED (transport="+("live" if args.live else "synthetic")+")", flush=True)
+        raise SystemExit(0)
     if args.stress:
         from production_like_stress import run_stress
         worker = run_stress(root, f"http://127.0.0.1:{http}", config, worker, start, wait_for, run, processes, env,

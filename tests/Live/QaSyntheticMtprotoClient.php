@@ -52,6 +52,14 @@ final class QaSyntheticMtprotoClient implements QaMtprotoClient
         return ['_' => 'updates', 'updates' => [['_' => 'updateNewChannelMessage', 'message' => $message]]];
     }
 
+    public function edit(int $chat, int $id, string $caption): void
+    {
+        if (! isset($this->messages[$chat][$id])) {
+            throw new \RuntimeException('Unknown synthetic QA message.');
+        }
+        $this->messages[$chat][$id]['message'] = $caption;
+    }
+
     public function messages(int $chat, array $ids): array
     {
         return ['_' => 'messages.channelMessages', 'messages' => array_map(fn (int $id): array => $this->messages[$chat][$id] ?? ['_' => 'messageEmpty', 'id' => $id], $ids)];

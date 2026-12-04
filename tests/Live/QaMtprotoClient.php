@@ -10,6 +10,8 @@ interface QaMtprotoClient
 
     public function messages(int $chat, array $ids): array;
 
+    public function edit(int $chat, int $id, string $caption): void;
+
     public function download(array $media, string $path): void;
 
     public function delete(int $chat, array $ids): void;

@@ -457,12 +457,13 @@ final class QaMtprotoSession implements QaMtprotoClient
     public function upload(callable $read, int $size, string $mime, string $name, callable $progress): array
     {
         // Exercise the same cancellable IPC payload transport as personal uploads.
-        if ($size < 80 || $size > QaMtprotoRuntime::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream') {
-            throw new RuntimeException('QA upload must contain bounded ciphertext.');
+        $workspace = QaMtprotoRuntime::workspaceFixture($size, $mime, $name);
+        if (! $workspace && ($size < 80 || $size > QaMtprotoRuntime::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream')) {
+            throw new RuntimeException('QA upload must contain a bounded authorized fixture.');
         }
         $bytes = $read(0, $size);
-        if (! is_string($bytes) || strlen($bytes) !== $size || substr($bytes, 0, 8) !== 'ROXIF001') {
-            throw new RuntimeException('QA upload ciphertext is invalid.');
+        if (! is_string($bytes) || strlen($bytes) !== $size || ($workspace ? $bytes !== QaMtprotoRuntime::WORKSPACE_BYTES : substr($bytes, 0, 8) !== 'ROXIF001')) {
+            throw new RuntimeException('QA upload fixture bytes are invalid.');
         }
         $interrupt = $this->faultRelay !== null && $this->interruptDirection === 'upload' && ! $this->interruptionRecovered;
         if ($interrupt) {
@@ -504,6 +505,11 @@ final class QaMtprotoSession implements QaMtprotoClient
     public function send(array $arguments): array
     {
         return $this->api->messages->sendMedia(...$arguments, floodWaitLimit: 5);
+    }
+
+    public function edit(int $chat, int $id, string $caption): void
+    {
+        $this->api->messages->editMessage(peer: $chat, id: $id, message: $caption, entities: [], no_webpage: true, floodWaitLimit: 5);
     }
 
     public function messages(int $chat, array $ids): array

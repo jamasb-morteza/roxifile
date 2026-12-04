@@ -231,6 +231,48 @@ final class QaMtprotoRuntimeTest extends TestCase
         $this->upload($runtime, str_repeat('plaintext', 10));
     }
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_workspace_fixture_is_exact_and_cleanup_is_confirmed(): void
+    {
+        putenv('APP_ENV=testing');
+        putenv('ROXI_QA_WORKSPACE=1');
+        putenv('ROXI_QA_REAL_SERVICES=1');
+        $client = new QaSyntheticMtprotoClient;
+        $runtime = $this->runtime($client);
+        $bytes = QaMtprotoRuntime::WORKSPACE_BYTES;
+        $name = QaMtprotoRuntime::WORKSPACE_NAME;
+
+        foreach ([['wrong.txt', $bytes], [$name, str_repeat('x', strlen($bytes))]] as [$filename, $payload]) {
+            try {
+                $runtime->uploadFromCallable(static fn (int $offset, int $length): string => substr($payload, $offset, $length),
+                    strlen($payload), 'text/plain', $filename, static fn (float $p) => null, false);
+                $this->fail('Unexpected plaintext was accepted.');
+            } catch (RuntimeException) {
+                $this->assertFileDoesNotExist($this->root.'/pending.json');
+            }
+        }
+
+        $upload = $runtime->uploadFromCallable(static fn (int $offset, int $length): string => substr($bytes, $offset, $length),
+            strlen($bytes), 'text/plain', $name, static fn (float $p) => null, false);
+        $arguments = $this->arguments($upload);
+        $arguments['media']['mime_type'] = 'text/plain';
+        $arguments['media']['attributes'][0]['file_name'] = $name;
+        $id = $runtime->methodCallAsyncRead('messages.sendMedia', $arguments)['id'];
+        $media = $runtime->getMessages(self::SENDER, [$id])['messages'][0]['media'];
+        $runtime->downloadToFile($media, $this->root.'/download');
+        $this->assertSame($bytes, file_get_contents($this->root.'/download'));
+        $this->assertSame(hash('sha256', $bytes), $runtime->downloadedDigest(self::SENDER));
+        $runtime->methodCallAsyncRead('messages.editMessage', [
+            'peer' => self::SENDER, 'id' => $id,
+            'message' => 'Path: QA restricted/'.$name, 'entities' => [], 'no_webpage' => true,
+        ]);
+        $this->assertSame('RoxiFile QA fixed fixture moved', $client->messages(self::SENDER, [$id])['messages'][0]['message']);
+        $runtime->cleanup();
+        $this->assertSame('messageEmpty', $client->messages(self::SENDER, [$id])['messages'][0]['_']);
+        $this->assertFileDoesNotExist($this->root.'/pending.json');
+    }
+
     public function test_unknown_send_keeps_private_journal_and_never_guesses_a_delete(): void
     {
         $client = $this->createMock(QaMtprotoClient::class);

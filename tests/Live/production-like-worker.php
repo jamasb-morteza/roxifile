@@ -1,5 +1,7 @@
 <?php
 
+use App\Domains\Files\Actions\ManageWorkspaces;
+use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Identity\Models\User;
@@ -27,6 +29,7 @@ ProductionLikeIsolation::verify();
 $root = ProductionLikeIsolation::root();
 $live = getenv('ROXI_QA_TRANSPORT') === 'live';
 $direction = getenv('ROXI_QA_INTERRUPT_DIRECTION') ?: null;
+$workspaceQa = getenv('ROXI_QA_WORKSPACE') === '1';
 $session = null;
 $runtime = null;
 $consumer = null;
@@ -38,7 +41,7 @@ try {
             throw new RuntimeException('Live QA session or cleanup required.');
         }
         $session = new QaMtprotoSession($state);
-        $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, interruptDirection: $direction, fixtureBytes: $direction ? 1048593 : 73);
+        $session->connect(false, getenv('ROXI_QA_PROTECTED_USERNAME_HASH') ?: null, interruptDirection: $direction, fixtureBytes: $workspaceQa ? strlen(QaMtprotoRuntime::WORKSPACE_BYTES) : ($direction ? 1048593 : 73));
         $chats = $session->destinations();
         $journal = $state.'/pending.json';
     } else {
@@ -52,9 +55,24 @@ try {
     foreach ($chats as $role => $chat) {
         $password = bin2hex(random_bytes(24));
         $user = User::factory()->create(['email' => $role.'@qa.invalid', 'password' => Hash::make($password)]);
-        $connection = TelegramConnection::factory()->group()->create(['user_id' => $user->id, 'method' => 'invite', 'chat_username' => null, 'chat_id' => $chat, 'chat_type' => 'channel']);
+        $connection = TelegramConnection::factory()->group()->create(['user_id' => $user->id, 'method' => 'invite', 'chat_username' => null, 'chat_id' => $chat, 'chat_type' => 'channel', ...($workspaceQa ? ['encryption_mode' => 'none'] : [])]);
         $identities[$role] = [...app(OfflineScope::class)->forUser($user), 'userId' => $user->id, 'connectionId' => $connection->id];
         $credentials[$role] = ['email' => $user->email, 'password' => $password];
+    }
+    $workspace = null;
+    if ($workspaceQa) {
+        $owner = User::findOrFail($identities['sender']['userId']);
+        $workspace = app(ManageWorkspaces::class)->create($owner, ['name' => 'Workspace QA', 'connection_id' => $identities['sender']['connectionId']]);
+        $rootFolder = Directory::findOrFail(DB::table('workspaces')->where('id', $workspace)->value('directory_id'));
+        $restricted = Directory::factory()->forParent($rootFolder)->create(['name' => 'QA restricted']);
+        $open = Directory::factory()->forParent($rootFolder)->create(['name' => 'QA open']);
+        $movable = Directory::factory()->forParent($rootFolder)->create(['name' => 'QA movable']);
+        $outside = Directory::factory()->create(['user_id' => $owner->id, 'name' => 'QA outside']);
+        $workspace = ['id' => $workspace, 'root' => $rootFolder->id, 'restricted' => $restricted->id, 'open' => $open->id, 'movable' => $movable->id, 'outside' => $outside->id];
+        $password = bin2hex(random_bytes(24));
+        $foreign = User::factory()->create(['email' => 'foreign@qa.invalid', 'password' => Hash::make($password)]);
+        $identities['foreign'] = ['userId' => $foreign->id];
+        $credentials['foreign'] = ['email' => $foreign->email, 'password' => $password];
     }
     $health->register(true);
     $health->heartbeat(true, true);
@@ -67,7 +85,7 @@ try {
         }
         $health->heartbeat(true, true);
     });
-    file_put_contents($root.'/ready.tmp', json_encode(compact('identities', 'credentials'), JSON_THROW_ON_ERROR));
+    file_put_contents($root.'/ready.tmp', json_encode(compact('identities', 'credentials', 'workspace'), JSON_THROW_ON_ERROR));
     rename($root.'/ready.tmp', $root.'/ready.json');
     fwrite(STDERR, "QA worker ready; real Redis consumer and PostgreSQL heartbeat active.\n");
     while (! is_file($root.'/stop')) {
@@ -84,7 +102,18 @@ try {
     if (! $consumer->isDrained() || Queue::connection('redis')->size('telegram') !== 0) {
         throw new RuntimeException('QA queue did not drain.');
     }
-    if (is_file($root.'/browser-passed')) {
+    if ($workspaceQa && is_file($root.'/browser-passed')) {
+        $file = File::query()->where('user_id', $identities['sender']['userId'])->where('name', QaMtprotoRuntime::WORKSPACE_NAME)->sole();
+        $digest = hash('sha256', QaMtprotoRuntime::WORKSPACE_BYTES);
+        if ($file->checksum !== $digest || $runtime->downloadedDigest((int) $file->telegram_chat_id) !== $digest
+            || FileOperation::query()->where('file_id', $file->id)->count() !== 3
+            || FileOperation::query()->where('file_id', $file->id)->where('status', 'completed')->count() !== 3
+            || FileOperation::query()->where('file_id', $file->id)->where('operation', 'metadata')->where('status', 'completed')->count() !== 1
+            || ! DB::table('workspaces')->where('id', $workspace['id'])->whereNotNull('archived_at')->exists()) {
+            throw new RuntimeException('Workspace persisted transfer or archive invariants failed.');
+        }
+        fwrite(STDERR, "Workspace persisted upload/download digest, metadata edit and archive invariants verified.\n");
+    } elseif (is_file($root.'/browser-passed')) {
         $files = File::query()->where('status', 'uploaded')->get();
         $operations = FileOperation::query()->get();
         $grant = DB::table('encrypted_file_grants')->sole();

@@ -10,6 +10,17 @@ final class QaMtprotoRuntime extends RoxiRuntime
 {
     public const MAX_FIXTURE_BYTES = 4 * 1024 * 1024;
 
+    public const WORKSPACE_BYTES = "RoxiFile workspace QA synthetic fixture.\n";
+
+    public const WORKSPACE_NAME = 'roxifile-workspace-qa.txt';
+
+    public static function workspaceFixture(int $size, string $mime, string $name): bool
+    {
+        return getenv('ROXI_QA_WORKSPACE') === '1' && getenv('ROXI_QA_REAL_SERVICES') === '1'
+            && getenv('APP_ENV') === 'testing' && $size === strlen(self::WORKSPACE_BYTES)
+            && $mime === 'text/plain' && $name === self::WORKSPACE_NAME;
+    }
+
     private array $messages = [];
 
     private ?array $upload = null;
@@ -41,10 +52,11 @@ final class QaMtprotoRuntime extends RoxiRuntime
 
     public function uploadFromCallable(callable $read, int $size, string $mime, string $name, callable $cb, bool $seekable): array
     {
+        $workspace = self::workspaceFixture($size, $mime, $name);
         if ($this->upload !== null || $this->pending !== null || count($this->messages) >= 2
-            || $size < 80 || $size > self::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream'
-            || ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $name) || $seekable) {
-            throw new RuntimeException('QA permits only bounded encrypted fixture uploads.');
+            || (! $workspace && ($size < 80 || $size > self::MAX_FIXTURE_BYTES || $mime !== 'application/octet-stream'
+                || ! preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $name))) || $seekable) {
+            throw new RuntimeException('QA permits only bounded, explicitly authorized fixture uploads.');
         }
         // Validate the actual stream bytes before giving anything to Telegram.
         $bytes = '';
@@ -55,11 +67,11 @@ final class QaMtprotoRuntime extends RoxiRuntime
             }
             $bytes .= $chunk;
         }
-        if (substr($bytes, 0, 8) !== 'ROXIF001') {
-            throw new RuntimeException('Only ROXIF001 ciphertext is permitted.');
+        if ($workspace ? $bytes !== self::WORKSPACE_BYTES : substr($bytes, 0, 8) !== 'ROXIF001') {
+            throw new RuntimeException('QA fixture bytes did not match the permitted format.');
         }
         $file = $this->transport->upload(static fn (int $offset, int $length): string => substr($bytes, $offset, $length), $size, $mime, $name, $cb);
-        $this->upload = ['file' => $file, 'name' => $name, 'size' => $size, 'sha256' => hash('sha256', $bytes)];
+        $this->upload = ['file' => $file, 'name' => $name, 'size' => $size, 'mime' => $mime, 'sha256' => hash('sha256', $bytes)];
 
         return $file;
     }
@@ -67,12 +79,37 @@ final class QaMtprotoRuntime extends RoxiRuntime
     public function methodCallAsyncRead(string $method, array $arguments): array
     {
         $chat = $arguments['peer'] ?? null;
+        if ($method === 'messages.editMessage' && getenv('ROXI_QA_WORKSPACE') === '1') {
+            $id = $arguments['id'] ?? null;
+            if (! is_int($chat) || ! is_int($id)) {
+                throw new RuntimeException('Invalid workspace QA metadata target.');
+            }
+            $record = $this->requireRecord($chat, [$id]);
+            if (! self::workspaceFixture($record['size'], $record['mime'], $record['name'])
+                || ($arguments['entities'] ?? null) !== [] || ($arguments['no_webpage'] ?? null) !== true
+                || ! is_string($arguments['message'] ?? null)
+                || ! str_contains($arguments['message'], 'QA restricted/'.self::WORKSPACE_NAME)) {
+                throw new RuntimeException('Unexpected workspace QA metadata projection.');
+            }
+            $this->getMessages($chat, [$id]);
+            // Never transmit local application URLs or arbitrary projected data.
+            $caption = 'RoxiFile QA fixed fixture moved';
+            $this->transport->edit($chat, $id, $caption);
+            $result = $this->transport->messages($chat, [$id]);
+            foreach ($result['messages'] ?? [] as $message) {
+                if (($message['id'] ?? null) === $id && $this->matches($chat, $message, $record)
+                    && ($message['message'] ?? null) === $caption) {
+                    return ['_' => 'updates', 'updates' => []];
+                }
+            }
+            throw new RuntimeException('Workspace QA metadata change was not confirmed.');
+        }
         $media = $arguments['media'] ?? [];
         $upload = $this->upload;
         if ($method !== 'messages.sendMedia' || ! in_array($chat, $this->chats, true) || $upload === null
             || isset($this->messages[$chat]) || $this->pending !== null
             || ($media['_'] ?? null) !== 'inputMediaUploadedDocument'
-            || ($media['file'] ?? null) !== $upload['file'] || ($media['mime_type'] ?? null) !== 'application/octet-stream'
+            || ($media['file'] ?? null) !== $upload['file'] || ($media['mime_type'] ?? null) !== $upload['mime']
             || ($media['attributes'] ?? null) !== [['_' => 'documentAttributeFilename', 'file_name' => $upload['name']]]
             || ! is_int($arguments['random_id'] ?? null)) {
             throw new RuntimeException('Unexpected QA Telegram method or destination.');
@@ -159,7 +196,7 @@ final class QaMtprotoRuntime extends RoxiRuntime
         }
         $digest = hash_file('sha256', $path);
         if ($digest !== $record['sha256'] || filesize($path) !== $record['size']) {
-            throw new RuntimeException('QA Telegram bytes did not match the original ciphertext.');
+            throw new RuntimeException('QA Telegram bytes did not match the original fixture.');
         }
         $this->digests[$permitted['chat']] = $digest;
     }
@@ -237,7 +274,7 @@ final class QaMtprotoRuntime extends RoxiRuntime
         return QaMtprotoSession::channelId($peer) === $chat
             && ($document['_'] ?? null) === 'document'
             && ($document['size'] ?? null) === $record['size']
-            && ($document['mime_type'] ?? null) === 'application/octet-stream'
+            && ($document['mime_type'] ?? null) === ($record['mime'] ?? 'application/octet-stream')
             && count($names) === 1 && ($names[0]['file_name'] ?? null) === $record['name'];
     }
 

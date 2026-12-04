@@ -618,6 +618,31 @@ class WorkspaceTest extends TestCase
         $this->actingAs($member)->postJson($url.'/download')->assertNotFound();
     }
 
+    public function test_expired_prepared_bytes_and_disconnected_source_are_not_delivered(): void
+    {
+        Storage::fake('local');
+        Queue::fake([TelegramOperationJob::class]);
+        $member = $this->member('downloader');
+        $file = $this->file();
+        $url = $this->url('/files/'.$file->id);
+        Storage::disk('local')->put('telegram-download/expired-workspace', 'content');
+        $operation = FileOperation::factory()->create(['user_id' => $this->owner->id, 'file_id' => $file->id,
+            'operation' => 'download', 'status' => 'completed',
+            'metadata' => ['downloaded_path' => 'telegram-download/expired-workspace', 'expires_at' => now()->subMinute()->toIso8601String()]]);
+
+        $this->actingAs($member)->getJson($url.'/status')->assertOk()->assertJsonPath('ready', false);
+        $this->postJson($url.'/download')->assertGone();
+        $operation->update(['metadata' => ['downloaded_path' => 'telegram-download/expired-workspace', 'expires_at' => now()->addMinutes(15)->toIso8601String()]]);
+        $this->post($url.'/download')->assertOk();
+        $this->connection->update(['status' => 'disconnected']);
+        $this->get($this->url())->assertInertia(fn (AssertableInertia $page) => $page->has('files.data', 0)->etc());
+        $this->getJson($url.'/status')->assertNotFound();
+        $this->postJson($url.'/prepare')->assertNotFound();
+        $this->postJson($url.'/download')->assertNotFound();
+        $this->postJson($url.'/download', ['preview' => true])->assertNotFound();
+        Queue::assertNothingPushed();
+    }
+
     public function test_upload_reservation_callback_rechecks_membership_and_rolls_back_before_transport(): void
     {
         $member = $this->member('uploader');
