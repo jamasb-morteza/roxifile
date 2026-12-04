@@ -78,7 +78,7 @@ async function save(): Promise<void> {
                     </select>
                 </label>
                 <p v-if="!connections.length" class="text-sm text-muted-foreground">{{ t('A connected, unencrypted storage source is required.') }}</p>
-                <p class="rounded-md border bg-muted/40 p-2 text-xs text-muted-foreground">{{ t('All eligible files in this folder and its subfolders are visible to workspace members. Encrypted files are excluded.') }}</p>
+                <p class="rounded-md border bg-muted/40 p-2 text-xs text-muted-foreground">{{ t('Eligible files are visible according to workspace roles and folder restrictions. Encrypted files are excluded.') }}</p>
                 <p v-if="error" role="alert" class="text-sm text-destructive">{{ error }}</p>
                 <DialogFooter><Button type="button" variant="outline" :disabled="pending" @click="emit('update:open', false)">{{ t('Cancel') }}</Button><Button type="submit" :disabled="pending || loading || !name.trim() || connection === null || !connections.some(item => item.id === connection)">{{ t('Save') }}</Button></DialogFooter>
             </form>

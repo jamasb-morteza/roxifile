@@ -8,6 +8,7 @@ use App\Domains\Files\Services\WorkspaceNotifications;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Models\TelegramConnection;
 use Closure;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -38,6 +39,7 @@ class ManageWorkspaces
         abort_unless(User::query()->whereKey($workspace->user_id)->whereNull('deletion_requested_at')->exists(), 404);
         $this->root($workspace);
         $workspace->role = $member->role;
+        $workspace->actor_id = $actor->id;
         $workspace->last_read_event_id = (int) $member->last_read_event_id;
 
         return $workspace;
@@ -49,10 +51,12 @@ class ManageWorkspaces
     }
 
     /** Check actual ancestry, not a potentially ambiguous pathname prefix. */
-    public function directory(object $workspace, ?int $id): Directory
+    public function directory(object $workspace, ?int $id, string $minimum = 'viewer'): Directory
     {
         $root = $this->root($workspace);
         if ($id === null || $id === $root->id) {
+            abort_unless($this->permits($workspace->role, $minimum), 403);
+
             return $root;
         }
         $directory = Directory::query()->where('user_id', $workspace->user_id)->where('purging', false)->findOrFail($id);
@@ -64,7 +68,61 @@ class ManageWorkspaces
             $current = Directory::query()->where('user_id', $workspace->user_id)->where('purging', false)->findOrFail($current->parent_id);
         }
 
+        $role = $this->folderRole($workspace, array_keys($seen));
+        abort_if($role === 'none', 404);
+        abort_unless($this->permits($role, $minimum), 403);
+
         return $directory;
+    }
+
+    /** @param list<int> $ancestors Actual directory IDs, never a path prefix. */
+    public function folderRole(object $workspace, array $ancestors): string
+    {
+        if ($workspace->role === 'owner' || $ancestors === []) {
+            return $workspace->role;
+        }
+        $role = $workspace->role;
+        foreach (DB::table('workspace_folder_access_rules')->where('workspace_id', $workspace->id)
+            ->where('user_id', $workspace->actor_id)->whereIn('directory_id', $ancestors)->pluck('maximum_role') as $maximum) {
+            if ($maximum === 'none' || ! $this->permits($role, 'viewer') || ! $this->permits($maximum, 'viewer')) {
+                return 'none';
+            }
+            if (! $this->permits($maximum, $role)) {
+                $role = $maximum;
+            }
+        }
+
+        return $role;
+    }
+
+    /** The caller already validated ancestry under the owner lock. */
+    public function ancestorIds(object $workspace, Directory $directory): array
+    {
+        $ids = [];
+        while ($directory->id !== (int) $workspace->directory_id) {
+            abort_if($directory->parent_id === null || in_array($directory->id, $ids, true), 404);
+            $ids[] = $directory->id;
+            $directory = Directory::query()->where('user_id', $workspace->user_id)->where('purging', false)->findOrFail($directory->parent_id);
+        }
+
+        return $ids;
+    }
+
+    public function effectiveFolderRole(object $workspace, Directory $directory): string
+    {
+        return $this->folderRole($workspace, $this->ancestorIds($workspace, $directory));
+    }
+
+    /** Apply direct child restrictions before pagination to avoid leaking hidden names or counts. */
+    public function visibleChildren(object $workspace, Directory $directory): HasMany
+    {
+        $children = $directory->children()->where('user_id', $workspace->user_id)->where('purging', false);
+        if ($workspace->role !== 'owner') {
+            $children->whereNotIn('id', DB::table('workspace_folder_access_rules')->where('workspace_id', $workspace->id)
+                ->where('user_id', $workspace->actor_id)->where('maximum_role', 'none')->select('directory_id'));
+        }
+
+        return $children;
     }
 
     /** Serialize delegated operations with membership changes and directory moves. */
@@ -286,9 +344,9 @@ class ManageWorkspaces
         });
     }
 
-    public function event(int $id, int $actor, string $event, ?int $file = null, ?string $body = null, ?int $invitation = null, ?int $directory = null): void
+    public function event(int $id, int $actor, string $event, ?int $file = null, ?string $body = null, ?int $invitation = null, ?int $directory = null, ?int $subject = null, ?string $maximumRole = null): void
     {
-        DB::table('workspace_events')->insert(['workspace_id' => $id, 'actor_id' => $actor, 'event' => $event, 'file_id' => $file, 'directory_id' => $directory, 'body' => $body, 'created_at' => now()]);
+        DB::table('workspace_events')->insert(['workspace_id' => $id, 'actor_id' => $actor, 'event' => $event, 'file_id' => $file, 'directory_id' => $directory, 'subject_user_id' => $subject, 'maximum_role' => $maximumRole, 'body' => $body, 'created_at' => now()]);
         $this->notifications->record($id, $actor, $event, $invitation);
     }
 

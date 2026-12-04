@@ -1339,5 +1339,16 @@
   "Rename folder": "Rename folder",
   "Move folder": "Move folder",
   "Choose folder": "Choose folder",
-  "The owner can restore the folder and its files from Trash.": "The owner can restore the folder and its files from Trash."
+  "The owner can restore the folder and its files from Trash.": "The owner can restore the folder and its files from Trash.",
+  "folder_access_changed": "Folder access changed",
+  "Folder access": "Folder access",
+  "No folder access": "No folder access",
+  "Rules restrict workspace roles and inherit to subfolders. A parent restriction cannot be overridden. Separate share links are unaffected.": "Rules restrict workspace roles and inherit to subfolders. A parent restriction cannot be overridden. Separate share links are unaffected.",
+  "Remove restriction": "Remove restriction",
+  "No explicit folder restrictions.": "No explicit folder restrictions.",
+  "Choose a member": "Choose a member",
+  "Maximum folder role": "Maximum folder role",
+  "Restrictions remain if a member leaves and rejoins. Only the owner can change them.": "Restrictions remain if a member leaves and rejoins. Only the owner can change them.",
+  "This workspace has reached its folder access rule limit.": "This workspace has reached its folder access rule limit.",
+  "Eligible files are visible according to workspace roles and folder restrictions. Encrypted files are excluded.": "Eligible files are visible according to workspace roles and folder restrictions. Encrypted files are excluded."
 }

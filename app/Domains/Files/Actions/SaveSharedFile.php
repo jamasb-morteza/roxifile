@@ -209,15 +209,14 @@ class SaveSharedFile
             // The transfer limit was consumed atomically at reservation; do not consume it again.
             $source = $this->access->copySource($share, (int) $grant->source_file_id);
         } elseif ($grant->workspace_id !== null && $grant->source_file_id !== null) {
-            $workspace = $this->workspaces->resolve($actor, (int) $grant->workspace_id, 'downloader');
-            $source = $this->workspaceAccess->copySource($workspace, (int) $grant->source_file_id);
+            $source = $this->workspaces->locked($actor, (int) $grant->workspace_id, 'downloader', fn (object $workspace) => $this->workspaceAccess->copySource($workspace, (int) $grant->source_file_id, true));
         } else {
             abort(404);
         }
         $destination = File::query()->where('user_id', $actor->id)->findOrFail($operation->file_id);
         $connection = TelegramConnection::query()->where('user_id', $actor->id)->where('status', 'connected')->where('encryption_mode', 'none')->findOrFail($operation->telegram_connection_id);
         abort_unless($destination->telegram_connection_id === $connection->id && $destination->encryption_header === null && $source->size === $destination->size && $source->checksum === $destination->checksum, 409);
-        abort_if($destination->directory_id !== null && ! Directory::query()->where('user_id', $actor->id)->where('purging',false)->whereKey($destination->directory_id)->exists(), 404);
+        abort_if($destination->directory_id !== null && ! Directory::query()->where('user_id', $actor->id)->where('purging', false)->whereKey($destination->directory_id)->exists(), 404);
 
         return $source;
     }

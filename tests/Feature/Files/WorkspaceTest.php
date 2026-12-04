@@ -386,6 +386,84 @@ class WorkspaceTest extends TestCase
         $this->assertSame('Other', $other->refresh()->name);
     }
 
+    public function test_folder_access_rules_inherit_and_never_raise_workspace_roles(): void
+    {
+        $editor = $this->member('editor');
+        $viewer = $this->member('viewer');
+        $manager = $this->member('manager');
+        $restricted = Directory::factory()->forParent($this->root)->create(['name' => 'Restricted']);
+        $child = Directory::factory()->forParent($restricted)->create(['name' => 'Nested']);
+        $visible = Directory::factory()->forParent($this->root)->create(['name' => 'Visible']);
+        $file = $this->file(['directory_id' => $child->id]);
+        $rule = $this->url('/folders/'.$restricted->id.'/access');
+        $childRule = $this->url('/folders/'.$child->id.'/access/'.$editor->id);
+        $fileUrl = $this->url('/files/'.$file->id);
+
+        $this->actingAs($manager)->getJson($rule)->assertForbidden();
+        $this->putJson($rule.'/'.$editor->id, ['maximum_role' => 'none'])->assertForbidden();
+        $this->actingAs($this->owner)->putJson($rule.'/'.$this->owner->id, ['maximum_role' => 'none'])->assertForbidden();
+        $this->putJson($this->url('/folders/'.$this->root->id.'/access/'.$editor->id), ['maximum_role' => 'none'])->assertForbidden();
+        $this->putJson($rule.'/'.$editor->id, ['maximum_role' => 'owner'])->assertUnprocessable();
+        $this->putJson($rule.'/'.$editor->id, [])->assertUnprocessable();
+        $this->putJson($rule.'/'.$editor->id, ['maximum_role' => 'viewer'])->assertNoContent();
+        $this->putJson($childRule, ['maximum_role' => 'editor'])->assertNoContent();
+        $this->putJson($rule.'/'.$viewer->id, ['maximum_role' => 'editor'])->assertNoContent();
+        $this->getJson($rule)->assertOk()->assertJsonCount(2, 'rules');
+        $this->assertDatabaseHas('workspace_events', ['workspace_id' => $this->workspace, 'event' => 'folder_access_changed', 'directory_id' => $restricted->id, 'subject_user_id' => $editor->id, 'maximum_role' => 'viewer', 'body' => null]);
+
+        $this->actingAs($editor)->get($this->url('?directory_id='.$child->id))->assertInertia(fn (AssertableInertia $page) => $page->where('directory.effective_role', 'viewer')->where('workspace.role', 'editor')->etc());
+        $this->getJson($fileUrl.'/comments')->assertOk();
+        $this->postJson($fileUrl.'/prepare', ['preview' => false])->assertForbidden();
+        $this->getJson($fileUrl.'/status?preview=0')->assertForbidden();
+        $this->postJson($fileUrl.'/download', ['preview' => false])->assertForbidden();
+        $this->patchJson($fileUrl, ['name' => 'Denied'])->assertForbidden();
+        $this->deleteJson($fileUrl)->assertForbidden();
+        $this->postJson($this->url('/folders'), ['directory_id' => $child->id, 'name' => 'Denied'])->assertForbidden();
+        $this->postJson($this->url('/files'), ['directory_id' => $child->id, 'file' => UploadedFile::fake()->create('new.pdf', 1)])->assertForbidden();
+        $this->patchJson($this->url('/folders/'.$child->id), ['name' => 'Denied'])->assertForbidden();
+        $this->actingAs($viewer)->get($this->url('?directory_id='.$restricted->id))->assertInertia(fn (AssertableInertia $page) => $page->where('directory.effective_role', 'viewer')->etc());
+
+        $this->actingAs($this->owner)->putJson($rule.'/'.$editor->id, ['maximum_role' => 'none'])->assertNoContent();
+        $this->actingAs($editor)->get($this->url())->assertInertia(fn (AssertableInertia $page) => $page->where('folders.total', 1)->where('folders.data.0.id', $visible->id)->etc());
+        $this->get($this->url('?directory_id='.$child->id))->assertNotFound();
+        $this->getJson($fileUrl.'/comments')->assertNotFound();
+        $this->postJson($fileUrl.'/comments', ['body' => 'Denied'])->assertNotFound();
+        $this->postJson($fileUrl.'/prepare', ['preview' => true])->assertNotFound();
+        $this->getJson($fileUrl.'/status?preview=1')->assertNotFound();
+        $this->postJson($fileUrl.'/download', ['preview' => true])->assertNotFound();
+
+        $this->actingAs($this->owner)->putJson($rule.'/'.$editor->id, ['maximum_role' => null])->assertNoContent();
+        $this->actingAs($editor)->get($this->url('?directory_id='.$child->id))->assertInertia(fn (AssertableInertia $page) => $page->where('directory.effective_role', 'editor')->etc());
+    }
+
+    public function test_folder_access_survives_member_reinvitation_and_blocks_delegated_boundary_moves(): void
+    {
+        $editor = $this->member('editor');
+        $manager = $this->member('manager');
+        $viewer = $this->member('viewer');
+        $restricted = Directory::factory()->forParent($this->root)->create(['name' => 'Restricted']);
+        $child = Directory::factory()->forParent($restricted)->create();
+        $open = Directory::factory()->forParent($this->root)->create(['name' => 'Open']);
+        $outsideFile = $this->file(['directory_id' => $open->id]);
+        $file = $this->file(['directory_id' => $child->id]);
+        $rule = $this->url('/folders/'.$restricted->id.'/access/'.$viewer->id);
+        $this->actingAs($this->owner)->putJson($rule, ['maximum_role' => 'none'])->assertNoContent();
+        $this->actingAs($editor)->patchJson($this->url('/files/'.$file->id), ['directory_id' => $open->id])->assertForbidden();
+        $this->patchJson($this->url('/files/'.$outsideFile->id), ['directory_id' => $child->id])->assertForbidden();
+        $this->patchJson($this->url('/folders/'.$child->id), ['directory_id' => $open->id])->assertForbidden();
+        $this->patchJson($this->url('/folders/'.$restricted->id), ['name' => 'Denied'])->assertForbidden();
+        $this->deleteJson($this->url('/folders/'.$restricted->id))->assertForbidden();
+        $this->assertSame($child->id, $file->refresh()->directory_id);
+        $this->assertNotSoftDeleted($restricted);
+
+        $this->actingAs($manager)->deleteJson($this->url('/members/'.$viewer->id))->assertNoContent();
+        $invite = $this->postJson($this->url('/members'), ['email' => $viewer->email, 'role' => 'editor'])->assertAccepted()->json('id');
+        $this->actingAs($viewer)->postJson('/workspaces/invitations/'.$invite.'/respond', ['decision' => 'accept'])->assertNoContent();
+        $this->get($this->url('?directory_id='.$child->id))->assertNotFound();
+        $this->actingAs($this->owner)->putJson($rule, ['maximum_role' => null])->assertNoContent();
+        $this->actingAs($viewer)->get($this->url('?directory_id='.$child->id))->assertOk();
+    }
+
     public function test_delegated_upload_uses_owner_connection_quota_and_rechecks_membership_before_reservation(): void
     {
         $uploader = $this->member('uploader');

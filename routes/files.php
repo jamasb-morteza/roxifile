@@ -166,6 +166,8 @@ Route::middleware(['auth'])->group(function (): void {
             Route::post('comments', [WorkspaceController::class, 'comment'])->middleware('throttle:30,1,workspace-comment')->name('comments.store');
             Route::post('read', [WorkspaceController::class, 'read'])->name('read');
             Route::post('folders', [WorkspaceController::class, 'folder'])->name('folders.store');
+            Route::get('folders/{folder}/access', [WorkspaceController::class, 'folderAccess'])->whereNumber('folder')->middleware(['throttle:60,1,workspace-folder-access', ProtectSharingResponse::class])->name('folders.access.index');
+            Route::put('folders/{folder}/access/{member}', [WorkspaceController::class, 'setFolderAccess'])->whereNumber(['folder', 'member'])->middleware(['throttle:30,1,workspace-folder-access-write', ProtectSharingResponse::class])->name('folders.access.update');
             Route::get('folders/{folder}/destinations', [WorkspaceController::class, 'folderDestinations'])->whereNumber('folder')->middleware(['throttle:60,1,workspace-folder-destinations', ProtectSharingResponse::class])->name('folders.destinations');
             Route::patch('folders/{folder}', [WorkspaceController::class, 'editFolder'])->whereNumber('folder')->middleware(['throttle:30,1,workspace-folder-mutation', ProtectSharingResponse::class])->name('folders.update');
             Route::delete('folders/{folder}', [WorkspaceController::class, 'trashFolder'])->whereNumber('folder')->middleware(['throttle:30,1,workspace-folder-mutation', ProtectSharingResponse::class])->name('folders.destroy');

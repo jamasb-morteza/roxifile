@@ -36,11 +36,11 @@ class AccessWorkspace
         private readonly DeleteDirectory $deleteDirectory,
     ) {}
 
-    private function file(object $workspace, int $id, bool $lock = false): File
+    private function file(object $workspace, int $id, bool $lock = false, string $minimum = 'viewer'): File
     {
         $file = $this->shares->eligibleFiles((int) $workspace->user_id)->when($lock, fn ($q) => $q->lockForUpdate())->findOrFail($id);
         abort_if($file->directory_id === null, 404);
-        $this->workspaces->directory($workspace, $file->directory_id);
+        $this->workspaces->directory($workspace, $file->directory_id, $minimum);
 
         return $file;
     }
@@ -49,7 +49,7 @@ class AccessWorkspace
     {
         abort_unless($this->workspaces->permits($workspace->role, 'downloader'), 403);
 
-        return $this->file($workspace, $id, $lock);
+        return $this->file($workspace, $id, $lock, 'downloader');
     }
 
     public function browse(User $actor, int $id, ?int $directoryId): array
@@ -59,8 +59,17 @@ class AccessWorkspace
             $files = $this->shares->eligibleFiles((int) $workspace->user_id)->where('directory_id', $directory->id)
                 ->orderBy('name')->orderBy('id')->paginate(50, ['id', 'name', 'mime_type', 'size', 'description', 'updated_at'])
                 ->through(fn (File $file) => [...$file->only('id', 'name', 'mime_type', 'size', 'description', 'updated_at'), 'can_preview' => $this->preview->canPreview($file)]);
-            $folders = $directory->children()->where('user_id', $workspace->user_id)->where('purging', false)
+            $effectiveRole = $this->workspaces->effectiveFolderRole($workspace, $directory);
+            $folders = $this->workspaces->visibleChildren($workspace, $directory)
                 ->orderBy('name')->orderBy('id')->paginate(50, ['id', 'name'], 'folders_page');
+            $directRules = $workspace->role === 'owner' ? collect() : DB::table('workspace_folder_access_rules')
+                ->where('workspace_id', $workspace->id)->where('user_id', $workspace->actor_id)
+                ->whereIn('directory_id', $folders->getCollection()->pluck('id'))->pluck('maximum_role', 'directory_id');
+            $folders->through(function (Directory $child) use ($effectiveRole, $directRules): array {
+                $cap = $directRules->get($child->id);
+
+                return ['id' => $child->id, 'name' => $child->name, 'effective_role' => $cap !== null && ! $this->workspaces->permits($cap, $effectiveRole) ? $cap : $effectiveRole];
+            });
             $events = $this->workspaces->events($workspace);
             $uploadIds = DB::table('workspace_events')->where('workspace_id', $workspace->id)
                 ->where('event', 'upload_requested')->whereNotNull('file_id')
@@ -78,7 +87,7 @@ class AccessWorkspace
                 'workspace' => ['id' => $workspace->id, 'name' => $workspace->name, 'description' => $workspace->description, 'role' => $workspace->role,
                     'root_id' => $workspace->directory_id, 'connection_id' => $workspace->role === 'owner' ? $workspace->telegram_connection_id : null,
                     'last_read_event_id' => $workspace->last_read_event_id],
-                'directory' => ['id' => $directory->id, 'name' => $directory->name, 'parent_id' => $directory->id === (int) $workspace->directory_id ? null : $directory->parent_id],
+                'directory' => ['id' => $directory->id, 'name' => $directory->name, 'effective_role' => $effectiveRole, 'parent_id' => $directory->id === (int) $workspace->directory_id ? null : $directory->parent_id],
                 'files' => $files, 'folders' => $folders, 'uploads' => $uploads, 'unread_count' => $unread,
                 'members' => $this->workspaces->members($workspace), 'invitations' => $this->workspaces->pendingInvitations($workspace), 'events' => $events,
                 'actor_id' => $actor->id, 'connections' => $workspace->role === 'owner' ? $this->workspaces->connections($actor) : [],
@@ -89,7 +98,7 @@ class AccessWorkspace
     public function folder(User $actor, int $id, ?int $directoryId, string $name): void
     {
         $this->workspaces->locked($actor, $id, 'uploader', function (object $workspace) use ($actor, $id, $directoryId, $name): void {
-            $parent = $this->workspaces->directory($workspace, $directoryId);
+            $parent = $this->workspaces->directory($workspace, $directoryId, 'uploader');
             $this->directories->handle(User::query()->findOrFail($workspace->user_id), new CreateDirectoryData($name, $parent->id));
             $this->workspaces->event($id, $actor->id, 'folder_created');
         });
@@ -112,11 +121,16 @@ class AccessWorkspace
     /** Validate the entire affected subtree while holding the owner's mutation lock. */
     private function mutableFolder(object $workspace, int $folderId): Directory
     {
-        $folder = $this->workspaces->directory($workspace, $folderId);
+        $folder = $this->workspaces->directory($workspace, $folderId, 'editor');
         abort_if($folder->id === (int) $workspace->directory_id, 403);
         $this->folderBoundary($workspace, $folder);
         $ids = $this->deleteDirectory->subtreeIds($folder, includeTrashed: true);
         abort_if(count($ids) > 2000, 409);
+        // Only the owner may mutate a subtree carrying explicit ACLs, including
+        // rules issued via another workspace rooted in the same owner's tree.
+        if ($workspace->role !== 'owner') {
+            abort_if(DB::table('workspace_folder_access_rules')->whereIn('directory_id', $ids)->exists(), 403);
+        }
         $subtree = Directory::withTrashed()->where('user_id', $workspace->user_id)->whereIn('id', $ids);
         abort_if((clone $subtree)->where('purging', true)->exists(), 409);
         abort_if(DB::table('workspaces')->whereNull('archived_at')->whereIn('directory_id', $ids)->exists(), 403);
@@ -140,7 +154,7 @@ class AccessWorkspace
     public function folderDestinations(User $actor, int $id, int $folderId, ?int $parentId): array
     {
         return $this->workspaces->locked($actor, $id, 'editor', function (object $workspace) use ($folderId, $parentId): array {
-            $source = $this->workspaces->directory($workspace, $folderId);
+            $source = $this->workspaces->directory($workspace, $folderId, 'editor');
             abort_if($source->id === (int) $workspace->directory_id, 403);
             $this->folderBoundary($workspace, $source);
             $parent = $this->workspaces->directory($workspace, $parentId);
@@ -150,16 +164,46 @@ class AccessWorkspace
                 abort_if($current->id === $source->id, 403);
                 $current = $this->workspaces->directory($workspace, $current->parent_id);
             }
-            $folders = $parent->children()->where('user_id', $workspace->user_id)->where('purging', false)
+            $folders = $this->workspaces->visibleChildren($workspace, $parent)
                 ->whereKeyNot($source->id)
                 ->whereNotIn('id', DB::table('workspaces')->whereNull('archived_at')->whereNotNull('directory_id')->select('directory_id'))
                 ->orderBy('name')->orderBy('id')->paginate(50, ['id', 'name']);
 
             return [
-                'directory' => ['id' => $parent->id, 'name' => $parent->name, 'parent_id' => $parent->id === (int) $workspace->directory_id ? null : $parent->parent_id],
+                'directory' => ['id' => $parent->id, 'name' => $parent->name, 'effective_role' => $this->workspaces->effectiveFolderRole($workspace, $parent), 'parent_id' => $parent->id === (int) $workspace->directory_id ? null : $parent->parent_id],
                 'folders' => $folders,
             ];
         });
+    }
+
+    /**
+     * Delegates may not move content across a rule boundary, even if they can
+     * edit both sides. Compare actual ancestors across the owner's tree so
+     * another overlapping workspace cannot be used to relocate protected data.
+     */
+    private function assertSameAccessBoundary(object $workspace, Directory $source, Directory $destination): void
+    {
+        if ($workspace->role === 'owner' || $source->id === $destination->id) {
+            return;
+        }
+        $ancestors = function (Directory $directory) use ($workspace): array {
+            $ids = [];
+            while (true) {
+                abort_if(in_array($directory->id, $ids, true), 409);
+                $ids[] = $directory->id;
+                if ($directory->parent_id === null) {
+                    return $ids;
+                }
+                $directory = Directory::query()->where('user_id', $workspace->user_id)->where('purging', false)->findOrFail($directory->parent_id);
+            }
+        };
+        $from = $ancestors($source);
+        $to = $ancestors($destination);
+        $different = [...array_diff($from, $to), ...array_diff($to, $from)];
+        abort_if(DB::table('workspace_folder_access_rules')->whereIn('directory_id', $different)->exists(), 403);
+        // Moving through the root of a distinct active workspace can likewise
+        // expose content under a different membership policy.
+        abort_if(DB::table('workspaces')->whereNull('archived_at')->whereIn('directory_id', $different)->exists(), 403);
     }
 
     public function editFolder(User $actor, int $id, int $folderId, array $data): void
@@ -167,8 +211,10 @@ class AccessWorkspace
         $this->workspaces->locked($actor, $id, 'editor', function (object $workspace) use ($actor, $id, $folderId, $data): void {
             $folder = $this->mutableFolder($workspace, $folderId);
             if (array_key_exists('directory_id', $data)) {
-                $destination = $this->workspaces->directory($workspace, (int) $data['directory_id']);
+                $destination = $this->workspaces->directory($workspace, (int) $data['directory_id'], 'editor');
                 $this->folderBoundary($workspace, $destination);
+                $sourceParent = $this->workspaces->directory($workspace, $folder->parent_id, 'editor');
+                $this->assertSameAccessBoundary($workspace, $sourceParent, $destination);
                 $folder = $this->moveDirectory->handle($folder, $destination->id);
                 $this->workspaces->event($id, $actor->id, 'folder_moved', directory: $folderId);
             }
@@ -190,7 +236,7 @@ class AccessWorkspace
     public function upload(User $actor, int $id, ?int $directoryId, UploadedFile $file): FileOperation
     {
         $workspace = $this->workspaces->resolve($actor, $id, 'uploader');
-        $directory = $this->workspaces->directory($workspace, $directoryId);
+        $directory = $this->workspaces->directory($workspace, $directoryId, 'uploader');
         $connection = $this->workspaces->connection($workspace);
         if ($connection->method === TelegramMethod::Bot && $file->getSize() > 20480 * 1024) {
             throw ValidationException::withMessages(['file' => __('Bot uploads are limited to 20 MiB.')]);
@@ -199,7 +245,7 @@ class AccessWorkspace
         return $this->uploads->handle(User::query()->findOrFail($workspace->user_id), new UploadFileData($file, $connection, $directory->id),
             authorizeReservation: function () use ($actor, $id, $directory, $connection): void {
                 $current = $this->workspaces->resolve($actor, $id, 'uploader', true);
-                $this->workspaces->directory($current, $directory->id);
+                $this->workspaces->directory($current, $directory->id, 'uploader');
                 abort_unless($this->workspaces->connection($current)->id === $connection->id, 409);
             },
             onReserved: fn (FileOperation $operation) => $this->workspaces->event($id, $actor->id, 'upload_requested', $operation->file_id),
@@ -209,7 +255,7 @@ class AccessWorkspace
     public function edit(User $actor, int $id, int $fileId, array $data): void
     {
         $this->workspaces->locked($actor, $id, 'editor', function (object $workspace) use ($actor, $id, $fileId, $data): void {
-            $file = $this->file($workspace, $fileId, true);
+            $file = $this->file($workspace, $fileId, true, 'editor');
             if (array_key_exists('name', $data)) {
                 $this->rename->handle($file, $data['name']);
             }
@@ -217,7 +263,9 @@ class AccessWorkspace
                 $this->description->handle($file, new UpdateFileDescriptionData($data['description']));
             }
             if (array_key_exists('directory_id', $data)) {
-                $directory = $this->workspaces->directory($workspace, $data['directory_id']);
+                $directory = $this->workspaces->directory($workspace, $data['directory_id'], 'editor');
+                $source = $this->workspaces->directory($workspace, $file->directory_id, 'editor');
+                $this->assertSameAccessBoundary($workspace, $source, $directory);
                 $this->move->handle($file, $directory->id);
             }
             $this->workspaces->event($id, $actor->id, 'file_updated', $fileId);
@@ -227,7 +275,7 @@ class AccessWorkspace
     public function trash(User $actor, int $id, int $fileId): void
     {
         $this->workspaces->locked($actor, $id, 'editor', function (object $workspace) use ($actor, $id, $fileId): void {
-            $this->delete->handle($this->file($workspace, $fileId, true));
+            $this->delete->handle($this->file($workspace, $fileId, true, 'editor'));
             $this->workspaces->event($id, $actor->id, 'file_trashed', $fileId);
         });
     }
@@ -278,7 +326,7 @@ class AccessWorkspace
     public function transfer(User $actor, int $id, int $fileId, bool $preview, string $mode): mixed
     {
         return $this->workspaces->locked($actor, $id, 'viewer', function (object $workspace) use ($actor, $id, $fileId, $preview, $mode): mixed {
-            $file = $this->file($workspace, $fileId, true);
+            $file = $this->file($workspace, $fileId, true, $preview ? 'viewer' : 'downloader');
             $this->assertTransfer($workspace, $file, $preview);
             if ($mode === 'prepare') {
                 // Dispatch only after the outer transaction commits; the worker cannot see uncommitted operations.

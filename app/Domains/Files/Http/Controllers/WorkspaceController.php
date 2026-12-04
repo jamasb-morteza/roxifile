@@ -3,6 +3,7 @@
 namespace App\Domains\Files\Http\Controllers;
 
 use App\Domains\Files\Actions\AccessWorkspace;
+use App\Domains\Files\Actions\ManageWorkspaceFolderAccess;
 use App\Domains\Files\Actions\ManageWorkspaces;
 use App\Domains\Files\Http\Requests\WorkspaceRequest;
 use Illuminate\Http\Request;
@@ -12,7 +13,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 class WorkspaceController
 {
-    public function __construct(private readonly ManageWorkspaces $workspaces, private readonly AccessWorkspace $access) {}
+    public function __construct(private readonly ManageWorkspaces $workspaces, private readonly AccessWorkspace $access, private readonly ManageWorkspaceFolderAccess $folderAccess) {}
 
     public function index(Request $request): Response
     {
@@ -88,6 +89,18 @@ class WorkspaceController
     public function folder(WorkspaceRequest $request, int $workspace): Response
     {
         $this->validatedOperation(fn () => $this->access->folder($request->user(), $workspace, $request->integer('directory_id') ?: null, $request->validated('name')));
+
+        return response()->noContent();
+    }
+
+    public function folderAccess(Request $request, int $workspace, int $folder): Response
+    {
+        return response()->json(['rules' => $this->folderAccess->list($request->user(), $workspace, $folder)], 200, ['Cache-Control' => 'private, no-store']);
+    }
+
+    public function setFolderAccess(WorkspaceRequest $request, int $workspace, int $folder, int $member): Response
+    {
+        $this->folderAccess->set($request->user(), $workspace, $folder, $member, $request->validated('maximum_role'));
 
         return response()->noContent();
     }

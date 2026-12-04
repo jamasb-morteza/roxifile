@@ -1339,5 +1339,16 @@
   "Rename folder": "تغییر نام پوشه",
   "Move folder": "جابه‌جایی پوشه",
   "Choose folder": "انتخاب پوشه",
-  "The owner can restore the folder and its files from Trash.": "مالک می‌تواند پوشه و فایل‌های آن را از سطل زباله بازیابی کند."
+  "The owner can restore the folder and its files from Trash.": "مالک می‌تواند پوشه و فایل‌های آن را از سطل زباله بازیابی کند.",
+  "folder_access_changed": "دسترسی پوشه تغییر کرد",
+  "Folder access": "دسترسی پوشه",
+  "No folder access": "بدون دسترسی به پوشه",
+  "Rules restrict workspace roles and inherit to subfolders. A parent restriction cannot be overridden. Separate share links are unaffected.": "قواعد، نقش فضای کاری را محدود می‌کنند و به زیرپوشه‌ها ارث می‌رسند. محدودیت پوشه والد قابل لغو نیست. لینک‌های اشتراک مستقل تحت تأثیر نیستند.",
+  "Remove restriction": "حذف محدودیت",
+  "No explicit folder restrictions.": "محدودیت اختصاصی برای این پوشه وجود ندارد.",
+  "Choose a member": "انتخاب عضو",
+  "Maximum folder role": "حداکثر نقش در پوشه",
+  "Restrictions remain if a member leaves and rejoins. Only the owner can change them.": "محدودیت‌ها پس از خروج و عضویت مجدد باقی می‌مانند. فقط مالک می‌تواند آن‌ها را تغییر دهد.",
+  "This workspace has reached its folder access rule limit.": "تعداد قواعد دسترسی پوشه به سقف مجاز این فضای کاری رسیده است.",
+  "Eligible files are visible according to workspace roles and folder restrictions. Encrypted files are excluded.": "فایل‌های مجاز بر اساس نقش فضای کاری و محدودیت‌های پوشه قابل مشاهده‌اند. فایل‌های رمزگذاری‌شده مستثنا هستند."
 }

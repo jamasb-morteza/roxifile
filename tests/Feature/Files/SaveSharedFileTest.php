@@ -175,6 +175,23 @@ class SaveSharedFileTest extends TestCase
         $this->assertSame([], $this->sourceDriver->calls);
     }
 
+    public function test_workspace_folder_acl_revocation_blocks_new_copy_and_reserved_worker_source(): void
+    {
+        $root = Directory::factory()->forUser($this->owner)->create();
+        $folder = Directory::factory()->forParent($root)->create();
+        $this->file->update(['directory_id' => $folder->id]);
+        $workspace = $this->actingAs($this->owner)->postJson('/workspaces', ['name' => 'Team', 'directory_id' => $root->id, 'connection_id' => $this->source->id])->assertCreated()->json('id');
+        $url = '/workspaces/'.$workspace;
+        $invite = $this->postJson($url.'/members', ['email' => $this->recipient->email, 'role' => 'downloader'])->assertAccepted()->json('id');
+        $this->actingAs($this->recipient)->postJson('/workspaces/invitations/'.$invite.'/respond', ['decision' => 'accept'])->assertNoContent();
+        $path = $url.'/files/'.$this->file->id.'/save';
+        $copy = $this->postJson($path, $this->payload())->assertAccepted()->json();
+        $this->actingAs($this->owner)->putJson($url.'/folders/'.$folder->id.'/access/'.$this->recipient->id, ['maximum_role' => 'viewer'])->assertNoContent();
+        $this->actingAs($this->recipient)->postJson($path, $this->payload())->assertForbidden();
+        $operation = $this->runCopy($copy['operation_id']);
+        $this->assertSame('failed', $operation->status->value);
+    }
+
     public function test_workspace_requires_download_role_and_revocation_blocks_worker(): void
     {
         $folder = Directory::factory()->create(['user_id' => $this->owner->id]);

@@ -2,6 +2,7 @@
 
 namespace App\Domains\Files\Http\Requests;
 
+use App\Domains\Files\Actions\ManageWorkspaceFolderAccess;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -24,6 +25,7 @@ class WorkspaceRequest extends FormRequest
             'workspaces.invitations.respond' => ['decision' => ['required', Rule::in(['accept', 'decline'])]],
             'workspaces.members.store' => ['email' => ['required', 'email', 'max:255'], 'role' => ['required', Rule::in(['viewer', 'downloader', 'uploader', 'editor', 'manager'])]],
             'workspaces.folders.store' => ['directory_id' => ['nullable', 'integer', 'min:1'], 'name' => ['required', 'string', 'max:128']],
+            'workspaces.folders.access.update' => ['maximum_role' => ['present', 'nullable', Rule::in(ManageWorkspaceFolderAccess::MAXIMUM_ROLES)]],
             'workspaces.folders.destinations' => ['directory_id' => ['nullable', 'integer', 'min:1'], 'page' => ['sometimes', 'integer', 'min:1']],
             'workspaces.folders.update' => [
                 'name' => ['required_without:directory_id', 'prohibits:directory_id', 'string', 'max:128'],

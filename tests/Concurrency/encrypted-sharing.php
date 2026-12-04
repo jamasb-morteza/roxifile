@@ -3,15 +3,18 @@
 declare(strict_types=1);
 
 use App\Domains\Files\Actions\AccessFileShare;
+use App\Domains\Files\Actions\AccessWorkspace;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
 use App\Domains\Files\Actions\ManageFileShares;
 use App\Domains\Files\Actions\ManageResumableUpload;
+use App\Domains\Files\Actions\ManageWorkspaceFolderAccess;
 use App\Domains\Files\Actions\ManageWorkspaces;
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
 use App\Domains\Files\Actions\SaveSharedFile;
 use App\Domains\Files\Data\CreateResumableUploadData;
 use App\Domains\Files\Data\FileShareData;
 use App\Domains\Files\Data\SaveSharedFileData;
+use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
@@ -110,6 +113,21 @@ function runOperation(array $job): array
             }
 
             return ['status' => $claim === null ? 409 : 200];
+        }
+        if ($job['kind'] === 'workspace-folder-edit') {
+            app(AccessWorkspace::class)->editFolder(User::findOrFail($job['actor']), $job['workspace'], $job['folder'], ['name' => $job['name']]);
+
+            return ['status' => 204];
+        }
+        if ($job['kind'] === 'workspace-folder-download') {
+            app(AccessWorkspace::class)->transfer(User::findOrFail($job['actor']), $job['workspace'], $job['file'], false, 'status');
+
+            return ['status' => 200];
+        }
+        if ($job['kind'] === 'workspace-folder-rule') {
+            app(ManageWorkspaceFolderAccess::class)->set(User::findOrFail($job['actor']), $job['workspace'], $job['folder'], $job['member'], $job['cap']);
+
+            return ['status' => 204];
         }
         if ($job['kind'] === 'workspace-invite-accept') {
             app(ManageWorkspaces::class)->respondToInvitation(User::findOrFail($job['recipient']), $job['invitation'], 'accept');
@@ -338,6 +356,26 @@ check(race([[...$job, 'invitation' => $next]], fn () => $workspaces->revokeInvit
 check(! DB::table('workspace_members')->where('workspace_id', $workspace)->where('user_id', $plainRecipient->id)->exists(),
     'Revoked invitation restored membership.');
 pass('workspace invitation: duplicate acceptance is idempotent; committed revocation fences a waiting accept');
+
+// Exercise actual ACL and folder operations across independent PostgreSQL
+// sessions. The parent commits the revocation while requests wait on its lock.
+$aclInvite = $workspaces->setMember($plainOwner, $workspace, ['email' => $plainRecipient->email, 'role' => 'editor']);
+$workspaces->respondToInvitation($plainRecipient, $aclInvite, 'accept');
+$aclRoot = Directory::findOrFail(DB::table('workspaces')->where('id', $workspace)->value('directory_id'));
+$aclFolder = Directory::factory()->forParent($aclRoot)->create(['name' => 'Restricted']);
+$aclChild = Directory::factory()->forParent($aclFolder)->create(['name' => 'Child']);
+$plainFile->update(['directory_id' => $aclChild->id]);
+$acl = app(ManageWorkspaceFolderAccess::class);
+$editJob = ['kind' => 'workspace-folder-edit', 'actor' => $plainRecipient->id, 'workspace' => $workspace, 'folder' => $aclChild->id, 'name' => 'Allowed'];
+$downloadJob = ['kind' => 'workspace-folder-download', 'actor' => $plainRecipient->id, 'workspace' => $workspace, 'file' => $plainFile->id];
+$ruleJob = ['kind' => 'workspace-folder-rule', 'actor' => $plainOwner->id, 'workspace' => $workspace, 'folder' => $aclFolder->id, 'member' => $plainRecipient->id, 'cap' => 'none'];
+check(race([$editJob, $downloadJob], fn () => $acl->set($plainOwner, $workspace, $aclFolder->id, $plainRecipient->id, 'none')) === [404, 404], 'Waiting operation bypassed inherited ACL revocation.');
+check($aclChild->fresh()->name === 'Child' && ! DB::table('workspace_events')->where('workspace_id', $workspace)->where('event', 'folder_renamed')->exists(), 'Denied operation mutated content or audit.');
+pass('workspace ACL: inherited deny fences waiting folder mutation and download status after commit');
+$acl->set($plainOwner, $workspace, $aclFolder->id, $plainRecipient->id, null);
+check(race([$ruleJob], fn () => app(AccessWorkspace::class)->editFolder($plainRecipient, $workspace, $aclChild->id, ['name' => 'Allowed'])) === [204], 'Owner ACL write did not serialize behind mutation.');
+check($aclChild->fresh()->name === 'Allowed' && runOperation($downloadJob)['status'] === 404, 'Mutation-before-revocation ordering differs.');
+pass('workspace ACL: mutation committed before queued revocation; subsequent access denied');
 
 $owner = User::factory()->create();
 $recipient = User::factory()->create();

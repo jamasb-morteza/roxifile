@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } f
 import SaveSharedFileDialog from '@/components/SaveSharedFileDialog.vue';
 import WorkspaceFileCommentsDialog from '@/components/WorkspaceFileCommentsDialog.vue';
 import WorkspaceSettingsDialog from '@/components/WorkspaceSettingsDialog.vue';
+import WorkspaceFolderAccessDialog from '@/components/WorkspaceFolderAccessDialog.vue';
 import { useLocalization } from '@/composables/useLocalization';
 import * as routes from '@/routes/workspaces';
 import * as filesRoutes from '@/routes/workspaces/files';
@@ -31,6 +32,7 @@ const pending = ref(false);
 const error = ref('');
 const notice = ref('');
 const settingsOpen = ref(false);
+const accessOpen = ref(false);
 const saveOpen=ref(false);
 const discussionOpen = ref(false);
 const discussionFile = ref<WorkspaceFile | null>(null);
@@ -66,9 +68,14 @@ const uploadPicker = ref<HTMLInputElement|null>(null);
 const transferReady = ref<{file:WorkspaceFile;preview:boolean}|null>(null);
 const transferBusy = ref(false);
 let controller: AbortController | undefined;
-const canUpload = computed(() => permitsWorkspace(props.workspace.role,'uploader'));
-const canEdit = computed(() => permitsWorkspace(props.workspace.role,'editor'));
-const canDownload = computed(() => permitsWorkspace(props.workspace.role,'downloader'));
+const canUpload = computed(() => permitsWorkspace(props.directory.effective_role ?? props.workspace.role,'uploader'));
+const canEdit = computed(() => permitsWorkspace(props.directory.effective_role ?? props.workspace.role,'editor'));
+const canDownload = computed(() => permitsWorkspace(props.directory.effective_role ?? props.workspace.role,'downloader'));
+function canEditFolder(folder:WorkspaceFolder):boolean { return canEdit.value && permitsWorkspace(folder.effective_role ?? props.workspace.role,'editor'); }
+watch([canDownload, () => props.files.data], ([allowed, files]) => {
+    if (!allowed) saveOpen.value = false;
+    if (transferReady.value && (!files.some(file => file.id === transferReady.value?.file.id) || (!allowed && !transferReady.value.preview))) transferReady.value = null;
+});
 const canManage = computed(() => permitsWorkspace(props.workspace.role,'manager'));
 const inviteRoles = computed(() => roles.filter(value => value !== 'owner' && (props.workspace.role === 'owner' || value !== 'manager')) as Exclude<WorkspaceRole,'owner'>[]);
 const unread = computed(() => props.unread_count);
@@ -91,7 +98,7 @@ async function loadDestinations(parentId:number|null, page=1): Promise<void> {
     destinationBusy.value = true; destinationPage.value = null; destination.value = null; error.value = '';
     try {
         const result = await workspaceRequest<DestinationPage>(folderDestinations.url([props.workspace.id,selectedFolder.value.id],{query:{directory_id:parentId ?? undefined,page}}),'GET',undefined,request.signal);
-        if (!request.signal.aborted) { destinationPage.value = result; destination.value = result.directory.id; }
+        if (!request.signal.aborted) { destinationPage.value = result; destination.value = permitsWorkspace(result.directory.effective_role ?? props.workspace.role,'editor') ? result.directory.id : null; }
     } catch (reason) {
         if (!request.signal.aborted) error.value = reason instanceof Error ? reason.message : t('Access denied or file unavailable.');
     } finally { if (!request.signal.aborted) destinationBusy.value = false; }
@@ -184,7 +191,9 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
                 <Button variant="ghost" size="sm" @click="navigate(null)">{{ t('Workspace folder') }}</Button>
                 <span v-if="directory.parent_id !== null" class="text-muted-foreground">/ {{ directory.name }}</span>
                 <Button v-if="directory.parent_id !== null" size="sm" variant="outline" @click="navigate(directory.parent_id)"><ArrowLeft class="size-4" />{{ t('Parent folder') }}</Button>
+                <Badge v-if="directory.effective_role && directory.effective_role !== workspace.role" variant="outline">{{ t(directory.effective_role) }}</Badge>
                 <div class="ms-auto flex flex-wrap gap-2">
+                    <Button v-if="workspace.role === 'owner' && directory.id !== workspace.root_id" size="sm" variant="outline" @click="accessOpen=true"><Settings class="size-4" />{{ t('Folder access') }}</Button>
                     <Button v-if="canUpload" size="sm" variant="outline" :disabled="pending" @click="beginFolder"><FolderPlus class="size-4" />{{ t('New folder') }}</Button>
                     <Button v-if="canUpload" size="sm" :disabled="pending" @click="uploadPicker?.click()"><Upload class="size-4" />{{ t('Upload') }}</Button>
                     <input ref="uploadPicker" type="file" class="hidden" @change="upload">
@@ -192,17 +201,17 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
             </div>
             <div class="divide-y rounded-xl border bg-card">
                 <ContextMenuRoot :dir="direction" v-for="folder in folders.data" :key="'d'+folder.id">
-                    <ContextMenuTrigger as-child :disabled="!canEdit">
+                    <ContextMenuTrigger as-child :disabled="!canEditFolder(folder)">
                         <div class="flex items-center gap-1 p-2 hover:bg-muted/50">
                             <button type="button" class="flex min-w-0 flex-1 items-center gap-3 p-1 text-start" @click="navigate(folder.id)"><Folder class="size-5 shrink-0 text-primary" /><span class="truncate text-sm font-medium">{{ folder.name }}</span></button>
-                            <template v-if="canEdit">
+                            <template v-if="canEditFolder(folder)">
                                 <Button size="icon" variant="ghost" :disabled="pending" :aria-label="t('Rename folder')" :title="t('Rename folder')" @click="beginFolderAction(folder,'rename-folder')"><Pencil class="size-4" /></Button>
                                 <Button size="sm" variant="ghost" :disabled="pending" @click="beginFolderAction(folder,'move-folder')">{{ t('Move folder') }}</Button>
                                 <Button size="icon" variant="ghost" class="text-destructive" :disabled="pending" :aria-label="t('Move to trash')" :title="t('Move to trash')" @click="beginFolderAction(folder,'trash-folder')"><Trash2 class="size-4" /></Button>
                             </template>
                         </div>
                     </ContextMenuTrigger>
-                    <ContextMenuPortal v-if="canEdit"><ContextMenuContent class="z-50 min-w-36 rounded-md border bg-popover p-1 text-popover-foreground shadow-md">
+                    <ContextMenuPortal v-if="canEditFolder(folder)"><ContextMenuContent class="z-50 min-w-36 rounded-md border bg-popover p-1 text-popover-foreground shadow-md">
                         <ContextMenuItem class="cursor-default rounded-sm px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-accent data-[disabled]:opacity-50" :disabled="pending" @select="beginFolderAction(folder,'rename-folder')">{{ t('Rename folder') }}</ContextMenuItem>
                         <ContextMenuItem class="cursor-default rounded-sm px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-accent data-[disabled]:opacity-50" :disabled="pending" @select="beginFolderAction(folder,'move-folder')">{{ t('Move folder') }}</ContextMenuItem>
                         <ContextMenuItem class="cursor-default rounded-sm px-2 py-1.5 text-sm outline-none data-[highlighted]:bg-accent data-[disabled]:opacity-50" :disabled="pending" @select="beginFolderAction(folder,'trash-folder')">{{ t('Move to trash') }}</ContextMenuItem>
@@ -254,12 +263,13 @@ const title = computed(() => dialog.value === 'folder' ? t('New folder') : dialo
         </section>
         <WorkspaceFileCommentsDialog v-model:open="discussionOpen" :workspace="workspace.id" :file="discussionFile" @posted="refresh" />
         <SaveSharedFileDialog v-model:open="saveOpen" :workspace="workspace.id" :file="saveTarget" @saved="refresh"/>
+        <WorkspaceFolderAccessDialog v-if="workspace.role === 'owner' && directory.id !== workspace.root_id" v-model:open="accessOpen" :workspace="workspace.id" :folder="directory" :members="members" @saved="refresh" />
         <WorkspaceSettingsDialog v-model:open="settingsOpen" :editing="workspace" :connections="connections" @saved="refresh" />
         <Dialog :open="dialog !== null" @update:open="value => !value && !pending && (dialog=null)">
             <DialogContent class="sm:max-w-md"><DialogTitle>{{ title }}</DialogTitle><DialogDescription>{{ workspace.name }}</DialogDescription>
                 <form class="space-y-3" @submit.prevent="saveDialog">
                     <template v-if="dialog === 'folder' || dialog === 'rename-folder' || dialog === 'edit'"><label class="grid gap-1 text-sm">{{ t('Name') }}<Input v-model="name" required :maxlength="dialog === 'edit' ? 255 : 128" /></label></template>
-                    <template v-if="dialog === 'edit'"><label class="grid gap-1 text-sm">{{ t('Description') }}<textarea v-model="description" maxlength="2000" class="min-h-20 rounded-md border bg-background p-2" /></label><label class="grid gap-1 text-sm">{{ t('Move to folder') }}<select v-model="destination" class="h-9 rounded-md border bg-background px-2"><option :value="directory.id">{{ directory.name }}</option><option v-if="directory.parent_id !== null" :value="directory.parent_id">{{ t('Parent folder') }}</option><option v-if="workspace.root_id !== directory.id && workspace.root_id !== directory.parent_id" :value="workspace.root_id">{{ t('Workspace folder') }}</option><option v-for="folder in folders.data" :key="folder.id" :value="folder.id">{{ folder.name }}</option></select></label></template>
+                    <template v-if="dialog === 'edit'"><label class="grid gap-1 text-sm">{{ t('Description') }}<textarea v-model="description" maxlength="2000" class="min-h-20 rounded-md border bg-background p-2" /></label><label class="grid gap-1 text-sm">{{ t('Move to folder') }}<select v-model="destination" class="h-9 rounded-md border bg-background px-2"><option :value="directory.id">{{ directory.name }}</option><option v-if="directory.parent_id !== null" :value="directory.parent_id">{{ t('Parent folder') }}</option><option v-if="workspace.root_id !== directory.id && workspace.root_id !== directory.parent_id" :value="workspace.root_id">{{ t('Workspace folder') }}</option><option v-for="folder in folders.data.filter(canEditFolder)" :key="folder.id" :value="folder.id">{{ folder.name }}</option></select></label></template>
                     <template v-if="dialog === 'member'"><label class="grid gap-1 text-sm">{{ t('Recipient email') }}<Input v-model="email" type="email" required :readonly="!!member" /></label><label class="grid gap-1 text-sm">{{ t('Role') }}<select v-model="role" class="h-9 rounded-md border bg-background px-2"><option v-for="item in inviteRoles" :key="item" :value="item">{{ t(item) }}</option></select></label><p class="text-xs text-muted-foreground">{{ t(member ? 'Role changes take effect immediately for existing members.' : 'The recipient must accept the invitation before gaining access. Invitations expire after seven days.') }}</p></template>
                     <div v-if="dialog === 'move-folder'" class="space-y-2">
                         <p class="text-sm">{{ selectedFolder?.name }} — {{ t('Move to folder') }}</p>
