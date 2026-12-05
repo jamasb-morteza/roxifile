@@ -45,9 +45,9 @@ class EncryptedCopyPlanController
         $this->scope($request);
         $data = $request->validate(['batch' => ['required', 'uuid'], 'source_directory_id' => ['required', 'integer', 'min:1'],
             'fingerprint' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/D'], 'tree_name' => ['required', 'string', 'max:128'],
-            'destinations' => ['required', 'array:none,contents,contents_and_metadata'], 'destinations.*' => ['required', 'integer', 'min:1']]);
+            'accept_observed' => ['sometimes', 'boolean'], 'destinations' => ['required', 'array:none,contents,contents_and_metadata'], 'destinations.*' => ['required', 'integer', 'min:1']]);
 
-        return response()->json($action->createTree($request->user(), strtolower($data['batch']), (int) $data['source_directory_id'], $data['fingerprint'], $data['tree_name'], array_map(intval(...), $data['destinations'])), 201);
+        return response()->json($action->createTree($request->user(), strtolower($data['batch']), (int) $data['source_directory_id'], $data['fingerprint'], $data['tree_name'], array_map(intval(...), $data['destinations']), $request->boolean('accept_observed')), 201);
     }
 
     public function copyPlaintext(Request $request, string $batch, int $index, ManageEncryptedCopyPlans $action): JsonResponse

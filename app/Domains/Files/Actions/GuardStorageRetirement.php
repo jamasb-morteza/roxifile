@@ -31,6 +31,19 @@ class GuardStorageRetirement
         }
     }
 
+    /** A generic directory purge must not start a guarded source deletion
+     * or leave its parent permanently marked purging on rejection.
+     */
+    public function directoryPurge(int $userId, array $directoryIds): void
+    {
+        $this->directories($userId, $directoryIds);
+        $files = File::withTrashed()->where('user_id', $userId)->whereIn('directory_id', $directoryIds)->select('id');
+        if (FileOperation::query()->where('user_id', $userId)->where('operation', FileOperationType::Delete)
+            ->whereIn('file_id', $files)->whereNotNull('metadata->storage_retirement->copy_id')->exists()) {
+            throw new \InvalidArgumentException('Use Storage migration to reverify the destination before retiring files in this folder.');
+        }
+    }
+
     public function connection(int $userId, int $connectionId): void
     {
         if ($this->pending($userId)->where('metadata->storage_retirement->target_connection_id', $connectionId)->exists()) {

@@ -67,7 +67,8 @@ class ManageEncryptedGrants
             && $connection->status === TelegramConnectionStatus::Connected
             && in_array($connection->encryption_mode, ['contents', 'contents_and_metadata'], true)
             && $file->telegram_account_id === $connection->telegram_account_id
-            && $file->telegram_chat_id !== null && $file->telegram_message_id !== null
+            && $connection->chat_id !== null && $file->telegram_chat_id === $connection->chat_id && $file->telegram_message_id > 0
+            && ! isset($file->metadata['reconciliation'])
             && $file->size >= 80 && $file->size <= self::MAX_BYTES
             && is_string($file->checksum) && preg_match('/^[a-f0-9]{64}$/D', $file->checksum)
             && is_string($file->encryption_header), 404);
@@ -155,21 +156,32 @@ class ManageEncryptedGrants
         });
     }
 
-    /** Replace a direct grant only with a newly signed target grant. The
+    /** Replace a direct or explicitly scoped collection grant with a newly signed target grant. The
      * candidate gate, account/device proof and all original limits remain.
      */
     public function reissue(User $actor, string $scope, string $oldId, string $batch, EncryptedGrantData $data): array
     {
         RequireEncryptedGrantCandidate::enforce();
         $p = $data->attributes;
-        abort_if(($p['collection_context'] ?? null) !== null || $p['metadata_sidecar'] !== null || $p['id'] === $oldId, 422);
+        abort_if($p['metadata_sidecar'] !== null || $p['id'] === $oldId, 422);
+        $context = $p['collection_context'] ?? null;
 
-        return DB::transaction(function () use ($actor, $scope, $oldId, $batch, $data, $p): array {
+        return DB::transaction(function () use ($actor, $scope, $oldId, $batch, $data, $p, $context): array {
             [$owner, $recipient] = $this->accounts($actor->id, (int) $p['recipient_id']);
             $this->devices->assertScope($owner, $scope);
+            // Match the access/create lock order: accounts, collection, grant.
+            $initial = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('id', $oldId)->first();
+            abort_unless($initial !== null && (int) $initial->recipient_id === $recipient->id, 404);
+            $oldContext = $this->collectionContext($initial);
+            abort_unless(($oldContext === null) === ($context === null), 422, 'Grant scope cannot change.');
+            if ($oldContext !== null) {
+                abort_unless($context[0] === $oldContext[0] && $context[1] !== $oldContext[1]
+                    && $context[2] === $oldContext[2] && $context[3] === $oldContext[3], 422, 'Collection and membership generations must be preserved.');
+                $this->collections->lockActiveCollection($oldContext[0]);
+            }
             $old = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('id', $oldId)->lockForUpdate()->first();
             abort_unless($old !== null && (int) $old->recipient_id === $recipient->id
-                && $old->collection_id === null && hash_equals($old->owner_scope, $scope)
+                && $this->collectionContext($old) === $oldContext && hash_equals($old->owner_scope, $scope)
                 && hash_equals($old->recipient_scope, $this->devices->scope($recipient))
                 && hash_equals($old->recipient_digest, $p['recipient_digest']), 404);
             $previous = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('reissued_from', $oldId)->first();
@@ -177,6 +189,7 @@ class ManageEncryptedGrants
                 // A replay of the exact signed replacement returns its receipt,
                 // never revives or modifies a revoked replacement.
                 abort_unless($previous->id === $p['id'] && (int) $previous->file_id === (int) $p['file_id']
+                    && $this->collectionContext($previous) === $context && (int) $previous->recipient_id === $recipient->id
                     && hash_equals((string) $previous->signed_envelope, $p['signed_envelope'])
                     && hash_equals((string) $previous->presentation_manifest, $p['presentation_manifest']), 409);
 
@@ -193,6 +206,14 @@ class ManageEncryptedGrants
             $source = $this->source($owner->id, (int) $old->file_id);
             abort_unless(hash_equals($old->snapshot, $this->snapshot($source)), 409);
             app(ManageEncryptedCopyPlans::class)->assertVerifiedReplacement($owner, $batch, $source->id, (int) $p['file_id']);
+            if ($oldContext !== null) {
+                $this->collections->authorizeGrant($oldContext, $owner, $recipient, $source);
+                // New entry must already exist and satisfy the same collection's
+                // folder/workspace ancestry or contributor's manual playlist.
+                $target = $this->source($owner->id, (int) $p['file_id']);
+                $this->collections->authorizeGrant($context, $owner, $recipient, $target);
+            }
+
             // Retire first to free the active-grant slot. Any failure in the
             // full signed grant creation rolls this retirement back as well.
             $this->transactions->retire([$oldId], $owner->id, 'migration_reissued');
@@ -250,7 +271,7 @@ class ManageEncryptedGrants
         return DB::table('encrypted_file_grants')->where('owner_id', $actor->id)->where('owner_scope', $scope)
             ->orderByDesc('created_at')->orderBy('id')->paginate(30, [
                 'id', 'file_id', 'recipient_id', 'recipient_fingerprint', 'recipient_digest',
-                'expires_at', 'download_limit', 'download_count', 'revoked_at', 'created_at', 'collection_id', 'reissued_from',
+                'expires_at', 'download_limit', 'download_count', 'revoked_at', 'created_at', 'collection_id', 'collection_entry_id', 'collection_sender_id', 'collection_recipient_id', 'reissued_from',
             ])->toArray();
     }
 

@@ -2737,17 +2737,19 @@ function openStorageCopies(files:FileEntry[]=[]):void{
     storageCopyTree.value=null;storageCopyFiles.value=[...files];storageCopiesOpen.value=true;
 }
 function openStorageCopyTree():void{if(!isUploadScopeActive()||!props.directory||props.filters.trash||activeSavedView.value)return;storageCopyFiles.value=[];storageCopyTree.value=props.directory.id;storageCopiesOpen.value=true;}
-type EncryptedPlanEntry={source_id:number;source_connection_id:number;connection_id:number;directory_id:number|null;size:number;mode:string;operation_id:number|null;file_id:number|null;digest:string|null;verified_at:string|null;status:string;tus_id?:string;tus_candidate?:string|null;tus_offset?:number|null;tus_state?:string|null;tus_expires_at?:string|null};
+type EncryptedPlanEntry={integrity_origin?:'original'|'observed';source_id:number;source_connection_id:number;connection_id:number;directory_id:number|null;size:number;mode:string;operation_id:number|null;file_id:number|null;digest:string|null;verified_at:string|null;status:string;tus_id?:string;tus_candidate?:string|null;tus_offset?:number|null;tus_state?:string|null;tus_expires_at?:string|null};
 type EncryptedPlan={batch:string;cancelled:boolean;finished:boolean;tree_name?:string|null;entries:EncryptedPlanEntry[]};
 type EncryptedPlanSummary={batch:string;cancelled:boolean;finished:boolean;total:number;verified:number};
-type MixedTreePreview={fingerprint:string;name:string;folders:number;files:{id:number;size:number;source_connection_id:number;mode:string}[]};
+type MixedTreePreview={fingerprint:string;name:string;folders:number;files:{id:number;size:number;source_connection_id:number;mode:string;integrity_origin?:'original'|'observed'}[]};
 const encryptedCopySources=shallowRef<FileEntry[]>([]);
 const encryptedCopySource=computed(()=>encryptedCopySources.value[0]??null);
 const encryptedCopyHistory=ref(false);
 const encryptedPlans=ref<EncryptedPlanSummary[]>([]);
 const mixedTree=ref<MixedTreePreview|null>(null),mixedTreeId=ref<number|null>(null),mixedTreeName=ref('');
+const mixedObservedCount=computed(()=>mixedTree.value?.files.filter(file=>file.integrity_origin==='observed').length??0);
+const acceptMixedObserved=ref(false);
 const encryptedPlan=ref<EncryptedPlan|null>(null);
-const pendingEncryptedPlan=ref<{batch:string;entries?:{source_id:number;connection_id:number}[];source_directory_id?:number;fingerprint?:string;tree_name?:string;destinations?:Record<string,number|null>}|null>(null);
+const pendingEncryptedPlan=ref<{batch:string;entries?:{source_id:number;connection_id:number}[];source_directory_id?:number;fingerprint?:string;tree_name?:string;accept_observed?:boolean;destinations?:Record<string,number|null>}|null>(null);
 const encryptedCopyDestinations=ref<Record<string,number|null>>({});
 const encryptedCopyBusy=ref(false),encryptedCopyStatus=ref(''),encryptedCopyError=ref('');
 let encryptedCopyAbort:AbortController|undefined;
@@ -2759,13 +2761,13 @@ const encryptedCopyGroups=computed(()=>{
         return {mode,files,choices};
     });
 });
-const encryptedCopyReady=computed(()=>encryptedCopyGroups.value.length>0&&(!mixedTree.value||!!mixedTreeName.value.trim())&&encryptedCopyGroups.value.every(group=>group.choices.some(c=>c.id===encryptedCopyDestinations.value[group.mode])));
+const encryptedCopyReady=computed(()=>encryptedCopyGroups.value.length>0&&(!mixedTree.value||!!mixedTreeName.value.trim())&&(!mixedObservedCount.value||acceptMixedObserved.value)&&encryptedCopyGroups.value.every(group=>group.choices.some(c=>c.id===encryptedCopyDestinations.value[group.mode])));
 const encryptedPlanReady=computed(()=>!!encryptedPlan.value&&!encryptedPlan.value.cancelled&&!encryptedPlan.value.finished&&encryptedPlan.value.entries.filter(e=>!e.verified_at).every(e=>props.connections.some(c=>c.id===e.connection_id&&c.encryption_mode===e.mode)&&(e.mode==='none'||vaultKeys.has(e.source_connection_id)&&vaultKeys.has(e.connection_id)&&encryptedStorageCopySupported(e.size,props.max_upload_bytes))));
 function canEncryptedStorageCopy(file:FileEntry):boolean{
     return !props.filters.trash&&file.status==='uploaded'&&!file.flagged&&!!file.encryption_header&&file.connection_id!==null&&vaultKeys.has(file.connection_id)&&encryptedStorageCopySupported(file.size,props.max_upload_bytes)&&(!file.metadata_protected||!!file.metadata_unlocked);
 }
 function closeEncryptedCopy():void{
-    encryptedCopyAbort?.abort();encryptedCopyAbort=undefined;encryptedCopySources.value=[];encryptedCopyDestinations.value={};encryptedCopyBusy.value=false;encryptedCopyStatus.value='';encryptedCopyError.value='';encryptedCopyHistory.value=false;encryptedPlans.value=[];encryptedPlan.value=null;pendingEncryptedPlan.value=null;mixedTree.value=null;mixedTreeId.value=null;mixedTreeName.value='';
+    encryptedCopyAbort?.abort();encryptedCopyAbort=undefined;encryptedCopySources.value=[];encryptedCopyDestinations.value={};encryptedCopyBusy.value=false;encryptedCopyStatus.value='';encryptedCopyError.value='';encryptedCopyHistory.value=false;encryptedPlans.value=[];encryptedPlan.value=null;pendingEncryptedPlan.value=null;mixedTree.value=null;mixedTreeId.value=null;mixedTreeName.value='';acceptMixedObserved.value=false;
 }
 const selectedEncryptedCopyFiles=computed(()=>{
     const files=fileListing.value.data.filter(file=>selectedIds.value.includes(file.id));
@@ -2833,7 +2835,7 @@ async function runEncryptedCopy():Promise<void>{
     if(!encryptedPlan.value&&!pendingEncryptedPlan.value&&!encryptedCopyReady.value)return;
     await withEncryptedPlanRequest(async(send,accountGuard,abort,owner)=>{
         if(!encryptedPlan.value){
-            if(!pendingEncryptedPlan.value)pendingEncryptedPlan.value=mixedTree.value?{batch:crypto.randomUUID(),source_directory_id:mixedTreeId.value!,fingerprint:mixedTree.value.fingerprint,tree_name:mixedTreeName.value,destinations:{...encryptedCopyDestinations.value}}:{batch:crypto.randomUUID(),entries:encryptedCopySources.value.map(file=>({source_id:file.id,connection_id:encryptedCopyDestinations.value[file.encryption_mode]!}))};
+            if(!pendingEncryptedPlan.value)pendingEncryptedPlan.value=mixedTree.value?{batch:crypto.randomUUID(),source_directory_id:mixedTreeId.value!,fingerprint:mixedTree.value.fingerprint,tree_name:mixedTreeName.value,accept_observed:acceptMixedObserved.value,destinations:{...encryptedCopyDestinations.value}}:{batch:crypto.randomUUID(),entries:encryptedCopySources.value.map(file=>({source_id:file.id,connection_id:encryptedCopyDestinations.value[file.encryption_mode]!}))};
             const plan=await (await send(pendingEncryptedPlan.value.source_directory_id?encryptedPlanRoutes.storeTree.url():encryptedPlanRoutes.store.url(),pendingEncryptedPlan.value)).json() as EncryptedPlan;
             accountGuard();encryptedPlan.value=plan;pendingEncryptedPlan.value=null;
         }
@@ -2993,7 +2995,7 @@ async function runEncryptedCopy():Promise<void>{
                     const accepted=plan.entries[index];targetId=accepted.file_id;operationId=accepted.operation_id;digest=accepted.digest;
                     if(digest!==stagedCopy.digest)throw Error('Accepted receipt changed');
                 }
-                if(!targetId||!operationId||!digest||targetId===entry.source_id)throw Error('Invalid upload receipt');
+                if(!targetId||!operationId||(!digest&&entry.integrity_origin!=='observed')||targetId===entry.source_id)throw Error('Invalid upload receipt');
                 encryptedCopyStatus.value=(index+1)+'/'+total+' · '+t('Verifying encrypted destination…');
                 for(;;){
                     const body=await (await send(operationRoutes.index.url({query:{ids:[operationId]}}),undefined,signal)).json();check();
@@ -3001,6 +3003,12 @@ async function runEncryptedCopy():Promise<void>{
                     if(!row||['failed','cancelled','needs_review'].includes(row.status))throw Error('Upload did not complete');
                     if(row.status==='completed')break;
                     await new Promise(resolve=>setTimeout(resolve,1500));check();
+                }
+                if(entry.integrity_origin==='observed'){
+                    plan=await (await send(encryptedPlanRoutes.show.url(batch),undefined,signal)).json() as EncryptedPlan;check();encryptedPlan.value=plan;
+                    const accepted=plan.entries[index];
+                    if(accepted.operation_id!==operationId||accepted.file_id!==targetId||accepted.status!=='completed'||!accepted.digest||accepted.integrity_origin!=='observed')throw Error('Missing observed receipt');
+                    digest=accepted.digest;
                 }
                 const target=await browserOriginal(targetId,signal,owner);check();
                 if(!target||target.connection_id!==destinationId||target.encryption_mode!==entry.mode||target.checksum!==digest||target.size!==entry.size)throw Error('Destination identity mismatch');
@@ -4074,6 +4082,10 @@ const { t } = useLocalization();
                     <div v-if="mixedTree" class="space-y-2">
                         <p class="text-sm">{{ mixedTree.files.length }} {{ t('Files') }} · {{ mixedTree.folders }} {{ t('Folders') }}</p>
                         <label class="block text-sm">{{ t('Destination folder name') }}<input v-model="mixedTreeName" maxlength="128" :disabled="encryptedCopyBusy||!!pendingEncryptedPlan" class="mt-1 w-full rounded border bg-background p-2"/></label>
+                        <label v-if="mixedObservedCount" class="flex items-start gap-2 rounded border p-2 text-sm">
+                            <input type="checkbox" data-test="mixed-tree-observed-consent" v-model="acceptMixedObserved" :disabled="encryptedCopyBusy||!!pendingEncryptedPlan" class="mt-1"/>
+                            <span>{{ mixedObservedCount }} · {{ t('Accept observed integrity for legacy plaintext files. The first remote read is pinned; historical original bytes cannot be proved. Originals are preserved.') }}</span>
+                        </label>
                         <p class="text-xs text-muted-foreground">{{ t('A new root folder is created from this snapshot. Ordinary files use server-side copy; protected files are re-encrypted on this device. Originals are preserved.') }}</p>
                     </div>
 
@@ -4090,7 +4102,7 @@ const { t } = useLocalization();
                     <p class="text-sm">{{ encryptedPlan.entries.filter(e=>e.verified_at).length }}/{{ encryptedPlan.entries.length }} {{ t('Verified') }}</p>
                     <p class="text-xs break-all">{{ t('Migration plan ID') }}: <code dir="ltr">{{ encryptedPlan.batch }}</code></p>
                     <div class="max-h-48 space-y-1 overflow-auto text-xs">
-                        <p v-for="row in encryptedPlan.entries" :key="row.source_id">{{ t('Source File ID') }}: {{ row.source_id }} → {{ row.file_id??'—' }} · {{ row.verified_at?t('Verified'):row.status }}</p>
+                        <p v-for="row in encryptedPlan.entries" :key="row.source_id">{{ t('Source File ID') }}: {{ row.source_id }} → {{ row.file_id??'—' }} · {{ row.verified_at?t('Verified'):row.status }}<span v-if="row.integrity_origin==='observed'" class="text-muted-foreground"> · {{ t('Observed integrity') }}</span></p>
                     </div>
                     <p v-if="!encryptedPlanReady&&!encryptedPlan.cancelled&&!encryptedPlan.finished" class="text-xs text-muted-foreground">{{ t('Unlock the required source and destination vaults, then reopen this migration.') }}</p>
                 </template>

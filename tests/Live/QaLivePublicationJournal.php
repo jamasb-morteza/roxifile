@@ -88,8 +88,8 @@ final class QaLivePublicationJournal
         }
     }
 
-    /** Verify the actual server document and remove only this exact fixture. */
-    public function verifyAndDelete(QaMtprotoSession $qa, ResumableUpload $row, string $download): void
+    /** Verify the actual server document and download only this exact fixture. */
+    public function verifyReadback(QaMtprotoSession $qa, ResumableUpload $row, string $download): void
     {
         $record = $this->load($row);
         $api = $qa->personalApi();
@@ -122,6 +122,15 @@ final class QaLivePublicationJournal
         if (! hash_equals($record['sha256'], hash_file('sha256', $download))) {
             throw new RuntimeException('Downloaded publication checksum mismatch.');
         }
+    }
+
+    /** Verify again before removing only the exact disposable fixture. */
+    public function verifyAndDelete(QaMtprotoSession $qa, ResumableUpload $row, string $download): void
+    {
+        $this->verifyReadback($qa, $row, $download);
+        $api = $qa->personalApi();
+        $record = $this->load($row);
+        $id = $record['message_id'];
         $api->messages->deleteMessages(id: [$id], revoke: false, floodWaitLimit: 5);
         for ($i = 0; $i < 5; $i++) {
             $messages = $api->messages->getMessages(id: [$id], floodWaitLimit: 5)['messages'] ?? [];

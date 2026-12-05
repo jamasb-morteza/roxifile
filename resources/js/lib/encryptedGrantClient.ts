@@ -91,6 +91,9 @@ export type OwnedGrant = {
     recipient_id: number;
     recipient_digest: string;
     collection_id: string | null;
+    collection_entry_id: string | null;
+    collection_sender_id: string | null;
+    collection_recipient_id: string | null;
     reissued_from: string | null;
     expires_at: string;
     download_limit: number;
@@ -473,7 +476,7 @@ export function encryptedGrantClient(
                     : (Object.freeze([
                           ...input.collectionContext,
                       ]) as CollectionGrantContext);
-            if (input.replacement && (!uuid.test(input.replacement.grantId) || !uuid.test(input.replacement.batch) || context || selection.name || selection.mime || selection.description)) reject();
+            if (input.replacement && (!uuid.test(input.replacement.grantId) || !uuid.test(input.replacement.batch) || selection.name || selection.mime || selection.description)) reject();
             if (!id(fileId)) reject();
             const source = await json<Source>(
                 '/encrypted-grants/source/' + fileId,

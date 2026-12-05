@@ -103,7 +103,7 @@ class EncryptedGrantTest extends TestCase
         $bytes = $header.random_bytes(23);
         $file = File::factory()->uploaded()->create([
             'user_id' => $owner->id, 'telegram_connection_id' => $connection->id,
-            'telegram_account_id' => $connection->telegram_account_id, 'directory_id' => $directory->id,
+            'telegram_account_id' => $connection->telegram_account_id, 'telegram_chat_id' => $connection->chat_id, 'directory_id' => $directory->id,
             'encryption_header' => base64_encode($header), 'size' => strlen($bytes),
             'checksum' => hash('sha256', $bytes), 'name' => 'private-secret-name',
         ]);
@@ -757,12 +757,10 @@ class EncryptedGrantTest extends TestCase
         $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'download_count' => 1]);
     }
 
-    public function test_direct_grant_reissue_requires_verified_migration_and_preserves_rights_atomically(): void
+    /** Reserve and prepare a migration target; leave plan verification to the caller. */
+    private function replacementFixture(array $f): array
     {
-        $f = $this->fixture();
         $source = $f['file'];
-        $source->update(['telegram_chat_id' => $f['connection']->chat_id, 'telegram_message_id' => 101]);
-        $this->createGrant($f);
         $owner = $f['owner'];
         $destination = TelegramConnection::factory()->connected()->create(['user_id' => $owner->id, 'encryption_mode' => 'contents_and_metadata']);
         $headers = ['X-Roxifile-Offline-Scope' => $this->scope($owner)];
@@ -789,6 +787,19 @@ class EncryptedGrantTest extends TestCase
             $f['sender']['digest'], $f['receiver']['digest'], 1, 'RSA-OAEP-256', base64_encode(random_bytes(384)),
         ], $f['sender']['ec']);
         $payload['presentation_manifest'] = $this->manifest($payload, $target, $f['sender']['ec']);
+
+        return [$batch, $plan, $headers, $target, $readback, $payload];
+    }
+
+    public function test_direct_grant_reissue_requires_verified_migration_and_preserves_rights_atomically(): void
+    {
+        $f = $this->fixture();
+        $source = $f['file'];
+        $source->update(['telegram_chat_id' => $f['connection']->chat_id, 'telegram_message_id' => 101]);
+        $this->createGrant($f);
+        [$batch, $plan, $headers, $target, $readback, $payload] = $this->replacementFixture($f);
+        $owner = $f['owner'];
+        $newId = $payload['id'];
         $url = '/encrypted-grants/'.$f['id'].'/reissue/'.$batch;
         $this->postJson($url, $payload)->assertConflict();
         $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'revoked_at' => null]);
@@ -810,5 +821,123 @@ class EncryptedGrantTest extends TestCase
         $this->assertNotSoftDeleted($target);
         config(['encrypted-sharing.test_candidate' => false]);
         $this->postJson($url, $payload)->assertNotFound();
+    }
+
+    public function test_collection_reissue_preserves_membership_generations_and_other_grants(): void
+    {
+        $f = $this->fixture();
+        $source = $f['file'];
+        $source->update(['telegram_chat_id' => $f['connection']->chat_id, 'telegram_message_id' => 101]);
+        [$id, $member, $sender] = $this->collection($f, 'workspace');
+        $entry = $this->postJson('/encrypted-collections/'.$id.'/entries', ['file_id' => $source->id])->assertCreated()->json('id');
+        $f['payload']['collection_context'] = [$id, $entry, $sender, $member];
+        $f['payload']['download_limit'] = 2;
+        $f['payload']['presentation_manifest'] = $this->manifest($f['payload'], $source, $f['sender']['ec']);
+        $this->createGrant($f);
+        // Keep a separately issued grant on the original entry; migration is per grant.
+        $otherId = (string) Str::uuid();
+        $other = [...$f['payload'], 'id' => $otherId];
+        $other['signed_envelope'] = $this->sign('roxifile-file-key+jws', [
+            'roxifile:file-key-distribution:experimental:1', app(OfflineScope::class)->forUser($f['owner'])['instance'], $otherId,
+            $f['owner']->id, $f['connection']->id, $source->id, $f['recipient']->id, $f['receiver']['fingerprint'], $source->encryption_header,
+            $f['sender']['digest'], $f['receiver']['digest'], 1, 'RSA-OAEP-256', base64_encode(random_bytes(384)),
+        ], $f['sender']['ec']);
+        $other['presentation_manifest'] = $this->manifest($other, $source, $f['sender']['ec']);
+        $this->postJson('/encrypted-grants', $other)->assertCreated();
+        DB::table('encrypted_file_grants')->where('id', $f['id'])->update(['download_count' => 1]);
+        [$batch, $plan, $headers, $target, $readback, $payload] = $this->replacementFixture($f);
+        $newEntry = $this->postJson('/encrypted-collections/'.$id.'/entries', ['file_id' => $target->id])->assertCreated()->json('id');
+        $payload['collection_context'] = [$id, $newEntry, $sender, $member];
+        $payload['download_limit'] = 1;
+        $payload['presentation_manifest'] = $this->manifest($payload, $target, $f['sender']['ec']);
+        $url = '/encrypted-grants/'.$f['id'].'/reissue/'.$batch;
+        $this->postJson($url, $payload)->assertConflict();
+        $this->postJson($plan.'/0/verify', ['verification_id' => $readback->id], $headers)->assertOk()->assertJsonPath('finished', true);
+        $this->getJson('/encrypted-grants')->assertJsonFragment(['collection_entry_id' => $entry, 'collection_sender_id' => $sender, 'collection_recipient_id' => $member]);
+        $this->travel(61)->seconds();
+        $this->postJson($url, [...$payload, 'collection_context' => null])->assertUnprocessable();
+        $this->postJson($url, [...$payload, 'collection_context' => [$id, $entry, $sender, $member]])->assertUnprocessable();
+        $this->postJson($url, [...$payload, 'collection_context' => [$id, $newEntry, $sender, (string) Str::uuid()]])->assertUnprocessable();
+        $this->postJson($url, [...$payload, 'collection_context' => [(string) Str::uuid(), $newEntry, $sender, $member]])->assertUnprocessable();
+        $this->postJson($url, [...$payload, 'collection_context' => [$id, (string) Str::uuid(), $sender, $member]])->assertNotFound();
+        $this->postJson($url, [...$payload, 'download_limit' => 2])->assertConflict();
+        $this->postJson($url, [...$payload, 'expires_at' => now()->addHours(2)->utc()->format('Y-m-d\TH:i:s\Z')])->assertConflict();
+        $this->postJson($url, [...$payload, 'presentation_manifest' => $f['payload']['presentation_manifest']])->assertUnprocessable();
+        $this->assertDatabaseCount('encrypted_file_grants', 2);
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'revoked_at' => null, 'download_count' => 1]);
+        $this->authenticate($f['recipient']);
+        $proof = $this->proof($f, 'key');
+        $this->postJson($url, $payload)->assertNotFound();
+        $this->travel(61)->seconds();
+        $this->authenticate($f['owner']);
+        $this->postJson($url, $payload)->assertCreated()->assertExactJson(['id' => $payload['id']]);
+        $this->postJson($url, $payload)->assertCreated()->assertExactJson(['id' => $payload['id']]);
+        $this->assertDatabaseCount('encrypted_file_grants', 3);
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $payload['id'], 'reissued_from' => $f['id'], 'collection_entry_id' => $newEntry, 'download_limit' => 1]);
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $otherId, 'revoked_at' => null]);
+        $this->assertDatabaseHas('encrypted_collection_entries', ['id' => $entry, 'revoked_at' => null]);
+        $this->assertDatabaseMissing('encrypted_grant_challenges', ['grant_id' => $f['id']]);
+        $this->authenticate($f['recipient']);
+        $this->postJson($this->path($f, 'access', 'key'), $proof)->assertNotFound();
+        $this->getJson('/encrypted-grants/received?collection='.$id.'&entry='.$newEntry)->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $payload['id']);
+        $this->authenticate($f['owner']);
+        $this->deleteJson('/encrypted-collections/'.$id.'/entry/'.$newEntry)->assertNoContent();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $payload['id'], 'signed_envelope' => '', 'presentation_manifest' => null]);
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $otherId, 'revoked_at' => null]);
+        $this->assertNotSoftDeleted($source);
+        $this->assertNotSoftDeleted($target);
+    }
+
+    public function test_grant_rejects_mismatched_remote_chat_and_flagged_file_before_creation_or_delivery(): void
+    {
+        $f = $this->fixture();
+        $source = $f['file'];
+        $chat = $f['connection']->chat_id;
+        $source->update(['telegram_chat_id' => $chat + 1]);
+        $this->authenticate($f['owner']);
+        $this->postJson('/encrypted-grants', $f['payload'])->assertNotFound();
+        $source->update(['telegram_chat_id' => $chat, 'metadata' => ['reconciliation' => true]]);
+        $this->postJson('/encrypted-grants', $f['payload'])->assertNotFound();
+        $source->update(['metadata' => null]);
+        $this->createGrant($f);
+        $source->update(['metadata' => ['reconciliation' => true]]);
+        $this->authenticate($f['recipient']);
+        $this->postJson($this->path($f, 'challenge', 'key'))->assertNotFound();
+    }
+
+    public function test_playlist_contributor_can_reissue_only_to_a_verified_entry_in_the_same_playlist_collection(): void
+    {
+        $f = $this->fixture();
+        $source = $f['file'];
+        $this->authenticate($f['other']);
+        $id = $this->postJson('/encrypted-collections', ['kind' => 'playlist', 'label' => 'Migration playlist'])->assertCreated()->json('id');
+        $sender = $this->postJson('/encrypted-collections/'.$id.'/members', ['user_id' => $f['owner']->id, 'role' => 'contributor'])->assertCreated()->json('id');
+        $member = $this->postJson('/encrypted-collections/'.$id.'/members', ['user_id' => $f['recipient']->id, 'role' => 'reader'])->assertCreated()->json('id');
+        $playlist = DB::table('media_playlists')->insertGetId(['user_id' => $f['owner']->id, 'name' => 'Manual', 'file_ids' => json_encode([$source->id]), 'created_at' => now(), 'updated_at' => now()]);
+        $this->authenticate($f['owner']);
+        $entry = $this->postJson('/encrypted-collections/'.$id.'/entries', ['file_id' => $source->id, 'source_playlist_id' => $playlist])->assertCreated()->json('id');
+        $f['payload']['collection_context'] = [$id, $entry, $sender, $member];
+        $f['payload']['presentation_manifest'] = $this->manifest($f['payload'], $source, $f['sender']['ec']);
+        $this->createGrant($f);
+        [$batch, $plan, $headers, $target, $readback, $payload] = $this->replacementFixture($f);
+        $this->postJson($plan.'/0/verify', ['verification_id' => $readback->id], $headers)->assertOk()->assertJsonPath('finished', true);
+        $this->postJson('/encrypted-collections/'.$id.'/entries', ['file_id' => $target->id, 'source_playlist_id' => $playlist])->assertNotFound();
+        DB::table('media_playlists')->where('id', $playlist)->update(['file_ids' => json_encode([$source->id, $target->id])]);
+        $targetEntry = $this->postJson('/encrypted-collections/'.$id.'/entries', ['file_id' => $target->id, 'source_playlist_id' => $playlist])->assertCreated()->json('id');
+        $payload['collection_context'] = [$id, $targetEntry, $sender, $member];
+        $payload['presentation_manifest'] = $this->manifest($payload, $target, $f['sender']['ec']);
+        $url = '/encrypted-grants/'.$f['id'].'/reissue/'.$batch;
+        // A removed entry is never reactivated by reissue, even if its file returns to the playlist.
+        $this->deleteJson('/encrypted-collections/'.$id.'/entry/'.$targetEntry)->assertNoContent();
+        $this->postJson($url, $payload)->assertNotFound();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'revoked_at' => null]);
+        $targetEntry = $this->postJson('/encrypted-collections/'.$id.'/entries', ['file_id' => $target->id, 'source_playlist_id' => $playlist])->assertCreated()->json('id');
+        $payload['collection_context'][1] = $targetEntry;
+        $payload['presentation_manifest'] = $this->manifest($payload, $target, $f['sender']['ec']);
+        $this->postJson($url, $payload)->assertCreated();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $payload['id'], 'collection_entry_id' => $targetEntry, 'reissued_from' => $f['id']]);
+        $this->authenticate($f['other']);
+        $this->deleteJson('/encrypted-collections/'.$id.'/member/'.$sender)->assertNoContent();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $payload['id'], 'signed_envelope' => '', 'presentation_manifest' => null]);
     }
 }

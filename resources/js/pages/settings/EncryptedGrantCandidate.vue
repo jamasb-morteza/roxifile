@@ -73,15 +73,32 @@ const fileId = ref<number | undefined>(undefined),
 const selection = ref({ name: false, mime: false, description: false });
 const replacingGrant = ref<OwnedGrant|null>(null);
 const replacementBatch = ref('');
+const replacementCollection = shallowRef<CollectionDetails|null>(null);
+const replacementEntry = ref('');
+const replacementEntries = computed(()=>replacementCollection.value?.entries.filter(row=>row.file_id!==null&&row.file_id!==replacingGrant.value?.file_id&&row.id!==replacingGrant.value?.collection_entry_id)??[]);
 function selectReplacement(row:OwnedGrant){
-    if(collectionRequested.value||row.revoked_at||row.collection_id||row.download_count>=row.download_limit||Date.parse(row.expires_at)<=Date.now())return;
-    replacingGrant.value={...row};replacementBatch.value='';fileId.value=undefined;password.value='';
+    if(collectionRequested.value||busy.value||row.revoked_at||row.download_count>=row.download_limit||Date.parse(row.expires_at)<=Date.now())return;
+    clearReplacement();
+    replacingGrant.value={...row};
     recipient.value=row.recipient_digest;selection.value={name:false,mime:false,description:false};
     limit.value=row.download_limit-row.download_count;
     minutes.value=Math.min(43200,Math.max(1,Math.floor((Date.parse(row.expires_at)-Date.now())/60000)));
+    if(row.collection_id){
+        run(async(client,check)=>{
+            const details=await client.collection(row.collection_id!);
+            check();
+            if(details.member_id!==row.collection_sender_id||!details.members.some(member=>member.id===row.collection_recipient_id&&member.user_id===row.recipient_id)
+                ||!details.entries.some(entry=>entry.id===row.collection_entry_id&&entry.file_id===row.file_id))throw new Error('Collection context changed');
+            replacementCollection.value=details;
+        });
+    }
+}
+function selectReplacementEntry(value: string){
+    replacementEntry.value=value;
+    fileId.value=replacementEntries.value.find(row=>row.id===value)?.file_id??undefined;
 }
 function clearReplacement(){
-    replacingGrant.value=null;replacementBatch.value='';fileId.value=undefined;password.value='';
+    replacingGrant.value=null;replacementBatch.value='';replacementCollection.value=null;replacementEntry.value='';fileId.value=undefined;password.value='';
 }
 
 const minutes = ref(30),
@@ -112,7 +129,7 @@ const canCreate = computed(
     () =>
         (!collectionRequested.value || !!contextCollection.value) &&
         (!replacingGrant.value || (/^[a-f0-9-]{36}$/i.test(replacementBatch.value) && recipient.value===replacingGrant.value.recipient_digest &&
-            fileId.value!==replacingGrant.value.file_id && Date.parse(replacingGrant.value.expires_at)>Date.now() &&
+            fileId.value!==replacingGrant.value.file_id && (!replacingGrant.value.collection_id || replacementEntries.value.some(row=>row.id===replacementEntry.value&&row.file_id===fileId.value)) && Date.parse(replacingGrant.value.expires_at)>Date.now() &&
             limit.value<=replacingGrant.value.download_limit-replacingGrant.value.download_count)) &&
         !!fileId.value &&
         !!sender.value &&
@@ -237,7 +254,9 @@ function create() {
         return;
     }
     const collectionContext =
-        collection && entry && member
+        replacement?.collection_id && replacementCollection.value && replacementEntry.value
+            ? ([replacement.collection_id,replacementEntry.value,replacement.collection_sender_id!,replacement.collection_recipient_id!] as const)
+            : collection && entry && member
             ? ([
                   collection.id,
                   entry.id,
@@ -437,13 +456,22 @@ onBeforeUnmount(() => {
                         <p>{{ t('Enter the verified migration plan ID and destination file ID. The original recipient, remaining limit and expiry are preserved; metadata disclosure is disabled.') }}</p>
                         <Label for="grant-migration-batch">{{ t('Migration plan ID') }}</Label>
                         <Input id="grant-migration-batch" v-model="replacementBatch" maxlength="36" dir="ltr" :disabled="busy" required/>
+                        <template v-if="replacingGrant.collection_id">
+                            <p>{{ t('Choose an existing destination entry in the same encrypted collection. Other members and grants are unchanged.') }}</p>
+                            <Label for="replacement-entry">{{ t('Destination collection entry') }}</Label>
+                            <select id="replacement-entry" :value="replacementEntry" :disabled="busy" @change="selectReplacementEntry(($event.target as HTMLSelectElement).value)" class="bg-background w-full rounded border p-2 text-sm">
+                                <option value="">{{ t('Choose a destination entry') }}</option>
+                                <option v-for="row in replacementEntries" :key="row.id" :value="row.id">#{{ row.file_id }} · {{ row.id }}</option>
+                            </select>
+                            <p v-if="!replacementEntries.length&&!busy" class="text-muted-foreground">{{ t('Add the verified destination file to this collection first.') }}</p>
+                        </template>
                         <Button type="button" size="sm" variant="outline" :disabled="busy" @click="clearReplacement">{{ t('Cancel') }}</Button>
                     </div>
                     <Label for="grant-source">{{ t(replacingGrant?'Destination file ID':'Source file ID') }}</Label
                     ><Input
                         id="grant-source"
                         v-model.number="fileId"
-                        :readonly="collectionRequested"
+                        :readonly="collectionRequested||!!replacingGrant?.collection_id"
                         type="number"
                         min="1"
                         required
@@ -578,7 +606,7 @@ onBeforeUnmount(() => {
                         </p>
                     </div>
                     <p v-if="row.reissued_from" class="text-xs text-muted-foreground">{{ t('Reissued from') }} <code dir="ltr">{{ row.reissued_from }}</code></p>
-                    <Button v-if="!collectionRequested&&!row.collection_id&&!row.revoked_at&&row.download_count<row.download_limit" size="sm" variant="outline" :disabled="busy" @click="selectReplacement(row)">{{ t('Replace encrypted grant') }}</Button>
+                    <Button v-if="!collectionRequested&&!row.revoked_at&&row.download_count<row.download_limit" size="sm" variant="outline" :disabled="busy" @click="selectReplacement(row)">{{ t('Replace encrypted grant') }}</Button>
                     <Button
                         size="sm"
                         variant="outline"

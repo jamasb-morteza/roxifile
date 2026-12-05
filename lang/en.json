@@ -1837,5 +1837,11 @@
   "Destination file ID": "Destination file ID",
   "Reissued from": "Reissued from",
   "Issue the new signed grant and revoke the old grant atomically? Previously downloaded data cannot be recalled.": "Issue the new signed grant and revoke the old grant atomically? Previously downloaded data cannot be recalled.",
-  "Enter the verified migration plan ID and destination file ID. The original recipient, remaining limit and expiry are preserved; metadata disclosure is disabled.": "Enter the verified migration plan ID and destination file ID. The original recipient, remaining limit and expiry are preserved; metadata disclosure is disabled."
+  "Enter the verified migration plan ID and destination file ID. The original recipient, remaining limit and expiry are preserved; metadata disclosure is disabled.": "Enter the verified migration plan ID and destination file ID. The original recipient, remaining limit and expiry are preserved; metadata disclosure is disabled.",
+  "Choose an existing destination entry in the same encrypted collection. Other members and grants are unchanged.": "Choose an existing destination entry in the same encrypted collection. Other members and grants are unchanged.",
+  "Destination collection entry": "Destination collection entry",
+  "Choose a destination entry": "Choose a destination entry",
+  "Add the verified destination file to this collection first.": "Add the verified destination file to this collection first.",
+  "Accept observed integrity for legacy plaintext files. The first remote read is pinned; historical original bytes cannot be proved. Originals are preserved.": "Accept observed integrity for legacy plaintext files. The first remote read is pinned; historical original bytes cannot be proved. Originals are preserved.",
+  "Observed integrity": "Observed integrity"
 }

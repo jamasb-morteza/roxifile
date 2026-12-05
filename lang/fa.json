@@ -1837,5 +1837,11 @@
   "Destination file ID": "شناسه فایل مقصد",
   "Reissued from": "صادرشده به‌جای",
   "Issue the new signed grant and revoke the old grant atomically? Previously downloaded data cannot be recalled.": "مجوز جدید امضاشده صادر و مجوز قدیمی به‌صورت اتمیک باطل شود؟ داده‌هایی که قبلاً دانلود شده‌اند قابل بازپس‌گیری نیستند.",
-  "Enter the verified migration plan ID and destination file ID. The original recipient, remaining limit and expiry are preserved; metadata disclosure is disabled.": "شناسه برنامه مهاجرت تأییدشده و شناسه فایل مقصد را وارد کنید. دریافت‌کننده، سقف باقی‌مانده و تاریخ انقضای قبلی حفظ می‌شوند؛ افشای فراداده غیرفعال است."
+  "Enter the verified migration plan ID and destination file ID. The original recipient, remaining limit and expiry are preserved; metadata disclosure is disabled.": "شناسه برنامه مهاجرت تأییدشده و شناسه فایل مقصد را وارد کنید. دریافت‌کننده، سقف باقی‌مانده و تاریخ انقضای قبلی حفظ می‌شوند؛ افشای فراداده غیرفعال است.",
+  "Choose an existing destination entry in the same encrypted collection. Other members and grants are unchanged.": "ورودی مقصد موجود را در همان مجموعه رمزگذاری‌شده انتخاب کنید. سایر اعضا و مجوزها بدون تغییر می‌مانند.",
+  "Destination collection entry": "ورودی مقصد مجموعه",
+  "Choose a destination entry": "انتخاب ورودی مقصد",
+  "Add the verified destination file to this collection first.": "ابتدا فایل مقصد تأییدشده را به این مجموعه اضافه کنید.",
+  "Accept observed integrity for legacy plaintext files. The first remote read is pinned; historical original bytes cannot be proved. Originals are preserved.": "صحت مشاهده‌شده برای فایل‌های معمولی قدیمی پذیرفته شود. هش اولین خواندن از تلگرام ثبت می‌شود؛ صحت تاریخی داده اصلی قابل اثبات نیست. مبدأها حفظ می‌شوند.",
+  "Observed integrity": "صحت مشاهده‌شده"
 }

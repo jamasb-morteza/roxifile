@@ -89,6 +89,19 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
             </script></body></html>`));return;
         }
         if(req.url==='/offline/scope') {res.setHeader('Content-Type','application/json');res.end(JSON.stringify(scope));return;}
+        if(req.url.startsWith('/encrypted-copy-plans')){
+            const buffers=[];for await(const part of req)buffers.push(part);
+            assert.equal(req.headers['x-roxifile-offline-scope'],scope.account);
+            res.setHeader('Content-Type','application/json');
+            if(req.url==='/encrypted-copy-plans/tree/9'&&req.method==='GET'){
+                res.end(JSON.stringify({fingerprint:'a'.repeat(64),name:'Folder',folders:1,files:[{id:73,size:12,source_connection_id:18,mode:'none',integrity_origin:'observed'}]}));return;
+            }
+            if(req.url==='/encrypted-copy-plans/tree'&&req.method==='POST'){
+                requests.push({method:'MIXED_PLAN',payload:JSON.parse(Buffer.concat(buffers))});
+                res.statusCode=422;res.end('{}');return;
+            }
+            res.statusCode=404;res.end('{}');return;
+        }
         if(!req.url.startsWith('/files')&&!req.url.startsWith('/tags')) return next();
         const buffers=[]; for await(const part of req) buffers.push(part); const body=Buffer.concat(buffers);
         res.setHeader('Content-Type','application/json');
@@ -207,6 +220,26 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
             assert.fail('Server fixture timed out: '+JSON.stringify(requests.slice(-12)));
         }
         await open();
+        // Exercise the real File Manager's consent before any mixed-tree admission.
+        await waitFor("Array.from(document.querySelectorAll('button')).some(b=>b.textContent.trim()==='Copy mixed folder tree'&&!b.disabled)");
+        await evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Copy mixed folder tree').click()");
+        await waitFor("!!document.querySelector('[data-test=mixed-tree-observed-consent]')");
+        await evaluate("document.querySelector('[role=dialog] select').value='19';document.querySelector('[role=dialog] select').dispatchEvent(new Event('change',{bubbles:true}))");
+        const submitMixed="Array.from(document.querySelectorAll('[role=dialog] button')).find(b=>b.textContent.trim()==='Copy mixed folder tree')";
+        assert.equal(await evaluate(submitMixed+'.disabled'),true);
+        await evaluate("document.querySelector('[data-test=mixed-tree-observed-consent]').click()");
+        await waitFor('!'+submitMixed+'.disabled');
+        await evaluate(submitMixed+'.click()');
+        await waitNode(()=>requests.some(r=>r.method==='MIXED_PLAN'));
+        assert.equal(requests.find(r=>r.method==='MIXED_PLAN').payload.accept_observed,true);
+        await waitFor("!!document.querySelector('[role=dialog] [role=alert]')");
+        await evaluate("Array.from(document.querySelectorAll('[role=dialog] button')).find(b=>b.textContent.trim()==='Close').click()");
+        await waitFor("!document.querySelector('[role=dialog]')");
+        await evaluate("Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Copy mixed folder tree').click()");
+        await waitFor("!!document.querySelector('[data-test=mixed-tree-observed-consent]')");
+        assert.equal(await evaluate("document.querySelector('[data-test=mixed-tree-observed-consent]').checked"),false);
+        await evaluate("Array.from(document.querySelectorAll('[role=dialog] button')).find(b=>b.textContent.trim()==='Close').click()");
+        await waitFor("!document.querySelector('[role=dialog]')");
         await evaluate("window.selectFiles([['one.txt',1048587,41],['two.txt',3,42]])");
         await waitNode(()=>byName('one.txt')?.received===chunk&&requests.some(r=>r.method==='PATCH'&&r.offset===chunk));
         const first=byName('one.txt');

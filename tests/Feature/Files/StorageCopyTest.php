@@ -609,7 +609,7 @@ class StorageCopyTest extends TestCase
         $child = Directory::factory()->create(['user_id' => $owner->id, 'parent_id' => $root->id, 'name' => 'Nested', 'path' => 'Mixed/Nested']);
         Directory::factory()->create(['user_id' => $owner->id, 'parent_id' => $child->id, 'name' => 'Empty', 'path' => 'Mixed/Nested/Empty']);
         $plain = $this->upload('plain.txt');
-        $plain->update(['directory_id' => $child->id, 'description' => 'Ordinary description']);
+        $plain->update(['directory_id' => $child->id, 'description' => 'Ordinary description', 'checksum' => null]);
         $destinations = ['none' => $this->destination->id];
         $sources = [$plain];
         $encryptedDestinations = [];
@@ -627,19 +627,25 @@ class StorageCopyTest extends TestCase
             $sources[] = File::findOrFail($this->postJson('/files/upload', $payload, $this->headers)->assertAccepted()->json('file_id'));
         }
         $this->travel(61)->seconds();
-        $preview = $this->getJson('/encrypted-copy-plans/tree/'.$root->id, $this->headers)->assertOk()->assertJsonPath('folders', 3)->assertJsonCount(3, 'files')->json();
+        $preview = $this->getJson('/encrypted-copy-plans/tree/'.$root->id, $this->headers)->assertOk()->assertJsonPath('folders', 3)->assertJsonCount(3, 'files')->assertJsonPath('files.0.integrity_origin', 'observed')->assertJsonPath('files.1.integrity_origin', 'original')->json();
         $batch = (string) Str::uuid();
         $path = '/encrypted-copy-plans/'.$batch;
         $payload = ['batch' => $batch, 'source_directory_id' => $root->id, 'fingerprint' => $preview['fingerprint'], 'tree_name' => 'Mixed copy', 'destinations' => $destinations];
+        $this->postJson('/encrypted-copy-plans/tree', $payload, $this->headers)->assertUnprocessable();
+        $this->assertDatabaseCount('directories', 3);
+        $payload['accept_observed'] = true;
         $plan = $this->postJson('/encrypted-copy-plans/tree', $payload, $this->headers)->assertCreated()->assertJsonCount(3, 'entries')->json();
         $this->postJson('/encrypted-copy-plans/tree', $payload, $this->headers)->assertCreated()->assertJsonPath('batch', $batch);
+        $this->postJson('/encrypted-copy-plans/tree', [...$payload, 'accept_observed' => false], $this->headers)->assertConflict();
         $this->assertDatabaseCount('directories', 6);
         $this->assertDatabaseHas('directories', ['path' => 'Mixed copy/Nested/Empty']);
         $this->assertDatabaseCount('files', 3);
-        $first = $this->postJson($path.'/0/copy', [], $this->headers)->assertAccepted()->assertJsonPath('entries.0.status', 'completed')->json('entries.0');
+        $first = $this->postJson($path.'/0/copy', [], $this->headers)->assertAccepted()->assertJsonPath('entries.0.status', 'completed')->assertJsonPath('entries.0.integrity_origin', 'observed')->assertJsonPath('entries.0.digest', hash('sha256', 'content proof'))->json('entries.0');
         $this->postJson($path.'/0/copy', [], $this->headers)->assertAccepted()->assertJsonPath('entries.0.operation_id', $first['operation_id']);
         $this->assertDatabaseCount('files', 4);
         $target = File::findOrFail($first['file_id']);
+        $this->assertNull($plain->fresh()->checksum);
+        $this->assertSame(hash('sha256', 'content proof'), $target->checksum);
         $this->assertSame('Ordinary description', $target->description);
         $this->assertSame('Mixed copy/Nested', $target->directory->path);
         $verification = $this->postJson('/files/'.$target->id.'/prepare-download', [], $this->headers)->assertAccepted()->json('operation_id');
@@ -666,21 +672,110 @@ class StorageCopyTest extends TestCase
         }
     }
 
-    public function test_mixed_tree_fails_closed_for_changed_empty_folder_and_unverified_legacy_source(): void
+    public function test_mixed_tree_fails_closed_for_changed_empty_folder_and_unconsented_legacy_source(): void
     {
         $owner = $this->source->user;
         $root = Directory::factory()->create(['user_id' => $owner->id, 'name' => 'Source tree', 'path' => 'Source tree']);
         Directory::factory()->create(['user_id' => $owner->id, 'parent_id' => $root->id, 'name' => 'Empty', 'path' => 'Source tree/Empty']);
         $source = $this->upload();
         $source->update(['directory_id' => $root->id, 'checksum' => null]);
-        $this->getJson('/encrypted-copy-plans/tree/'.$root->id, $this->headers)->assertUnprocessable();
-        $source->update(['checksum' => hash('sha256', 'content proof')]);
+
         $preview = $this->getJson('/encrypted-copy-plans/tree/'.$root->id, $this->headers)->assertOk()->json();
         $batch = (string) Str::uuid();
         $payload = ['batch' => $batch, 'source_directory_id' => $root->id, 'fingerprint' => $preview['fingerprint'], 'tree_name' => 'Destination tree', 'destinations' => ['none' => $this->destination->id]];
-        $this->postJson('/encrypted-copy-plans/tree', $payload, $this->headers)->assertCreated();
+        $this->postJson('/encrypted-copy-plans/tree', $payload, $this->headers)->assertUnprocessable();
+        $this->postJson('/encrypted-copy-plans/tree', $payload + ['accept_observed' => true], $this->headers)->assertCreated();
         Directory::query()->where('user_id', $owner->id)->where('path', 'Destination tree/Empty')->update(['path' => 'Destination tree/Changed']);
         $this->postJson('/encrypted-copy-plans/'.$batch.'/0/copy', [], $this->headers)->assertConflict();
+        $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_encrypted_plan_rejects_live_child_of_trashed_or_purging_ancestor(): void
+    {
+        $source = $this->encryptedPlanSource();
+        $owner = $source->user;
+        $root = Directory::factory()->create(['user_id' => $owner->id]);
+        $child = Directory::factory()->forParent($root)->create();
+        $source->update(['directory_id' => $child->id]);
+        $batch = (string) Str::uuid();
+        $payload = ['batch' => $batch, 'entries' => [['source_id' => $source->id, 'connection_id' => $this->destination->id]]];
+        $root->forceFill(['purging' => true])->save();
+        $this->postJson('/encrypted-copy-plans', $payload, $this->headers)->assertNotFound();
+        $root->forceFill(['purging' => false])->save();
+        $this->postJson('/encrypted-copy-plans', $payload, $this->headers)->assertCreated();
+        $root->delete();
+        $bytes = $this->encryptedFixture($this->destination, 'b');
+        $this->postJson('/encrypted-copy-plans/'.$batch.'/0/upload', ['connection_id' => $this->destination->id, 'directory_id' => $child->id, 'encrypted' => true, 'ciphertext_digest' => hash('sha256', $bytes), 'file' => UploadedFile::fake()->createWithContent('encrypted.bin', $bytes)], $this->headers)->assertNotFound();
+        $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_folder_purge_does_not_bypass_retirement_or_leave_folder_marked_purging(): void
+    {
+        $source = $this->upload();
+        $folder = Directory::factory()->create(['user_id' => $source->user_id]);
+        $source->update(['directory_id' => $folder->id]);
+        $row = $this->postJson('/storage-copies', $this->payload($source), $this->headers)->assertAccepted()->json('copies.0');
+        $path = '/storage-copies/'.$row['id'];
+        $verification = $this->postJson($path.'/verify', [], $this->headers)->assertAccepted()->json('operation_id');
+        Queue::fake();
+        config(['telegram.worker.max_attempts' => 1]);
+        $this->postJson($path.'/retire', ['verification_id' => $verification, 'confirmed' => true, 'permanent' => true, 'permanent_confirmed' => true], $this->headers)->assertNoContent();
+        $purge = FileOperation::findOrFail(FileOperation::findOrFail($row['id'])->metadata['storage_copy']['purge_operation_id']);
+        $this->travel(16)->minutes();
+        app()->call([new TelegramOperationJob($purge->id), 'handle']);
+        $this->assertSame('failed', $purge->fresh()->status->value);
+        $this->deleteJson('/directories/'.$folder->id.'/purge')->assertUnprocessable();
+        $this->assertNotSoftDeleted($folder);
+        $this->assertFalse($folder->fresh()->purging);
+        $this->assertSoftDeleted($source);
+        $this->assertSame('content proof', $this->sourceDriver->contents[$source->telegram_message_id]);
+    }
+
+    public function test_mixed_legacy_plaintext_digest_is_recovered_after_async_copy_and_cannot_be_substituted(): void
+    {
+        $owner = $this->source->user;
+        $root = Directory::factory()->create(['user_id' => $owner->id, 'name' => 'Legacy', 'path' => 'Legacy']);
+        $source = $this->upload();
+        $source->update(['directory_id' => $root->id, 'checksum' => 'malformed legacy digest']);
+        $batch = (string) Str::uuid();
+        $path = '/encrypted-copy-plans/'.$batch;
+        $preview = $this->getJson('/encrypted-copy-plans/tree/'.$root->id, $this->headers)->assertOk()->assertJsonPath('files.0.integrity_origin', 'observed')->json();
+        $payload = ['batch' => $batch, 'source_directory_id' => $root->id, 'fingerprint' => $preview['fingerprint'], 'tree_name' => 'Legacy copy', 'destinations' => ['none' => $this->destination->id], 'accept_observed' => true];
+        $this->postJson('/encrypted-copy-plans/tree', $payload, $this->headers)->assertCreated();
+        Queue::fake();
+        $receipt = $this->postJson($path.'/0/copy', [], $this->headers)->assertAccepted()->assertJsonPath('entries.0.status', 'pending')->assertJsonPath('entries.0.digest', null)->json('entries.0');
+        $this->postJson($path.'/0/copy', [], $this->headers)->assertAccepted()->assertJsonPath('entries.0.operation_id', $receipt['operation_id']);
+        $this->assertDatabaseCount('files', 2);
+        $this->postJson($path.'/0/verify', ['verification_id' => 99999], $this->headers)->assertUnprocessable();
+        app()->call([new TelegramOperationJob($receipt['operation_id']), 'handle']);
+        $digest = hash('sha256', 'content proof');
+        $this->getJson($path, $this->headers)->assertOk()->assertJsonPath('entries.0.digest', $digest)->assertJsonPath('entries.0.status', 'completed');
+        $target = File::findOrFail($receipt['file_id']);
+        $verification = $this->postJson('/files/'.$target->id.'/prepare-download', [], $this->headers)->assertAccepted()->json('operation_id');
+        app()->call([new TelegramOperationJob($verification), 'handle']);
+        // A new valid-looking checksum on the original must not silently change its identity.
+        $source->update(['checksum' => $digest]);
+        $this->postJson($path.'/0/verify', ['verification_id' => $verification], $this->headers)->assertConflict();
+        $source->update(['checksum' => 'malformed legacy digest']);
+        // Even a target row with a different valid digest cannot replace the worker's pinned observation.
+        $target->update(['checksum' => str_repeat('0', 64)]);
+        $this->postJson($path.'/0/verify', ['verification_id' => $verification], $this->headers)->assertConflict();
+        $target->update(['checksum' => $digest]);
+        $this->postJson($path.'/0/verify', ['verification_id' => $verification], $this->headers)->assertOk()->assertJsonPath('finished', true)->assertJsonPath('entries.0.digest', $digest);
+        $this->assertSame('malformed legacy digest', $source->fresh()->checksum);
+        $this->assertNotSoftDeleted($source);
+        $this->assertSame(2 * $source->size, (int) File::withTrashed()->sum('size'));
+    }
+
+    public function test_mixed_tree_observed_consent_does_not_weaken_protected_ciphertext_validation(): void
+    {
+        $source = $this->encryptedPlanSource();
+        $root = Directory::factory()->create(['user_id' => $source->user_id]);
+        $source->update(['directory_id' => $root->id, 'checksum' => null]);
+        $this->getJson('/encrypted-copy-plans/tree/'.$root->id, $this->headers)->assertUnprocessable();
+        $this->postJson('/encrypted-copy-plans/tree', ['batch' => (string) Str::uuid(), 'source_directory_id' => $root->id,
+            'fingerprint' => str_repeat('a', 64), 'tree_name' => 'Protected copy', 'destinations' => ['contents' => $this->destination->id], 'accept_observed' => true], $this->headers)->assertUnprocessable();
+        $this->assertDatabaseCount('directories', 1);
         $this->assertDatabaseCount('files', 1);
     }
 }

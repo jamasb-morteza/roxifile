@@ -11,6 +11,8 @@ use App\Domains\Files\Actions\ManageFileShares;
 use App\Domains\Files\Actions\ManageResumableUpload;
 use App\Domains\Files\Actions\ManageWorkspaceFolderAccess;
 use App\Domains\Files\Actions\ManageWorkspaces;
+use App\Domains\Files\Actions\RestoreDirectory;
+use App\Domains\Files\Actions\RestoreFile;
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
 use App\Domains\Files\Actions\SaveSharedFile;
 use App\Domains\Files\Actions\SetConnectionQuota;
@@ -150,6 +152,18 @@ function runOperation(array $job): array
                 new CreateResumableUploadData(strlen($bytes), $connection->id, null, 'fixture.bin', '', base64_encode($header), hash('sha256', $bytes)));
 
             return ['status' => 201];
+        }
+        if ($job['kind'] === 'restore-deleting-file') {
+            $stale = File::withTrashed()->findOrFail($job['file']);
+            app(RestoreFile::class)->handle($stale);
+
+            return ['status' => 200];
+        }
+        if ($job['kind'] === 'restore-purging-directory') {
+            $stale = Directory::withTrashed()->findOrFail($job['directory']);
+            app(RestoreDirectory::class)->handle($stale);
+
+            return ['status' => 200];
         }
         if ($job['kind'] === 'encrypted-plan-cancel') {
             app(ManageEncryptedCopyPlans::class)->cancel(User::findOrFail($job['user']), $job['batch']);
@@ -977,4 +991,21 @@ check(in_array($transportRace, [[201, 409], [202, 409]], true), 'Mixed transport
 $transportReceipt = $planAction->show($migrationOwner, $transportBatch)['entries'][0];
 check(($transportReceipt['operation_id'] !== null) !== isset($transportReceipt['tus_id']), 'Both migration transports admitted a receipt.');
 pass('encrypted migration: native TUS and multipart contend for the same entry');
+$restoreOwner = User::factory()->create();
+$restoreDirectory = Directory::factory()->create(['user_id' => $restoreOwner->id]);
+$restoreFile = File::factory()->uploaded()->create(['user_id' => $restoreOwner->id, 'directory_id' => $restoreDirectory->id]);
+$restoreFile->delete();
+$restoreDirectory->delete();
+check(race([['kind' => 'restore-deleting-file', 'file' => $restoreFile->id]], function () use ($restoreOwner, $restoreFile): void {
+    User::query()->whereKey($restoreOwner->id)->lockForUpdate()->firstOrFail();
+    File::withTrashed()->whereKey($restoreFile->id)->update(['status' => 'deleting']);
+}) === [422], 'Stale file restore crossed permanent deletion admission.');
+check(File::withTrashed()->findOrFail($restoreFile->id)->trashed(), 'Stale file restore exposed deleted source.');
+pass('storage retirement: stale restore cannot cross owner-locked file deletion');
+check(race([['kind' => 'restore-purging-directory', 'directory' => $restoreDirectory->id]], function () use ($restoreOwner, $restoreDirectory): void {
+    User::query()->whereKey($restoreOwner->id)->lockForUpdate()->firstOrFail();
+    Directory::withTrashed()->whereKey($restoreDirectory->id)->update(['purging' => true]);
+}) === [422], 'Stale directory restore crossed permanent deletion admission.');
+check(Directory::withTrashed()->findOrFail($restoreDirectory->id)->trashed(), 'Stale directory restore exposed deleted folder.');
+pass('storage retirement: stale restore cannot cross owner-locked directory purge');
 echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;

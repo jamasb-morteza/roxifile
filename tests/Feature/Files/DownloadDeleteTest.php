@@ -2,6 +2,8 @@
 
 namespace Tests\Feature\Files;
 
+use App\Domains\Files\Actions\RestoreDirectory;
+use App\Domains\Files\Actions\RestoreFile;
 use App\Domains\Files\Enums\FileStatus;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
@@ -162,6 +164,47 @@ class DownloadDeleteTest extends TestCase
         $this->assertModelMissing($file);
         $this->assertModelMissing($root);
         $this->assertModelMissing($child);
+    }
+
+    public function test_restore_cannot_use_stale_file_snapshot_or_restore_folder_with_pending_purge(): void
+    {
+        $root = Directory::factory()->create(['user_id' => $this->user->id]);
+        $file = $this->storedFile();
+        $file->update(['directory_id' => $root->id]);
+        $this->actingAs($this->user)->deleteJson('/directories/'.$root->id)->assertOk();
+        $stale = File::withTrashed()->findOrFail($file->id);
+        Queue::fake([TelegramOperationJob::class]);
+        $this->deleteJson('/files/'.$file->id.'/purge')->assertAccepted();
+        $this->postJson('/directories/'.$root->id.'/restore')->assertUnprocessable();
+        $this->assertSoftDeleted($root);
+        $this->assertSoftDeleted($file);
+        try {
+            app(RestoreFile::class)->handle($stale);
+            $this->fail('Stale file snapshot allowed restoration during permanent deletion.');
+        } catch (\InvalidArgumentException) {
+            $this->assertSame(FileStatus::Deleting, $file->fresh()->status);
+            $this->assertSoftDeleted($file);
+        }
+        $this->assertSame(0, $this->countCalls('delete'));
+    }
+
+    public function test_restore_rejects_stale_directory_snapshot_after_purge_admission(): void
+    {
+        $root = Directory::factory()->create(['user_id' => $this->user->id]);
+        $file = $this->storedFile();
+        $file->update(['directory_id' => $root->id]);
+        $this->actingAs($this->user)->deleteJson('/directories/'.$root->id)->assertOk();
+        $stale = Directory::withTrashed()->findOrFail($root->id);
+        Queue::fake([TelegramOperationJob::class]);
+        $this->deleteJson('/directories/'.$root->id.'/purge')->assertAccepted();
+        try {
+            app(RestoreDirectory::class)->handle($stale);
+            $this->fail('Stale directory snapshot allowed restoration during permanent deletion.');
+        } catch (\InvalidArgumentException) {
+            $this->assertTrue($root->fresh()->purging);
+            $this->assertSoftDeleted($root);
+            $this->assertSoftDeleted($file);
+        }
     }
 
     public function test_guests_cannot_delete(): void
