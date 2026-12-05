@@ -12,14 +12,15 @@ use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Jobs\TelegramOperationJob;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 
 class DownloadFile
 {
     public function __construct(private readonly EnsureStorageCapacity $capacity, private readonly PreparedDownloadIntegrity $integrity) {}
 
-    public function handle(File $file, bool $deferDispatch = false): FileOperation
+    public function handle(File $file, bool $deferDispatch = false, ?array $observation = null): FileOperation
     {
-        $operation = DB::transaction(function () use ($file): FileOperation {
+        $operation = DB::transaction(function () use ($file, $observation): FileOperation {
             User::query()->whereKey($file->user_id)->lockForUpdate()->firstOrFail();
             $file = File::query()->lockForUpdate()->findOrFail($file->id);
             if ($file->status !== FileStatus::Uploaded) {
@@ -27,11 +28,22 @@ class DownloadFile
             }
 
             $existing = FileOperation::query()->where('file_id', $file->id)
-                ->where('operation', FileOperationType::Download)->latest('id')->lockForUpdate()->first();
+                ->where('operation', FileOperationType::Download)
+                ->when($observation === null, fn ($query) => $query->whereNull('metadata->legacy_migration'),
+                    fn ($query) => $query->where('metadata->legacy_migration->batch', $observation['batch'])->where('metadata->legacy_migration->index', $observation['index']))
+                ->latest('id')->lockForUpdate()->first();
+            if ($existing !== null && $observation !== null) {
+                abort_unless(($existing->metadata['legacy_migration']['source'] ?? null) === $observation['source'], 409);
+                $priorDigest = $existing->metadata['observed_ciphertext']['sha256'] ?? $existing->metadata['legacy_migration']['expected_digest'] ?? null;
+                if ($priorDigest !== null) {
+                    abort_unless($observation['expected_digest'] === null || hash_equals($observation['expected_digest'], $priorDigest), 409);
+                    $observation['expected_digest'] = $priorDigest;
+                }
+            }
             if ($existing !== null && in_array($existing->status, [FileOperationStatus::Pending, FileOperationStatus::Downloading, FileOperationStatus::Retrying], true)) {
                 return $existing;
             }
-            if ($existing !== null && ($proof = $this->verifyCache($existing)) !== null) {
+            if ($existing !== null && ($proof = $this->verifyCache($existing, observation: $observation)) !== null) {
                 $existing->update(['metadata' => [...$existing->metadata, ...$proof]]);
 
                 return $existing;
@@ -58,7 +70,7 @@ class DownloadFile
                 'operation' => FileOperationType::Download,
                 'status' => FileOperationStatus::Pending,
                 'reserved_temp_bytes' => $file->size,
-                'metadata' => ['file_name' => $file->name],
+                'metadata' => ['file_name' => $file->name, ...($observation === null ? [] : ['legacy_migration' => $observation])],
             ]);
         });
 
@@ -77,7 +89,7 @@ class DownloadFile
     {
         return DB::transaction(function () use ($file, $operationId, $verifyContent): ?FileOperation {
             $operation = FileOperation::query()->where('user_id', $file->user_id)->where('file_id', $file->id)
-                ->where('operation', FileOperationType::Download)
+                ->where('operation', FileOperationType::Download)->whereNull('metadata->legacy_migration')
                 ->when($operationId !== null, fn ($query) => $query->whereKey($operationId))
                 ->latest('id')->lockForUpdate()->first();
             if ($operation !== null) {
@@ -97,14 +109,32 @@ class DownloadFile
         });
     }
 
+    public function preparedObservation(File $file, int $operationId, array $context): ?FileOperation
+    {
+        $operation = FileOperation::query()->where('user_id', $file->user_id)->where('file_id', $file->id)
+            ->where('operation', FileOperationType::Download)->lockForUpdate()->find($operationId);
+        if ($operation === null || $this->verifyCache($operation, observation: $context) === null) {
+            return null;
+        }
+
+        return $operation;
+    }
+
     public function isReady(FileOperation $operation): bool
     {
         return $this->verifyCache($operation) !== null;
     }
 
     /** @return array<string, mixed>|null */
-    private function verifyCache(FileOperation $operation, bool $verifyContent = false): ?array
+    private function verifyCache(FileOperation $operation, bool $verifyContent = false, ?array $observation = null): ?array
     {
+        $context = $operation->metadata['legacy_migration'] ?? null;
+        if (($context === null) !== ($observation === null)) {
+            return null;
+        }
+        if ($context !== null && ($context['batch'] !== $observation['batch'] || $context['index'] !== $observation['index'] || $context['source'] !== $observation['source'])) {
+            return null;
+        }
         $path = $operation->metadata['downloaded_path'] ?? null;
         $expires = $operation->metadata['expires_at'] ?? null;
 
@@ -118,6 +148,23 @@ class DownloadFile
         $fingerprint = $this->integrity->fingerprint($file, $absolute);
         if ($fingerprint === null) {
             return null;
+        }
+        if ($observation !== null) {
+            $receipt = $operation->metadata['observed_ciphertext'] ?? null;
+            if (($receipt['source'] ?? null) !== $observation['source'] || $fingerprint['source'] !== $observation['source']
+                || ! is_string($receipt['sha256'] ?? null)
+                || ($observation['expected_digest'] !== null && $receipt['sha256'] !== $observation['expected_digest'])) {
+                return null;
+            }
+            try {
+                $actual = $this->integrity->observeEncrypted($file, $absolute, $receipt['sha256']);
+            } catch (\RuntimeException) {
+                return null;
+            } catch (ValidationException) {
+                return null;
+            }
+
+            return $actual == $receipt && $this->integrity->fingerprint($file, $absolute) === $fingerprint ? ['integrity_source' => $actual['source']] : null;
         }
         $stable = max($fingerprint['mtime'], $fingerprint['ctime']) < time();
         // Fingerprints only accelerate status checks, not delivery. JSONB

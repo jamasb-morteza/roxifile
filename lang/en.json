@@ -1843,5 +1843,7 @@
   "Choose a destination entry": "Choose a destination entry",
   "Add the verified destination file to this collection first.": "Add the verified destination file to this collection first.",
   "Accept observed integrity for legacy plaintext files. The first remote read is pinned; historical original bytes cannot be proved. Originals are preserved.": "Accept observed integrity for legacy plaintext files. The first remote read is pinned; historical original bytes cannot be proved. Originals are preserved.",
-  "Observed integrity": "Observed integrity"
+  "Observed integrity": "Observed integrity",
+  "Accept observed integrity for legacy files. The first remote read is pinned; historical original bytes cannot be proved. Protected files must authenticate locally. Originals are preserved.": "Accept observed integrity for legacy files. The first remote read is pinned; historical original bytes cannot be proved. Protected files must authenticate locally. Originals are preserved.",
+  "Allow observed integrity if selected encrypted files lack an original checksum. Protected files must authenticate locally.": "Allow observed integrity if selected encrypted files lack an original checksum. Protected files must authenticate locally."
 }

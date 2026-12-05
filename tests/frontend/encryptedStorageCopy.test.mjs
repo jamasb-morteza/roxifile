@@ -84,3 +84,36 @@ test('resumed copy authenticates and compares both vault plaintexts and protecte
   await assert.rejects(compareResumedEncryptedCopy(sourceMeta,original.file,from,targetMeta,target.file,to,7,()=>{},signal),/metadata mismatch/);
  }finally{await original.dispose();await target.dispose();await changed.dispose();}
 });
+
+test('legacy observation uses only a scoped digest and still authenticates every chunk and metadata',async()=>{
+ const {observedMigrationSnapshot,compareResumedEncryptedCopy}=await import('../../resources/js/lib/encryptedStorageCopy.ts');
+ const from=await key(1),to=await key(2),a={userId:7,connectionId:11},b={userId:7,connectionId:12};
+ const plain=new Blob([new Uint8Array(1048583).fill(41)]);
+ const original=await encryptFile(plain,from,a);
+ const header=Buffer.from(await original.file.slice(0,64).arrayBuffer()).toString('base64');
+ const meta={name:'private.txt',mime:'text/plain',description:'private',tags:['a']};
+ const metadata=await encryptMetadata(meta,from,a,'opaque');
+ const source={id:1,size:original.file.size,connection_id:11,encryption_mode:'contents_and_metadata',encryption_header:header,checksum:null,storage_name:'opaque',name:'opaque',mime_type:'application/octet-stream',metadata_protected:true,protected_metadata:metadata};
+ const signal=new AbortController().signal,check=()=>{};
+ const digest=await blobDigest(original.file);
+ const response=new Response(original.file,{headers:{'X-Roxi-Observed-Sha256':digest}});
+ try{
+  const verified=observedMigrationSnapshot(source,response);
+  assert.equal(verified.checksum,digest);assert.equal(source.checksum,null);
+  assert.throws(()=>observedMigrationSnapshot(source,new Response(original.file)),/receipt/);
+  assert.throws(()=>observedMigrationSnapshot(source,response,'0'.repeat(64)),/receipt/);
+  assert.throws(()=>observedMigrationSnapshot({...source,checksum:digest},response),/receipt/);
+  await assert.rejects(prepareEncryptedStorageCopy(source,new Response(original.file),from,to,b,check,signal));
+  const result=await prepareEncryptedStorageCopy(verified,response,from,to,b,check,signal);
+  try{
+   const target={...source,id:2,connection_id:12,encryption_header:Buffer.from(await result.staged.file.slice(0,64).arrayBuffer()).toString('base64'),checksum:result.digest,storage_name:result.name,protected_metadata:result.metadata};
+   await compareResumedEncryptedCopy(verified,original.file,from,target,result.staged.file,to,7,check,signal);
+   assert.deepEqual(await decryptMetadata(result.metadata,to,b,result.name),meta);
+   const tampered=new Uint8Array(await original.file.arrayBuffer());tampered[tampered.length-1]^=1;
+   const bad=new Response(tampered,{headers:{'X-Roxi-Observed-Sha256':await blobDigest(new Blob([tampered]))}});
+   // Even a server observation of the exact tampered ciphertext cannot bypass AES-GCM.
+   await assert.rejects(prepareEncryptedStorageCopy(observedMigrationSnapshot(source,bad),bad,from,to,b,check,signal));
+   await assert.rejects(prepareEncryptedStorageCopy(verified,new Response(original.file),to,to,b,check,signal));
+  }finally{await result.staged.dispose();}
+ }finally{await original.dispose();}
+});

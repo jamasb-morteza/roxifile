@@ -326,6 +326,12 @@ class TelegramOperationProcessor
         $operation = $this->markProcessing($operation, FileOperationStatus::Downloading);
 
         $file = $this->requireFile($operation);
+        $observation = $operation->metadata['legacy_migration'] ?? null;
+        if ($observation !== null && ($this->downloadIntegrity->source($file) !== $observation['source'] || $file->trashed()
+            || $file->status !== FileStatus::Uploaded || $file->connection?->user_id !== $file->user_id
+            || $file->connection?->telegram_account_id !== $file->telegram_account_id || $file->connection?->chat_id !== $file->telegram_chat_id)) {
+            throw new \RuntimeException('Legacy migration source changed.');
+        }
         $destination = 'telegram-download/'.(string) Str::ulid();
 
         // Drivers write directly to the absolute path — the directory must
@@ -342,17 +348,21 @@ class TelegramOperationProcessor
                 Storage::disk('local')->path($destination),
             ));
             $absolute = Storage::disk('local')->path($destination);
-            $baseline = $this->downloadIntegrity->manifest($file);
-            $manifest = $this->downloadIntegrity->assertValid($file, $absolute, $baseline);
+            $baseline = $observation === null ? $this->downloadIntegrity->manifest($file) : null;
+            $manifest = $observation === null ? $this->downloadIntegrity->assertValid($file, $absolute, $baseline)
+                : $this->downloadIntegrity->observeEncrypted($file->fresh(), $absolute, $observation['expected_digest']);
+            if ($observation !== null && $manifest['source'] !== $observation['source']) {
+                throw new \RuntimeException('Legacy migration source changed.');
+            }
             app(TransferMeasurement::class)->bytes('download', $file->size);
-            $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($destination, $manifest, $baseline): void {
+            $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($destination, $manifest, $baseline, $observation): void {
                 if (! empty($current->metadata['cancel_requested_at'])) {
                     throw new \DomainException('Transfer cancellation requested.');
                 }
                 $current->forceFill([
                     'status' => FileOperationStatus::Completed, 'progress' => 100, 'error' => null,
                     'completed_at' => Carbon::now(),
-                    'metadata' => array_merge($current->metadata ?? [], ['downloaded_path' => $destination, 'expires_at' => now()->addMinutes(15)->toIso8601String(), 'integrity_cache' => null, 'integrity_source' => $manifest['source'], ...($baseline === null ? ['integrity_manifest' => $manifest] : [])]),
+                    'metadata' => array_merge($current->metadata ?? [], ['downloaded_path' => $destination, 'expires_at' => now()->addMinutes(15)->toIso8601String(), 'integrity_cache' => null, 'integrity_source' => $manifest['source'], ...($observation !== null ? ['observed_ciphertext' => $manifest] : ($baseline === null ? ['integrity_manifest' => $manifest] : []))]),
                 ])->save();
             });
         } catch (Throwable $e) {

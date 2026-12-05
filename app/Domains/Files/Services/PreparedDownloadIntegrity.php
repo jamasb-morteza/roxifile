@@ -4,6 +4,7 @@ namespace App\Domains\Files\Services;
 
 use App\Domains\Files\Enums\FileOperationStatus;
 use App\Domains\Files\Enums\FileOperationType;
+use App\Domains\Files\Enums\FileStatus;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 
@@ -128,6 +129,35 @@ final readonly class PreparedDownloadIntegrity
             'version' => 1, 'block_bytes' => self::BLOCK_BYTES, 'source' => $this->source($file), 'sha256' => $measured['sha256'], 'blocks' => $measured['blocks'],
             'origin' => $file->checksum === null ? 'observed' : 'upload',
         ];
+    }
+
+    /** Only for an explicitly authorized legacy migration observation.
+     * This checks structure and transport bytes, not AES-GCM authentication.
+     */
+    public function observeEncrypted(File $file, string $path, ?string $expectedDigest = null): array
+    {
+        if ($file->encryption_header === null || $file->telegram_connection_id === null
+            || preg_match('/^[a-f0-9]{64}$/D', (string) $file->checksum)
+            || $file->trashed() || $file->status !== FileStatus::Uploaded
+            || isset($file->metadata['reconciliation']) || ! is_file($path) || is_link($path)) {
+            throw new DownloadIntegrityException;
+        }
+        $stream = fopen($path, 'rb');
+        if ($stream === false) {
+            throw new DownloadIntegrityException;
+        }
+        try {
+            $header = $this->encryptedFormat->inspectHeader(fread($stream, 64), $file->size, $file->telegram_connection_id);
+        } finally {
+            fclose($stream);
+        }
+        $measured = $this->scan($path);
+        if ($header !== $file->encryption_header || $measured['size'] !== $file->size
+            || ($expectedDigest !== null && ! hash_equals($expectedDigest, $measured['sha256']))) {
+            throw new DownloadIntegrityException;
+        }
+
+        return ['source' => $this->source($file), 'sha256' => $measured['sha256']];
     }
 
     /** Local immutable cache identity. Never trust a marker on a different file or source. */

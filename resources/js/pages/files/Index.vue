@@ -158,7 +158,7 @@ import FileTextEditor from '@/components/FileTextEditor.vue';
 import FileArchivePreview from '@/components/FileArchivePreview.vue';
 import DuplicateCleanup from '@/components/DuplicateCleanup.vue';
 import StorageCopies from '@/components/StorageCopies.vue';
-import { encryptedStorageCopySupported, prepareEncryptedStorageCopy, blobDigest, runEncryptedCopyBatch, compareResumedEncryptedCopy } from '@/lib/encryptedStorageCopy';
+import { encryptedStorageCopySupported, prepareEncryptedStorageCopy, blobDigest, runEncryptedCopyBatch, compareResumedEncryptedCopy, observedMigrationSnapshot } from '@/lib/encryptedStorageCopy';
 import { zipPreviewable } from '@/lib/zipArchive';
 import { textEditable } from '@/lib/textEditor';
 import type { ShareTarget } from '@/lib/fileShares';
@@ -2737,7 +2737,7 @@ function openStorageCopies(files:FileEntry[]=[]):void{
     storageCopyTree.value=null;storageCopyFiles.value=[...files];storageCopiesOpen.value=true;
 }
 function openStorageCopyTree():void{if(!isUploadScopeActive()||!props.directory||props.filters.trash||activeSavedView.value)return;storageCopyFiles.value=[];storageCopyTree.value=props.directory.id;storageCopiesOpen.value=true;}
-type EncryptedPlanEntry={integrity_origin?:'original'|'observed';source_id:number;source_connection_id:number;connection_id:number;directory_id:number|null;size:number;mode:string;operation_id:number|null;file_id:number|null;digest:string|null;verified_at:string|null;status:string;tus_id?:string;tus_candidate?:string|null;tus_offset?:number|null;tus_state?:string|null;tus_expires_at?:string|null};
+type EncryptedPlanEntry={observed_source_digest?:string|null;integrity_origin?:'original'|'observed';source_id:number;source_connection_id:number;connection_id:number;directory_id:number|null;size:number;mode:string;operation_id:number|null;file_id:number|null;digest:string|null;verified_at:string|null;status:string;tus_id?:string;tus_candidate?:string|null;tus_offset?:number|null;tus_state?:string|null;tus_expires_at?:string|null};
 type EncryptedPlan={batch:string;cancelled:boolean;finished:boolean;tree_name?:string|null;entries:EncryptedPlanEntry[]};
 type EncryptedPlanSummary={batch:string;cancelled:boolean;finished:boolean;total:number;verified:number};
 type MixedTreePreview={fingerprint:string;name:string;folders:number;files:{id:number;size:number;source_connection_id:number;mode:string;integrity_origin?:'original'|'observed'}[]};
@@ -2835,7 +2835,7 @@ async function runEncryptedCopy():Promise<void>{
     if(!encryptedPlan.value&&!pendingEncryptedPlan.value&&!encryptedCopyReady.value)return;
     await withEncryptedPlanRequest(async(send,accountGuard,abort,owner)=>{
         if(!encryptedPlan.value){
-            if(!pendingEncryptedPlan.value)pendingEncryptedPlan.value=mixedTree.value?{batch:crypto.randomUUID(),source_directory_id:mixedTreeId.value!,fingerprint:mixedTree.value.fingerprint,tree_name:mixedTreeName.value,accept_observed:acceptMixedObserved.value,destinations:{...encryptedCopyDestinations.value}}:{batch:crypto.randomUUID(),entries:encryptedCopySources.value.map(file=>({source_id:file.id,connection_id:encryptedCopyDestinations.value[file.encryption_mode]!}))};
+            if(!pendingEncryptedPlan.value)pendingEncryptedPlan.value=mixedTree.value?{batch:crypto.randomUUID(),source_directory_id:mixedTreeId.value!,fingerprint:mixedTree.value.fingerprint,tree_name:mixedTreeName.value,accept_observed:acceptMixedObserved.value,destinations:{...encryptedCopyDestinations.value}}:{batch:crypto.randomUUID(),accept_observed:acceptMixedObserved.value,entries:encryptedCopySources.value.map(file=>({source_id:file.id,connection_id:encryptedCopyDestinations.value[file.encryption_mode]!}))};
             const plan=await (await send(pendingEncryptedPlan.value.source_directory_id?encryptedPlanRoutes.storeTree.url():encryptedPlanRoutes.store.url(),pendingEncryptedPlan.value)).json() as EncryptedPlan;
             accountGuard();encryptedPlan.value=plan;pendingEncryptedPlan.value=null;
         }
@@ -2864,14 +2864,32 @@ async function runEncryptedCopy():Promise<void>{
             let prepared:Awaited<ReturnType<typeof prepareEncryptedStorageCopy>>|undefined;
             let readback:StagedFile|undefined;
             let resumedSource:StagedFile|undefined;
+            const sourceResponse=async()=>{
+                if(entry.integrity_origin!=='observed'){
+                    const url=await preparedDownloadUrl(entry.source_id,signal,false,owner);check();
+                    return fetch(url,{headers:offlineScopeHeaders(owner),cache:'no-store',redirect:'error',signal});
+                }
+                const observation=await (await send(encryptedPlanRoutes.observe.url({batch,index}),{},signal)).json() as {operation_id:number;status:string};check();
+                if(!Number.isSafeInteger(observation.operation_id)||observation.operation_id<1)throw Error('Invalid observation receipt');
+                let status=observation.status;
+                while(status!=='completed'){
+                    if(['failed','cancelled','needs_review'].includes(status))throw Error('Legacy observation failed');
+                    await new Promise(resolve=>setTimeout(resolve,1000));check();
+                    const body=await (await send(operationRoutes.index.url({query:{ids:[observation.operation_id]}}),undefined,signal)).json();check();
+                    const row=body.operations?.find((r:{operation_id:number})=>r.operation_id===observation.operation_id);
+                    if(!row)throw Error('Observation unavailable');
+                    status=row.status;
+                }
+                return send(encryptedPlanRoutes.observedBytes.url({batch,index},{query:{operation_id:observation.operation_id}}),undefined,signal);
+            };
             const prepare=async(ownership?:{scope:NonNullable<typeof uploadScope>;check:()=>void})=>{
                     encryptedCopyStatus.value=(index+1)+'/'+total+' · '+t('Preparing encrypted source…');
                     const fresh=await browserOriginal(entry.source_id,signal,owner);check();
                     if(!fresh||fresh.connection_id!==sourceId||fresh.size!==entry.size||fresh.encryption_mode!==entry.mode)throw Error('Source changed');
-                    const url=await preparedDownloadUrl(entry.source_id,signal,false,owner);check();
-                    const response=await fetch(url,{headers:offlineScopeHeaders(owner),cache:'no-store',redirect:'error',signal});check();
+                    const response=await sourceResponse();check();
+                    const verifiedSource=entry.integrity_origin==='observed'?observedMigrationSnapshot(fresh,response,entry.observed_source_digest):fresh;
                     const maximum=Math.min(props.max_upload_bytes,destination.method==='bot'?20*1024**2:Infinity);
-                    prepared=await prepareEncryptedStorageCopy(fresh,response,sourceKey!,destinationKey!,{userId:owner,connectionId:destinationId},check,signal,maximum,ownership);
+                    prepared=await prepareEncryptedStorageCopy(verifiedSource,response,sourceKey!,destinationKey!,{userId:owner,connectionId:destinationId},check,signal,maximum,ownership);
                     const again=await browserOriginal(entry.source_id,signal,owner);check();
                     if(!again||again.connection_id!==fresh.connection_id||again.checksum!==fresh.checksum||again.encryption_header!==fresh.encryption_header||again.storage_name!==fresh.storage_name||JSON.stringify(again.protected_metadata)!==JSON.stringify(fresh.protected_metadata))throw Error('Source changed');
                 if(!prepared)throw Error('Missing prepared ciphertext');
@@ -3004,7 +3022,7 @@ async function runEncryptedCopy():Promise<void>{
                     if(row.status==='completed')break;
                     await new Promise(resolve=>setTimeout(resolve,1500));check();
                 }
-                if(entry.integrity_origin==='observed'){
+                if(entry.integrity_origin==='observed'&&entry.mode==='none'){
                     plan=await (await send(encryptedPlanRoutes.show.url(batch),undefined,signal)).json() as EncryptedPlan;check();encryptedPlan.value=plan;
                     const accepted=plan.entries[index];
                     if(accepted.operation_id!==operationId||accepted.file_id!==targetId||accepted.status!=='completed'||!accepted.digest||accepted.integrity_origin!=='observed')throw Error('Missing observed receipt');
@@ -3023,9 +3041,10 @@ async function runEncryptedCopy():Promise<void>{
                         // the pause. Reauthenticate both vaults and compare.
                         const source=await browserOriginal(entry.source_id,signal,owner);check();
                         if(!source||source.connection_id!==sourceId||source.encryption_mode!==entry.mode||source.size!==entry.size)throw Error('Source changed');
-                        const sourceUrl=await preparedDownloadUrl(entry.source_id,signal,false,owner);check();
-                        resumedSource=await stageDownload(await fetch(sourceUrl,{headers:offlineScopeHeaders(owner),cache:'no-store',redirect:'error',signal}),source.size,signal);check();
-                        await compareResumedEncryptedCopy(source,resumedSource.file,sourceKey!,target,readback.file,destinationKey!,owner,check,signal);
+                        const response=await sourceResponse();check();
+                        const verifiedSource=entry.integrity_origin==='observed'?observedMigrationSnapshot(source,response,entry.observed_source_digest):source;
+                        resumedSource=await stageDownload(response,source.size,signal);check();
+                        await compareResumedEncryptedCopy(verifiedSource,resumedSource.file,sourceKey!,target,readback.file,destinationKey!,owner,check,signal);
                     }
 
                 }
@@ -4084,11 +4103,15 @@ const { t } = useLocalization();
                         <label class="block text-sm">{{ t('Destination folder name') }}<input v-model="mixedTreeName" maxlength="128" :disabled="encryptedCopyBusy||!!pendingEncryptedPlan" class="mt-1 w-full rounded border bg-background p-2"/></label>
                         <label v-if="mixedObservedCount" class="flex items-start gap-2 rounded border p-2 text-sm">
                             <input type="checkbox" data-test="mixed-tree-observed-consent" v-model="acceptMixedObserved" :disabled="encryptedCopyBusy||!!pendingEncryptedPlan" class="mt-1"/>
-                            <span>{{ mixedObservedCount }} · {{ t('Accept observed integrity for legacy plaintext files. The first remote read is pinned; historical original bytes cannot be proved. Originals are preserved.') }}</span>
+                            <span>{{ mixedObservedCount }} · {{ t('Accept observed integrity for legacy files. The first remote read is pinned; historical original bytes cannot be proved. Protected files must authenticate locally. Originals are preserved.') }}</span>
                         </label>
                         <p class="text-xs text-muted-foreground">{{ t('A new root folder is created from this snapshot. Ordinary files use server-side copy; protected files are re-encrypted on this device. Originals are preserved.') }}</p>
                     </div>
 
+                    <label v-if="!mixedTree&&encryptedCopySources.length" class="flex items-start gap-2 rounded border p-2 text-sm">
+                        <input type="checkbox" v-model="acceptMixedObserved" :disabled="encryptedCopyBusy||!!pendingEncryptedPlan" class="mt-1"/>
+                        <span>{{ t('Allow observed integrity if selected encrypted files lack an original checksum. Protected files must authenticate locally.') }}</span>
+                    </label>
                     <div v-for="group in encryptedCopyGroups" :key="group.mode" class="space-y-1">
                         <label class="block text-sm">{{ t('Destination Storage Chat') }} · {{ group.mode==='none'?t('Unencrypted'):group.mode==='contents'?t('Contents encryption'):t('Contents and metadata encryption') }} ({{ group.files.length }})
                             <select v-model="encryptedCopyDestinations[group.mode]" :disabled="encryptedCopyBusy||!!pendingEncryptedPlan" class="mt-1 w-full rounded border bg-background p-2"><option :value="null">{{ t('Choose a storage chat') }}</option><option v-for="c in group.choices" :key="c.id" :value="c.id">{{ c.name }}</option></select>

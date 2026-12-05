@@ -7,6 +7,17 @@ export function encryptedStorageCopySupported(size:number, maximum:number):boole
         (size <= MEMORY_LIMIT || typeof globalThis.navigator?.storage?.getDirectory === 'function');
 }
 type Snapshot = {id:number;size:number;connection_id:number|null;encryption_mode:string;encryption_header:string|null;checksum?:string|null;storage_name:string;name:string;mime_type:string;protected_metadata:MetadataEnvelope|null;metadata_protected:boolean};
+/** Only use a digest from the dedicated, plan-scoped observed-bytes response.
+ * This temporary snapshot never changes the original file's historical checksum.
+ * The existing re-encryption/comparison functions must still authenticate AES-GCM.
+ */
+export function observedMigrationSnapshot<T extends Snapshot>(source:T,response:Response,pinned?:string|null):T {
+    const digest=response.headers.get('X-Roxi-Observed-Sha256');
+    if(!response.ok||!source.encryption_header||!['contents','contents_and_metadata'].includes(source.encryption_mode)||
+       /^[a-f0-9]{64}$/.test(source.checksum??'')||!digest||!/^[a-f0-9]{64}$/.test(digest)||(pinned&&pinned!==digest))throw Error('Invalid observed ciphertext receipt');
+    return {...source,checksum:digest};
+}
+
 export async function blobDigest(blob:Blob, check:()=>void=()=>{}, signal?:AbortSignal):Promise<string>{
     return sha256TusFile(blob,check,signal);
 }

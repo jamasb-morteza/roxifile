@@ -767,15 +767,83 @@ class StorageCopyTest extends TestCase
         $this->assertSame(2 * $source->size, (int) File::withTrashed()->sum('size'));
     }
 
-    public function test_mixed_tree_observed_consent_does_not_weaken_protected_ciphertext_validation(): void
+    public function test_legacy_protected_tree_observation_is_plan_scoped_and_pinned_before_migration(): void
     {
+        config(['telegram.worker.max_attempts' => 1]);
         $source = $this->encryptedPlanSource();
         $root = Directory::factory()->create(['user_id' => $source->user_id]);
         $source->update(['directory_id' => $root->id, 'checksum' => null]);
-        $this->getJson('/encrypted-copy-plans/tree/'.$root->id, $this->headers)->assertUnprocessable();
-        $this->postJson('/encrypted-copy-plans/tree', ['batch' => (string) Str::uuid(), 'source_directory_id' => $root->id,
-            'fingerprint' => str_repeat('a', 64), 'tree_name' => 'Protected copy', 'destinations' => ['contents' => $this->destination->id], 'accept_observed' => true], $this->headers)->assertUnprocessable();
+        $original = $this->sourceDriver->contents[$source->telegram_message_id];
+        $batch = (string) Str::uuid();
+        $path = '/encrypted-copy-plans/'.$batch;
+        $preview = $this->getJson('/encrypted-copy-plans/tree/'.$root->id, $this->headers)->assertOk()->assertJsonPath('files.0.integrity_origin', 'observed')->json();
+        $payload = ['batch' => $batch, 'source_directory_id' => $root->id, 'fingerprint' => $preview['fingerprint'], 'tree_name' => 'Protected copy', 'destinations' => ['contents' => $this->destination->id]];
+        $this->postJson('/encrypted-copy-plans/tree', $payload, $this->headers)->assertUnprocessable();
         $this->assertDatabaseCount('directories', 1);
+        $plan = $this->postJson('/encrypted-copy-plans/tree', $payload + ['accept_observed' => true], $this->headers)->assertCreated()->json();
+        $bytes = $this->encryptedFixture($this->destination, 'b');
+        $upload = ['connection_id' => $this->destination->id, 'directory_id' => $plan['entries'][0]['directory_id'], 'encrypted' => true,
+            'file' => UploadedFile::fake()->createWithContent('encrypted.bin', $bytes), 'ciphertext_digest' => hash('sha256', $bytes)];
+        $this->postJson($path.'/0/upload', $upload, $this->headers)->assertConflict();
+        $read = $this->postJson($path.'/0/observe', [], $this->headers)->assertAccepted()->assertJsonPath('status', 'completed')->json('operation_id');
+        $this->postJson($path.'/0/observe', [], $this->headers)->assertAccepted()->assertJsonPath('operation_id', $read);
+        $operation = FileOperation::findOrFail($read);
+        $this->assertArrayNotHasKey('integrity_manifest', $operation->metadata);
+        $digest = hash('sha256', $original);
+        $this->assertSame($digest, $operation->metadata['observed_ciphertext']['sha256']);
+        $this->getJson('/files/'.$source->id.'/download?operation_id='.$read, $this->headers)->assertConflict();
+        $this->getJson($path.'/0/observed-bytes?operation_id='.$read)->assertForbidden();
+        $foreign = User::factory()->create();
+        $scope = ['X-Roxifile-Offline-Scope' => app(OfflineScope::class)->forUser($foreign)['account']];
+        $this->actingAs($foreign)->getJson($path.'/0/observed-bytes?operation_id='.$read, $scope)->assertNotFound();
+        $this->actingAs($source->user);
+        $response = $this->get($path.'/0/observed-bytes?operation_id='.$read, $this->headers)->assertOk()
+            ->assertHeader('X-Roxi-Observed-Sha256', $digest)->assertHeader('Content-Type', 'application/octet-stream');
+        $this->assertSame($original, file_get_contents($response->baseResponse->getFile()->getPathname()));
+        $this->getJson($path, $this->headers)->assertJsonPath('entries.0.observed_source_digest', $digest);
+        // The normal download path must remain strict even after observation.
+        $this->postJson('/files/'.$source->id.'/prepare-download', [], $this->headers)->assertAccepted()->assertJsonPath('status', 'failed');
+        $this->travel(16)->minutes();
+        // A same-size altered ciphertext with the same header cannot replace the pinned digest.
+        $this->sourceDriver->contents[$source->telegram_message_id] = substr($original, 0, -1).'z';
+        $failed = $this->postJson($path.'/0/observe', [], $this->headers)->assertAccepted()->assertJsonPath('status', 'failed')->json('operation_id');
+        $this->getJson($path.'/0/observed-bytes?operation_id='.$failed, $this->headers)->assertConflict();
+        $this->sourceDriver->contents[$source->telegram_message_id] = $original;
+        $newRead = $this->postJson($path.'/0/observe', [], $this->headers)->assertAccepted()->assertJsonPath('status', 'completed')->json('operation_id');
+        $this->assertNotSame($read, $newRead);
+        $this->getJson($path.'/0/observed-bytes?operation_id='.$read, $this->headers)->assertConflict();
+        $this->get($path.'/0/observed-bytes?operation_id='.$newRead, $this->headers)->assertOk()->assertHeader('X-Roxi-Observed-Sha256', $digest);
+        $receipt = $this->postJson($path.'/0/upload', $upload, $this->headers)->assertAccepted()->json();
+        $target = File::findOrFail($receipt['file_id']);
+        $verification = $this->postJson('/files/'.$target->id.'/prepare-download', [], $this->headers)->assertAccepted()->json('operation_id');
+        $this->postJson($path.'/0/verify', ['verification_id' => $verification], $this->headers)->assertOk()->assertJsonPath('finished', true)->assertJsonPath('entries.0.observed_source_digest', $digest);
+        $this->assertNull($source->fresh()->checksum);
+        $this->assertNotSoftDeleted($source);
+        $this->assertDatabaseCount('files', 2);
+    }
+
+    public function test_legacy_encrypted_batch_rejects_bad_envelope_cancelled_or_wrong_plan_observation(): void
+    {
+        $source = $this->encryptedPlanSource();
+        $source->update(['checksum' => 'invalid historical digest']);
+        $batch = (string) Str::uuid();
+        $path = '/encrypted-copy-plans/'.$batch;
+        $payload = ['batch' => $batch, 'entries' => [['source_id' => $source->id, 'connection_id' => $this->destination->id]]];
+        $this->postJson('/encrypted-copy-plans', $payload, $this->headers)->assertUnprocessable();
+        $this->postJson('/encrypted-copy-plans', $payload + ['accept_observed' => true], $this->headers)->assertCreated();
+        $this->postJson('/encrypted-copy-plans', $payload, $this->headers)->assertConflict();
+        $original = $this->sourceDriver->contents[$source->telegram_message_id];
+        $this->sourceDriver->contents[$source->telegram_message_id] = 'Z'.substr($original, 1);
+        $this->postJson($path.'/0/observe', [], $this->headers)->assertAccepted()->assertJsonPath('status', 'failed');
+        $this->sourceDriver->contents[$source->telegram_message_id] = $original;
+        $read = $this->postJson($path.'/0/observe', [], $this->headers)->assertAccepted()->assertJsonPath('status', 'completed')->json('operation_id');
+        $second = (string) Str::uuid();
+        $this->postJson('/encrypted-copy-plans', [...$payload, 'batch' => $second, 'accept_observed' => true], $this->headers)->assertCreated();
+        $this->getJson('/encrypted-copy-plans/'.$second.'/0/observed-bytes?operation_id='.$read, $this->headers)->assertConflict();
+        $this->postJson($path.'/cancel', ['confirmed' => true], $this->headers)->assertNoContent();
+        $this->postJson($path.'/0/observe', [], $this->headers)->assertConflict();
+        $this->getJson($path.'/0/observed-bytes?operation_id='.$read, $this->headers)->assertConflict();
+        $this->assertSame('invalid historical digest', $source->fresh()->checksum);
         $this->assertDatabaseCount('files', 1);
     }
 }

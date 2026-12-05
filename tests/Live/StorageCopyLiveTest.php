@@ -444,7 +444,27 @@ class StorageCopyLiveTest extends TestCase
                 $source->update(['description' => 'Dedicated QA ordinary metadata']);
             }
             fwrite(STDOUT, "LIVE_NATIVE_MIGRATION_SOURCE_UPLOADED\n");
-            $sourceRead = FileOperation::findOrFail($this->postJson('/files/'.$source->id.'/prepare-download', [], $headers)->assertAccepted()->json('operation_id'));
+            $legacy = getenv('ROXI_TEST_NATIVE_LEGACY_MIGRATION_LIVE') === '1';
+            $batch = (string) Str::uuid();
+            $plan = '/encrypted-copy-plans/'.$batch;
+            if ($legacy) {
+                // Simulate legacy database state only; the journaled remote fixture
+                // remains exact and independently authenticated by the QA client.
+                $source->update(['checksum' => $mode === 'contents' ? 'legacy-invalid' : null]);
+            }
+            $candidate = $this->postJson('/encrypted-copy-plans', ['batch' => $batch, 'accept_observed' => $legacy,
+                'entries' => [['source_id' => $source->id, 'connection_id' => $destination->id]]], $headers)->assertCreated()->json('entries.0.tus_candidate');
+            if ($legacy) {
+                $sourceRead = FileOperation::findOrFail($this->postJson($plan.'/0/observe', [], $headers)->assertAccepted()->json('operation_id'));
+                $this->getJson('/files/'.$source->id.'/download?operation_id='.$sourceRead->id, $headers)->assertConflict();
+                $response = $this->get($plan.'/0/observed-bytes?operation_id='.$sourceRead->id, $headers)->assertOk()
+                    ->assertHeader('X-Roxi-Observed-Sha256', hash('sha256', $sourceBytes));
+                $this->assertSame($sourceBytes, file_get_contents($response->baseResponse->getFile()->getPathname()));
+                $this->getJson($plan, $headers)->assertJsonPath('entries.0.observed_source_digest', hash('sha256', $sourceBytes));
+                fwrite(STDOUT, "LIVE_LEGACY_OBSERVATION_PINNED [$mode]\n");
+            } else {
+                $sourceRead = FileOperation::findOrFail($this->postJson('/files/'.$source->id.'/prepare-download', [], $headers)->assertAccepted()->json('operation_id'));
+            }
             $this->assertSame('completed', $sourceRead->status->value);
             $downloaded = Storage::disk('local')->get($sourceRead->metadata['downloaded_path']);
             $this->assertSame($sourceBytes, $downloaded);
@@ -454,9 +474,6 @@ class StorageCopyLiveTest extends TestCase
             $name = 'opaque-'.str_repeat('a', 32);
             [$payload, $bytes] = $this->protectedFixture($owner, $destination, $opened, $destinationKey, $name);
             $this->assertSame(1048689, strlen($bytes));
-            $batch = (string) Str::uuid();
-            $plan = '/encrypted-copy-plans/'.$batch;
-            $candidate = $this->postJson('/encrypted-copy-plans', ['batch' => $batch, 'entries' => [['source_id' => $source->id, 'connection_id' => $destination->id]]], $headers)->assertCreated()->json('entries.0.tus_candidate');
             $registration = ['length' => strlen($bytes), 'connection_id' => $destination->id, 'filename' => $name,
                 'encryption_header' => base64_encode(substr($bytes, 0, 64)), 'expected_sha256' => hash('sha256', $bytes), 'protected_metadata' => $payload['protected_metadata'] ?? null, 'plaintext_mime' => $mode === 'contents' ? 'application/octet-stream' : null];
             $tusHeaders = [...$headers, 'Tus-Resumable' => '1.0.0'];
@@ -524,6 +541,10 @@ class StorageCopyLiveTest extends TestCase
             $this->call('DELETE', $url, [], [], [], ['HTTP_TUS_RESUMABLE' => '1.0.0'])->assertNoContent();
             $this->assertDatabaseCount('resumable_uploads', 0);
             $this->getJson($plan, $headers)->assertOk()->assertJsonPath('entries.0.operation_id', $receipt['operation_id'])->assertJsonPath('finished', true);
+            if ($legacy) {
+                $this->assertSame($mode === 'contents' ? 'legacy-invalid' : null, $source->fresh()->checksum);
+                $this->getJson($plan, $headers)->assertJsonPath('entries.0.observed_source_digest', hash('sha256', $sourceBytes));
+            }
             $this->assertNotSoftDeleted($source);
             fwrite(STDOUT, "LIVE_NATIVE_MIGRATION_PASS [$mode]: exact real ACK, resumed offset, unique publication, authenticated content/metadata and retained plan receipt.\n");
         } finally {

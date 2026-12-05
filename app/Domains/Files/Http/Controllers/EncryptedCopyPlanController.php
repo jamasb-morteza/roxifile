@@ -6,9 +6,11 @@ use App\Domains\Files\Actions\ManageEncryptedCopyPlans;
 use App\Domains\Files\Data\UploadFileData;
 use App\Domains\Files\Http\Requests\RegisterProtectedTusUploadRequest;
 use App\Domains\Files\Http\Requests\StoreFileRequest;
+use App\Domains\Telegram\Services\TelegramTempStorage;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class EncryptedCopyPlanController
 {
@@ -27,10 +29,10 @@ class EncryptedCopyPlanController
     public function store(Request $request, ManageEncryptedCopyPlans $action): JsonResponse
     {
         $this->scope($request);
-        $data = $request->validate(['batch' => ['required', 'uuid'], 'entries' => ['required', 'array', 'min:1', 'max:20'],
+        $data = $request->validate(['batch' => ['required', 'uuid'], 'accept_observed' => ['sometimes', 'boolean'], 'entries' => ['required', 'array', 'min:1', 'max:20'],
             'entries.*' => ['required', 'array:source_id,connection_id'], 'entries.*.source_id' => ['required', 'integer', 'min:1', 'distinct'], 'entries.*.connection_id' => ['required', 'integer', 'min:1']]);
 
-        return response()->json($action->create($request->user(), strtolower($data['batch']), array_values($data['entries'])), 201);
+        return response()->json($action->create($request->user(), strtolower($data['batch']), array_values($data['entries']), $request->boolean('accept_observed')), 201);
     }
 
     public function tree(Request $request, int $directory, ManageEncryptedCopyPlans $action): JsonResponse
@@ -74,6 +76,26 @@ class EncryptedCopyPlanController
         ), $data['ciphertext_digest']);
 
         return response()->json(['operation_id' => $operation->id, 'file_id' => $operation->file_id, 'status' => $operation->status->value], 202);
+    }
+
+    public function observe(Request $request, string $batch, int $index, ManageEncryptedCopyPlans $action): JsonResponse
+    {
+        $this->scope($request);
+        $operation = $action->observe($request->user(), strtolower($batch), $index);
+
+        return response()->json(['operation_id' => $operation->id, 'status' => $operation->status->value], 202);
+    }
+
+    public function observedBytes(Request $request, string $batch, int $index, ManageEncryptedCopyPlans $action, TelegramTempStorage $tempStorage): BinaryFileResponse
+    {
+        $this->scope($request);
+        $request->validate(['operation_id' => ['required', 'integer', 'min:1']]);
+        $operation = $action->observedBytes($request->user(), strtolower($batch), $index, $request->integer('operation_id'));
+
+        return response()->download($tempStorage->fullPath($operation->metadata['downloaded_path']), 'ciphertext.bin', [
+            'Content-Type' => 'application/octet-stream', 'Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff',
+            'Content-Security-Policy' => "sandbox; default-src 'none'", 'X-Roxi-Observed-Sha256' => $operation->metadata['observed_ciphertext']['sha256'],
+        ]);
     }
 
     public function registerTus(RegisterProtectedTusUploadRequest $request, string $batch, int $index, ManageEncryptedCopyPlans $action): JsonResponse

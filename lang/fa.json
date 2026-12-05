@@ -1843,5 +1843,7 @@
   "Choose a destination entry": "انتخاب ورودی مقصد",
   "Add the verified destination file to this collection first.": "ابتدا فایل مقصد تأییدشده را به این مجموعه اضافه کنید.",
   "Accept observed integrity for legacy plaintext files. The first remote read is pinned; historical original bytes cannot be proved. Originals are preserved.": "صحت مشاهده‌شده برای فایل‌های معمولی قدیمی پذیرفته شود. هش اولین خواندن از تلگرام ثبت می‌شود؛ صحت تاریخی داده اصلی قابل اثبات نیست. مبدأها حفظ می‌شوند.",
-  "Observed integrity": "صحت مشاهده‌شده"
+  "Observed integrity": "صحت مشاهده‌شده",
+  "Accept observed integrity for legacy files. The first remote read is pinned; historical original bytes cannot be proved. Protected files must authenticate locally. Originals are preserved.": "صحت مشاهده‌شده برای فایل‌های قدیمی پذیرفته شود. هش اولین خواندن ثبت می‌شود؛ صحت تاریخی داده اصلی قابل اثبات نیست. فایل‌های محافظت‌شده باید روی دستگاه احراز اصالت شوند. مبدأها حفظ می‌شوند.",
+  "Allow observed integrity if selected encrypted files lack an original checksum. Protected files must authenticate locally.": "اگر فایل‌های رمزگذاری‌شده انتخابی هش اصلی ندارند، صحت مشاهده‌شده پذیرفته شود. احراز اصالت روی دستگاه الزامی است."
 }

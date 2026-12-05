@@ -12,6 +12,7 @@ use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
+use App\Domains\Files\Services\EncryptedFileFormat;
 use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Identity\Models\User;
 use App\Domains\Telegram\Enums\TelegramConnectionStatus;
@@ -20,6 +21,7 @@ use App\Domains\Telegram\Models\TelegramConnection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class ManageEncryptedCopyPlans
 {
@@ -67,12 +69,23 @@ class ManageEncryptedCopyPlans
     private function eligible(User $owner, File $file, bool $allowObserved = false): bool
     {
         return $file->status === FileStatus::Uploaded && ! isset($file->metadata['reconciliation'])
-            && $file->size > 0 && ($this->hasOriginalChecksum($file) || ($allowObserved && $file->encryption_header === null && $file->connection?->encryption_mode === 'none'))
+            && $file->size > 0 && ($this->hasOriginalChecksum($file) || $allowObserved)
             && $file->telegram_message_id > 0 && $file->connection !== null && $file->connection->user_id === $owner->id
             && $file->connection->status === TelegramConnectionStatus::Connected
             && (($file->connection->encryption_mode === 'none' && $file->encryption_header === null)
-                || (in_array($file->connection->encryption_mode, ['contents', 'contents_and_metadata'], true) && is_string($file->encryption_header) && $file->size >= 80))
+                || (in_array($file->connection->encryption_mode, ['contents', 'contents_and_metadata'], true) && is_string($file->encryption_header) && $file->size >= 80 && $this->validEncryptedHeader($file)))
             && $file->telegram_account_id === $file->connection->telegram_account_id && $file->telegram_chat_id === $file->connection->chat_id;
+    }
+
+    private function validEncryptedHeader(File $file): bool
+    {
+        try {
+            $header = base64_decode($file->encryption_header, true);
+
+            return app(EncryptedFileFormat::class)->inspectHeader($header, $file->size, $file->telegram_connection_id) === $file->encryption_header;
+        } catch (ValidationException) {
+            return false;
+        }
     }
 
     private function hasOriginalChecksum(File $file): bool
@@ -107,11 +120,11 @@ class ManageEncryptedCopyPlans
         return $connection;
     }
 
-    public function create(User $user, string $batch, array $requested): array
+    public function create(User $user, string $batch, array $requested, bool $acceptObserved = false): array
     {
         $requested = array_map(fn ($entry) => ['source_id' => (int) $entry['source_id'], 'connection_id' => (int) $entry['connection_id']], $requested);
-        $payload = hash('sha256', json_encode($requested, JSON_THROW_ON_ERROR));
-        DB::transaction(function () use ($user, $batch, $requested, $payload): void {
+        $payload = hash('sha256', json_encode($acceptObserved ? [$requested, true] : $requested, JSON_THROW_ON_ERROR));
+        DB::transaction(function () use ($user, $batch, $requested, $payload, $acceptObserved): void {
             $owner = User::query()->lockForUpdate()->findOrFail($user->id);
             abort_if($owner->deletion_requested_at !== null, 409);
             $previous = $this->plans($owner)->where('batch', $batch)->first();
@@ -123,7 +136,7 @@ class ManageEncryptedCopyPlans
             abort_if($this->plans($owner)->where('cancelled', false)->where('finished', false)->count() >= 20, 422, 'Finish or cancel an existing encrypted copy plan.');
             $entries = [];
             foreach ($requested as $entry) {
-                $source = $this->source($owner, (int) $entry['source_id']);
+                $source = $this->source($owner, (int) $entry['source_id'], $acceptObserved);
                 $destination = $this->destination($owner, $source, (int) $entry['connection_id']);
                 abort_unless($source->connection->encryption_mode !== 'none', 422, 'Select protected files or use the mixed tree migration.');
                 $entries[] = $this->entry($source, $destination, $source->directory_id, $source->directory?->path);
@@ -257,7 +270,7 @@ class ManageEncryptedCopyPlans
 
     private function receiptDigest(array $entry, ?FileOperation $operation, string $batch, int $index): ?string
     {
-        if (($entry['integrity_origin'] ?? 'original') !== 'observed') {
+        if (($entry['integrity_origin'] ?? 'original') !== 'observed' || $entry['mode'] !== 'none') {
             return $entry['digest'];
         }
         if ($entry['mode'] !== 'none' || $operation === null || $operation->operation !== FileOperationType::Copy
@@ -307,6 +320,7 @@ class ManageEncryptedCopyPlans
                 return [
                     ...array_intersect_key($entry, array_flip(['source_id', 'source_connection_id', 'connection_id', 'directory_id', 'size', 'mode', 'operation_id', 'file_id', 'digest', 'verified_at', 'tus_id', 'tus_candidate'])),
                     'integrity_origin' => $entry['integrity_origin'] ?? 'original',
+                    'observed_source_digest' => $entry['observed_source_digest'] ?? null,
                     'digest' => $this->receiptDigest($entry, $operation, $plan->batch, $index),
                     'tus_offset' => $upload?->offset, 'tus_state' => $upload?->telegram_state, 'tus_expires_at' => $upload?->expires_at?->toIso8601String(),
                     'status' => $entry['operation_id'] === null ? (isset($entry['tus_id']) ? ($upload === null ? 'missing' : 'tus') : 'waiting') : ($operation?->status->value ?? 'missing'),
@@ -324,6 +338,64 @@ class ManageEncryptedCopyPlans
         }
 
         return $entries[$index];
+    }
+
+    private function observationContext(string $batch, int $index, array $entry, File $source): array
+    {
+        abort_unless(($entry['integrity_origin'] ?? 'original') === 'observed' && $entry['mode'] !== 'none', 422);
+
+        return ['batch' => $batch, 'index' => $index, 'source' => $this->integrity->source($source),
+            'expected_digest' => $entry['observed_source_digest'] ?? null];
+    }
+
+    public function observe(User $user, string $batch, int $index): FileOperation
+    {
+        $operation = DB::transaction(function () use ($user, $batch, $index): FileOperation {
+            $owner = User::query()->lockForUpdate()->findOrFail($user->id);
+            abort_if($owner->deletion_requested_at !== null, 409);
+            $plan = $this->get($owner, $batch, true);
+            $entry = $this->nextEntry($plan, $index);
+            abort_if($entry['verified_at'] !== null, 409);
+            $this->assertLayout($owner, $plan);
+            $source = $this->assertEntry($owner, $entry);
+            $context = $this->observationContext($batch, $index, $entry, $source);
+            $operation = $this->downloads->handle($source, deferDispatch: true, observation: $context);
+            $entries = $this->entries($plan);
+            $entries[$index]['observation_id'] = $operation->id;
+            $this->plans($owner)->where('batch', $batch)->update(['entries' => json_encode($entries, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+
+            return $operation;
+        });
+
+        return $operation->refresh();
+    }
+
+    public function observedBytes(User $user, string $batch, int $index, int $operationId): FileOperation
+    {
+        return DB::transaction(function () use ($user, $batch, $index, $operationId): FileOperation {
+            $owner = User::query()->lockForUpdate()->findOrFail($user->id);
+            abort_if($owner->deletion_requested_at !== null, 409);
+            $plan = $this->get($owner, $batch, true);
+            $entry = $this->nextEntry($plan, $index);
+            abort_unless($entry['verified_at'] === null && ($entry['observation_id'] ?? null) === $operationId, 409);
+            $this->assertLayout($owner, $plan);
+            $source = $this->assertEntry($owner, $entry);
+            $context = $this->observationContext($batch, $index, $entry, $source);
+            $operation = $this->downloads->preparedObservation($source, $operationId, $context);
+            abort_unless($operation !== null, 409, 'Prepare the exact legacy ciphertext again.');
+            $entries = $this->entries($plan);
+            $entries[$index]['observed_source_digest'] = $operation->metadata['observed_ciphertext']['sha256'];
+            $this->plans($owner)->where('batch', $batch)->update(['entries' => json_encode($entries, JSON_THROW_ON_ERROR), 'updated_at' => now()]);
+
+            return $operation;
+        });
+    }
+
+    private function requireObservation(array $entry): void
+    {
+        if (($entry['integrity_origin'] ?? 'original') === 'observed' && $entry['mode'] !== 'none') {
+            abort_unless(is_string($entry['observed_source_digest'] ?? null) && preg_match('/^[a-f0-9]{64}$/D', $entry['observed_source_digest']), 409, 'Prepare legacy ciphertext before uploading.');
+        }
     }
 
     /** Register exactly one native TUS reservation for a planned encrypted entry. */
@@ -351,6 +423,7 @@ class ManageEncryptedCopyPlans
                 abort_if($entry['operation_id'] !== null, 409);
                 $this->assertLayout($owner, $plan);
                 $this->assertEntry($owner, $entry);
+                $this->requireObservation($entry);
 
                 return null;
             },
@@ -363,7 +436,7 @@ class ManageEncryptedCopyPlans
                 $entries[$index]['digest'] = $upload->expected_sha256;
                 $entries[$index]['target_header'] = $upload->encryption_header;
                 if ($entry['mode'] === 'contents') {
-                    $source = $this->source($owner, $entry['source_id']);
+                    $source = $this->assertEntry($owner, $entry);
                     $entries[$index]['ordinary_description'] = $source->description;
                     $entries[$index]['ordinary_tags'] = $source->tags()->where('tags.user_id', $owner->id)->pluck('tags.id')->all();
                 }
@@ -429,6 +502,7 @@ class ManageEncryptedCopyPlans
                 $this->assertLayout($owner, $plan);
                 abort_unless($locked['operation_id'] === null && ! isset($locked['tus_id']), 409, 'Use the existing upload receipt.');
                 $this->assertEntry($owner, $locked);
+                $this->requireObservation($locked);
                 abort_unless($data->directoryId === $locked['directory_id'] && $locked['mode'] !== 'none', 409);
             },
             onReserved: function (FileOperation $operation) use ($owner, $batch, $index, $digest): void {
@@ -441,7 +515,7 @@ class ManageEncryptedCopyPlans
                 $entries[$index]['digest'] = $file->checksum;
                 $entries[$index]['target_header'] = $file->encryption_header;
                 if ($entries[$index]['mode'] === 'contents') {
-                    $source = $this->source($owner, $entries[$index]['source_id']);
+                    $source = $this->assertEntry($owner, $entries[$index]);
                     $file->update(['description' => $source->description]);
                     $file->tags()->sync($source->tags()->where('tags.user_id', $owner->id)->pluck('tags.id')->all());
                 }
@@ -469,6 +543,7 @@ class ManageEncryptedCopyPlans
             $target = $this->source($owner, $entry['file_id'] ?? 0);
             $source = $this->assertEntry($owner, $entry);
             $destination = $this->destination($owner, $source, $entry['connection_id']);
+            $this->requireObservation($entry);
             $digest = $this->receiptDigest($entry, $operation, $batch, $index);
             abort_unless($digest !== null && $operation->status === FileOperationStatus::Completed && $operation->operation === ($entry['mode'] === 'none' ? FileOperationType::Copy : FileOperationType::Upload)
                 && ($operation->metadata['encrypted_copy_plan']['batch'] ?? null) === $batch && ($operation->metadata['encrypted_copy_plan']['index'] ?? null) === $index
