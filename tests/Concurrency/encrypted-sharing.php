@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Domains\Files\Actions\AccessFileShare;
 use App\Domains\Files\Actions\AccessWorkspace;
 use App\Domains\Files\Actions\ForwardResumableUploadPart;
+use App\Domains\Files\Actions\ManageEncryptedCopyPlans;
 use App\Domains\Files\Actions\ManageFileRequests;
 use App\Domains\Files\Actions\ManageFileShares;
 use App\Domains\Files\Actions\ManageResumableUpload;
@@ -12,18 +13,22 @@ use App\Domains\Files\Actions\ManageWorkspaceFolderAccess;
 use App\Domains\Files\Actions\ManageWorkspaces;
 use App\Domains\Files\Actions\RevokeEncryptedGrantsForFiles;
 use App\Domains\Files\Actions\SaveSharedFile;
+use App\Domains\Files\Actions\SetConnectionQuota;
 use App\Domains\Files\Actions\SubmitFileRequest;
+use App\Domains\Files\Data\ConnectionQuotaData;
 use App\Domains\Files\Data\CreateResumableUploadData;
 use App\Domains\Files\Data\FileRequestData;
 use App\Domains\Files\Data\FileShareData;
 use App\Domains\Files\Data\SaveSharedFileData;
 use App\Domains\Files\Data\SubmitFileRequestData;
+use App\Domains\Files\Data\UploadFileData;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\EncryptedGrantTransactions;
 use App\Domains\Files\Services\ResumableUploadAdmission;
+use App\Domains\Files\Services\StorageAccounting;
 use App\Domains\Identity\Actions\ManageSharingContacts;
 use App\Domains\Identity\Actions\ManageSharingDevices;
 use App\Domains\Identity\Data\SharingContactCardData;
@@ -125,6 +130,32 @@ function runOperation(array $job): array
 
             return ['status' => $claim === null ? 409 : 200];
         }
+        if ($job['kind'] === 'encrypted-plan-upload') {
+            $owner = User::findOrFail($job['user']);
+            $connection = TelegramConnection::findOrFail($job['connection']);
+            $bytes = 'ROXIF001'.str_repeat($job['salt'], 32).pack('JJNN', 7, $connection->id, 1048576, 0).str_repeat($job['salt'], 23);
+            app(ManageEncryptedCopyPlans::class)->upload($owner, $job['batch'], 0,
+                new UploadFileData(UploadedFile::fake()->createWithContent('fixture.bin', $bytes), $connection, null, true), hash('sha256', $bytes));
+
+            return ['status' => 202];
+        }
+        if ($job['kind'] === 'encrypted-plan-tus') {
+            config(['resumable-upload.enabled' => true, 'resumable-upload.allow_encrypted' => true,
+                'resumable-upload.forward_enabled' => true, 'resumable-upload.publication_enabled' => true]);
+            $owner = User::findOrFail($job['user']);
+            $connection = TelegramConnection::findOrFail($job['connection']);
+            $header = 'ROXIF001'.str_repeat($job['salt'], 32).pack('JJNN', 7, $connection->id, 1048576, 0);
+            $bytes = $header.str_repeat($job['salt'], 23);
+            app(ManageEncryptedCopyPlans::class)->registerTus($owner, $job['batch'], 0,
+                new CreateResumableUploadData(strlen($bytes), $connection->id, null, 'fixture.bin', '', base64_encode($header), hash('sha256', $bytes)));
+
+            return ['status' => 201];
+        }
+        if ($job['kind'] === 'encrypted-plan-cancel') {
+            app(ManageEncryptedCopyPlans::class)->cancel(User::findOrFail($job['user']), $job['batch']);
+
+            return ['status' => 204];
+        }
         if ($job['kind'] === 'playlist-order') {
             app(ManageSharedPlaylists::class)->order(User::findOrFail($job['actor']), $job['token'],
                 new SharedPlaylistData(['entry_ids' => $job['entries'], 'revision' => $job['revision']]));
@@ -193,7 +224,7 @@ function runOperation(array $job): array
             return ['status' => 204];
         }
         if (in_array($job['kind'], ['tus-create', 'tus-patch'], true)) {
-            config(['resumable-upload.allow_plaintext' => true, 'resumable-upload.max_global_bytes' => 10]);
+            config(['resumable-upload.allow_plaintext' => true, 'resumable-upload.max_global_bytes' => $job['global_bytes'] ?? 10]);
             $action = app(ManageResumableUpload::class);
             $user = User::findOrFail($job['user']);
             if ($job['kind'] === 'tus-create') {
@@ -438,6 +469,28 @@ check((int) File::query()->where('user_id', $copyRecipient->id)->sum('size') ===
     && (int) DB::table('file_shares')->where('id', $quotaShare['id'])->value('download_count') === 1,
     'Failed quota reservation charged a transfer.');
 pass('copy: recipient quota reservation is atomic and failed reservation rolls back source charge');
+// Two independent real copy reservations contend on one Storage Chat.
+$limitedRecipient = User::factory()->create();
+$limitedDestination = TelegramConnection::factory()->connected()->create(['user_id' => $limitedRecipient->id, 'encryption_mode' => 'none']);
+$limitedDestination->forceFill(['storage_limit_bytes' => 7])->save();
+$limitedShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData($copySettings));
+$limitedJob = [...$copyJob, 'token' => basename($limitedShare['url']), 'recipient' => $limitedRecipient->id, 'destination' => $limitedDestination->id];
+check(race([
+    [...$limitedJob, 'request' => uuid(), 'name' => 'chat-quota-a.txt'],
+    [...$limitedJob, 'request' => uuid(), 'name' => 'chat-quota-b.txt'],
+], $copyLock) === [200, 422], 'Destination chat quota oversubscribed.');
+check((int) File::query()->where('user_id', $limitedRecipient->id)->sum('size') === 7
+    && (int) DB::table('file_shares')->where('id', $limitedShare['id'])->value('download_count') === 1,
+    'Failed chat reservation charged a transfer.');
+pass('connection quota: two independent shared copy contenders, exactly one admitted');
+app(SetConnectionQuota::class)->handle($limitedRecipient, $limitedDestination->id, new ConnectionQuotaData(14, 80, 0));
+check(race([[...$limitedJob, 'request' => uuid(), 'name' => 'lowered-quota.txt']], function () use ($limitedRecipient, $limitedDestination, $plainOwner): void {
+    User::query()->whereIn('id', [$plainOwner->id, $limitedRecipient->id])->orderBy('id')->lockForUpdate()->get();
+    app(SetConnectionQuota::class)->handle($limitedRecipient, $limitedDestination->id, new ConnectionQuotaData(3, 70, 1));
+}) === [422], 'A waiting transfer ignored a committed lower destination limit.');
+check((int) File::query()->where('user_id', $limitedRecipient->id)->sum('size') === 7, 'Lowering quota changed existing files.');
+pass('connection quota: committed quota edit fences waiting copy and preserves accepted bytes');
+
 $revokeShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData($copySettings));
 $revokeJob = [...$copyJob, 'token' => basename($revokeShare['url']), 'request' => uuid(), 'name' => 'revoked.txt'];
 check(race([$revokeJob], fn () => app(ManageFileShares::class)->revoke($plainOwner, $revokeShare['id'])) === [404],
@@ -823,6 +876,33 @@ $action->expire($failed->id);
 check(ResumableUpload::query()->count() === 0, 'Retry reservation cleanup failed.');
 pass('real native retry: competing owners, worker lease fencing and deferred retirement');
 
+$quotaOwner = User::factory()->create();
+$quotaChat = TelegramConnection::factory()->connected()->create(['user_id' => $quotaOwner->id]);
+$quotaChat->forceFill(['storage_limit_bytes' => 10])->save();
+$tusQuotaJob = ['kind' => 'tus-create', 'user' => $quotaOwner->id, 'connection' => $quotaChat->id, 'global_bytes' => 100];
+check(race([$tusQuotaJob, $tusQuotaJob], fn () => User::query()->whereKey($quotaOwner->id)->lockForUpdate()->firstOrFail()) === [201, 409], 'Concurrent TUS destination quota oversubscribed.');
+$quotaUpload = ResumableUpload::query()->where('user_id', $quotaOwner->id)->sole();
+check($quotaUpload->length === 8, 'Wrong destination reservation.');
+$action->terminate($quotaOwner, $quotaUpload->id);
+check(ResumableUpload::query()->count() === 0, 'Destination quota fixture cleanup failed.');
+pass('connection quota: competing TUS reservations admit exactly one within destination limit');
+$mixedOwner = User::factory()->create();
+$mixedChat = TelegramConnection::factory()->connected()->create(['user_id' => $mixedOwner->id, 'encryption_mode' => 'none']);
+$mixedChat->forceFill(['storage_limit_bytes' => 10])->save();
+$mixedShare = app(ManageFileShares::class)->save($plainOwner, new FileShareData($copySettings));
+$mixedCopy = [...$copyJob, 'token' => basename($mixedShare['url']), 'recipient' => $mixedOwner->id,
+    'destination' => $mixedChat->id, 'request' => uuid(), 'name' => 'mixed-quota.txt'];
+$mixedTus = ['kind' => 'tus-create', 'user' => $mixedOwner->id, 'connection' => $mixedChat->id, 'global_bytes' => 100];
+$mixedResults = race([$mixedCopy, $mixedTus], fn () => User::query()->whereKey($mixedOwner->id)->lockForUpdate()->firstOrFail());
+check(in_array($mixedResults, [[200, 409], [201, 422]], true), 'Mixed copy and TUS admissions oversubscribed destination.');
+$mixedUsed = app(StorageAccounting::class)->totals($mixedOwner, $mixedChat->id)['used_bytes'];
+check($mixedUsed === ($mixedResults === [200, 409] ? 7 : 8), 'Mixed reservation accounting mismatch.');
+foreach (ResumableUpload::query()->where('user_id', $mixedOwner->id)->get() as $mixedUpload) {
+    $action->terminate($mixedOwner, $mixedUpload->id);
+}
+check(ResumableUpload::query()->count() === 0, 'Mixed quota fixture cleanup failed.');
+pass('connection quota: independent shared copy and TUS admissions share the same logical capacity');
+
 // Weighted admission across different uploads/accounts and independent
 // PostgreSQL sessions. No transport call or real credentials are involved.
 $shared = TelegramConnection::factory()->connected()->create(['user_id' => $user->id]);
@@ -855,4 +935,46 @@ check($old->fresh()->telegram_lease_expires_at->lte(now()), 'Oldest unserved upl
 check(ResumableUpload::query()->where('telegram_claim_order', '>', 0)->count() === 3, 'Durable fair dispatch order not preserved.');
 pass('weighted TUS admission: expired lease recovery and oldest-unserved scheduling');
 
+// Real PostgreSQL row-lock contention on one encrypted migration entry.
+$migrationOwner = User::factory()->create();
+$migrationFrom = TelegramConnection::factory()->connected()->create(['user_id' => $migrationOwner->id, 'encryption_mode' => 'contents']);
+$migrationTo = TelegramConnection::factory()->connected()->create(['user_id' => $migrationOwner->id, 'encryption_mode' => 'contents']);
+$sourceHeader = 'ROXIF001'.str_repeat('a', 32).pack('JJNN', 7, $migrationFrom->id, 1048576, 0);
+$sourceBytes = $sourceHeader.str_repeat('a', 23);
+$migrationSource = File::factory()->uploaded()->create(['user_id' => $migrationOwner->id, 'telegram_connection_id' => $migrationFrom->id,
+    'telegram_account_id' => $migrationFrom->telegram_account_id, 'telegram_chat_id' => $migrationFrom->chat_id,
+    'telegram_message_id' => 101, 'encryption_header' => base64_encode($sourceHeader), 'size' => strlen($sourceBytes), 'checksum' => hash('sha256', $sourceBytes)]);
+$planAction = app(ManageEncryptedCopyPlans::class);
+$migrationBatch = uuid();
+$migrationEntries = [['source_id' => $migrationSource->id, 'connection_id' => $migrationTo->id]];
+$planAction->create($migrationOwner, $migrationBatch, $migrationEntries);
+$migrationJob = ['kind' => 'encrypted-plan-upload', 'user' => $migrationOwner->id, 'connection' => $migrationTo->id, 'batch' => $migrationBatch, 'salt' => 'b'];
+$migrationLock = fn () => User::query()->whereKey($migrationOwner->id)->lockForUpdate()->firstOrFail();
+check(race([$migrationJob, [...$migrationJob, 'salt' => 'c']], $migrationLock) === [202, 409], 'Competing encrypted ciphertext reservations did not fence the loser.');
+$receipt = $planAction->show($migrationOwner, $migrationBatch)['entries'][0];
+check(FileOperation::query()->where('user_id', $migrationOwner->id)->where('operation', 'upload')->count() === 1
+    && File::query()->where('user_id', $migrationOwner->id)->count() === 2 && $receipt['operation_id'] !== null, 'Encrypted plan published more than one receipt.');
+pass('encrypted migration: different concurrent ciphertext candidates reserve exactly one file');
+$cancelBatch = uuid();
+$planAction->create($migrationOwner, $cancelBatch, $migrationEntries);
+$cancelJob = ['kind' => 'encrypted-plan-cancel', 'user' => $migrationOwner->id, 'batch' => $cancelBatch];
+$results = race([[...$migrationJob, 'batch' => $cancelBatch], $cancelJob], $migrationLock);
+check(in_array($results, [[202, 204], [204, 409]], true), 'Unexpected encrypted cancellation/reservation race.');
+$cancelledPlan = $planAction->show($migrationOwner, $cancelBatch);
+check($cancelledPlan['cancelled'] && ($cancelledPlan['entries'][0]['operation_id'] !== null) === ($results === [202, 204]), 'Cancellation lost or fabricated a committed receipt.');
+pass('encrypted migration: competing cancellation preserves only already committed receipts');
+$tusBatch = uuid();
+$planAction->create($migrationOwner, $tusBatch, $migrationEntries);
+$tusMigration = [...$migrationJob, 'kind' => 'encrypted-plan-tus', 'batch' => $tusBatch];
+check(race([$tusMigration, [...$tusMigration, 'salt' => 'c']], $migrationLock) === [201, 409], 'Competing migration TUS reservations admitted different ciphertext.');
+$tusReceipt = $planAction->show($migrationOwner, $tusBatch)['entries'][0];
+check($tusReceipt['tus_id'] === $tusReceipt['tus_candidate'] && ResumableUpload::query()->where('user_id', $migrationOwner->id)->count() === 1, 'Expected exactly one planned TUS reservation.');
+pass('encrypted migration TUS: competing different ciphertext reservations use one preallocated receipt');
+$transportBatch = uuid();
+$planAction->create($migrationOwner, $transportBatch, $migrationEntries);
+$transportRace = race([[...$migrationJob, 'batch' => $transportBatch], [...$tusMigration, 'batch' => $transportBatch]], $migrationLock);
+check(in_array($transportRace, [[201, 409], [202, 409]], true), 'Mixed transport reservation bypassed migration fence.');
+$transportReceipt = $planAction->show($migrationOwner, $transportBatch)['entries'][0];
+check(($transportReceipt['operation_id'] !== null) !== isset($transportReceipt['tus_id']), 'Both migration transports admitted a receipt.');
+pass('encrypted migration: native TUS and multipart contend for the same entry');
 echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;

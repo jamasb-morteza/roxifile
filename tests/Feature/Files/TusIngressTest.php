@@ -2325,6 +2325,13 @@ class TusIngressTest extends TestCase
             'resumable-upload.ipc_drain_max_seconds' => 5,
             'resumable-upload.part_timeout_seconds' => 10,
             'telegram.worker.drain_seconds' => 60]);
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $routeHealth = app(TransferRouteHealth::class);
+        $scope = $routeHealth->scope($this->connection->fresh());
+        $this->assertNotNull($scope);
+        $routeHealth->failure($scope, 'timeout');
+        $routeHealth->failure($scope, 'timeout');
+        $this->assertTrue($routeHealth->allows($scope));
         $root = sys_get_temp_dir().'/roxi-stuck-drain-'.bin2hex(random_bytes(12));
         mkdir($root, 0700);
         $session = $root.'/'.hash('sha256', 'fixture');
@@ -2369,6 +2376,8 @@ class TusIngressTest extends TestCase
                 $started->getFuture()->await(new TimeoutCancellation(2));
                 $before = $upload->fresh();
                 $this->assertNotNull($before->publication_started_at);
+                $this->assertNotNull($before->telegram_lease_token);
+                $this->assertFalse($routeHealth->allows($scope), 'A stalled RPC must affect route health before its IPC future settles.');
                 $this->assertFalse($consumer->recoveryRequested());
                 $this->assertFalse($consumer->shouldExit());
                 $this->assertSame("active\n", file_get_contents($session.'.roxi-activity'));
@@ -3006,5 +3015,69 @@ class TusIngressTest extends TestCase
         $this->assertSame($random, $upload->fresh()->publication_random_id);
         $this->assertSame(['messages.uploadMedia', 'messages.sendMedia', 'messages.search', 'messages.getHistory', 'messages.search'], $calls);
         $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_encrypted_migration_tus_resumes_exact_offset_and_links_publication_receipt_atomically(): void
+    {
+        $this->enableForwarding();
+        config(['resumable-upload.publication_enabled' => true, 'resumable-upload.allow_encrypted' => true]);
+        $this->connection->update(['encryption_mode' => 'contents']);
+        $from = TelegramConnection::factory()->connected()->create(['user_id' => $this->owner->id, 'encryption_mode' => 'contents']);
+        $sourceHeader = 'ROXIF001'.str_repeat('a', 32).pack('JJNN', 7, $from->id, 1048576, 0);
+        $sourceBytes = $sourceHeader.str_repeat('a', 23);
+        $source = File::factory()->uploaded()->create(['user_id' => $this->owner->id, 'telegram_connection_id' => $from->id,
+            'telegram_account_id' => $from->telegram_account_id, 'telegram_chat_id' => $from->chat_id, 'telegram_message_id' => 101,
+            'encryption_header' => base64_encode($sourceHeader), 'size' => strlen($sourceBytes), 'checksum' => hash('sha256', $sourceBytes), 'description' => 'preserve']);
+        $scope = ['X-Roxifile-Offline-Scope' => app(OfflineScope::class)->forUser($this->owner)['account']];
+        $headers = [...$scope, 'Tus-Resumable' => '1.0.0'];
+        $batch = (string) Str::uuid();
+        $path = '/encrypted-copy-plans/'.$batch;
+        $candidate = $this->postJson('/encrypted-copy-plans', ['batch' => $batch, 'entries' => [['source_id' => $source->id, 'connection_id' => $this->connection->id]]], $scope)->assertCreated()->json('entries.0.tus_candidate');
+        $header = 'ROXIF001'.str_repeat('b', 32).pack('JJNN', 7, $this->connection->id, 1048576, 0);
+        $bytes = $header.str_repeat('b', 23);
+        $registration = ['length' => strlen($bytes), 'connection_id' => $this->connection->id, 'directory_id' => null, 'filename' => 'fixture.bin',
+            'encryption_header' => base64_encode($header), 'expected_sha256' => hash('sha256', $bytes), 'protected_metadata' => null, 'plaintext_mime' => 'text/plain'];
+        $this->postJson($path.'/0/tus', $registration, $headers)->assertCreated()->assertJsonPath('entries.0.tus_id', $candidate);
+        $url = '/files/tus/'.$candidate;
+        $this->patchBytes($url, 0, substr($bytes, 0, 40))->assertNoContent()->assertHeader('Upload-Offset', '40');
+        $this->getJson($path, $scope)->assertOk()->assertJsonPath('entries.0.tus_offset', 40);
+        $this->postJson($path.'/0/tus', $registration, $headers)->assertCreated()->assertJsonPath('entries.0.tus_offset', 40);
+        $this->postJson($path.'/0/tus', [...$registration, 'expected_sha256' => str_repeat('0', 64)], $headers)->assertConflict();
+        $this->postJson($path.'/0/upload', ['connection_id' => $this->connection->id, 'encrypted' => true, 'ciphertext_digest' => hash('sha256', $bytes),
+            'file' => UploadedFile::fake()->createWithContent('fixture.bin', $bytes)], $scope)->assertConflict();
+        $this->assertDatabaseCount('resumable_uploads', 1);
+        $this->assertDatabaseCount('files', 1);
+        $foreign = User::factory()->create();
+        $foreignScope = ['X-Roxifile-Offline-Scope' => app(OfflineScope::class)->forUser($foreign)['account'], 'Tus-Resumable' => '1.0.0'];
+        $this->actingAs($foreign)->postJson($path.'/0/tus', $registration, $foreignScope)->assertNotFound();
+        $this->actingAs($this->owner);
+        $this->headUpload($url)->assertNoContent()->assertHeader('Upload-Offset', '40');
+        $this->patchBytes($url, 40, substr($bytes, 40))->assertNoContent()->assertHeader('Upload-Offset', (string) strlen($bytes));
+        $upload = ResumableUpload::query()->sole();
+        $transport = $this->mock(MadelineProtoPartTransport::class);
+        $transport->shouldReceive('send')->once()->andReturnUsing(function ($connection, $prepare) {
+            $prepare(123456, -4, str_repeat('a', 64));
+
+            return true;
+        });
+        $transport->shouldReceive('publication')->once()->andReturnUsing(function ($connection, $run) use ($upload) {
+            return $run(123456, -4, str_repeat('a', 64), fn ($method, $args, $dc) => $method === 'messages.uploadMedia'
+                ? $this->publicationDocument($upload->length)
+                : ['updates' => [['_' => 'updateNewChannelMessage', 'message' => $this->publicationMessage($upload)]]]);
+        });
+        $worker = app(ForwardResumableUploadPart::class);
+        $worker->forward($worker->claim());
+        $worker->forward($worker->claim());
+        $this->assertSame('published', $upload->fresh()->telegram_state);
+        $target = File::query()->where('uuid', $candidate)->sole();
+        $operation = FileOperation::query()->where('file_id', $target->id)->sole();
+        $this->assertSame('preserve', $target->description);
+        $this->assertSame(hash('sha256', $bytes), $target->checksum);
+        $this->assertSame(['batch' => $batch, 'index' => 0], $operation->metadata['encrypted_copy_plan']);
+        $this->getJson($path, $scope)->assertJsonPath('entries.0.operation_id', $operation->id)->assertJsonPath('entries.0.file_id', $target->id);
+        $this->terminate($url)->assertNoContent();
+        $this->assertDatabaseCount('resumable_uploads', 0);
+        $this->getJson($path, $scope)->assertJsonPath('entries.0.operation_id', $operation->id)->assertJsonPath('entries.0.status', 'completed');
+        $this->assertNotSoftDeleted($source);
     }
 }

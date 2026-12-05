@@ -38,7 +38,7 @@ class UploadFile
         private readonly PreparedDownloadIntegrity $downloadIntegrity,
     ) {}
 
-    public function handle(User $user, UploadFileData $data, ?\Closure $authorizeReservation = null, ?\Closure $onReserved = null): FileOperation
+    public function handle(User $user, UploadFileData $data, ?\Closure $authorizeReservation = null, ?\Closure $onReserved = null, bool $forceRetainSource = false): FileOperation
     {
         $uploaded = $data->file;
 
@@ -65,7 +65,7 @@ class UploadFile
         $checksum = $measured['sha256'];
         $blocks = $measured['size'] === (int) $uploaded->getSize() ? $measured['blocks'] : null;
 
-        $retainSource = match (config('telegram.storage.upload_retry_mode', 'encrypted')) {
+        $retainSource = $forceRetainSource || match (config('telegram.storage.upload_retry_mode', 'encrypted')) {
             'all' => true,
             'stream' => false,
             'encrypted' => $data->encrypted,
@@ -75,7 +75,7 @@ class UploadFile
         try {
             $operation = DB::transaction(function () use ($user, $data, $uploaded, $mimeType, $checksum, $blocks, $directory, $header, $authorizeReservation, $onReserved, $retainSource, &$stagedPath): FileOperation {
                 $size = (int) $uploaded->getSize();
-                $this->capacity->handle($user, $size, $retainSource ? $size : 0);
+                $this->capacity->handle($user, $size, $retainSource ? $size : 0, $data->connection->id);
                 $authorizeReservation?->__invoke();
                 if ($directory !== null && ! Directory::query()->where('user_id', $user->id)->whereKey($directory->id)->exists()) {
                     throw new \InvalidArgumentException('The destination folder is no longer available.');

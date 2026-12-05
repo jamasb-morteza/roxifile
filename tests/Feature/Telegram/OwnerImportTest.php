@@ -140,6 +140,17 @@ class OwnerImportTest extends TestCase
         $this->assertDatabaseHas('files', ['name' => 'report (1).pdf', 'telegram_message_id' => 901]);
     }
 
+    public function test_destination_quota_is_rechecked_before_import_sends(): void
+    {
+        [$handler, $runtime, $request] = $this->pending();
+        TelegramConnection::findOrFail($request->telegram_connection_id)->forceFill(['storage_limit_bytes' => 99])->save();
+        $handler->onUpdateNewMessage(['message' => $this->reply($request->prompt_message_id, 'root')]);
+        $this->assertSame('failed', $request->refresh()->state);
+        $this->assertStringContainsString('Storage Chat', end($runtime->prompts)['message']);
+        $this->assertDatabaseCount('files', 0);
+        $this->assertSame([], $runtime->copies);
+    }
+
     public function test_quota_is_rechecked_at_confirmation(): void
     {
         [$handler, $runtime, $request] = $this->pending();

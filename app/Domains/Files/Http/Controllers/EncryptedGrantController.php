@@ -44,6 +44,11 @@ class EncryptedGrantController
         return response()->json($grants->create($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope'), $request->toDto()), 201);
     }
 
+    public function reissue(CreateEncryptedGrantRequest $request, string $grant, string $batch, ManageEncryptedGrants $grants): Response
+    {
+        return response()->json($grants->reissue($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope'), $grant, $batch, $request->toDto()), 201);
+    }
+
     public function revoke(Request $request, string $grant, ManageEncryptedGrants $grants): Response
     {
         $grants->revoke($request->user(), (string) $request->header('X-Roxifile-Sharing-Scope'), $grant);

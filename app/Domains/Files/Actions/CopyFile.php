@@ -34,7 +34,7 @@ class CopyFile
                     return $existing;
                 }
             }
-            $this->capacity->handle($source->user, $source->size, $source->size);
+            $this->capacity->handle($source->user, $source->size, $source->size, $source->telegram_connection_id);
             if ($source->status !== FileStatus::Uploaded || $source->connection->status !== TelegramConnectionStatus::Connected) {
                 throw new \InvalidArgumentException('Copy requires a stored source and an active connection.');
             }

@@ -638,6 +638,61 @@ export async function encryptFile(
     }
 }
 
+/** Migrate authenticated chunks directly between vaults. Only ciphertext is staged. */
+export async function reencryptFile(
+    input: Blob,
+    sourceKey: CryptoKey,
+    sourceContext: VaultContext,
+    destinationKey: CryptoKey,
+    destinationContext: VaultContext,
+    expectedHeader: string,
+    check: () => void,
+    signal?: AbortSignal,
+    ownership?: TusStagingOwnership,
+): Promise<StagedFile> {
+    const guard = () => { signal?.throwIfAborted(); check(); signal?.throwIfAborted(); };
+    guard();
+    const sourceHeader = new Uint8Array(await input.slice(0, HEADER_SIZE).arrayBuffer());
+    const size = parseHeader(sourceHeader, sourceContext);
+    if (input.size !== encryptedSize(size) || base64(sourceHeader) !== expectedHeader ||
+        sourceContext.userId !== destinationContext.userId || sourceContext.connectionId === destinationContext.connectionId) {
+        throw new Error('Invalid encrypted migration source.');
+    }
+    const destinationHeader = headerFor(size, destinationContext);
+    const from = await fileKey(sourceKey, sourceHeader, sourceContext);
+    const to = await fileKey(destinationKey, destinationHeader, destinationContext);
+    guard();
+    const sink = ownership && typeof globalThis.navigator?.storage?.getDirectory === 'function'
+        ? await createTusStaging(ownership,signal)
+        : await staging(encryptedSize(size), !ownership);
+    try {
+        guard();
+        await sink.write(destinationHeader);
+        for (let index = 0; index < Math.max(1, Math.ceil(size / CHUNK_SIZE)); index++) {
+            guard();
+            const offset = HEADER_SIZE + index * (CHUNK_SIZE + 16);
+            const bytes = await input.slice(offset, offset + Math.min(CHUNK_SIZE, size - index * CHUNK_SIZE) + 16).arrayBuffer();
+            guard();
+            const plain = new Uint8Array(await crypto.subtle.decrypt(chunkParameters(sourceHeader, index), from, bytes));
+            try {
+                guard();
+                const ciphertext = await crypto.subtle.encrypt(chunkParameters(destinationHeader, index), to, plain);
+                guard();
+                await sink.write(new Uint8Array(ciphertext));
+            } finally {
+                plain.fill(0);
+            }
+        }
+        guard();
+        const file = await sink.finish();
+        guard();
+        return { file, dispose: sink.dispose };
+    } catch (error) {
+        await sink.dispose();
+        throw error;
+    }
+}
+
 export async function decryptFile(
     input: Blob,
     key: CryptoKey,

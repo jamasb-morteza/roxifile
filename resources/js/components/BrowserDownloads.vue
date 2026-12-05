@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { textPreviewable } from '@/lib/filePreview';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useLocalization } from '@/composables/useLocalization';
 import { formatDate, formatFileSize, formatNumber } from '@/lib/localization.js';
@@ -141,6 +142,7 @@ const previewableTypes = new Set([
     'image/gif',
     'image/webp',
     'image/avif',
+    'application/pdf',
     'audio/mpeg',
     'audio/ogg',
     'audio/wav',
@@ -183,7 +185,7 @@ async function preview(copy: BrowserCopy): Promise<void> {
             t('This browser copy is missing or incomplete. Refresh it while online, then try again.');
         return;
     }
-    if (!previewableTypes.has(copy.mime_type)) {
+    if (!(previewableTypes.has(copy.mime_type) || textPreviewable(copy))) {
         previewError.value =
             t('Preview is unavailable for this format. Download the saved copy instead.');
         return;
@@ -195,7 +197,7 @@ async function preview(copy: BrowserCopy): Promise<void> {
             browserAccount() !== props.account
         )
             return;
-        previewUrl.value = URL.createObjectURL(file);
+        previewUrl.value = URL.createObjectURL(file.slice(0,file.size,copy.mime_type));
     } catch (cause) {
         if (generation === previewGeneration)
             previewError.value = message(cause);
@@ -375,7 +377,7 @@ defineExpose({ save });
                     <Button
                         v-if="
                             !copy.encryption_header &&
-                            previewableTypes.has(copy.mime_type)
+                            (previewableTypes.has(copy.mime_type) || textPreviewable(copy))
                         "
                         size="sm"
                         variant="outline"

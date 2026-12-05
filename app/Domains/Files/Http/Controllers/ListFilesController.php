@@ -3,6 +3,8 @@
 namespace App\Domains\Files\Http\Controllers;
 
 use App\Domains\Files\Actions\ListFileOperations;
+use App\Domains\Files\Actions\ManageFileVersions;
+use App\Domains\Files\Actions\ManagePersonalOrganization;
 use App\Domains\Files\Actions\ManageSavedFileSearches;
 use App\Domains\Files\Actions\SearchFiles;
 use App\Domains\Files\Http\Requests\ListFilesRequest;
@@ -19,7 +21,7 @@ use Inertia\Response;
 
 class ListFilesController
 {
-    public function __invoke(ListFilesRequest $request, SearchFiles $searchFiles, ListFileOperations $operations, ListStorageConnectionOptions $connectionOptions, ManageSavedFileSearches $savedSearches): Response|JsonResponse|RedirectResponse
+    public function __invoke(ListFilesRequest $request, SearchFiles $searchFiles, ListFileOperations $operations, ListStorageConnectionOptions $connectionOptions, ManageSavedFileSearches $savedSearches, ManageFileVersions $versions, ManagePersonalOrganization $organization): Response|JsonResponse|RedirectResponse
     {
         $user = $request->user();
 
@@ -42,7 +44,7 @@ class ListFilesController
         if ($request->filled('saved_search_id')) {
             $activeView = $savedSearches->find($user, $request->integer('saved_search_id'));
             $unavailable = $savedSearches->hasUnavailableRules($user, $activeView['filters']);
-            $request->merge([...$activeView['filters'], 'trash' => false, 'telegram_account_id' => null]);
+            $request->merge([...$activeView['filters'], 'trash' => false, 'duplicates_only' => false, 'telegram_account_id' => null]);
         }
 
         $directoryId = $unavailable ? null : ($request->integer('directory_id') ?: null);
@@ -93,7 +95,7 @@ class ListFilesController
             };
         }
 
-        $directories = $activeView !== null ? collect() : $directoryQuery->orderBy('name')->orderBy('id')
+        $directories = $activeView !== null || $request->boolean('duplicates_only') ? collect() : $directoryQuery->orderBy('name')->orderBy('id')
             ->get(['id', 'parent_id', 'name', 'path', 'created_at', 'updated_at', 'purging'])
             ->map(fn (Directory $item): array => [
                 ...$item->attributesToArray(),
@@ -105,7 +107,8 @@ class ListFilesController
             [...$request->toDto()->toFilters(), 'global' => ($activeView === null && $directory === null) || $request->input('scope') === 'all', 'match_none' => $unavailable, 'exclude_protected' => $activeView !== null, 'conditions' => $activeView['filters']['conditions'] ?? [], 'condition_mode' => $activeView['filters']['condition_mode'] ?? 'all'],
         );
 
-        $files->through($this->serializeFile(...));
+        $markers = $versions->markers($user, $files->getCollection()->pluck('id')->all());
+        $files->through(fn (File $file): array => $this->serializeFile($file, $markers[$file->id] ?? null));
 
         $selectedFile = null;
         if ($request->filled('file')) {
@@ -122,7 +125,7 @@ class ListFilesController
                 return redirect()->route('files.index', [...$request->query(), 'file' => $file->uuid]);
             }
 
-            $selectedFile = $this->serializeFile($file);
+            $selectedFile = $this->serializeFile($file, $markers[$file->id] ?? $versions->markers($user, [$file->id])[$file->id] ?? null);
         }
 
         if ($request->expectsJson()) {
@@ -137,6 +140,8 @@ class ListFilesController
 
         return Inertia::render('files/Index', [
             'saved_views' => fn () => $savedSearches->list($user),
+            'organization' => fn () => $organization->summary($user),
+            'document_preview_enabled' => (bool) config('document-preview.enabled'),
             'active_saved_view' => $activeView,
             'saved_view_unavailable' => $unavailable,
             'tus_transfers_enabled' => (bool) config('resumable-upload.enabled'),
@@ -178,6 +183,7 @@ class ListFilesController
                 'sort' => $request->input('sort', 'updated_at'),
                 'direction' => $request->input('direction', 'desc'),
                 'trash' => $request->boolean('trash'),
+                'duplicates_only' => $request->boolean('duplicates_only'),
             ],
             'workerStatus' => $workerStatus ? [
                 'running' => $workerStatus->last_heartbeat_at !== null
@@ -193,7 +199,7 @@ class ListFilesController
     }
 
     /** @return array<string, mixed> */
-    private function serializeFile(File $file): array
+    private function serializeFile(File $file, ?array $version = null): array
     {
         $connectionId = $file->telegram_connection_id;
         $encryptionMode = $connectionId === null
@@ -203,6 +209,7 @@ class ListFilesController
 
         return [
             'id' => $file->id,
+            'version_info' => $encryptionMode === 'none' && $file->encryption_header === null ? $version : null,
             'uuid' => $file->uuid,
             'encryption_header' => $file->encryption_header,
             'connection_id' => $file->telegram_connection_id,

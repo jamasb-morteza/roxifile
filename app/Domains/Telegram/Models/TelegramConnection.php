@@ -19,6 +19,9 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Carbon;
 
 /**
+ * @property int|null $storage_limit_bytes
+ * @property int $storage_warning_percent
+ * @property int $storage_quota_revision
  * @property string $encryption_mode
  * @property array<string, mixed>|null $vault_envelope
  * @property Carbon|null $encryption_locked_at
@@ -72,6 +75,9 @@ class TelegramConnection extends Model
     {
         return [
             'vault_envelope' => 'array',
+            'storage_limit_bytes' => 'integer',
+            'storage_warning_percent' => 'integer',
+            'storage_quota_revision' => 'integer',
             'encryption_locked_at' => 'datetime',
             'method' => TelegramMethod::class,
             'status' => TelegramConnectionStatus::class,

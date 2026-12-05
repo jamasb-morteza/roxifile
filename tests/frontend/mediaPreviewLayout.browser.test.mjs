@@ -23,20 +23,61 @@ test('portrait and landscape previews remain within their frames above long file
             name: 'preview-test-localization',
             configureServer(server) {
                 server.middlewares.use(async (req, res, next) => {
+                        if (req.url?.startsWith('/files/4/download?')) { res.statusCode=204;res.end();return; }
                         if (req.url !== '/__preview_layout') return next();
                         res.setHeader('Content-Type', 'text/html');
                         res.end(await server.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="app"></div><script type="module">
                             import { createApp, h, reactive } from 'vue';
                             import '/resources/css/app.css';
                             import MediaViewer from '/resources/js/components/MediaViewer.vue';
+                            import { makeThumbnail } from '/resources/js/lib/filePreview.ts';
                             const state = reactive({ open: true, file: { id: 1, name: 'Preview', mime_type: 'image/png' }, url: '', error: '' });
+                            const originalFetch=window.fetch.bind(window);
+                            window.pdfCalls=[];
+                            window.fetch=async (input,options) => {
+                                const url=new URL(typeof input==='string'?input:input.url,location.origin);
+                                if(url.pathname!=='/files/4/pdf-preview')return originalFetch(input,options);
+                                const mode=url.searchParams.get('mode'), page=Number(url.searchParams.get('page'));
+                                window.pdfCalls.push({mode,page,scope:options.headers['X-Roxifile-Offline-Scope'],operation:url.searchParams.get('operation_id'),checksum:url.searchParams.get('checksum')});
+                                if(mode==='info')return Response.json({pages:2,checksum:'a'.repeat(64)});
+                                if(mode==='text')return Response.json({pages:['First page: research','Second page: notes']});
+                                const canvas=document.createElement('canvas');
+                                canvas.width=mode==='thumbnail'?180:600;canvas.height=mode==='thumbnail'?135:800;
+                                const ctx=canvas.getContext('2d');ctx.fillStyle=page===1?'red':'blue';ctx.fillRect(0,0,canvas.width,canvas.height);
+                                const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg'));
+                                return new Response(blob,{headers:{'Content-Type':'image/jpeg'}});
+                            };
+                            window.setPdf=()=>{
+                                state.file={id:4,name:'document.pdf',mime_type:'application/pdf',size:1024};
+                                state.accountId=1;state.accountScope='b'.repeat(64);state.advancedPdfEnabled=true;
+                                state.url='/files/4/download?operation_id=99&inline=1';
+                            };
+                            window.setGallery = () => {
+                                state.gallery = [{id:1,name:'First'},{id:2,name:'Second'}];
+                                state.file = {id:1,name:'First',mime_type:'image/png'};
+                                window.setImage(900,600);
+                            };
+                            window.setText = () => {
+                                const source = '<script>alert(1)</'+'script>\\nconst answer = 42; سلام';
+                                const blob = new Blob([source], {type:'text/html'});
+                                state.file={id:3,name:'code.html',mime_type:'text/html',size:blob.size};
+                                state.url=URL.createObjectURL(blob);
+                            };
+                            window.thumbnailCheck = async () => {
+                                const canvas=document.createElement('canvas');canvas.width=900;canvas.height=600;
+                                canvas.getContext('2d').fillRect(0,0,900,600);
+                                const source=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+                                const blob=await makeThumbnail(new Uint8Array(await source.arrayBuffer()),'image/png',new AbortController().signal);
+                                const bitmap=await createImageBitmap(blob);
+                                const size=[bitmap.width,bitmap.height];bitmap.close();return size;
+                            };
                             window.setImage = (width, height) => {
                                 const canvas = document.createElement('canvas');
                                 canvas.width = width;
                                 canvas.height = height;
                                 state.url = canvas.toDataURL();
                             };
-                            createApp({ render: () => h(MediaViewer, { ...state }, {
+                            createApp({ render: () => h(MediaViewer, { ...state, onNavigate: id => { state.file={id,name:id===1?'First':'Second',mime_type:'image/png'};window.setImage(id===1?900:600,id===1?600:900); } }, {
                                 default: () => h('div', { 'data-test': 'preview-test-details', style: 'height: 900px' }, 'File details'),
                             }) }).mount('#app');
                             window.setImage(900, 1600);
@@ -135,6 +176,53 @@ test('portrait and landscape previews remain within their frames above long file
                 assert.equal(fits, true, `Preview ${width}x${height} at ${viewport.width}px`);
             }
         }
+        await evaluate('window.setGallery()');
+        await waitFor('!!document.querySelector("[data-test=gallery-navigation]")');
+        await evaluate('document.querySelector("[aria-label=\\\"Next image\\\"]").click()');
+        await waitFor('document.querySelector("[data-test=media-preview-frame] img")?.naturalWidth === 600');
+        assert.equal(await evaluate('document.querySelector("[aria-label=\\\"Next image\\\"]").disabled'),true);
+        await evaluate('document.querySelector("[aria-label=\\\"Actual size\\\"]").click()');
+        await waitFor('!!document.querySelector("[aria-label=\\\"Fit image\\\"]")');
+        await evaluate('document.querySelector("[aria-label=\\\"Previous image\\\"]").click()');
+        await waitFor('document.querySelector("[data-test=media-preview-frame] img")?.naturalWidth === 900');
+        assert.equal(await evaluate('!!document.querySelector("[aria-label=\\\"Actual size\\\"]")'),true);
+        assert.deepEqual(await evaluate('window.thumbnailCheck()'),[240,160]);
+        await evaluate('window.setText()');
+        await waitFor('document.querySelector("[data-test=text-preview-content]")?.textContent.includes("const answer = 42")');
+        assert.equal(await evaluate('document.querySelector("[data-test=text-preview-content]").textContent.includes("<script>alert(1)</script>")'),true);
+        assert.equal(await evaluate('!!document.querySelector("[data-test=text-preview-content] script")'),false);
+        assert.equal(await evaluate('!!document.querySelector("[data-test=media-preview-frame] iframe")'),false);
+        await evaluate('window.setPdf()');
+        await waitFor('Array.from(document.querySelectorAll("button")).some(button=>button.textContent.trim()==="Advanced PDF viewer")');
+        const clickText = label => evaluate(`Array.from(document.querySelectorAll('button')).find(button=>button.textContent.trim()===${JSON.stringify(label)}).click()`);
+        const clickLabel = label => evaluate(`Array.from(document.querySelectorAll('button')).find(button=>button.getAttribute('aria-label')===${JSON.stringify(label)}).click()`);
+        await clickText('Advanced PDF viewer');
+        await waitFor('document.querySelector("[data-test=pdf-page]")?.naturalWidth===600');
+        await clickLabel('Next page');
+        await waitFor('document.querySelector("[data-test=pdf-page]")?.alt==="Page number 2"&&document.querySelector("[data-test=pdf-page]")?.naturalWidth===600');
+        await clickLabel('Rotate page');
+        await waitFor('document.querySelector("[data-test=pdf-page]")?.style.transform.includes("rotate(90deg)")');
+        await clickLabel('Zoom in');
+        await waitFor('document.querySelector("[data-test=pdf-page]")?.parentElement.style.width==="125%"');
+        await clickText('Page thumbnails');
+        await waitFor('document.querySelectorAll("[data-test=advanced-pdf-viewer] button img").length===2');
+        await clickText('Search document');
+        await waitFor('document.querySelector("[data-test=advanced-pdf-viewer] pre")?.textContent.includes("Second page")');
+        await evaluate(`(() => {const input=document.querySelector('input[placeholder="Search extracted text"]');input.value='research';input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+        await waitFor('Array.from(document.querySelectorAll("button")).some(button=>button.textContent.trim()==="Page number 1 · 1")');
+        await clickText('Page number 1 · 1');
+        await waitFor('document.querySelector("[data-test=pdf-page]")?.alt==="Page number 1"&&document.querySelector("[data-test=pdf-page]")?.naturalWidth===600');
+        await clickLabel('Next page');
+        await waitFor('document.querySelector("[data-test=pdf-page]")?.alt==="Page number 2"&&document.querySelector("[data-test=pdf-page]")?.naturalWidth===600');
+        await clickText('Native PDF viewer');
+        await waitFor('!!document.querySelector("[data-test=media-preview-frame] iframe")');
+        await clickText('Advanced PDF viewer');
+        await waitFor('document.querySelector("[data-test=pdf-page]")?.alt==="Page number 2"&&document.querySelector("[data-test=pdf-page]")?.naturalWidth===600');
+        assert.equal(await evaluate('window.pdfCalls.every(call=>call.scope==="b".repeat(64)&&call.operation==="99"&&(call.mode==="info"?call.checksum===null:call.checksum==="a".repeat(64)))'),true);
+        assert.equal(await evaluate('window.pdfCalls.some(call=>call.mode==="text")'),true);
+        assert.equal(await evaluate('window.pdfCalls.filter(call=>call.mode==="thumbnail").length'),2);
+
+
     } finally {
         socket?.close();
         if (chrome && chrome.exitCode === null) {

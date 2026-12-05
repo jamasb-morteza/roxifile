@@ -438,6 +438,65 @@ class ProcessConcurrencyTest extends TestCase
         $this->assertSame(0, $queue->size($this->queueName));
     }
 
+    public function test_fair_redis_copy_checks_source_circuit_without_blocking_staged_or_foreign_sources(): void
+    {
+        $this->freezeTime();
+        $this->queueName = 'copy-source-'.$this->schema;
+        $owner = User::factory()->create();
+        $connections = [];
+        foreach (['source.test', 'destination.test'] as $host) {
+            $account = TelegramAccount::factory()->bot()->create(['user_id' => $owner->id]);
+            $connections[] = TelegramConnection::factory()->connected()->create([
+                'user_id' => $owner->id, 'telegram_account_id' => $account->id,
+                'method' => TelegramMethod::Bot, 'telegram_proxy_id' => TelegramProxy::factory()->create(['host' => $host])->id,
+            ]);
+        }
+        [$sourceConnection, $destination] = $connections;
+        $source = File::factory()->uploaded()->create([
+            'user_id' => $owner->id, 'telegram_connection_id' => $sourceConnection->id,
+            'telegram_account_id' => $sourceConnection->telegram_account_id,
+        ]);
+        $foreign = File::factory()->uploaded()->create([
+            'telegram_connection_id' => $sourceConnection->id, 'telegram_account_id' => $sourceConnection->telegram_account_id,
+        ]);
+        $queue = Queue::connection('redis');
+        Storage::fake('local');
+        Storage::disk('local')->put('telegram-upload/staged-copy', 'fixture');
+        $ids = [];
+        foreach ([['source_file_id' => $source->id], ['source_file_id' => $source->id, 'temp_path' => 'telegram-upload/staged-copy'],
+            ['source_file_id' => $foreign->id], ['source_file_id' => $source->id, 'temp_path' => 'telegram-upload/missing-copy']] as $metadata) {
+            $operation = FileOperation::factory()->create([
+                'user_id' => $owner->id, 'telegram_connection_id' => $destination->id,
+                'telegram_account_id' => $destination->telegram_account_id, 'operation' => 'copy', 'metadata' => $metadata,
+            ]);
+            $ids[] = $queue->push(new TelegramOperationJob($operation->id), '', $this->queueName);
+        }
+        app(AdaptiveWorkerCapacity::class)->setMode('adaptive');
+        $health = app(TransferRouteHealth::class);
+        $scope = $health->scope($sourceConnection);
+        foreach (['network', 'timeout', 'network'] as $fault) {
+            $health->failure($scope, $fault);
+        }
+        $selector = app(FairTelegramQueue::class);
+        $scheduler = app(WorkerTransferScheduler::class);
+
+        foreach ([$ids[1], $ids[2]] as $id) {
+            $selected = $selector->pop($queue, $this->queueName, $scheduler);
+            $this->assertSame($id, $selected['job']->getJobId());
+            $selected['job']->delete();
+        }
+        $this->assertNull($selector->pop($queue, $this->queueName, $scheduler));
+        $this->assertSame(2, $queue->pendingSize($this->queueName));
+        $this->assertSame(0, json_decode($queue->getConnection()->lindex($queue->getQueue($this->queueName), 0), true)['attempts']);
+        $this->travel(30)->seconds();
+        foreach ([$ids[0], $ids[3]] as $id) {
+            $selected = $selector->pop($queue, $this->queueName, $scheduler);
+            $this->assertSame($id, $selected['job']->getJobId());
+            $this->assertSame(1, $selected['job']->attempts());
+            $selected['job']->delete();
+        }
+    }
+
     public function test_fair_redis_admits_approved_bot_fallback_after_restoring_route_state(): void
     {
         $this->freezeTime();

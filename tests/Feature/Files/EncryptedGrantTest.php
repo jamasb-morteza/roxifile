@@ -756,4 +756,59 @@ class EncryptedGrantTest extends TestCase
         $this->assertSame($f['bytes'], $this->postJson($this->path($f, 'access', 'download'), $this->proof($f, 'download'))->assertOk()->streamedContent());
         $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'download_count' => 1]);
     }
+
+    public function test_direct_grant_reissue_requires_verified_migration_and_preserves_rights_atomically(): void
+    {
+        $f = $this->fixture();
+        $source = $f['file'];
+        $source->update(['telegram_chat_id' => $f['connection']->chat_id, 'telegram_message_id' => 101]);
+        $this->createGrant($f);
+        $owner = $f['owner'];
+        $destination = TelegramConnection::factory()->connected()->create(['user_id' => $owner->id, 'encryption_mode' => 'contents_and_metadata']);
+        $headers = ['X-Roxifile-Offline-Scope' => $this->scope($owner)];
+        $batch = (string) Str::uuid();
+        $plan = '/encrypted-copy-plans/'.$batch;
+        $this->postJson('/encrypted-copy-plans', ['batch' => $batch, 'entries' => [['source_id' => $source->id, 'connection_id' => $destination->id]]], $headers)->assertCreated();
+        $header = 'ROXIF001'.random_bytes(32).pack('JJNN', 7, $destination->id, 1048576, 0);
+        $bytes = $header.random_bytes(23);
+        $meta = ['version' => 1, 'salt' => base64_encode(random_bytes(32)), 'iv' => base64_encode(random_bytes(12)), 'ciphertext' => base64_encode(random_bytes(32))];
+        $receipt = $this->postJson($plan.'/0/upload', ['connection_id' => $destination->id, 'directory_id' => $source->directory_id, 'encrypted' => true,
+            'file' => UploadedFile::fake()->createWithContent((string) Str::uuid(), $bytes), 'protected_metadata' => $meta,
+            'ciphertext_digest' => hash('sha256', $bytes)], $headers)->assertAccepted()->json();
+        $target = File::findOrFail($receipt['file_id']);
+        $target->update(['telegram_message_id' => 102, 'status' => 'uploaded']);
+        FileOperation::findOrFail($receipt['operation_id'])->update(['status' => 'completed', 'completed_at' => now()]);
+        $this->prepared(['owner' => $owner, 'file' => $target, 'bytes' => $bytes]);
+        $readback = FileOperation::query()->where('file_id', $target->id)->where('operation', 'download')->sole();
+        $readback->update(['completed_at' => now()]);
+        $newId = (string) Str::uuid();
+        $payload = [...$f['payload'], 'id' => $newId, 'file_id' => $target->id];
+        $payload['signed_envelope'] = $this->sign('roxifile-file-key+jws', [
+            'roxifile:file-key-distribution:experimental:1', app(OfflineScope::class)->forUser($owner)['instance'], $newId,
+            $owner->id, $destination->id, $target->id, $f['recipient']->id, $f['receiver']['fingerprint'], $target->encryption_header,
+            $f['sender']['digest'], $f['receiver']['digest'], 1, 'RSA-OAEP-256', base64_encode(random_bytes(384)),
+        ], $f['sender']['ec']);
+        $payload['presentation_manifest'] = $this->manifest($payload, $target, $f['sender']['ec']);
+        $url = '/encrypted-grants/'.$f['id'].'/reissue/'.$batch;
+        $this->postJson($url, $payload)->assertConflict();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'revoked_at' => null]);
+        $this->postJson($plan.'/0/verify', ['verification_id' => $readback->id], $headers)->assertOk()->assertJsonPath('finished', true);
+        $this->postJson($url, [...$payload, 'download_limit' => 2])->assertConflict();
+        $this->postJson($url, [...$payload, 'signed_envelope' => $f['payload']['signed_envelope']])->assertUnprocessable();
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'revoked_at' => null]);
+        $this->assertDatabaseCount('encrypted_file_grants', 1);
+        $this->authenticate($f['recipient']);
+        $this->postJson($url, $payload)->assertNotFound();
+        $this->authenticate($owner);
+        $this->postJson($url, $payload)->assertCreated()->assertExactJson(['id' => $newId]);
+        $this->postJson($url, $payload)->assertCreated()->assertExactJson(['id' => $newId]);
+        $this->assertDatabaseCount('encrypted_file_grants', 2);
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $f['id'], 'signed_envelope' => '', 'presentation_manifest' => null]);
+        $this->assertDatabaseHas('encrypted_file_grants', ['id' => $newId, 'reissued_from' => $f['id'], 'file_id' => $target->id, 'download_limit' => 1]);
+        $this->assertDatabaseHas('encrypted_grant_events', ['grant_id' => $f['id'], 'event' => 'migration_reissued']);
+        $this->assertNotSoftDeleted($source);
+        $this->assertNotSoftDeleted($target);
+        config(['encrypted-sharing.test_candidate' => false]);
+        $this->postJson($url, $payload)->assertNotFound();
+    }
 }

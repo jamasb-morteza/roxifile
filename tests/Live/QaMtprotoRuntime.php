@@ -7,6 +7,7 @@ use Amp\Cancellation;
 use Amp\Http\Server\Request;
 use Amp\Http\Server\Response;
 use Amp\NullCancellation;
+use App\Domains\Telegram\Runtime\PersonalTelegramMessageLookup;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use danog\MadelineProto\MTProtoTools\ResponseInfo;
 use RuntimeException;
@@ -42,6 +43,11 @@ final class QaMtprotoRuntime extends RoxiRuntime
     }
 
     private array $messages = [];
+
+    /** QA-only lost-response fault: confirmed deleted IDs may be queried, never deleted again. */
+    private array $retiredMessages = [];
+
+    public bool $loseNextDeleteResponse = false;
 
     private ?array $upload = null;
 
@@ -175,6 +181,14 @@ final class QaMtprotoRuntime extends RoxiRuntime
 
     public function getMessages(int $chatId, array $messageIds): array
     {
+        if (isset($this->retiredMessages[$chatId]) && $messageIds === [$this->retiredMessages[$chatId]]) {
+            $result = $this->transport->messages($chatId, $messageIds);
+            if (! PersonalTelegramMessageLookup::explicitEmpty($result, $messageIds[0])) {
+                throw new RuntimeException('QA retired message absence was not confirmed.');
+            }
+
+            return $result;
+        }
         $record = $this->requireRecord($chatId, $messageIds);
         $this->media = null;
         $result = $this->transport->messages($chatId, $messageIds);
@@ -299,6 +313,11 @@ final class QaMtprotoRuntime extends RoxiRuntime
         unset($this->messages[$chatId]);
         $this->media = null;
         $this->persist();
+        if ($this->loseNextDeleteResponse) {
+            $this->loseNextDeleteResponse = false;
+            $this->retiredMessages[$chatId] = $record['id'];
+            throw new RuntimeException('QA injected lost delete response after confirmed remote deletion.');
+        }
     }
 
     public function injectedFailures(): int

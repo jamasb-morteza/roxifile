@@ -201,6 +201,7 @@ test('multi-tag selection and matching mode are sent only for unprotected file l
         createdAfter: ref(''),
         createdBefore: ref(''),
         searchEverywhere: ref(false),
+        duplicatesOnly: ref(true),
         serverTagIds: ref([12, 34]),
         serverTagMode: ref('all'),
         typeFilter: ref('all'),
@@ -210,11 +211,18 @@ test('multi-tag selection and matching mode are sent only for unprotected file l
     ctx.visit();
     assert.deepEqual(requests[0].tag_ids, [12, 34]);
     assert.equal(requests[0].tag_mode, 'all');
+    assert.equal(requests[0].duplicates_only, 1);
 
     ctx.privateConnection.value = { id: 1 };
     ctx.visit();
     assert.equal(requests[1].tag_ids, undefined);
     assert.equal(requests[1].tag_mode, undefined);
+    assert.equal(requests[1].duplicates_only, undefined);
+
+    ctx.privateConnection.value = null;
+    ctx.props.filters.trash = true;
+    ctx.visit();
+    assert.equal(requests[2].duplicates_only, undefined);
 });
 
 test('protected bulk tag transformations preserve unrelated tags and skip unmatched files', () => {
@@ -290,4 +298,32 @@ test('saved views are compact toolbar controls with management inside popovers',
     assert.match(popover, /@click="navigate\(view.id\)"/);
     assert.match(popover, /@click="begin\(kind, view\)"/);
     assert.match(popover, /deleting = view/);
+});
+
+
+test('bulk rename drafts preserve expected names and do not expose protected metadata', () => {
+    const declarations = source.match(/const canBulkRename = computed\(\(\) => \{[\s\S]*?\n\}\);/)?.[0];
+    const fn = source.match(/function openBulkRename\(\): void \{[\s\S]*?\n\}/)?.[0];
+    assert.ok(declarations && fn);
+    const script = ts.transpileModule(declarations + '\n' + fn + '\nthis.openBulkRename = openBulkRename; this.canBulkRename = canBulkRename;', {
+        compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const ctx = {
+        computed: callback => ({ get value() { return callback(); } }),
+        fileListing: { value: { data: [{ id: 1, name: 'first.txt' }, { id: 2, name: 'opaque', metadata_protected: true }] } },
+        selectedIds: { value: [1, 2] },
+        bulkRenameForm: { entries: [], clearErrors() {} },
+        bulkRenameOpen: { value: false },
+    };
+    runInNewContext(script, ctx);
+    ctx.openBulkRename();
+    assert.equal(ctx.bulkRenameOpen.value, false);
+    ctx.selectedIds.value = [1, 3];
+    assert.equal(ctx.canBulkRename.value, false);
+    ctx.selectedIds.value = [1];
+    ctx.openBulkRename();
+    assert.equal(ctx.bulkRenameOpen.value, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(ctx.bulkRenameForm.entries)), [{ id: 1, expected_name: 'first.txt', name: 'first.txt' }]);
+    ctx.bulkRenameForm.entries[0].name = 'second.txt';
+    assert.equal(ctx.bulkRenameForm.entries[0].expected_name, 'first.txt');
 });

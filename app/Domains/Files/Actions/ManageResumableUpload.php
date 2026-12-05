@@ -4,6 +4,7 @@ namespace App\Domains\Files\Actions;
 
 use App\Domains\Files\Data\CreateResumableUploadData;
 use App\Domains\Files\Models\Directory;
+use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\ResumableUpload;
 use App\Domains\Files\Services\EncryptedFileFormat;
 use App\Domains\Files\Services\PipelinedUploadSpool;
@@ -28,21 +29,30 @@ final class ManageResumableUpload
         return max(0, min((int) config('telegram.storage.max_upload_kib', 204800) * 1024, (int) config('resumable-upload.max_global_bytes'), 4000 * PipelinedUploadSpool::PART_BYTES));
     }
 
-    public function create(User $user, CreateResumableUploadData $data): ResumableUpload
+    public function create(User $user, CreateResumableUploadData $data, ?\Closure $existing = null, ?\Closure $onReserved = null, ?string $reservationId = null): ResumableUpload
     {
         $this->assertModeEnabled($data->encryptionHeader !== null);
         abort_if($data->length <= 0 || $data->length > $this->maxSize(), 413);
 
-        return DB::transaction(function () use ($user, $data): ResumableUpload {
+        return DB::transaction(function () use ($user, $data, $existing, $onReserved, $reservationId): ResumableUpload {
             // Serialize admission across users. Existing transfers already
             // serialize per-user capacity checks on the user row.
             $gate = DB::table('resumable_upload_capacity')->where('id', 1)->lockForUpdate()->first();
             if ($gate === null) {
                 throw new RuntimeException('Upload capacity lock missing.');
             }
+            // Migration registration uses the same global-gate -> owner
+            // order. Idempotent receipt recovery is not new admission.
+            if ($existing !== null) {
+                $this->lockUser($user);
+                $previous = $existing();
+                if ($previous !== null) {
+                    return $previous;
+                }
+            }
             $this->admission->assertOpen($gate);
             try {
-                $this->capacity->handle($user, $data->length, $data->length);
+                $this->capacity->handle($user, $data->length, $data->length, $data->connectionId);
             } catch (InvalidArgumentException) {
                 abort(409, 'Transfer capacity exceeded.');
             }
@@ -78,7 +88,14 @@ final class ManageResumableUpload
             ]);
             // New reservations join the tail instead of starving existing
             // partially forwarded uploads under a continuous ingress workload.
+            if ($reservationId !== null) {
+                abort_if(ResumableUpload::query()->whereKey($reservationId)->exists()
+                    || File::withTrashed()->where('uuid', $reservationId)->exists(), 409, 'Reservation ID already used.');
+                $upload->id = $reservationId;
+            }
             $upload->forceFill(['telegram_claim_order' => $this->forwardCapacity->nextOrder((int) $gate->claim_sequence)])->save();
+
+            $onReserved?->__invoke($upload);
 
             return $upload;
         });

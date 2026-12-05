@@ -1,0 +1,22 @@
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('telegram_connections', function (Blueprint $table): void {
+            $table->unsignedBigInteger('storage_limit_bytes')->nullable();
+            $table->unsignedSmallInteger('storage_warning_percent')->default(80);
+            $table->unsignedInteger('storage_quota_revision')->default(0);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('telegram_connections', fn (Blueprint $table) => $table->dropColumn(['storage_limit_bytes', 'storage_warning_percent', 'storage_quota_revision']));
+    }
+};

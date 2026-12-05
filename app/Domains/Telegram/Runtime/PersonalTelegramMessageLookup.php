@@ -28,4 +28,23 @@ final class PersonalTelegramMessageLookup
 
         return null;
     }
+
+    /** An absent result or a message outside Saved Messages is not deletion evidence. */
+    public static function retirementPresence(array $result, int $messageId, int $accountId): ?bool
+    {
+        if (self::find($result, $messageId, $accountId) !== null) {
+            return true;
+        }
+
+        return self::explicitEmpty($result, $messageId) ? false : null;
+    }
+
+    public static function explicitEmpty(array $result, int $messageId): bool
+    {
+        $messages = $result['messages'] ?? null;
+
+        return is_array($messages) && count($messages) === 1
+            && is_array($messages[0] ?? null) && ($messages[0]['_'] ?? null) === 'messageEmpty'
+            && ($messages[0]['id'] ?? null) === $messageId;
+    }
 }

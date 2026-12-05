@@ -40,6 +40,7 @@ class ListFilesRequest extends FormRequest
             'per_page' => ['nullable', 'integer', 'min:10', 'max:100'],
             'page' => ['nullable', 'integer', 'min:1'],
             'trash' => ['nullable', 'boolean'],
+            'duplicates_only' => ['nullable', 'boolean'],
             'scope' => ['nullable', Rule::in(['folder', 'all'])],
         ];
         if ($this->filled('created_after')) {
@@ -66,6 +67,7 @@ class ListFilesRequest extends FormRequest
             minSize: $this->filled('min_size') ? $this->integer('min_size') : null,
             maxSize: $this->filled('max_size') ? $this->integer('max_size') : null,
             description: $this->input('description'),
+            duplicatesOnly: $this->boolean('duplicates_only'),
         );
     }
 }

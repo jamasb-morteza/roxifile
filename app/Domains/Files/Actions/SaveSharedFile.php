@@ -154,7 +154,7 @@ class SaveSharedFile
             if ($connection->method === TelegramMethod::Bot && $source->size > 20 * 1024 ** 2) {
                 throw ValidationException::withMessages(['connection_id' => __('Bot uploads are limited to 20 MiB.')]);
             }
-            $this->capacity->handle($actor, $source->size, $source->size);
+            $this->capacity->handle($actor, $source->size, $source->size, $connection->id);
             $name = trim($data->name ?? $source->name);
             if ($name === '' || mb_strlen($name) > 255 || preg_match('/[\x00-\x1f\/\\\\]/u', $name)) {
                 throw ValidationException::withMessages(['name' => __('Choose a valid filename.')]);

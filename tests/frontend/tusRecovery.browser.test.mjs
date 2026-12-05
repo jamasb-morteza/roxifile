@@ -26,6 +26,7 @@ test('TUS recovery retains exact ciphertext across reload and isolates account a
                         import { createTusRecovery } from '/resources/js/lib/tusRecovery.ts';
                         import { createTusIngress, identifyTusSource, withTusReceiptLock, TusIngressError } from '/resources/js/lib/tusIngress.ts';
                         import { encryptFile, decryptFile } from '/resources/js/lib/contentsEncryption.ts';
+                        import { prepareEncryptedStorageCopy, blobDigest } from '/resources/js/lib/encryptedStorageCopy.ts';
                         const scope={instance:'a'.repeat(64),account:'b'.repeat(64)};
                         const other={instance:scope.instance,account:'c'.repeat(64)};
                         const otherServer={instance:'d'.repeat(64),account:scope.account};
@@ -56,11 +57,23 @@ test('TUS recovery retains exact ciphertext across reload and isolates account a
                         };
                         const recovery=()=>createTusRecovery(current,()=>{});
                         window.seed=async()=>{
-                            const staged=await encryptFile(new Blob(['private original bytes']),key,ctx);
+                            const fromCtx={userId:1,connectionId:6};
+                            const fromKey=await crypto.subtle.importKey('raw',new Uint8Array(32).fill(11),'HKDF',false,['deriveKey']);
+                            const original=await encryptFile(new Blob(['private original bytes']),fromKey,fromCtx);
+                            const source={id:1,size:original.file.size,connection_id:6,encryption_mode:'contents',encryption_header:btoa(String.fromCharCode(...new Uint8Array(await original.file.slice(0,64).arrayBuffer()))),checksum:await blobDigest(original.file),storage_name:'fixture.bin',name:'fixture.bin',mime_type:'application/octet-stream',metadata_protected:false,protected_metadata:null};
+                            let copy;
+                            try{
+                                copy=await prepareEncryptedStorageCopy(source,new Response(original.file),fromKey,key,ctx,()=>{},new AbortController().signal,1024*1024,{scope,check:()=>{}});
+                            }finally{await original.dispose();}
+                            const staged=copy.staged;
+                            if(copy.digest===source.checksum)throw Error('Migration did not create independent ciphertext');
+
                             const identity=await identifyTusSource(staged.file,()=>{});
                             const receipt={id,scope,encrypted:true,...identity};
                             const store=recovery();
+                            // Pre-registration draft: no network request until the exact recovery source commits.
                             await store.save({...receipt,secret:'never persist'},staged.file);
+                            if(window.calls.length)throw Error('Registration happened before persistence');
                             await store.save({id:plainId,scope,encrypted:false,...await identifyTusSource(new Blob(['plain']),()=>{})});
                             const bytes=new Uint8Array(await staged.file.arrayBuffer());
                             sessionStorage.setItem('fixture',btoa(String.fromCharCode(...bytes)));

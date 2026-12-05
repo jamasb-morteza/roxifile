@@ -15,12 +15,13 @@ class DeleteFile
 {
     public function __construct(private readonly RevokeEncryptedGrantsForFiles $encryptedGrants) {}
 
-    public function handle(File $file, bool $permanent = false): ?FileOperation
+    public function handle(File $file, bool $permanent = false, bool $dispatch = true, bool $verifiedRetirement = false): ?FileOperation
     {
         if (! $permanent) {
             DB::transaction(function () use ($file): void {
                 User::query()->whereKey($file->user_id)->lockForUpdate()->firstOrFail();
                 $file = File::query()->lockForUpdate()->findOrFail($file->id);
+                app(GuardStorageRetirement::class)->file($file);
                 if (FileOperation::query()->where('file_id', $file->id)->whereIn('operation', ['upload', 'copy'])
                     ->whereNotIn('status', ['completed', 'cancelled', 'failed'])->exists()) {
                     throw new \InvalidArgumentException('Finish or cancel the transfer before moving this file to Trash.');
@@ -32,9 +33,14 @@ class DeleteFile
             return null;
         }
 
-        $operation = DB::transaction(function () use ($file): ?FileOperation {
+        $operation = DB::transaction(function () use ($file, $verifiedRetirement): ?FileOperation {
             User::query()->whereKey($file->user_id)->lockForUpdate()->firstOrFail();
             $file = File::withTrashed()->lockForUpdate()->findOrFail($file->id);
+            app(GuardStorageRetirement::class)->file($file);
+            if (! $verifiedRetirement && FileOperation::query()->where('file_id', $file->id)->where('operation', FileOperationType::Delete)
+                ->whereNotNull('metadata->storage_retirement->copy_id')->exists()) {
+                throw new \InvalidArgumentException('Use Storage migration to reverify the destination before retiring this file.');
+            }
             if (FileOperation::query()->where('user_id', $file->user_id)->where('operation', FileOperationType::Copy)
                 ->where('metadata->source_file_id', $file->id)->whereNotIn('status', ['completed', 'cancelled', 'failed'])->exists()) {
                 throw new \InvalidArgumentException('Wait for copies of this file to finish before permanently deleting it.');
@@ -74,7 +80,7 @@ class DeleteFile
             ]);
         });
 
-        if ($operation !== null) {
+        if ($operation !== null && $dispatch) {
             TelegramOperationJob::dispatch($operation->id);
             $operation->refresh();
         }

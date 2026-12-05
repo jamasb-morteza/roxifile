@@ -81,6 +81,16 @@ class TelegramOperationJob implements ShouldQueue
         $operation->refresh();
 
         try {
+            if ($this->unsettledStorageRetirement($operation)) {
+                if ($operation->metadata['storage_retirement']['review_requested'] ?? false) {
+                    $processor->reviewStorageRetirement($operation);
+
+                    return;
+                }
+                $this->reviewStorageRetirement($lease, $operation);
+
+                return;
+            }
             if (in_array($operation->operation, [FileOperationType::Upload, FileOperationType::Copy], true)
                 && ! empty($operation->metadata['send_started_at']) && empty($operation->metadata['upload_result'])) {
                 if (($operation->metadata['upload_source'] ?? null) === 'worker_bridge') {
@@ -108,6 +118,11 @@ class TelegramOperationJob implements ShouldQueue
                 Log::warning('Telegram notification failed after the storage outcome was recorded.', [
                     'operation_id' => $operation->id, 'error' => TelegramErrors::message($e->getMessage()),
                 ]);
+
+                return;
+            }
+            if ($this->unsettledStorageRetirement($operation)) {
+                $this->reviewStorageRetirement($lease, $operation);
 
                 return;
             }
@@ -168,6 +183,25 @@ class TelegramOperationJob implements ShouldQueue
         } finally {
             $lease->release($operation->id);
         }
+    }
+
+    private function unsettledStorageRetirement(FileOperation $operation): bool
+    {
+        return $operation->operation === FileOperationType::Delete
+            && isset($operation->metadata['storage_retirement']['remote_delete_started_at']);
+    }
+
+    private function reviewStorageRetirement(OperationLease $lease, FileOperation $operation): void
+    {
+        $lease->mutate($operation->id, function (FileOperation $current): void {
+            $metadata = $current->metadata;
+            unset($metadata['storage_retirement']['review_requested']);
+            $metadata['storage_retirement']['observation'] = 'inconclusive';
+            $current->update([
+                'status' => FileOperationStatus::NeedsReview, 'metadata' => $metadata,
+                'error' => 'Telegram may have deleted the retired source. Verify the remote outcome before retrying.',
+            ]);
+        });
     }
 
     private function backoffSeconds(int $attempt): int

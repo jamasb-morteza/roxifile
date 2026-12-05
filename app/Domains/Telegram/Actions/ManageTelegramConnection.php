@@ -2,6 +2,7 @@
 
 namespace App\Domains\Telegram\Actions;
 
+use App\Domains\Files\Actions\GuardStorageRetirement;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Models\ResumableUpload;
@@ -26,6 +27,7 @@ class ManageTelegramConnection
             User::query()->whereKey($connection->user_id)->lockForUpdate()->firstOrFail();
             $connection = TelegramConnection::query()->lockForUpdate()->findOrFail($connection->id);
             if ($data->updateProxy && ($connection->telegram_proxy_id !== $data->proxyId || $connection->proxy_bypass !== $data->proxyBypass)) {
+                app(GuardStorageRetirement::class)->connection($connection->user_id, $connection->id);
                 if (! in_array($connection->method, [TelegramMethod::Bot, TelegramMethod::Personal], true)) {
                     throw ValidationException::withMessages(['telegram_proxy_id' => 'Shared Roxi connections use the worker default proxy.']);
                 }
@@ -49,6 +51,7 @@ class ManageTelegramConnection
                 $connection->description = $data->description === null || trim($data->description) === '' ? null : trim($data->description);
             }
             if ($data->enabled === false && $connection->status !== TelegramConnectionStatus::Disabled) {
+                app(GuardStorageRetirement::class)->connection($connection->user_id, $connection->id);
                 $connection->metadata = array_merge($connection->metadata ?? [], ['status_before_disable' => $connection->status->value]);
                 $connection->status = TelegramConnectionStatus::Disabled;
             } elseif ($data->enabled === true && $connection->status === TelegramConnectionStatus::Disabled) {
@@ -76,6 +79,7 @@ class ManageTelegramConnection
         $deleted = DB::transaction(function () use ($connection, $deleteFiles): bool {
             User::query()->whereKey($connection->user_id)->lockForUpdate()->firstOrFail();
             $connection = TelegramConnection::query()->lockForUpdate()->findOrFail($connection->id);
+            app(GuardStorageRetirement::class)->connection($connection->user_id, $connection->id);
             if (ResumableUpload::query()->where('telegram_connection_id', $connection->id)->where('state', '!=', 'cleaned')->exists()) {
                 throw new \InvalidArgumentException('Cancel resumable uploads before deleting this connection.');
             }

@@ -17,8 +17,14 @@ import {
     FileVideo,
     Folder,
     FolderPlus,
+    Star,
+    Pin,
+    FolderInput,
+    FileArchive,
+    Pencil,
     LayoutGrid,
     List,
+    ListCollapse,
     Search,
     SlidersHorizontal,
     ArrowDownUp,
@@ -43,7 +49,7 @@ import TusTransferManager from '@/components/TusTransferManager.vue';
 import { collectTusStaging } from '@/lib/tusStaging';
 import { createTusIngress, withTusReceiptLock, sameTusScope, tusCiphertextHeader, TusIngressError, type TusReceipt } from '@/lib/tusIngress';
 import { createTusRecovery, TUS_RECOVERY_OPFS_THRESHOLD } from '@/lib/tusRecovery';
-import { validScope, requireOfflineWrite, browserAccountScope, browserInstance, type OfflineScope } from '@/lib/browserStorageAccount';
+import { validScope, requireOfflineWrite, browserAccountScope, browserInstance, offlineScopeHeaders, type OfflineScope } from '@/lib/browserStorageAccount';
 import { useTusUpload, tusModeEnabled, browserTransferError, type TusBrowserRow, type TusUploadMode, type TusUploadModes } from '@/lib/tusUploadQueue';
 import BrowserDownloads from '@/components/BrowserDownloads.vue';
 import LanguageSelector from '@/components/LanguageSelector.vue';
@@ -56,9 +62,11 @@ import {
     selectedDownloadDriver,
 } from '@/lib/browserDownloads';
 import MediaViewer from '@/components/MediaViewer.vue';
+import { galleryEligible, thumbnailEligible, textPreviewable, readPreviewBytes, makeThumbnail, THUMBNAIL_BATCH, THUMBNAIL_SOURCE_BYTES } from '@/lib/filePreview';
 import {
     downloadToBrowser,
     preparedDownloadUrl,
+    browserOriginal,
 } from '@/lib/browserDownloadTransfer';
 import {
     downloadMediaBatch,
@@ -133,14 +141,31 @@ import { change as changeBulkTags } from '@/routes/files/bulk-tags';
 import { update as updateDirectoryTags } from '@/routes/directories/tags';
 import * as filesRoutes from '@/routes/files';
 import * as operationRoutes from '@/routes/file-operations';
+import * as encryptedPlanRoutes from '@/routes/encrypted-copy-plans';
 import * as filesTags from '@/routes/files/tags';
 import { index as tagsIndexRoute } from '@/routes/tags';
 import { connections as telegramConnections } from '@/routes/telegram';
 import EntryMenu from './EntryMenu.vue';
+import StoragePlacementPreview from '@/components/StoragePlacementPreview.vue';
+import type { PlacementDecision, PlacementMode } from '@/lib/storagePlacement';
+import AddToCollection from '@/components/AddToCollection.vue';
+import { usePersonalOrganization } from '@/composables/usePersonalOrganization';
+import { canOrganizeFile, emptyOrganization, type Organization, type OrganizationCommand } from '@/lib/personalOrganization';
+import { defaultFileManagerView, readFileManagerView, writeFileManagerView, optionalColumns, selectFileRange, nextEntry, type OptionalColumn, type EntryKey } from '@/lib/fileManagerView';
 import FileShareDialog from '@/components/FileShareDialog.vue';
+import FileVersionHistory from '@/components/FileVersionHistory.vue';
+import FileTextEditor from '@/components/FileTextEditor.vue';
+import FileArchivePreview from '@/components/FileArchivePreview.vue';
+import DuplicateCleanup from '@/components/DuplicateCleanup.vue';
+import StorageCopies from '@/components/StorageCopies.vue';
+import { encryptedStorageCopySupported, prepareEncryptedStorageCopy, blobDigest, runEncryptedCopyBatch, compareResumedEncryptedCopy } from '@/lib/encryptedStorageCopy';
+import { zipPreviewable } from '@/lib/zipArchive';
+import { textEditable } from '@/lib/textEditor';
 import type { ShareTarget } from '@/lib/fileShares';
 import SavedFileViews from '@/components/SavedFileViews.vue';
 import { savedFileFilters, type SavedFileView } from '@/lib/savedFileViews';
+import { folderPlanFromFiles, folderPlanFromEntries, type FolderImportPlan } from '@/lib/folderImport';
+import { buildZipCollection, readZipEntry, ZIP_COLLECTION_MAX_BYTES, ZIP_COLLECTION_MAX_FILES, type ZipEntry } from '@/lib/zipCollection';
 
 type Tag = {
     id: number;
@@ -151,7 +176,9 @@ type Tag = {
 };
 
 type FileEntry = ProtectedFileEntry & {
+    version_info?: { version: number; current: boolean } | null;
     encryption_header: string | null;
+    encryption_mode: string;
     connection_id: number | null;
     id: number;
     uuid: string;
@@ -197,6 +224,8 @@ type Connection = {
 };
 
 type Props = {
+    organization?: Organization;
+    document_preview_enabled?: boolean;
     saved_views?: SavedFileView[];
     active_saved_view?: SavedFileView | null;
     saved_view_unavailable?: boolean;
@@ -244,6 +273,7 @@ type Props = {
         sort: string;
         direction: string;
         trash: boolean;
+        duplicates_only?: boolean;
         mime_type: string | null;
         description?: string | null;
         min_size?: number | null;
@@ -326,6 +356,8 @@ const connectionFilter = ref(
 const createdAfter = ref(props.filters.created_after ?? '');
 const createdBefore = ref(props.filters.created_before ?? '');
 const searchEverywhere = ref(props.filters.scope === 'all');
+const duplicatesOnly = ref(!!props.filters.duplicates_only);
+watch(() => props.filters.duplicates_only, value => { duplicatesOnly.value = !!value; });
 const filtersOpen = ref(false);
 const draftChatFilter = ref('');
 const draftTypeFilter = ref('all');
@@ -339,6 +371,7 @@ const draftMimeFilter = ref('');
 const draftCreatedAfter = ref('');
 const draftCreatedBefore = ref('');
 const draftSearchEverywhere = ref(false);
+const draftDuplicatesOnly = ref(false);
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
 // ── Filters (state carried in URL query params, spec §19) ──────────
@@ -369,6 +402,7 @@ const activeFilterCount = computed(
             createdAfter.value !== '',
             createdBefore.value !== '',
             searchEverywhere.value,
+            duplicatesOnly.value,
         ].filter(Boolean).length,
 );
 
@@ -385,6 +419,7 @@ function syncDraftFilters(): void {
     draftCreatedAfter.value = createdAfter.value;
     draftCreatedBefore.value = createdBefore.value;
     draftSearchEverywhere.value = searchEverywhere.value;
+    draftDuplicatesOnly.value = duplicatesOnly.value;
 }
 watch(filtersOpen, (open) => {
     if (open) syncDraftFilters();
@@ -397,6 +432,7 @@ function updateDraftChat(value: AcceptableValue): void {
         draftTagMode.value = 'any';
         draftTypeFilter.value = 'all';
         draftMimeFilter.value = '';
+        draftDuplicatesOnly.value = false;
         draftDescription.value = '';
         draftMinSize.value = null;
         draftMaxSize.value = null;
@@ -432,6 +468,7 @@ function applyFilters(): void {
     createdAfter.value = draftCreatedAfter.value;
     createdBefore.value = draftCreatedBefore.value;
     searchEverywhere.value = draftSearchEverywhere.value;
+    duplicatesOnly.value = !privateConnection.value && !props.filters.trash && draftDuplicatesOnly.value;
     filtersOpen.value = false;
     visit({ page: 1 });
 }
@@ -448,17 +485,45 @@ function clearDraftFilters(): void {
     draftCreatedAfter.value = '';
     draftCreatedBefore.value = '';
     draftSearchEverywhere.value = false;
+    draftDuplicatesOnly.value = false;
     applyFilters();
 }
-const view = ref<'list' | 'grid'>(
-    (localStorage.getItem('roxifile.files.view') as 'list' | 'grid' | null) ??
-        'grid',
-);
-
-function setView(mode: 'list' | 'grid'): void {
-    view.value = mode;
-    localStorage.setItem('roxifile.files.view', mode);
+const preferencePage = usePage();
+const preferenceAccount = computed(() => Number(preferencePage.props.auth.user?.id));
+function loadViewPreferences() {
+    try { return readFileManagerView(window.localStorage, preferenceAccount.value); }
+    catch { return defaultFileManagerView(); }
 }
+const viewPreferences = ref(loadViewPreferences());
+const view = computed(() => viewPreferences.value.view);
+const viewSettingsOpen = ref(false);
+const columnLabels = {chat:'Chat',file_type:'Type',size:'Size',created_at:'Created',updated_at:'Updated'} as const;
+function persistView(): void {
+    try { writeFileManagerView(window.localStorage, preferenceAccount.value, viewPreferences.value); } catch { /* optional preferences */ }
+}
+function setView(mode: 'list' | 'grid'): void {
+    contextEntry.value = null;
+    viewPreferences.value.view = mode;
+    persistView();
+}
+function setColumn(column: OptionalColumn, checked: boolean): void {
+    const columns = new Set(viewPreferences.value.columns);
+    if (checked) columns.add(column); else columns.delete(column);
+    viewPreferences.value.columns = optionalColumns.filter(value => columns.has(value));
+    persistView();
+}
+function setDensity(compact: boolean): void {
+    viewPreferences.value.density = compact ? 'compact' : 'comfortable';
+    persistView();
+}
+function resetViewPreferences(): void {
+    viewPreferences.value = defaultFileManagerView();
+    persistView();
+}
+function showColumn(column: OptionalColumn): boolean {
+    return viewPreferences.value.columns.includes(column);
+}
+watch(preferenceAccount, () => { viewPreferences.value = loadViewPreferences(); viewSettingsOpen.value = false; }, {flush:'sync'});
 
 function visit(overrides: Record<string, unknown> = {}): void {
     router.get(
@@ -485,6 +550,7 @@ function visit(overrides: Record<string, unknown> = {}): void {
             sort: props.filters.sort,
             direction: props.filters.direction,
             trash: props.filters.trash || undefined,
+            duplicates_only: !privateConnection.value && !props.filters.trash && duplicatesOnly.value ? 1 : undefined,
             tag_ids:
                 !privateConnection.value && serverTagIds.value.length
                     ? serverTagIds.value
@@ -505,6 +571,7 @@ function visit(overrides: Record<string, unknown> = {}): void {
 
 function resetFileSelectionForChatChange(): void {
     clearTimeout(searchTimer);
+    duplicatesOnly.value = false;
     search.value = '';
     previewOpen.value = false;
     detailsFile.value = null;
@@ -514,6 +581,11 @@ function resetFileSelectionForChatChange(): void {
     bulkReplacementDraft.value = '';
     bulkTagError.value = '';
     bulkTagOpen.value = false;
+    bulkRenameOpen.value = false;
+    bulkRenameForm.entries = [];
+    bulkMoveIds.value = [];
+    moveDialogGeneration++;
+    moveOpen.value = false;
     selectedIds.value = [];
     renameOpen.value = false;
     renameTarget.value = null;
@@ -600,6 +672,7 @@ function columnSortDirection(column: SortColumn): 'asc' | 'desc' | null {
 }
 
 function toggleTrash(): void {
+    duplicatesOnly.value = false;
     visit({
         trash: props.filters.trash ? undefined : 1,
         directory_id: undefined,
@@ -648,6 +721,7 @@ type UploadCard = {
     encryptionMode?: string;
     tus?: boolean;
     tusId?: string;
+    archiveScope?: string;
 };
 
 type LocalTus = TusBrowserRow & {
@@ -743,6 +817,9 @@ function stopScopedUploads() {
     localTus.clear();
     uploadCards.value = [];
     pendingUploadFiles.value = [];
+    pendingFolderImport.value = null;
+    folderImportRequest.value?.abort();
+    uploadDestinationOpen.value = false;
 }
 const vaultKeys = shallowReactive(new Map<number, CryptoKey>());
 const vaultGenerations = new Map<number, number>();
@@ -779,6 +856,7 @@ watch(
             : null,
     (next, previous) => {
         if (!next || next === previous) return;
+        duplicatesOnly.value = false;
         const rules = activeSavedView.value!.filters;
         search.value = rules.q ?? '';
         descriptionFilter.value = rules.description ?? '';
@@ -1067,6 +1145,7 @@ async function saveProtectedMetadata(
 }
 
 function lockVault(id: number): void {
+    if(encryptedCopySources.value.some(file=>file.connection_id===id)||Object.values(encryptedCopyDestinations.value).includes(id)||encryptedPlan.value?.entries.some(entry=>entry.source_connection_id===id||entry.connection_id===id)||mixedTree.value?.files.some(file=>file.source_connection_id===id))closeEncryptedCopy();
     vaultKeys.delete(id);
     for (const [receiptId,row] of localTus) if (row.connectionId === id) void pauseTus(receiptId);
     if (previewFile.value?.connection_id === id) previewOpen.value = false;
@@ -1094,6 +1173,10 @@ function lockVault(id: number): void {
         bulkReplacementDraft.value = '';
         bulkTagError.value = '';
         bulkTagOpen.value = false;
+        bulkRenameOpen.value = false;
+        bulkRenameForm.entries = [];
+        bulkMoveIds.value = [];
+        moveDialogGeneration++;
         search.value = '';
         tagFilter.value = 'all';
         serverTagIds.value = [];
@@ -1166,6 +1249,52 @@ const maxUploadBytes = computed(() =>
 );
 
 const fileInput = ref<HTMLInputElement | null>(null);
+const placementInput = ref<HTMLInputElement|null>(null);
+const placementFiles = shallowRef<globalThis.File[]>([]);
+const placementDirectory = ref<number|null>(null);
+const placementScope = ref<string|null>(null);
+function closePlacement():void { placementFiles.value=[];placementScope.value=null; }
+watch([sessionUserId,uploadScopeRevoked,()=>props.directory?.id,()=>props.filters.telegram_connection_id,()=>props.filters.trash,activeSavedView],closePlacement,{flush:'sync'});
+function pickPlacement(event:Event):void {
+    const input=event.target as HTMLInputElement;
+    const files=Array.from(input.files??[]);input.value='';
+    closePlacement();
+    if(!folderImportAllowed()||!isUploadScopeActive()||!uploadScope||!files.length)return;
+    if(files.length>100){toast.error(t('Placement supports up to 100 files per batch.'));return;}
+    placementDirectory.value=props.directory?.id??null;placementScope.value=uploadScope.account;placementFiles.value=files;
+}
+function enqueuePlacement(files:globalThis.File[],decisions:PlacementDecision[],mode:PlacementMode):void {
+    if(!folderImportAllowed()||!isUploadScopeActive()||!uploadScope||placementScope.value!==uploadScope.account||
+        placementDirectory.value!==(props.directory?.id??null)||files.length!==placementFiles.value.length||
+        files.some((file,i)=>file!==placementFiles.value[i])||decisions.length!==files.length)return;
+    const cards:UploadCard[]=[];
+    for(const [index,file] of files.entries()){
+        const decision=decisions[index];
+        const connection=props.connections.find(c=>c.id===decision?.connectionId);
+        if(!connection||decision.index!==index||connection.encryption_mode!==mode||
+            (mode!=='none'&&!vaultKeys.has(connection.id))||
+            decision.bytes!==(mode==='none'?file.size:encryptedSize(file.size))||
+            decision.bytes>Math.min(props.max_upload_bytes,connection.method==='bot'?20*1024**2:Infinity)){
+            toast.error(t('Upload destination changed. Select the file again.'));return;
+        }
+        cards.push({connectionId:connection.id,directoryId:placementDirectory.value,encryptionMode:mode,
+            archiveScope:uploadScope.account,tus:useTusUpload(props.tus_upload_modes,connection,uploadScope,file.size),
+            abort:new AbortController(),key:++uploadKey,name:file.name,progress:0,status:'uploading',file});
+    }
+    uploadCards.value.push(...cards);closePlacement();void processUploadQueue();
+}
+
+const folderInput = ref<HTMLInputElement | null>(null);
+const folderImportRequest = shallowRef<AbortController>();
+const pendingFolderImport = shallowRef<{ plan: FolderImportPlan; parentId: number | null } | null>(null);
+const folderImportBusy = ref(false);
+watch([() => props.directory?.id, () => props.filters.telegram_connection_id, () => props.filters.trash], () => {
+    folderImportRequest.value?.abort();
+    if (pendingFolderImport.value) {
+        pendingFolderImport.value = null;
+        uploadDestinationOpen.value = false;
+    }
+});
 const uploadDestinationOpen = ref(false);
 const uploadDestinationId = ref<number | null>(null);
 const pendingUploadFiles = ref<globalThis.File[]>([]);
@@ -1188,7 +1317,8 @@ function fileChatName(file: FileEntry): string {
     );
 }
 function openUploadPicker(): void {
-    if (activeSavedView.value) return;
+    if (activeSavedView.value || props.filters.trash || folderImportBusy.value) return;
+    pendingFolderImport.value = null;
     if (isCombinedView.value && props.connections.length > 1) {
         pendingUploadFiles.value = [];
         uploadDestinationId.value = null;
@@ -1201,8 +1331,14 @@ function confirmUploadDestination(): void {
     if (!uploadDestinationId.value) return;
     connectionId.value = uploadDestinationId.value;
     uploadDestinationOpen.value = false;
+    const folder = pendingFolderImport.value;
+    pendingFolderImport.value = null;
     const files = pendingUploadFiles.value;
     pendingUploadFiles.value = [];
+    if (folder) {
+        void importFolderPlan(folder.plan, folder.parentId);
+        return;
+    }
     if (files.length) {
         enqueueUploads(files, true);
     } else {
@@ -1211,9 +1347,126 @@ function confirmUploadDestination(): void {
 }
 const dragging = ref(false);
 
+function folderImportAllowed(): boolean {
+    return !activeSavedView.value && !props.filters.trash && !uploadDisposed &&
+        !uploadScopeRevoked.value && sessionUserId.value === vaultUserId;
+}
+
+function requestFolderImport(plan: FolderImportPlan, parentId: number | null): void {
+    if (!folderImportAllowed() || folderImportBusy.value || parentId !== (props.directory?.id ?? null)) return;
+    if (isCombinedView.value && props.connections.length > 1) {
+        pendingUploadFiles.value = [];
+        pendingFolderImport.value = {plan, parentId};
+        uploadDestinationId.value = null;
+        uploadDestinationOpen.value = true;
+        return;
+    }
+    void importFolderPlan(plan, parentId);
+}
+
+function onFolderPicked(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    try {
+        if (input.files?.length) requestFolderImport(folderPlanFromFiles(Array.from(input.files)), props.directory?.id ?? null);
+    } catch {
+        toast.error(t('Invalid or oversized folder structure.'));
+    } finally {
+        input.value = '';
+    }
+}
+
+async function importFolderPlan(plan: FolderImportPlan, parentId: number | null): Promise<void> {
+    if (!folderImportAllowed() || folderImportBusy.value || !canUpload.value || parentId !== (props.directory?.id ?? null)) return;
+    const connection = selectedConnection.value;
+    if (!connection || connection.encryption_mode === 'contents_and_metadata') {
+        toast.error(t('Folder import is unavailable for protected metadata.'));
+        return;
+    }
+    if (connection.encryption_mode !== 'none' && !vaultKeys.has(connection.id)) {
+        toast.error(t('Unlock the selected connection before uploading.'));
+        return;
+    }
+    const request = new AbortController();
+    folderImportRequest.value = request;
+    folderImportBusy.value = true;
+    const stillCurrent = () => folderImportAllowed() && !request.signal.aborted &&
+        (props.directory?.id ?? null) === parentId && selectedConnection.value?.id === connection.id &&
+        selectedConnection.value?.encryption_mode === connection.encryption_mode &&
+        (connection.encryption_mode === 'none' || vaultKeys.has(connection.id));
+    try {
+        const response = await fetch(directoriesRoutes.importMethod.url(), {
+            method: 'POST',
+            headers: {Accept: 'application/json', 'Content-Type': 'application/json', 'X-XSRF-TOKEN': csrfToken()},
+            body: JSON.stringify({parent_id: parentId, paths: plan.paths}),
+            signal: request.signal,
+        });
+        if (!response.ok) throw new Error('Folder import failed');
+        const body = await response.json() as {directories: {path: string; id: number}[]};
+        if (!stillCurrent()) return;
+        const ids = new Map(body.directories.map(item => [item.path, item.id]));
+        if (plan.paths.some(path => !Number.isSafeInteger(ids.get(path)) || ids.get(path)! < 1)) throw new Error('Folder mapping incomplete');
+        const destinations = new Map(plan.files.map(item => [item.file, item.directory === null ? parentId : ids.get(item.directory)!]));
+        enqueueUploads(plan.files.map(item => item.file), true, destinations);
+        refetch();
+        toast.success(t('Folder structure imported'));
+    } catch {
+        if (stillCurrent()) toast.error(t('Could not import folders'));
+    } finally {
+        if (folderImportRequest.value === request) {
+            folderImportRequest.value = undefined;
+            folderImportBusy.value = false;
+        }
+    }
+}
+
+
+// Archive extraction is always tied to its source folder and plaintext chat,
+// never the currently selected chat or a mutable upload picker.
+async function enqueueArchivePlan(plan: FolderImportPlan, source: {id:number;directory_id:number|null;connection_id:number|null}, signal: AbortSignal): Promise<number> {
+    const id = source.connection_id;
+    const parentId = source.directory_id;
+    const currentConnection = () => props.connections.find(connection => connection.id === id && connection.encryption_mode === 'none');
+    const check = () => {
+        signal.throwIfAborted();
+        if (archiveFileId.value !== source.id || !folderImportAllowed() || !isUploadScopeActive() || !currentConnection()) throw new Error('Archive destination unavailable');
+    };
+    check();
+    const connection = currentConnection()!;
+    const archiveScope = offlineScopeHeaders(vaultUserId)['X-Roxifile-Offline-Scope'];
+    if (!archiveScope) throw new Error('Archive account scope unavailable');
+    const max = Math.min(props.max_upload_bytes, connection.method === 'bot' ? 20 * 1024 * 1024 : props.max_upload_bytes);
+    if (plan.files.some(item => item.file.size > max)) throw new Error('Extracted file exceeds upload limit');
+    let ids = new Map<string, number>();
+    if (plan.paths.length) {
+        const response = await fetch(directoriesRoutes.importMethod.url(), {
+            method:'POST', headers:{Accept:'application/json','Content-Type':'application/json','X-XSRF-TOKEN':csrfToken(),'X-Roxifile-Offline-Scope':archiveScope},
+            body:JSON.stringify({parent_id:parentId,paths:plan.paths}),signal,redirect:'error',
+        });
+        if(!response.ok) throw new Error('Folder import failed');
+        const result = await response.json() as {directories:{path:string;id:number}[]};
+        ids = new Map(result.directories.map(item=>[item.path,item.id]));
+        if(plan.paths.some(path=>!Number.isSafeInteger(ids.get(path)) || ids.get(path)!<1))throw new Error('Folder mapping incomplete');
+    }
+    check();
+    const destinations = new Map(plan.files.map(item=>[item.file,item.directory===null?parentId:ids.get(item.directory)!]));
+    if([...destinations.values()].some(value=>value!==null&&(!Number.isSafeInteger(value)||value<1)))throw new Error('Invalid destination mapping');
+    const cards = plan.files.map(({file})=>({
+        connectionId:connection.id,directoryId:destinations.get(file)!,encryptionMode:'none',archiveScope,
+        tus:useTusUpload(props.tus_upload_modes,connection,uploadScope,file.size),
+        abort:new AbortController(),key:++uploadKey,name:file.name,progress:0,status:'uploading' as const,file,
+    }));
+    check();
+    uploadCards.value.push(...cards);
+    void processUploadQueue();
+    refetch();
+    toast.success(t('Archive extraction queued'));
+    return cards.length;
+}
+
 function enqueueUploads(
     list: FileList | globalThis.File[] | null,
     destinationChosen = false,
+    directories?: Map<globalThis.File, number | null>,
 ): void {
     if (activeSavedView.value) return;
     if (
@@ -1223,6 +1476,7 @@ function enqueueUploads(
         props.connections.length > 1 &&
         !destinationChosen
     ) {
+        pendingFolderImport.value = null;
         pendingUploadFiles.value = Array.from(list);
         uploadDestinationId.value = null;
         uploadDestinationOpen.value = true;
@@ -1255,7 +1509,7 @@ function enqueueUploads(
         }
         uploadCards.value.push({
             connectionId: connectionId.value,
-            directoryId: props.directory?.id ?? null,
+            directoryId: directories?.has(file) ? directories.get(file)! : (props.directory?.id ?? null),
             encryptionMode: selectedConnection.value?.encryption_mode,
             tus: useTusUpload(props.tus_upload_modes, selectedConnection.value, uploadScope, file.size),
             abort: new AbortController(),
@@ -1289,6 +1543,12 @@ async function processUploadQueue(): Promise<void> {
         return;
     }
 
+    if (next.archiveScope && (!isUploadScopeActive() || browserAccountScope(vaultUserId) !== next.archiveScope)) {
+        next.status = 'failed';
+        next.error = t('Transfer no longer available');
+        void processUploadQueue();
+        return;
+    }
     uploading = true;
     activeUpload = next.key;
     if (next.tus) {
@@ -1370,6 +1630,7 @@ async function processUploadQueue(): Promise<void> {
     uploadForm.directory_id = next.directoryId;
 
     uploadForm.post(filesRoutes.upload.url(), {
+        ...(next.archiveScope ? {headers: {'X-Roxifile-Offline-Scope': next.archiveScope}} : {}),
         onSuccess: (response) => {
             const result = response as { operation_id: number; status: string };
             uploadTracker.attach(next, result.operation_id);
@@ -1693,6 +1954,7 @@ function refetch(): void {
         only: [
             'files',
             'directories',
+            'organization',
             'operations',
             'active_saved_view',
             'saved_view_unavailable',
@@ -1834,6 +2096,39 @@ async function submitRename(): Promise<void> {
 }
 
 const moveOpen = ref(false);
+let moveDialogGeneration = 0;
+const bulkMoveIds = ref<number[]>([]);
+const bulkMoveForm = useHttp({ file_ids: [] as number[], directory_id: null as number | null });
+const bulkRenameOpen = ref(false);
+const bulkRenameForm = useHttp({ entries: [] as { id: number; expected_name: string; name: string }[] });
+const canBulkRename = computed(() => {
+    const files = fileListing.value.data.filter(file => selectedIds.value.includes(file.id));
+    return selectedIds.value.length > 0 && selectedIds.value.length <= 100
+        && files.length === selectedIds.value.length && files.every(file => !file.metadata_protected);
+});
+
+function openBulkRename(): void {
+    if (!canBulkRename.value) return;
+    bulkRenameForm.clearErrors();
+    bulkRenameForm.entries = fileListing.value.data
+        .filter(file => selectedIds.value.includes(file.id))
+        .map(file => ({ id: file.id, expected_name: file.name, name: file.name }));
+    bulkRenameOpen.value = true;
+}
+
+function submitBulkRename(): void {
+    if (bulkRenameForm.processing || !bulkRenameForm.entries.length) return;
+    bulkRenameForm.post(filesRoutes.bulkRename.url(), {
+        onSuccess: () => {
+            bulkRenameOpen.value = false;
+            bulkRenameForm.entries = [];
+            selectedIds.value = [];
+            toast.success(t('Selected files renamed'));
+            refetch();
+        },
+    });
+}
+
 const copyMode = ref(false);
 const copyForm = useHttp({
     directory_id: null as number | null,
@@ -1864,6 +2159,8 @@ async function openMove(
         );
         return;
     }
+    const generation = ++moveDialogGeneration;
+    bulkMoveIds.value = [];
     copyMode.value = copying;
     if (copying) {
         copyForm.name = entry.name;
@@ -1873,25 +2170,68 @@ async function openMove(
     moveKind.value = kind;
     moveDirectoryId.value = props.directory?.id ?? null;
 
+    if (await loadMoveDirectories(generation)) moveOpen.value = true;
+}
+
+async function loadMoveDirectories(generation: number): Promise<boolean> {
+    allDirectories.value = [];
     try {
         const response = await fetch(directoriesRoutes.index.url(), {
             headers: { Accept: 'application/json' },
         });
-
-        if (response.ok) {
-            const body = (await response.json()) as {
-                directories: { id: number; name: string; path: string }[];
-            };
-            allDirectories.value = body.directories;
-        }
+        if (!response.ok) throw new Error('Unavailable');
+        const body = (await response.json()) as {
+            directories: { id: number; name: string; path: string }[];
+        };
+        if (generation !== moveDialogGeneration || sessionUserId.value !== vaultUserId) return false;
+        allDirectories.value = body.directories;
+        return true;
     } catch {
-        allDirectories.value = [];
+        if (generation === moveDialogGeneration) toast.error(t('Could not load destination folders'));
+        return false;
     }
+}
 
+async function openBulkMove(): Promise<void> {
+    if (!selectedIds.value.length || selectedIds.value.length > 100) return;
+    const generation = ++moveDialogGeneration;
+    const ids = [...selectedIds.value];
+    bulkMoveForm.clearErrors();
+    copyMode.value = false;
+    moveTarget.value = null;
+    moveDirectoryId.value = props.directory?.id ?? null;
+    if (!await loadMoveDirectories(generation)) return;
+    if (ids.length !== selectedIds.value.length || ids.some(id => !selectedIds.value.includes(id))) return;
+    bulkMoveIds.value = ids;
     moveOpen.value = true;
 }
 
 function submitMove(): void {
+    if (bulkMoveIds.value.length) {
+        if (bulkMoveForm.processing) return;
+        const expectedCount = bulkMoveIds.value.length;
+        bulkMoveForm.file_ids = [...bulkMoveIds.value];
+        bulkMoveForm.directory_id = moveDirectoryId.value;
+        bulkMoveForm.post(filesRoutes.bulkMove.url(), {
+            onSuccess: (response) => {
+                const moved = (response as { moved?: number })?.moved;
+                if (typeof moved === 'number' && moved < expectedCount) {
+                    toast.error(t('Some selected files were unavailable'));
+                } else {
+                    toast.success(t('Selected files moved'));
+                }
+                moveOpen.value = false;
+                bulkMoveIds.value = [];
+                selectedIds.value = [];
+                refetch();
+            },
+            onHttpException: () => {
+                toast.error(t('Could not move selected files'));
+                return false;
+            },
+        });
+        return;
+    }
     const target = moveTarget.value;
 
     if (!target) {
@@ -1933,6 +2273,66 @@ function submitMove(): void {
     });
 }
 
+const zipRequest = shallowRef<AbortController>();
+const zipProgress = ref({done: 0, total: 0});
+const zipSelection = computed(() => {
+    const files = fileListing.value.data.filter(file => selectedIds.value.includes(file.id));
+    if (!files.length || files.length !== selectedIds.value.length || files.length > ZIP_COLLECTION_MAX_FILES ||
+        files.some(file => file.status !== 'uploaded' || file.encryption_header || file.metadata_protected ||
+            file.encryption_mode !== 'none' || !Number.isSafeInteger(file.size) || file.size < 0) ||
+        files.reduce((total, file) => total + file.size, 0) > ZIP_COLLECTION_MAX_BYTES) return [];
+    return files;
+});
+
+async function downloadSelectedZip(): Promise<void> {
+    if (zipRequest.value || !zipSelection.value.length || sessionUserId.value !== vaultUserId) return;
+    const files = zipSelection.value.map(file => ({id: file.id, name: file.name, size: file.size}));
+    const request = new AbortController();
+    const epoch = browserLogoutEpoch(vaultUserId);
+    zipRequest.value = request;
+    downloadAborts.add(request);
+    zipProgress.value = {done: 0, total: files.length};
+    const check = () => {
+        request.signal.throwIfAborted();
+        if (sessionUserId.value !== vaultUserId || browserLogoutEpoch(vaultUserId) !== epoch || uploadDisposed) {
+            throw new Error('Account changed');
+        }
+    };
+    try {
+        const entries: ZipEntry[] = [];
+        for (const file of files) {
+            check();
+            const signal = AbortSignal.any([request.signal, AbortSignal.timeout(300_000)]);
+            const url = await preparedDownloadUrl(file.id, signal, false, null);
+            check();
+            const response = await fetch(url, {signal, cache: 'no-store', redirect: 'error'});
+            const bytes = await readZipEntry(response, file.size, signal);
+            check();
+            entries.push({name: file.name, bytes});
+            zipProgress.value.done++;
+        }
+        check();
+        const blob = buildZipCollection(entries);
+        check();
+        const url = URL.createObjectURL(blob);
+        const release = () => { URL.revokeObjectURL(url); exportedDownloads.delete(release); };
+        exportedDownloads.add(release);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = 'RoxiFile.zip';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(release, 60_000);
+        toast.success(t('ZIP download started'));
+    } catch {
+        if (!request.signal.aborted && sessionUserId.value === vaultUserId) toast.error(t('Could not download ZIP. No partial archive was saved.'));
+    } finally {
+        downloadAborts.delete(request);
+        zipRequest.value = undefined;
+    }
+}
+
 const selectedIds = ref<number[]>([]);
 const selectablePageIds = computed(() =>
     fileListing.value.data.map((file) => file.id),
@@ -1955,6 +2355,162 @@ function togglePageSelection(checked: boolean): void {
 
 const bulkTagOpen = ref(false);
 const bulkTagDraft = ref('');
+
+const {busy:organizationBusy, submit:submitOrganization, account:organizationAccount}=usePersonalOrganization();
+const organization=computed(()=>props.organization??emptyOrganization());
+const collectionFileIds=ref<number[]>([]);
+const starredFiles=computed(()=>new Set(organization.value.starred_file_ids));
+const starredDirectories=computed(()=>new Set(organization.value.starred_directory_ids));
+const pinnedDirectories=computed(()=>new Set(organization.value.pins.map(folder=>folder.id)));
+const canOrganizeSelected=computed(()=>{
+    const ids=selectedIds.value;
+    const rows=fileListing.value.data.filter(file=>ids.includes(file.id));
+    return !props.filters.trash&&ids.length>0&&ids.length<=100&&rows.length===ids.length&&rows.every(canOrganizeFile);
+});
+const allSelectedStarred=computed(()=>canOrganizeSelected.value&&selectedIds.value.every(id=>starredFiles.value.has(id)));
+watch([organizationAccount,()=>props.directory?.id,()=>props.filters.telegram_connection_id,()=>props.filters.trash,activeSavedView,()=>fileListing.value.current_page],()=>{collectionFileIds.value=[];},{flush:'sync'});
+async function organize(command:OrganizationCommand):Promise<boolean>{
+    const account=organizationAccount.value;
+    const ok=await submitOrganization(command);
+    if(organizationAccount.value!==account)return false;
+    if(ok)router.reload({only:['organization']});
+    else toast.error(t('Could not update personal organization. Refresh and try again.'));
+    return ok;
+}
+function toggleFileFavorite(file:FileEntry):void{
+    if(!props.filters.trash&&canOrganizeFile(file))void organize({operation:'star_files',file_ids:[file.id],enabled:!starredFiles.value.has(file.id)});
+}
+function toggleFolderMark(dir:DirectoryEntry, operation:'star_directory'|'pin_directory'):void{
+    if(props.filters.trash||dir.purging)return;
+    const marked=operation==='star_directory'?starredDirectories.value.has(dir.id):pinnedDirectories.value.has(dir.id);
+    void organize({operation,directory_id:dir.id,enabled:!marked});
+}
+function toggleSelectedFavorites():void{
+    if(canOrganizeSelected.value)void organize({operation:'star_files',file_ids:[...selectedIds.value],enabled:!allSelectedStarred.value});
+}
+function openCollection(files:FileEntry[]):void{
+    if(!props.filters.trash&&files.length>0&&files.length<=100&&files.every(canOrganizeFile))collectionFileIds.value=files.map(file=>file.id);
+}
+function openSelectedCollection():void{
+    if(canOrganizeSelected.value)openCollection(fileListing.value.data.filter(file=>selectedIds.value.includes(file.id)));
+}
+function recordRecentFile(file:FileEntry):void{
+    if(!props.filters.trash&&canOrganizeFile(file))void submitOrganization({operation:'record_open',file_ids:[file.id]},true);
+}
+
+
+const selectionAnchor = ref<number | null>(null);
+watch(selectedIds, ids => { if (!ids.length) selectionAnchor.value = null; }, {flush:'sync'});
+const focusedEntry = ref<EntryKey | null>(null);
+const contextEntry = ref<EntryKey | null>(null);
+const listingRegion = ref<HTMLElement | null>(null);
+function entryKey(kind: 'f' | 'd', id: number): EntryKey { return `${kind}:${id}`; }
+const entryKeys = computed<EntryKey[]>(() => [
+    ...props.directories.map(dir => ('d:' + dir.id) as EntryKey),
+    ...selectablePageIds.value.map(id => ('f:' + id) as EntryKey),
+]);
+function entryTabIndex(key: EntryKey): number {
+    return key === (focusedEntry.value && entryKeys.value.includes(focusedEntry.value) ? focusedEntry.value : entryKeys.value[0]) ? 0 : -1;
+}
+function resetListingSelection(): void {
+    selectedIds.value = [];
+    selectionAnchor.value = null;
+    focusedEntry.value = null;
+    contextEntry.value = null;
+}
+watch(() => JSON.stringify([preferenceAccount.value, props.directory?.id, props.filters, activeSavedView.value?.id, fileListing.value.current_page, search.value, typeFilter.value, tagFilter.value, mimeFilter.value]), resetListingSelection, {flush:'sync'});
+watch([entryKeys, () => view.value], ([keys]) => {
+    const available = new Set(selectablePageIds.value);
+    selectedIds.value = selectedIds.value.filter(id => available.has(id));
+    if(selectionAnchor.value !== null && !available.has(selectionAnchor.value)) selectionAnchor.value = null;
+    if(focusedEntry.value && !keys.includes(focusedEntry.value)) focusedEntry.value = null;
+    if(contextEntry.value && !keys.includes(contextEntry.value)) contextEntry.value = null;
+});
+function selectFile(id: number, event: MouseEvent | KeyboardEvent, checked?: boolean): void {
+    if(props.filters.trash || !selectablePageIds.value.includes(id)) return;
+    selectedIds.value = selectFileRange(selectablePageIds.value, selectedIds.value, selectionAnchor.value, id, event.shiftKey, event.ctrlKey || event.metaKey, checked);
+    if(!event.shiftKey || selectionAnchor.value === null) selectionAnchor.value = id;
+}
+function fileClick(file: FileEntry, event: MouseEvent): void {
+    if(!props.filters.trash && (event.shiftKey || event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        selectFile(file.id, event);
+    } else openDetails(file);
+}
+function rowClick(file: FileEntry, event: MouseEvent): void {
+    if(event.target instanceof Element && event.target.closest('button,a,input,label,[role="button"],[role="menuitem"]'))return;
+    if(!props.filters.trash && (event.shiftKey || event.ctrlKey || event.metaKey)) {
+        event.preventDefault();selectFile(file.id,event);
+    }
+}
+function openEntryContext(key: EntryKey, event?: MouseEvent): void {
+    if(!entryKeys.value.includes(key))return;
+    if(event?.target instanceof Element && event.target.closest('input,textarea,[contenteditable="true"]'))return;
+    event?.preventDefault();
+    event?.stopPropagation();
+    focusedEntry.value = key;
+    contextEntry.value = key;
+}
+function dismissEntryContext(key: EntryKey): void {
+    if(contextEntry.value===key)contextEntry.value=null;
+}
+function focusEntry(key: EntryKey): void {
+    const row=listingRegion.value?.querySelector<HTMLElement>('[data-entry-key="'+key+'"]');
+    if(row){focusedEntry.value=key;row.focus();row.scrollIntoView({block:'nearest',inline:'nearest'});}
+}
+function onListingKeydown(event: KeyboardEvent): void {
+    // No document-level shortcuts: dialogs, search inputs and menu items keep
+    // their native keyboard behavior. Only a focused entry owns these keys.
+    if(event.defaultPrevented || event.isComposing || event.altKey || !(event.target instanceof HTMLElement))return;
+    const key=event.target.dataset.entryKey as EntryKey | undefined;
+    if(!key || !entryKeys.value.includes(key) || !listingRegion.value?.contains(event.target))return;
+    const ctrl=event.ctrlKey||event.metaKey;
+    const file=key.startsWith('f:')?fileListing.value.data.find(item=>item.id===Number(key.slice(2))):undefined;
+    const dir=key.startsWith('d:')?props.directories.find(item=>item.id===Number(key.slice(2))):undefined;
+    if(ctrl && event.key.toLowerCase()==='a' && !props.filters.trash){
+        event.preventDefault();togglePageSelection(true);return;
+    }
+    if(ctrl)return;
+    if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){
+        event.preventDefault();openEntryContext(key);return;
+    }
+    if(event.key==='Escape'){
+        event.preventDefault();resetListingSelection();focusEntry(key);return;
+    }
+    if(event.key==='Enter'){
+        event.preventDefault();
+        if(file)openDetails(file);else if(dir&&!props.filters.trash&&!dir.purging)openDirectory(dir.id);
+        return;
+    }
+    if(event.key===' '&&file&&!props.filters.trash){event.preventDefault();selectFile(file.id,event);return;}
+    if(event.key==='F2'&&!props.filters.trash){
+        event.preventDefault();if(file)openRename(file,'file');else if(dir&&!dir.purging)openRename(dir,'directory');return;
+    }
+    if(event.key==='Delete'&&!props.filters.trash&&file&&!event.repeat){
+        event.preventDefault();
+        if(!bulkDeleteForm.processing){
+            const ids=selectedIds.value.includes(file.id)?[...selectedIds.value]:[file.id];
+            if(ids.length && ids.length<=100){
+                selectedIds.value=ids;deleteSelectedFiles();
+            }
+        }
+        return;
+    }
+    const rows=Array.from(listingRegion.value.querySelectorAll<HTMLElement>('[data-entry-key]')).map(row=>{
+        const rect=row.getBoundingClientRect();
+        return {key:row.dataset.entryKey as EntryKey,left:rect.left,top:rect.top,width:rect.width,height:rect.height};
+    });
+    const target=nextEntry(rows,key,event.key,view.value==='grid',getComputedStyle(listingRegion.value).direction==='rtl');
+    if(target){
+        event.preventDefault();
+        if(event.shiftKey&&!props.filters.trash&&target.startsWith('f:')){
+            if(selectionAnchor.value===null&&file)selectionAnchor.value=file.id;
+            selectFile(Number(target.slice(2)),event);
+        }
+        focusEntry(target);
+    }
+}
+
 type BulkTagMode = 'add' | 'remove' | 'replace';
 const bulkTagMode = ref<BulkTagMode>('add');
 const bulkReplacementDraft = ref('');
@@ -2150,7 +2706,11 @@ async function tagSelectedFiles(): Promise<void> {
 }
 
 function deleteSelectedFiles(): void {
-    bulkDeleteForm.file_ids = [...selectedIds.value];
+    const ids = [...selectedIds.value];
+    if (props.filters.trash || bulkDeleteForm.processing || !ids.length || ids.length > 100 ||
+        ids.some(id => !selectablePageIds.value.includes(id))) return;
+    if (!window.confirm(t('Move the selected files to Trash?'))) return;
+    bulkDeleteForm.file_ids = ids;
     bulkDeleteForm.post(filesRoutes.bulkDelete.url(), {
         onSuccess: () => {
             selectedIds.value = [];
@@ -2162,6 +2722,324 @@ function deleteSelectedFiles(): void {
 // ── Details sheet ───────────────────────────────────────────────────
 
 const detailsFile = ref<FileEntry | null>(null);
+const storageCopiesOpen=ref(false);
+const storageCopyFiles=shallowRef<FileEntry[]>([]);
+const storageCopyTree=ref<number|null>(null);
+function canStorageCopy(file:FileEntry):boolean{
+    return !props.filters.trash&&file.connection_id!==null&&file.status==='uploaded'&&file.encryption_mode==='none'&&!file.encryption_header&&!file.metadata_protected&&!file.flagged&&file.size>0;
+}
+const selectedStorageCopyFiles=computed(()=>{
+    const files=fileListing.value.data.filter(file=>selectedIds.value.includes(file.id));
+    return files.length>0&&files.length<=20&&files.length===selectedIds.value.length&&files.every(canStorageCopy)?files:[];
+});
+function openStorageCopies(files:FileEntry[]=[]):void{
+    if(!isUploadScopeActive()||files.length>20||files.some(file=>!canStorageCopy(file)))return;
+    storageCopyTree.value=null;storageCopyFiles.value=[...files];storageCopiesOpen.value=true;
+}
+function openStorageCopyTree():void{if(!isUploadScopeActive()||!props.directory||props.filters.trash||activeSavedView.value)return;storageCopyFiles.value=[];storageCopyTree.value=props.directory.id;storageCopiesOpen.value=true;}
+type EncryptedPlanEntry={source_id:number;source_connection_id:number;connection_id:number;directory_id:number|null;size:number;mode:string;operation_id:number|null;file_id:number|null;digest:string|null;verified_at:string|null;status:string;tus_id?:string;tus_candidate?:string|null;tus_offset?:number|null;tus_state?:string|null;tus_expires_at?:string|null};
+type EncryptedPlan={batch:string;cancelled:boolean;finished:boolean;tree_name?:string|null;entries:EncryptedPlanEntry[]};
+type EncryptedPlanSummary={batch:string;cancelled:boolean;finished:boolean;total:number;verified:number};
+type MixedTreePreview={fingerprint:string;name:string;folders:number;files:{id:number;size:number;source_connection_id:number;mode:string}[]};
+const encryptedCopySources=shallowRef<FileEntry[]>([]);
+const encryptedCopySource=computed(()=>encryptedCopySources.value[0]??null);
+const encryptedCopyHistory=ref(false);
+const encryptedPlans=ref<EncryptedPlanSummary[]>([]);
+const mixedTree=ref<MixedTreePreview|null>(null),mixedTreeId=ref<number|null>(null),mixedTreeName=ref('');
+const encryptedPlan=ref<EncryptedPlan|null>(null);
+const pendingEncryptedPlan=ref<{batch:string;entries?:{source_id:number;connection_id:number}[];source_directory_id?:number;fingerprint?:string;tree_name?:string;destinations?:Record<string,number|null>}|null>(null);
+const encryptedCopyDestinations=ref<Record<string,number|null>>({});
+const encryptedCopyBusy=ref(false),encryptedCopyStatus=ref(''),encryptedCopyError=ref('');
+let encryptedCopyAbort:AbortController|undefined;
+const encryptedCopyGroups=computed(()=>{
+    const all=mixedTree.value?.files??encryptedCopySources.value.map(file=>({id:file.id,size:file.size,source_connection_id:file.connection_id!,mode:file.encryption_mode}));
+    return [...new Set(all.map(file=>file.mode))].map(mode=>{
+        const files=all.filter(file=>file.mode===mode);
+        const choices=props.connections.filter(c=>c.encryption_mode===mode&&(mode==='none'||vaultKeys.has(c.id))&&files.every(file=>c.id!==file.source_connection_id&&(mode==='none'?file.size<=Math.min(props.max_upload_bytes,c.method==='bot'?20*1024**2:Infinity):vaultKeys.has(file.source_connection_id)&&encryptedStorageCopySupported(file.size,Math.min(props.max_upload_bytes,c.method==='bot'?20*1024**2:Infinity)))));
+        return {mode,files,choices};
+    });
+});
+const encryptedCopyReady=computed(()=>encryptedCopyGroups.value.length>0&&(!mixedTree.value||!!mixedTreeName.value.trim())&&encryptedCopyGroups.value.every(group=>group.choices.some(c=>c.id===encryptedCopyDestinations.value[group.mode])));
+const encryptedPlanReady=computed(()=>!!encryptedPlan.value&&!encryptedPlan.value.cancelled&&!encryptedPlan.value.finished&&encryptedPlan.value.entries.filter(e=>!e.verified_at).every(e=>props.connections.some(c=>c.id===e.connection_id&&c.encryption_mode===e.mode)&&(e.mode==='none'||vaultKeys.has(e.source_connection_id)&&vaultKeys.has(e.connection_id)&&encryptedStorageCopySupported(e.size,props.max_upload_bytes))));
+function canEncryptedStorageCopy(file:FileEntry):boolean{
+    return !props.filters.trash&&file.status==='uploaded'&&!file.flagged&&!!file.encryption_header&&file.connection_id!==null&&vaultKeys.has(file.connection_id)&&encryptedStorageCopySupported(file.size,props.max_upload_bytes)&&(!file.metadata_protected||!!file.metadata_unlocked);
+}
+function closeEncryptedCopy():void{
+    encryptedCopyAbort?.abort();encryptedCopyAbort=undefined;encryptedCopySources.value=[];encryptedCopyDestinations.value={};encryptedCopyBusy.value=false;encryptedCopyStatus.value='';encryptedCopyError.value='';encryptedCopyHistory.value=false;encryptedPlans.value=[];encryptedPlan.value=null;pendingEncryptedPlan.value=null;mixedTree.value=null;mixedTreeId.value=null;mixedTreeName.value='';
+}
+const selectedEncryptedCopyFiles=computed(()=>{
+    const files=fileListing.value.data.filter(file=>selectedIds.value.includes(file.id));
+    return files.length>0&&files.length<=20&&files.length===selectedIds.value.length&&files.every(canEncryptedStorageCopy)?files:[];
+});
+function openEncryptedCopies(files:FileEntry[]):void{
+    if(!isUploadScopeActive()||files.length<1||files.length>20||new Set(files.map(f=>f.id)).size!==files.length||!files.every(canEncryptedStorageCopy))return;
+    closeEncryptedCopy();encryptedCopySources.value=[...files];encryptedCopyDestinations.value=Object.fromEntries(files.map(file=>[file.encryption_mode,null]));
+}
+function openEncryptedCopy(file:FileEntry):void{openEncryptedCopies([file]);}
+watch([sessionUserId,uploadScopeRevoked,()=>props.directory?.id,()=>props.filters.telegram_connection_id,()=>props.filters.trash,activeSavedView],closeEncryptedCopy,{flush:'sync'});
+async function withEncryptedPlanRequest(work:(send:(url:string,body?:object|FormData,signal?:AbortSignal,extraHeaders?:Record<string,string>)=>Promise<Response>,guard:()=>void,abort:AbortController,owner:number)=>Promise<void>):Promise<void>{
+    if(!isUploadScopeActive()||encryptedCopyBusy.value||!uploadScope)return;
+    const owner=sessionUserId.value,scope=uploadScope.account;
+    if(!owner)return;
+    const abort=new AbortController();encryptedCopyAbort=abort;downloadAborts.add(abort);encryptedCopyBusy.value=true;encryptedCopyError.value='';
+    const guard=()=>{
+        abort.signal.throwIfAborted();
+        if(encryptedCopyAbort!==abort||!isUploadScopeActive()||sessionUserId.value!==owner||browserAccountScope(owner)!==scope)throw Error('Storage copy scope changed');
+    };
+    const send=async(url:string,body?:object|FormData,signal=AbortSignal.any([abort.signal,AbortSignal.timeout(30000)]),extraHeaders:Record<string,string>={})=>{
+        guard();
+        const headers:Record<string,string>={Accept:'application/json',...offlineScopeHeaders(owner),...extraHeaders};
+        if(body!==undefined){
+            headers['X-XSRF-TOKEN']=decodeURIComponent(document.cookie.split('; ').find(v=>v.startsWith('XSRF-TOKEN='))?.slice(11)??'');
+            if(!(body instanceof FormData))headers['Content-Type']='application/json';
+        }
+        const response=await fetch(url,{method:body===undefined?'GET':'POST',headers,body:body===undefined?undefined:body instanceof FormData?body:JSON.stringify(body),cache:'no-store',redirect:'error',signal});
+        guard();if(!response.ok)throw Error('Plan request failed');return response;
+    };
+    try{await work(send,guard,abort,owner);}
+    catch{if(encryptedCopyAbort===abort&&!abort.signal.aborted&&!encryptedCopyError.value)encryptedCopyError.value=t('Encrypted migration paused. Refresh the saved plan before continuing; accepted uploads are not repeated.');}
+    finally{downloadAborts.delete(abort);if(encryptedCopyAbort===abort){encryptedCopyAbort=undefined;encryptedCopyBusy.value=false;refetch();}}
+}
+async function openMixedTree():Promise<void>{
+    const id=props.directory?.id;
+    if(!id||props.filters.trash||activeSavedView.value||!isUploadScopeActive())return;
+    closeEncryptedCopy();mixedTreeId.value=id;
+    await withEncryptedPlanRequest(async(send,guard)=>{
+        const tree=await (await send(encryptedPlanRoutes.tree.url(id))).json() as MixedTreePreview;guard();
+        mixedTree.value=tree;mixedTreeName.value=('copy-'+tree.name).slice(0,128);
+        encryptedCopyDestinations.value=Object.fromEntries(tree.files.map(file=>[file.mode,null]));
+    });
+}
+async function openEncryptedPlanHistory():Promise<void>{
+    closeEncryptedCopy();encryptedCopyHistory.value=true;
+    await withEncryptedPlanRequest(async(send,guard)=>{
+        const body=await (await send(encryptedPlanRoutes.index.url())).json();guard();encryptedPlans.value=body.plans;
+    });
+}
+async function selectEncryptedPlan(batch:string):Promise<void>{
+    await withEncryptedPlanRequest(async(send,guard)=>{
+        const plan=await (await send(encryptedPlanRoutes.show.url(batch))).json() as EncryptedPlan;guard();encryptedPlan.value=plan;
+    });
+}
+async function cancelEncryptedPlan():Promise<void>{
+    const batch=encryptedPlan.value?.batch;
+    if(!batch||!window.confirm(t('Cancel remaining encrypted copies? Existing uploads and originals are preserved.')))return;
+    await withEncryptedPlanRequest(async(send,guard)=>{
+        await send(encryptedPlanRoutes.cancel.url(batch),{confirmed:true});
+        const plan=await (await send(encryptedPlanRoutes.show.url(batch))).json() as EncryptedPlan;guard();encryptedPlan.value=plan;
+    });
+}
+async function runEncryptedCopy():Promise<void>{
+    if(!encryptedPlan.value&&!pendingEncryptedPlan.value&&!encryptedCopyReady.value)return;
+    await withEncryptedPlanRequest(async(send,accountGuard,abort,owner)=>{
+        if(!encryptedPlan.value){
+            if(!pendingEncryptedPlan.value)pendingEncryptedPlan.value=mixedTree.value?{batch:crypto.randomUUID(),source_directory_id:mixedTreeId.value!,fingerprint:mixedTree.value.fingerprint,tree_name:mixedTreeName.value,destinations:{...encryptedCopyDestinations.value}}:{batch:crypto.randomUUID(),entries:encryptedCopySources.value.map(file=>({source_id:file.id,connection_id:encryptedCopyDestinations.value[file.encryption_mode]!}))};
+            const plan=await (await send(pendingEncryptedPlan.value.source_directory_id?encryptedPlanRoutes.storeTree.url():encryptedPlanRoutes.store.url(),pendingEncryptedPlan.value)).json() as EncryptedPlan;
+            accountGuard();encryptedPlan.value=plan;pendingEncryptedPlan.value=null;
+        }
+        const batch=encryptedPlan.value.batch;
+        // Always reload authoritative receipt state before any new upload.
+        let plan=await (await send(encryptedPlanRoutes.show.url(batch))).json() as EncryptedPlan;
+        accountGuard();encryptedPlan.value=plan;
+        if(plan.cancelled||plan.finished)return;
+        if(!encryptedPlanReady.value)throw Error('Unlock required vaults');
+        const entries=plan.entries;
+        const ids=new Set(entries.filter(e=>!e.verified_at&&e.mode!=='none').flatMap(e=>[e.source_connection_id,e.connection_id]));
+        const keys=new Map([...ids].map(id=>[id,vaultKeys.get(id)]));
+        const generations=new Map([...ids].map(id=>[id,vaultGenerations.get(id)??0]));
+        const guard=()=>{
+            accountGuard();
+            if([...ids].some(id=>!keys.get(id)||vaultKeys.get(id)!==keys.get(id)||(vaultGenerations.get(id)??0)!==generations.get(id)))throw Error('Vault changed');
+        };
+        await runEncryptedCopyBatch(entries,guard,async(entry,index,total)=>{
+            if(entry.verified_at)return;
+            const sourceId=entry.source_connection_id,destinationId=entry.connection_id;
+            const destination=props.connections.find(c=>c.id===destinationId&&c.encryption_mode===entry.mode);
+            const sourceKey=keys.get(sourceId),destinationKey=keys.get(destinationId);
+            if(!destination||(entry.mode!=='none'&&(!sourceKey||!destinationKey)))throw Error('Vault unavailable');
+            const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(600000)]);
+            const check=()=>{signal.throwIfAborted();guard();};
+            let prepared:Awaited<ReturnType<typeof prepareEncryptedStorageCopy>>|undefined;
+            let readback:StagedFile|undefined;
+            let resumedSource:StagedFile|undefined;
+            const prepare=async(ownership?:{scope:NonNullable<typeof uploadScope>;check:()=>void})=>{
+                    encryptedCopyStatus.value=(index+1)+'/'+total+' · '+t('Preparing encrypted source…');
+                    const fresh=await browserOriginal(entry.source_id,signal,owner);check();
+                    if(!fresh||fresh.connection_id!==sourceId||fresh.size!==entry.size||fresh.encryption_mode!==entry.mode)throw Error('Source changed');
+                    const url=await preparedDownloadUrl(entry.source_id,signal,false,owner);check();
+                    const response=await fetch(url,{headers:offlineScopeHeaders(owner),cache:'no-store',redirect:'error',signal});check();
+                    const maximum=Math.min(props.max_upload_bytes,destination.method==='bot'?20*1024**2:Infinity);
+                    prepared=await prepareEncryptedStorageCopy(fresh,response,sourceKey!,destinationKey!,{userId:owner,connectionId:destinationId},check,signal,maximum,ownership);
+                    const again=await browserOriginal(entry.source_id,signal,owner);check();
+                    if(!again||again.connection_id!==fresh.connection_id||again.checksum!==fresh.checksum||again.encryption_header!==fresh.encryption_header||again.storage_name!==fresh.storage_name||JSON.stringify(again.protected_metadata)!==JSON.stringify(fresh.protected_metadata))throw Error('Source changed');
+                if(!prepared)throw Error('Missing prepared ciphertext');
+                return prepared;
+            };
+            try{
+                let targetId=entry.file_id,operationId=entry.operation_id,digest=entry.digest;
+                if(operationId===null&&entry.mode==='none'){
+                    encryptedCopyStatus.value=(index+1)+'/'+total+' · '+t('Copying plaintext file…');
+                    plan=await (await send(encryptedPlanRoutes.copy.url({batch,index}),{},signal)).json() as EncryptedPlan;check();encryptedPlan.value=plan;
+                    const accepted=plan.entries[index];targetId=accepted.file_id;operationId=accepted.operation_id;digest=accepted.digest;
+                }else if(operationId===null&&(entry.tus_id||(entry.tus_candidate&&useTusUpload(props.tus_upload_modes,destination,uploadScope,entry.size)))){
+                    if(!uploadScope)throw Error('Missing upload scope');
+                    const scope=uploadScope;
+                    const candidate=entry.tus_id??entry.tus_candidate!;
+                    const client=createTusIngress({scope,cookie:()=>document.cookie,check});
+                    const recovery=createTusRecovery(scope,check);
+                    await withTusReceiptLock(scope.account,candidate,signal,async()=>{
+                        // Re-read under the same cross-tab receipt lock before allocating anything.
+                        plan=await (await send(encryptedPlanRoutes.show.url(batch),undefined,signal)).json() as EncryptedPlan;check();encryptedPlan.value=plan;
+                        let current=plan.entries[index];
+                        if(plan.cancelled||plan.finished)throw Error('Migration closed');
+                        if(current.operation_id!==null)return;
+                        if(current.tus_id&&current.tus_id!==candidate)throw Error('Migration receipt changed');
+                        let source:Blob|undefined;
+                        if(!current.tus_id){
+                            if(!useTusUpload(props.tus_upload_modes,destination,scope,current.size))throw Error('TUS admission unavailable');
+                            // Reuse the exact saved ciphertext even if the
+                            // previous registration response was lost. Never
+                            // replace it on the basis of one waiting snapshot.
+                            const old=(await recovery.list()).find(row=>row.id===candidate);
+                            let draft:TusReceipt,name:string,mime:string|null,metadata:MetadataEnvelope|null;
+                            if(old){
+                                source=await recovery.source(old,signal);check();
+                                if(!source){
+                                    encryptedCopyError.value=t('Exact migration ciphertext is missing. Restore it through Transfer Manager or cancel this plan.');
+                                    throw Error('Exact draft unavailable');
+                                }
+                                draft=old;
+                                const fresh=await browserOriginal(entry.source_id,signal,owner);check();
+                                if(!fresh||fresh.connection_id!==sourceId||fresh.encryption_mode!==entry.mode||fresh.size!==entry.size)throw Error('Source changed');
+                                name=fresh.name;mime=fresh.mime_type||'application/octet-stream';metadata=null;
+                                if(fresh.metadata_protected){
+                                    if(!fresh.protected_metadata)throw Error('Missing metadata');
+                                    const details=await decryptMetadata(fresh.protected_metadata,sourceKey!,{userId:owner,connectionId:sourceId},fresh.storage_name);check();
+                                    name=crypto.randomUUID();mime=null;
+                                    metadata=await encryptMetadata(details,destinationKey!,{userId:owner,connectionId:destinationId},name);check();
+                                }
+                            }else{
+                                const stagedCopy=await prepare({scope,check});
+                                draft={id:candidate,length:current.size,sha256:stagedCopy.digest,encrypted:true,scope:{...scope},expiresAt:new Date(Date.now()+168*3600000).toISOString()};
+                                // Commit recoverable ciphertext BEFORE registration or PATCH.
+                                source=await recovery.save(draft,stagedCopy.staged.file,signal);
+                                if(!source)throw Error('Ciphertext recovery storage unavailable');
+                                name=stagedCopy.name;mime=stagedCopy.mime;metadata=stagedCopy.metadata;
+                            }
+                            check();
+                            const header=await tusCiphertextHeader(source,destinationId);
+                            const registration={length:draft.length,connection_id:destinationId,directory_id:current.directory_id,filename:name,
+                                encryption_header:btoa(String.fromCharCode(...header)),expected_sha256:draft.sha256,protected_metadata:metadata,plaintext_mime:mime};
+                            // If the registration response is lost, the immutable plan and draft remain recoverable.
+                            try{
+                                await send(encryptedPlanRoutes.registerTus.url({batch,index}),registration,signal,{'Tus-Resumable':'1.0.0'});
+                            }catch(error){
+                                // Resolve a committed competing registration by
+                                // its exact persisted identity, never resend bytes
+                                // unless the authoritative digest matches.
+                                check();
+                                const recovered=await (await send(encryptedPlanRoutes.show.url(batch),undefined,signal)).json() as EncryptedPlan;check();
+                                if(recovered.cancelled||recovered.entries[index].tus_id!==candidate||recovered.entries[index].digest!==draft.sha256)throw error;
+                            }
+                            plan=await (await send(encryptedPlanRoutes.show.url(batch),undefined,signal)).json() as EncryptedPlan;check();encryptedPlan.value=plan;
+                            current=plan.entries[index];
+                            if(plan.cancelled)throw Error('Migration cancelled');
+                            if(current.tus_id!==candidate||current.digest!==draft.sha256)throw Error('TUS reservation mismatch');
+                        }
+                        if(current.tus_id!==candidate||!current.digest)throw Error('Missing TUS receipt');
+                        const receipt:TusReceipt={id:candidate,length:current.size,sha256:current.digest,encrypted:true,scope:{...scope},...(current.tus_expires_at?{expiresAt:current.tus_expires_at}:{})};
+                        const offset=await client.head(receipt,signal);check();
+                        if(offset<receipt.length){
+                            source??=await recovery.source(receipt,signal);
+                            if(!source){
+                                encryptedCopyError.value=t('Exact migration ciphertext is missing. Restore it through Transfer Manager or cancel this plan.');
+                                throw Error('Exact ciphertext unavailable');
+                            }
+                            await client.resume(receipt,source,signal,received=>{
+                                encryptedCopyStatus.value=(index+1)+'/'+total+' · '+t('Uploading independently encrypted copy…')+' '+Math.floor(received/receipt.length*100)+'%';
+                            },()=>{});
+                        }
+                        check();
+                        await prepared?.staged.dispose();
+                        await recovery.remove(receipt);
+                    });
+                    // Never start multipart or a fresh TUS reservation after admission.
+                    encryptedCopyStatus.value=(index+1)+'/'+total+' · '+t('Browser upload complete; waiting for Telegram');
+                    for(;;){
+                        plan=await (await send(encryptedPlanRoutes.show.url(batch),undefined,signal)).json() as EncryptedPlan;check();encryptedPlan.value=plan;
+                        const current=plan.entries[index];
+                        if(plan.cancelled)throw Error('Migration cancelled');
+                        if(current.operation_id!==null){targetId=current.file_id;operationId=current.operation_id;digest=current.digest;break;}
+                        if(current.status==='missing'||['failed','needs_review'].includes(current.tus_state??''))throw Error('TUS publication needs review');
+                        await new Promise(resolve=>setTimeout(resolve,2000));check();
+                    }
+                }else if(operationId===null){
+                    if(entry.tus_candidate&&uploadScope){
+                        const old=(await createTusRecovery(uploadScope,check).list()).find(row=>row.id===entry.tus_candidate);
+                        if(old)throw Error('Unconfirmed TUS registration');
+                    }
+                    const stagedCopy=await prepare();
+                    const form=new FormData();
+                    form.append('file',stagedCopy.staged.file,stagedCopy.name);
+                    form.append('connection_id',String(destinationId));form.append('encrypted','1');
+                    form.append('ciphertext_digest',stagedCopy.digest);
+                    if(entry.directory_id!==null)form.append('directory_id',String(entry.directory_id));
+                    if(stagedCopy.metadata){for(const [key,value] of Object.entries(stagedCopy.metadata))form.append('protected_metadata['+key+']',String(value));}
+                    else if(stagedCopy.mime)form.append('plaintext_mime',stagedCopy.mime);
+                    check();encryptedCopyStatus.value=(index+1)+'/'+total+' · '+t('Uploading independently encrypted copy…');
+                    await send(encryptedPlanRoutes.upload.url({batch,index}),form,signal);
+                    // Use the persisted receipt, not the HTTP upload response.
+                    plan=await (await send(encryptedPlanRoutes.show.url(batch),undefined,signal)).json() as EncryptedPlan;check();encryptedPlan.value=plan;
+                    const accepted=plan.entries[index];targetId=accepted.file_id;operationId=accepted.operation_id;digest=accepted.digest;
+                    if(digest!==stagedCopy.digest)throw Error('Accepted receipt changed');
+                }
+                if(!targetId||!operationId||!digest||targetId===entry.source_id)throw Error('Invalid upload receipt');
+                encryptedCopyStatus.value=(index+1)+'/'+total+' · '+t('Verifying encrypted destination…');
+                for(;;){
+                    const body=await (await send(operationRoutes.index.url({query:{ids:[operationId]}}),undefined,signal)).json();check();
+                    const row=body.operations?.find((r:{operation_id:number})=>r.operation_id===operationId);
+                    if(!row||['failed','cancelled','needs_review'].includes(row.status))throw Error('Upload did not complete');
+                    if(row.status==='completed')break;
+                    await new Promise(resolve=>setTimeout(resolve,1500));check();
+                }
+                const target=await browserOriginal(targetId,signal,owner);check();
+                if(!target||target.connection_id!==destinationId||target.encryption_mode!==entry.mode||target.checksum!==digest||target.size!==entry.size)throw Error('Destination identity mismatch');
+                const targetUrl=await preparedDownloadUrl(targetId,signal,false,owner);check();
+                const verificationId=Number(new URL(targetUrl,window.location.origin).searchParams.get('operation_id'));
+                if(!Number.isSafeInteger(verificationId)||verificationId<1)throw Error('Invalid verification receipt');
+                if(entry.mode!=='none'){
+                    readback=await stageDownload(await fetch(targetUrl,{headers:offlineScopeHeaders(owner),cache:'no-store',redirect:'error',signal}),target.size,signal);check();
+                    if(await blobDigest(readback.file,check,signal)!==digest)throw Error('Destination ciphertext mismatch');
+                    if(!prepared){
+                        // No in-memory authenticated encryption receipt survived
+                        // the pause. Reauthenticate both vaults and compare.
+                        const source=await browserOriginal(entry.source_id,signal,owner);check();
+                        if(!source||source.connection_id!==sourceId||source.encryption_mode!==entry.mode||source.size!==entry.size)throw Error('Source changed');
+                        const sourceUrl=await preparedDownloadUrl(entry.source_id,signal,false,owner);check();
+                        resumedSource=await stageDownload(await fetch(sourceUrl,{headers:offlineScopeHeaders(owner),cache:'no-store',redirect:'error',signal}),source.size,signal);check();
+                        await compareResumedEncryptedCopy(source,resumedSource.file,sourceKey!,target,readback.file,destinationKey!,owner,check,signal);
+                    }
+
+                }
+                check();
+                const updated=await (await send(encryptedPlanRoutes.verify.url({batch,index}),{verification_id:verificationId},signal)).json() as EncryptedPlan;
+                check();encryptedPlan.value=updated;
+            }finally{await prepared?.staged.dispose();await readback?.dispose();await resumedSource?.dispose();}
+        },1000);
+        guard();encryptedCopyStatus.value=t('Migration verified. Originals preserved.');
+    });
+}
+function closeStorageCopies():void{storageCopiesOpen.value=false;storageCopyFiles.value=[];storageCopyTree.value=null;}
+watch([sessionUserId,uploadScopeRevoked,()=>props.directory?.id,()=>props.filters.telegram_connection_id,()=>props.filters.trash,activeSavedView],closeStorageCopies,{flush:'sync'});
+
+const editorFileId = ref<number | null>(null);
+const archiveFileId = ref<number | null>(null);
+const duplicateFileId = ref<number | null>(null);
+function onDuplicateCleanup(count: number): void {
+    if(count > 0) { previewOpen.value = false; toast.success(t('Selected duplicates moved to Trash.')); }
+    refetch();
+}
+watch([() => props.directory?.id, () => props.filters.telegram_connection_id, () => props.filters.trash, activeSavedView, uploadScopeRevoked], () => { archiveFileId.value = null; duplicateFileId.value = null; });
 watch(
     () => fileListing.value.data,
     (files) => {
@@ -2180,6 +3058,7 @@ function openDetails(file: FileEntry): void {
         toast.error('Unlock the connection before viewing protected metadata.');
         return;
     }
+    recordRecentFile(file);
     void preview(file);
 }
 
@@ -2394,6 +3273,7 @@ function restoreEntry(entry: { id: number }, kind: EntryKind): void {
 }
 
 function purgeEntry(entry: { id: number }, kind: EntryKind): void {
+    if (!window.confirm(t('Permanently delete this item? This cannot be undone.'))) return;
     const url =
         kind === 'file'
             ? filesRoutes.purge({ file: entry.id }).url
@@ -2428,6 +3308,68 @@ const previewFile = ref<FileEntry | null>(null);
 const previewUrl = ref('');
 const previewStream = shallowRef<ReadableStream<Uint8Array> | null>(null);
 const previewError = ref('');
+// Thumbnails are ephemeral and explicitly requested; no background Telegram
+// download or decrypted/protected image persistence is introduced.
+const thumbnails=shallowReactive(new Map<number,string>());
+const thumbnailAttempted=ref<number[]>([]);
+const thumbnailBusy=ref(false);
+let thumbnailRequest:AbortController|undefined;
+const thumbnailCandidates=computed(()=>props.filters.trash?[]:fileListing.value.data.filter(thumbnailEligible));
+const thumbnailPending=computed(()=>thumbnailCandidates.value.filter(file=>!thumbnailAttempted.value.includes(file.id)&&!thumbnails.has(file.id)));
+const imageGallery=computed(()=>props.filters.trash?[]:fileListing.value.data.filter(galleryEligible).map(file=>({id:file.id,name:file.name,thumbnail:thumbnails.get(file.id)})));
+const thumbnailContext=computed(()=>JSON.stringify([sessionUserId.value,props.directory?.id,props.filters,fileListing.value.current_page,thumbnailCandidates.value.map(file=>[file.id,file.size,file.updated_at,file.connection_id])]));
+function clearThumbnails():void{
+    thumbnailRequest?.abort();thumbnailRequest=undefined;thumbnailBusy.value=false;
+    for(const url of thumbnails.values())URL.revokeObjectURL(url);
+    thumbnails.clear();thumbnailAttempted.value=[];
+}
+watch(thumbnailContext,clearThumbnails,{flush:'sync'});
+watch(uploadScopeRevoked,revoked=>{if(revoked)clearThumbnails();},{flush:'sync'});
+watch(sessionUserId,clearThumbnails,{flush:'sync'});
+onBeforeUnmount(clearThumbnails);
+async function loadThumbnails():Promise<void>{
+    if(thumbnailBusy.value || !thumbnailPending.value.length)return;
+    const controller=new AbortController();thumbnailRequest=controller;thumbnailBusy.value=true;
+    const account=sessionUserId.value,epoch=browserLogoutEpoch(account),context=thumbnailContext.value;
+    const valid=()=>thumbnailRequest===controller&&!controller.signal.aborted&&sessionUserId.value===account&&browserLogoutEpoch(account)===epoch&&thumbnailContext.value===context;
+    try{
+        requireOfflineWrite(account);
+        if(!offlineScopeHeaders(account)['X-Roxifile-Offline-Scope'])throw new Error('Account scope unavailable');
+        for(const file of thumbnailPending.value.slice(0,THUMBNAIL_BATCH)){
+            if(!valid())break;
+            thumbnailAttempted.value.push(file.id);
+            try{
+                const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(60000)]);
+                const saved=await resolveBrowserCopy(account,file.id,undefined,copy=>copy.size===file.size&&copy.encryption_header===null&&copy.encryption_mode==='none'&&copy.connection_id===file.connection_id).catch(()=>null);
+                if(!valid())break;
+                let bytes:Uint8Array<ArrayBuffer>;
+                if(saved && saved.file.size===file.size)bytes=new Uint8Array(await saved.file.arrayBuffer());
+                else {
+                    const snapshot=await browserOriginal(file.id,signal,account);
+                    if(!snapshot||snapshot.size!==file.size||snapshot.mime_type!==file.mime_type||snapshot.connection_id!==file.connection_id||snapshot.encryption_mode!=='none'||snapshot.encryption_header||snapshot.metadata_protected||!snapshot.checksum||!/^[a-f0-9]{64}$/.test(snapshot.checksum))throw new Error('Thumbnail source unavailable');
+                    const url=await preparedDownloadUrl(file.id,signal,false,account);
+                    if(!valid())break;
+                    const response=await fetch(url,{headers:offlineScopeHeaders(account),cache:'no-store',redirect:'error',signal});
+                    bytes=await readPreviewBytes(response,THUMBNAIL_SOURCE_BYTES,signal,file.size);
+                    const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
+                    if(hash!==snapshot.checksum)throw new Error('Thumbnail source changed');
+                }
+                if(!valid())break;
+                const blob=await makeThumbnail(bytes,file.mime_type,signal);
+                if(!valid())break;
+                thumbnails.set(file.id,URL.createObjectURL(blob));
+            }catch{/* A failed candidate stays an ordinary icon. */}
+        }
+    }catch{if(valid())toast.error(t('Image thumbnails could not be loaded.'));}
+    finally{if(thumbnailRequest===controller){thumbnailRequest=undefined;thumbnailBusy.value=false;}}
+}
+function navigateGallery(id:number):void{
+    if(!previewOpen.value||!previewFile.value||!galleryEligible(previewFile.value))return;
+    if(!imageGallery.value.some(row=>row.id===previewFile.value?.id))return;
+    const file=fileListing.value.data.find(row=>row.id===id&&galleryEligible(row));
+    if(file)openDetails(file);
+}
+
 let previewGeneration = 0;
 let previewAbort: AbortController | undefined;
 let previewCiphertext: StagedFile | undefined;
@@ -2462,7 +3404,9 @@ onMounted(() => {
             if (uploadEpoch !== null && (currentLogoutEpoch !== uploadEpoch || browserAccount() !== vaultUserId)) stopScopedUploads();
             logoutEpoch = currentLogoutEpoch;
             previewOpen.value = false;
+            clearThumbnails();
             bulkOfflineRequest.value?.abort();
+            zipRequest.value?.abort();
             for (const request of browserSaves.values()) request.abort();
             for (const id of vaultKeys.keys()) lockVault(id);
         }
@@ -2479,7 +3423,11 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
     unsubscribeBrowserAccount?.();
+    previewGeneration++;
+    clearPreviewResources();
     bulkOfflineRequest.value?.abort();
+    zipRequest.value?.abort();
+    for (const release of exportedDownloads) release();
     for (const request of browserSaves.values()) request.abort();
 });
 watch(
@@ -2565,8 +3513,7 @@ async function preview(file: FileEntry): Promise<void> {
             return;
         }
     } else if (
-        !types.includes(file.mime_type) ||
-        (file.mime_type === 'text/plain' && file.size > 1024 * 1024)
+        ((!types.includes(file.mime_type) || file.mime_type === 'text/plain') && !textPreviewable(file))
     ) {
         previewError.value =
             'Preview is unavailable for this format or size. Use Download.';
@@ -3058,9 +4005,37 @@ function fileTypeIcon(file?: { file_type?: string } | null) {
     }
 }
 
-function onDrop(event: DragEvent): void {
+async function onDrop(event: DragEvent): Promise<void> {
     dragging.value = false;
-    enqueueUploads(event.dataTransfer?.files ?? null);
+    if (!folderImportAllowed() || folderImportBusy.value) return;
+    const transfer = event.dataTransfer;
+    const items = Array.from(transfer?.items ?? []).filter(item => item.kind === 'file');
+    const entries = items.map(item => item.webkitGetAsEntry?.() ?? null);
+    if (!entries.some(entry => entry?.isDirectory)) {
+        enqueueUploads(transfer?.files ?? null);
+        return;
+    }
+    if (entries.some(entry => entry === null)) {
+        toast.error(t('Could not import folders'));
+        return;
+    }
+    const parentId = props.directory?.id ?? null;
+    const selectedChat = props.filters.telegram_connection_id;
+    const request = new AbortController();
+    folderImportRequest.value = request;
+    folderImportBusy.value = true;
+    let plan: FolderImportPlan | undefined;
+    try {
+        plan = await folderPlanFromEntries(entries as FileSystemEntry[], request.signal);
+    } catch {
+        if (!request.signal.aborted) toast.error(t('Invalid or oversized folder structure.'));
+    } finally {
+        if (folderImportRequest.value === request) {
+            folderImportRequest.value = undefined;
+            folderImportBusy.value = false;
+        }
+    }
+    if (plan && !request.signal.aborted && selectedChat === props.filters.telegram_connection_id) requestFolderImport(plan, parentId);
 }
 watch(
     () => props.selected_file?.id,
@@ -3082,6 +4057,56 @@ const { t } = useLocalization();
     >
         <Head title="File Manager" />
         <FileShareDialog v-model:open="shareOpen" :target="shareTarget" />
+        <FileTextEditor :file-id="editorFileId" @close="editorFileId = null" @saved="refetch" />
+        <FileArchivePreview :file-id="archiveFileId" :enqueue="enqueueArchivePlan" @close="archiveFileId = null" />
+        <Dialog :open="encryptedCopySource!==null||encryptedCopyHistory||mixedTreeId!==null" @update:open="value=>{if(!value)closeEncryptedCopy();}">
+            <DialogContent class="sm:max-w-md">
+                <DialogTitle>{{ t(mixedTreeId!==null?'Copy mixed folder tree':'Copy encrypted files') }}</DialogTitle>
+                <DialogDescription>{{ t('Unlock both vaults. Contents are re-encrypted on this device; the original is preserved. Large files require browser private storage and must fit the destination upload limit.') }}</DialogDescription>
+                <div v-if="encryptedCopyHistory&&!encryptedPlan" class="max-h-64 space-y-2 overflow-auto">
+                    <p v-if="!encryptedPlans.length&&!encryptedCopyBusy" class="text-sm">{{ t('No encrypted migration plans') }}</p>
+                    <div v-for="plan in encryptedPlans" :key="plan.batch" class="flex flex-wrap items-center justify-between gap-2 rounded border p-2 text-sm">
+                        <span>{{ plan.verified }}/{{ plan.total }} {{ t('Verified') }} · {{ t(plan.cancelled?'Cancelled':plan.finished?'Verified':'Pending') }}</span>
+                        <Button size="sm" variant="outline" :disabled="encryptedCopyBusy" @click="selectEncryptedPlan(plan.batch)">{{ t('Open migration') }}</Button>
+                    </div>
+                </div>
+                <template v-if="!encryptedPlan&&!encryptedCopyHistory">
+                    <div v-if="mixedTree" class="space-y-2">
+                        <p class="text-sm">{{ mixedTree.files.length }} {{ t('Files') }} · {{ mixedTree.folders }} {{ t('Folders') }}</p>
+                        <label class="block text-sm">{{ t('Destination folder name') }}<input v-model="mixedTreeName" maxlength="128" :disabled="encryptedCopyBusy||!!pendingEncryptedPlan" class="mt-1 w-full rounded border bg-background p-2"/></label>
+                        <p class="text-xs text-muted-foreground">{{ t('A new root folder is created from this snapshot. Ordinary files use server-side copy; protected files are re-encrypted on this device. Originals are preserved.') }}</p>
+                    </div>
+
+                    <div v-for="group in encryptedCopyGroups" :key="group.mode" class="space-y-1">
+                        <label class="block text-sm">{{ t('Destination Storage Chat') }} · {{ group.mode==='none'?t('Unencrypted'):group.mode==='contents'?t('Contents encryption'):t('Contents and metadata encryption') }} ({{ group.files.length }})
+                            <select v-model="encryptedCopyDestinations[group.mode]" :disabled="encryptedCopyBusy||!!pendingEncryptedPlan" class="mt-1 w-full rounded border bg-background p-2"><option :value="null">{{ t('Choose a storage chat') }}</option><option v-for="c in group.choices" :key="c.id" :value="c.id">{{ c.name }}</option></select>
+                        </label>
+                        <p v-if="!group.choices.length" class="text-xs text-muted-foreground">{{ t('Unlock another vault with the same encryption mode first.') }}</p>
+                    </div>
+                </template>
+                <p v-if="encryptedCopyStatus" role="status" class="text-sm">{{ encryptedCopyStatus }}</p>
+                <p v-if="encryptedCopyError" role="alert" class="text-sm text-destructive">{{ encryptedCopyError }}</p>
+                <template v-if="encryptedPlan">
+                    <p class="text-sm">{{ encryptedPlan.entries.filter(e=>e.verified_at).length }}/{{ encryptedPlan.entries.length }} {{ t('Verified') }}</p>
+                    <p class="text-xs break-all">{{ t('Migration plan ID') }}: <code dir="ltr">{{ encryptedPlan.batch }}</code></p>
+                    <div class="max-h-48 space-y-1 overflow-auto text-xs">
+                        <p v-for="row in encryptedPlan.entries" :key="row.source_id">{{ t('Source File ID') }}: {{ row.source_id }} → {{ row.file_id??'—' }} · {{ row.verified_at?t('Verified'):row.status }}</p>
+                    </div>
+                    <p v-if="!encryptedPlanReady&&!encryptedPlan.cancelled&&!encryptedPlan.finished" class="text-xs text-muted-foreground">{{ t('Unlock the required source and destination vaults, then reopen this migration.') }}</p>
+                </template>
+                <p class="text-xs text-muted-foreground">{{ t('Files are processed sequentially. If a copy fails, remaining files are not submitted. Closing this dialog stops further submissions; accepted uploads may finish independently.') }}</p>
+                <DialogFooter class="flex-wrap">
+                    <Button variant="outline" @click="closeEncryptedCopy">{{ t('Close') }}</Button>
+                    <Button v-if="encryptedPlan&&!encryptedPlan.cancelled&&!encryptedPlan.finished" variant="outline" :disabled="encryptedCopyBusy" @click="cancelEncryptedPlan">{{ t('Cancel remaining entries') }}</Button>
+                    <Button v-if="encryptedPlan&&!encryptedPlan.cancelled&&!encryptedPlan.finished" :disabled="encryptedCopyBusy||!encryptedPlanReady" @click="runEncryptedCopy">{{ t('Resume migration') }}</Button>
+                    <Button v-if="!encryptedPlan&&!encryptedCopyHistory" :disabled="encryptedCopyBusy||(!encryptedCopyReady&&!pendingEncryptedPlan)" @click="runEncryptedCopy">{{ t(mixedTreeId!==null?'Copy mixed folder tree':'Copy encrypted files') }}</Button>
+                    <Button v-if="encryptedCopyHistory&&!encryptedPlan" variant="outline" :disabled="encryptedCopyBusy" @click="openEncryptedPlanHistory">{{ t('Refresh') }}</Button>
+                </DialogFooter>
+            </DialogContent>
+        </Dialog>
+        <StorageCopies :open="storageCopiesOpen" :files="storageCopyFiles" :source-directory-id="storageCopyTree" :directory-id="props.directory?.id??null" @close="closeStorageCopies" @changed="refetch"/>
+        <DuplicateCleanup :file-id="duplicateFileId" @close="duplicateFileId = null" @changed="onDuplicateCleanup" />
+        <AddToCollection :file-ids="collectionFileIds" :collections="organization.collections" :busy="organizationBusy" :submit="organize" @close="collectionFileIds = []" />
         <header
             class="bg-card -mx-4 -mt-4 flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3 md:-mx-6 md:px-6"
             data-test="file-manager-header"
@@ -3091,7 +4116,7 @@ const { t } = useLocalization();
                 <span class="font-medium">{{ t('File Manager') }}</span>
             </div>
             <div
-                class="flex shrink-0 items-center gap-2"
+                class="flex max-w-full flex-wrap items-center gap-2"
                 aria-label="Header actions"
             >
                 <LanguageSelector />
@@ -3115,8 +4140,24 @@ const { t } = useLocalization();
                     <Upload class="size-4" />
                     Upload
                 </Button>
+                <Button variant="outline" size="sm" :disabled="!uploadScopeReady||uploadScopeRevoked" @click="openStorageCopies()">{{ t('Storage copies') }}</Button>
+                <Button variant="outline" size="sm" :disabled="!uploadScopeReady||uploadScopeRevoked" @click="openEncryptedPlanHistory">{{ t('Encrypted migrations') }}</Button>
+                <Button v-if="props.directory&&!filters.trash&&!activeSavedView" variant="outline" size="sm" :disabled="!uploadScopeReady||uploadScopeRevoked" @click="openStorageCopyTree">{{ t('Copy current folder tree') }}</Button>
+                <Button v-if="props.directory&&!filters.trash&&!activeSavedView" variant="outline" size="sm" :disabled="!uploadScopeReady||uploadScopeRevoked" @click="openMixedTree">{{ t('Copy mixed folder tree') }}</Button>
+                <Button variant="outline" size="sm" data-test="placement-upload-button"
+                    :disabled="!!activeSavedView || filters.trash || folderImportBusy || !uploadScopeReady || uploadScopeRevoked"
+                    @click="placementInput?.click()"><SlidersHorizontal class="size-4"/>{{ t('Upload with placement rules') }}</Button>
+                <input ref="placementInput" type="file" multiple class="hidden" @change="pickPlacement"/>
+                <Button variant="outline" size="sm" data-test="upload-folder-button"
+                    :disabled="!!activeSavedView || filters.trash || folderImportBusy"
+                    @click="folderInput?.click()">
+                    <FolderInput class="size-4" />
+                    {{ folderImportBusy ? t('Importing folders…') : t('Upload folder') }}
+                </Button>
+                <input ref="folderInput" type="file" webkitdirectory multiple class="hidden" @change="onFolderPicked" />
                 <input
                     ref="fileInput"
+                    data-test="regular-upload-input"
                     type="file"
                     multiple
                     class="hidden"
@@ -3162,7 +4203,9 @@ const { t } = useLocalization();
                 <Link :href="telegramConnections()">Connect Chat</Link>
             </Button>
         </div>
-        <Dialog v-model:open="uploadDestinationOpen">
+        <StoragePlacementPreview :files="placementFiles" :directory-id="placementDirectory" :unlocked="Array.from(vaultKeys.keys())"
+            :max-upload-bytes="props.max_upload_bytes" :connected-ids="props.connections.map(c=>c.id)" @close="closePlacement" @confirm="enqueuePlacement"/>
+        <Dialog :open="uploadDestinationOpen" @update:open="(open) => { uploadDestinationOpen = open; if (!open) { pendingFolderImport = null; pendingUploadFiles = []; } }">
             <DialogContent data-test="upload-destination-dialog">
                 <DialogHeader>
                     <DialogTitle>{{ t('Choose a storage chat') }}</DialogTitle>
@@ -3190,7 +4233,7 @@ const { t } = useLocalization();
                 <DialogFooter>
                     <Button
                         variant="outline"
-                        @click="uploadDestinationOpen = false"
+                        @click="uploadDestinationOpen = false; pendingFolderImport = null; pendingUploadFiles = []"
                         >{{ t('Cancel') }}</Button
                     >
                     <Button
@@ -3198,7 +4241,7 @@ const { t } = useLocalization();
                         @click="confirmUploadDestination"
                     >
                         {{
-                            pendingUploadFiles.length
+                            pendingFolderImport || pendingUploadFiles.length
                                 ? t('Upload files')
                                 : t('Choose files')
                         }}
@@ -3271,12 +4314,16 @@ const { t } = useLocalization();
             <div
                 class="flex items-center rounded-md border"
                 data-test="view-toggle"
+                role="group"
+                :aria-label="t('View settings')"
             >
                 <Button
                     :variant="view === 'list' ? 'secondary' : 'ghost'"
                     size="icon"
-                    class="size-8 rounded-r-none border-0"
-                    aria-label="List view"
+                    class="size-8 rounded-e-none border-0"
+                    :aria-label="t('List view')"
+                    :title="t('List view')"
+                    :aria-pressed="view === 'list'"
                     @click="setView('list')"
                 >
                     <List class="size-4" />
@@ -3284,14 +4331,35 @@ const { t } = useLocalization();
                 <Button
                     :variant="view === 'grid' ? 'secondary' : 'ghost'"
                     size="icon"
-                    class="size-8 rounded-l-none border-0"
-                    aria-label="Grid view"
+                    class="size-8 rounded-none border-0"
+                    :aria-label="t('Grid view')"
+                    :title="t('Grid view')"
+                    :aria-pressed="view === 'grid'"
                     @click="setView('grid')"
                 >
                     <LayoutGrid class="size-4" />
                 </Button>
+                <div class="bg-border h-5 w-px" aria-hidden="true" />
+                <Button
+                    :variant="viewPreferences.density === 'compact' ? 'secondary' : 'ghost'"
+                    size="icon"
+                    class="size-8 rounded-s-none border-0"
+                    data-test="compact-view-toggle"
+                    :aria-label="t('Compact view')"
+                    :title="t('Compact view')"
+                    :aria-pressed="viewPreferences.density === 'compact'"
+                    @click="setDensity(viewPreferences.density !== 'compact')"
+                >
+                    <ListCollapse class="size-4" />
+                </Button>
             </div>
 
+            <Button v-if="thumbnailCandidates.length" size="icon" variant="outline" class="size-8"
+                :aria-label="t('Load image thumbnails')" :title="t('Load image thumbnails')" data-test="load-thumbnails"
+                :disabled="thumbnailBusy || !thumbnailPending.length" @click="loadThumbnails">
+                <FileImage class="size-4"/>
+            </Button>
+            <Button v-if="thumbnailBusy" size="icon" variant="ghost" class="size-8" :aria-label="t('Cancel')" @click="clearThumbnails"><X class="size-4"/></Button>
             <Sheet v-model:open="filtersOpen">
                 <SheetTrigger as-child>
                     <Button
@@ -3550,6 +4618,13 @@ const { t } = useLocalization();
                                 v-model="draftCreatedBefore"
                                 type="date"
                         /></label>
+                        <div v-if="!filters.trash && !activeSavedView && !availableConnections.some(item => item.id === Number(draftChatFilter) && item.encryption_mode !== 'none')" class="space-y-1">
+                            <label class="flex items-center gap-2 text-sm">
+                                <input v-model="draftDuplicatesOnly" type="checkbox" data-test="duplicates-only-filter" />
+                                {{ t('Duplicate files only') }}
+                            </label>
+                            <p class="text-muted-foreground text-xs">{{ t('Matches stored SHA-256 and size across your unencrypted library. No files are deleted.') }}</p>
+                        </div>
                         <label class="flex items-center gap-2 text-sm"
                             ><input
                                 v-model="draftSearchEverywhere"
@@ -3574,6 +4649,31 @@ const { t } = useLocalization();
                     </form>
                 </SheetContent>
             </Sheet>
+            <Button variant="outline" size="icon" class="size-8" data-test="file-view-settings" :aria-label="t('View settings')" :title="t('View settings')" @click="viewSettingsOpen = true">
+                <SlidersHorizontal class="size-4" />
+            </Button>
+            <Dialog v-model:open="viewSettingsOpen">
+                <DialogContent class="max-h-[90dvh] overflow-y-auto sm:max-w-md">
+                    <DialogHeader><DialogTitle>{{ t('View settings') }}</DialogTitle><DialogDescription>{{ t('Display preferences are saved for this account in this browser.') }}</DialogDescription></DialogHeader>
+                    <div class="space-y-2 rounded-md border p-3">
+                        <p class="text-sm font-medium">{{ t('List columns') }}</p>
+                        <label v-for="column in optionalColumns" :key="column" class="flex items-center gap-2 text-sm">
+                            <input type="checkbox" :checked="showColumn(column)" @change="setColumn(column,($event.target as HTMLInputElement).checked)" />{{ t(columnLabels[column]) }}
+                        </label>
+                    </div>
+                    <div class="space-y-1 text-xs text-muted-foreground">
+                        <p class="font-medium text-foreground">{{ t('Keyboard shortcuts') }}</p>
+                        <p>↑ ↓ / ← → · {{ t('Navigate entries') }}</p>
+                        <p>Home / End · {{ t('First or last entry') }}</p>
+                        <p>Enter · {{ t('Open entry') }} · Space · {{ t('Toggle selection') }}</p>
+                        <p>Shift + ↑ / ↓ · {{ t('Select range') }}</p>
+                        <p>Ctrl / Cmd + A · {{ t('Select all files on this page') }}</p>
+                        <p>F2 · {{ t('Rename') }} · Shift + F10 · {{ t('File actions') }}</p>
+                        <p>Delete · {{ t('Move to trash') }} · Esc · {{ t('Clear selection') }}</p>
+                    </div>
+                    <DialogFooter><Button variant="outline" @click="resetViewPreferences">{{ t('Reset view settings') }}</Button><Button @click="viewSettingsOpen = false">{{ t('Close') }}</Button></DialogFooter>
+                </DialogContent>
+            </Dialog>
             <SavedFileViews
                 :views="saved_views ?? []"
                 :active="activeSavedView"
@@ -3787,6 +4887,7 @@ const { t } = useLocalization();
                 <div
                     v-if="!filters.trash && selectedIds.length"
                     class="ms-auto flex shrink-0 items-center gap-1"
+                    :class="'max-w-full flex-wrap justify-end'"
                     data-test="breadcrumb-bulk-actions"
                     role="group"
                     :aria-label="t('Selected file actions')"
@@ -3835,6 +4936,28 @@ const { t } = useLocalization();
                     >
                         <Tags class="size-4" />
                     </Button>
+                    <Button type="button" variant="ghost" size="icon" class="size-8"
+                        :title="t('Download selected files as ZIP (up to 32 MiB, unencrypted files)')"
+                        :aria-label="t('Download selected files as ZIP (up to 32 MiB, unencrypted files)')"
+                        :disabled="!!zipRequest || !zipSelection.length" data-test="bulk-download-zip" @click="downloadSelectedZip">
+                        <FileArchive class="size-4" />
+                    </Button>
+                    <Button type="button" variant="ghost" size="icon" class="size-8"
+                        :title="allSelectedStarred?t('Remove from favorites'):t('Add to favorites')" :aria-label="allSelectedStarred?t('Remove from favorites'):t('Add to favorites')"
+                        :disabled="!canOrganizeSelected||organizationBusy" data-test="bulk-favorite-files" @click="toggleSelectedFavorites"><Star class="size-4" :class="allSelectedStarred?'fill-current':''"/></Button>
+                    <Button type="button" variant="ghost" size="icon" class="size-8"
+                        :title="t('Add to collection')" :aria-label="t('Add to collection')" :disabled="!canOrganizeSelected||organizationBusy" data-test="bulk-add-collection" @click="openSelectedCollection"><FolderPlus class="size-4"/></Button>
+                    <Button type="button" variant="ghost" size="icon" class="size-8" :disabled="(!selectedStorageCopyFiles.length&&!selectedEncryptedCopyFiles.length)||!uploadScopeReady" :title="t('Copy to another Storage Chat')" :aria-label="t('Copy to another Storage Chat')" @click="selectedEncryptedCopyFiles.length?openEncryptedCopies(selectedEncryptedCopyFiles):openStorageCopies(selectedStorageCopyFiles)"><FolderInput class="size-4"/></Button>
+                    <Button type="button" variant="ghost" size="icon" class="size-8"
+                        :title="t('Move selected files')" :aria-label="t('Move selected files')"
+                        :disabled="selectedIds.length > 100" data-test="bulk-move-files" @click="openBulkMove">
+                        <FolderInput class="size-4" />
+                    </Button>
+                    <Button type="button" variant="ghost" size="icon" class="size-8"
+                        :title="t('Rename selected files')" :aria-label="t('Rename selected files')"
+                        :disabled="!canBulkRename" data-test="bulk-rename-files" @click="openBulkRename">
+                        <Pencil class="size-4" />
+                    </Button>
                     <Button
                         type="button"
                         variant="ghost"
@@ -3842,7 +4965,7 @@ const { t } = useLocalization();
                         class="text-destructive hover:text-destructive size-8"
                         :title="t('Move to trash')"
                         :aria-label="t('Move to trash')"
-                        :disabled="bulkDeleteForm.processing"
+                        :disabled="bulkDeleteForm.processing || selectedIds.length > 100"
                         data-test="bulk-move-to-trash"
                         @click="deleteSelectedFiles"
                     >
@@ -3862,6 +4985,11 @@ const { t } = useLocalization();
                     </Button>
                 </div>
             </nav>
+            <div v-if="zipRequest" class="flex flex-wrap items-center gap-3 px-4 py-2 text-sm" role="status">
+                <span>{{ t('Preparing ZIP…') }} {{ zipProgress.done }} / {{ zipProgress.total }}</span>
+                <progress :value="zipProgress.done" :max="zipProgress.total" />
+                <Button size="sm" variant="outline" @click="zipRequest?.abort()">{{ t('Cancel') }}</Button>
+            </div>
             <div
                 v-if="bulkOfflineRequest"
                 class="flex flex-wrap items-center gap-3 text-sm"
@@ -4054,13 +5182,17 @@ const { t } = useLocalization();
                     </form>
                 </DialogContent>
             </Dialog>
-            <div class="p-3">
+            <div ref="listingRegion" class="min-w-0 p-2 sm:p-3" @keydown="onListingKeydown">
                 <!-- Sortable columns remain accessible in grid view without a sort select. -->
                 <div
                     v-if="view === 'grid'"
                     class="mb-3 flex flex-wrap items-center gap-2"
                     data-test="grid-sort-columns"
                 >
+                    <label v-if="!filters.trash" class="flex items-center gap-2 pe-2 text-xs">
+                        <input type="checkbox" :checked="allPageFilesSelected" :indeterminate="somePageFilesSelected && !allPageFilesSelected" :disabled="!selectablePageIds.length" @change="togglePageSelection(($event.target as HTMLInputElement).checked)" />
+                        {{ t('Select all files on this page') }}
+                    </label>
                     <span class="text-muted-foreground text-xs">Sort by:</span>
                     <div
                         role="group"
@@ -4101,7 +5233,7 @@ const { t } = useLocalization();
                     </div>
                 </div>
                 <!-- Listing (list view) -->
-                <Table v-if="view === 'list'">
+                <Table v-if="view === 'list'" :class="viewPreferences.density === 'compact' ? '[&_td]:py-1 [&_th]:h-8' : ''">
                     <TableHeader>
                         <TableRow>
                             <TableHead class="w-8" />
@@ -4166,11 +5298,11 @@ const { t } = useLocalization();
                                     </button>
                                 </div>
                             </TableHead>
-                            <TableHead data-test="file-chat-column">{{
+                            <TableHead v-if="showColumn('chat')" class="hidden sm:table-cell" data-test="file-chat-column">{{
                                 t('Chat')
                             }}</TableHead>
                             <TableHead
-                                class="hidden lg:table-cell"
+                                v-if="showColumn('file_type')" class="hidden lg:table-cell"
                                 :aria-sort="
                                     columnSortDirection('file_type') === 'asc'
                                         ? 'ascending'
@@ -4208,7 +5340,7 @@ const { t } = useLocalization();
                                 </button>
                             </TableHead>
                             <TableHead
-                                class="hidden sm:table-cell"
+                                v-if="showColumn('size')" class="hidden sm:table-cell"
                                 :aria-sort="
                                     columnSortDirection('size') === 'asc'
                                         ? 'ascending'
@@ -4245,7 +5377,7 @@ const { t } = useLocalization();
                                 </button>
                             </TableHead>
                             <TableHead
-                                class="hidden xl:table-cell"
+                                v-if="showColumn('created_at')" class="hidden xl:table-cell"
                                 :aria-sort="
                                     columnSortDirection('created_at') === 'asc'
                                         ? 'ascending'
@@ -4285,7 +5417,7 @@ const { t } = useLocalization();
                                 </button>
                             </TableHead>
                             <TableHead
-                                class="hidden md:table-cell"
+                                v-if="showColumn('updated_at')" class="hidden md:table-cell"
                                 :aria-sort="
                                     columnSortDirection('updated_at') === 'asc'
                                         ? 'ascending'
@@ -4355,17 +5487,17 @@ const { t } = useLocalization();
                                     <span class="font-medium">..</span>
                                 </button>
                             </TableCell>
-                            <TableCell>—</TableCell>
-                            <TableCell class="hidden lg:table-cell"
+                            <TableCell v-if="showColumn('chat')" class="hidden sm:table-cell">—</TableCell>
+                            <TableCell v-if="showColumn('file_type')" class="hidden lg:table-cell"
                                 >—</TableCell
                             >
-                            <TableCell class="hidden sm:table-cell"
+                            <TableCell v-if="showColumn('size')" class="hidden sm:table-cell"
                                 >—</TableCell
                             >
-                            <TableCell class="hidden xl:table-cell"
+                            <TableCell v-if="showColumn('created_at')" class="hidden xl:table-cell"
                                 >—</TableCell
                             >
-                            <TableCell class="hidden md:table-cell"
+                            <TableCell v-if="showColumn('updated_at')" class="hidden md:table-cell"
                                 >—</TableCell
                             >
                             <TableCell />
@@ -4373,8 +5505,10 @@ const { t } = useLocalization();
                         <TableRow
                             v-for="dir in directories"
                             :key="'d' + dir.id"
-                            class="cursor-pointer"
                             data-test="directory-row"
+                            :data-entry-key="entryKey('d', dir.id)" :tabindex="entryTabIndex(entryKey('d', dir.id))"
+                            class="cursor-pointer focus-visible:outline-primary focus-visible:outline-2 focus-visible:outline-offset-[-2px]"
+                            @focus="focusedEntry = entryKey('d', dir.id)" @contextmenu="openEntryContext(entryKey('d', dir.id), $event)"
                             @click="openDirectory(dir.id)"
                         >
                             <TableCell />
@@ -4383,6 +5517,8 @@ const { t } = useLocalization();
                                     <Folder
                                         class="size-4 fill-amber-400 text-amber-500"
                                     />
+                                    <Star v-if="starredDirectories.has(dir.id)" class="size-3.5 shrink-0 fill-amber-400 text-amber-500" :aria-label="t('Favorites')"/>
+                                    <Pin v-if="pinnedDirectories.has(dir.id)" class="size-3.5 shrink-0 text-muted-foreground" :aria-label="t('Pinned locations')"/>
                                     <span class="font-medium"
                                         >{{ dir.name
                                         }}{{
@@ -4409,17 +5545,17 @@ const { t } = useLocalization();
                                     </Badge>
                                 </div>
                             </TableCell>
-                            <TableCell>—</TableCell>
-                            <TableCell class="hidden lg:table-cell"
+                            <TableCell v-if="showColumn('chat')" class="hidden sm:table-cell">—</TableCell>
+                            <TableCell v-if="showColumn('file_type')" class="hidden lg:table-cell"
                                 >—</TableCell
                             >
-                            <TableCell class="hidden sm:table-cell"
+                            <TableCell v-if="showColumn('size')" class="hidden sm:table-cell"
                                 >—</TableCell
                             >
-                            <TableCell class="hidden xl:table-cell"
+                            <TableCell v-if="showColumn('created_at')" class="hidden xl:table-cell"
                                 >—</TableCell
                             >
-                            <TableCell class="hidden md:table-cell">{{
+                            <TableCell v-if="showColumn('updated_at')" class="hidden md:table-cell">{{
                                 formatDate(dir.updated_at)
                             }}</TableCell>
                             <TableCell @click.stop>
@@ -4432,6 +5568,9 @@ const { t } = useLocalization();
                                 />
                                 <EntryMenu
                                     kind="directory"
+                                    :organizable="!dir.purging" :starred="starredDirectories.has(dir.id)" :pinned="pinnedDirectories.has(dir.id)" :organization-busy="organizationBusy"
+                                    @star="toggleFolderMark(dir,'star_directory')" @pin="toggleFolderMark(dir,'pin_directory')"
+                                    :context-open="contextEntry === entryKey('d', dir.id)" @context-closed="dismissEntryContext(entryKey('d', dir.id))"
                                     :in-trash="filters.trash"
                                     @open="openDirectory(dir.id)"
                                     @rename="openRename(dir, 'directory')"
@@ -4459,6 +5598,10 @@ const { t } = useLocalization();
                             v-for="file in fileListing.data"
                             :key="'f' + file.id"
                             data-test="file-row"
+                            :data-entry-key="entryKey('f', file.id)" :tabindex="entryTabIndex(entryKey('f', file.id))"
+                            :data-state="selectedIds.includes(file.id) ? 'selected' : undefined"
+                            class="focus-visible:outline-primary focus-visible:outline-2 focus-visible:outline-offset-[-2px]"
+                            @focus="focusedEntry = entryKey('f', file.id)" @contextmenu="openEntryContext(entryKey('f', file.id), $event)" @click="rowClick(file, $event)"
                         >
                             <TableCell data-test="offline-copy-cell">
                                 <CloudDownload
@@ -4472,19 +5615,21 @@ const { t } = useLocalization();
                                 <div class="flex min-w-0 items-center gap-2">
                                     <input
                                         v-if="!filters.trash"
-                                        v-model="selectedIds"
                                         type="checkbox"
-                                        :value="file.id"
+                                        :checked="selectedIds.includes(file.id)"
+                                        @click.stop="selectFile(file.id, $event, ($event.target as HTMLInputElement).checked)"
                                         :aria-label="'Select ' + file.name"
                                         class="size-4"
                                     />
-                                    <component
+                                    <img v-if="thumbnails.has(file.id)" :src="thumbnails.get(file.id)" :alt="file.name" class="size-8 shrink-0 rounded object-contain" decoding="async" data-test="file-thumbnail"/>
+                                    <component v-else
                                         :is="fileTypeIcon(file)"
                                         class="text-muted-foreground size-4 shrink-0"
                                     />
+                                    <Star v-if="starredFiles.has(file.id)" class="size-3.5 shrink-0 fill-amber-400 text-amber-500" :aria-label="t('Favorites')"/>
                                     <button
                                         class="truncate hover:underline"
-                                        @click="openDetails(file)"
+                                        @click="fileClick(file, $event)"
                                     >
                                         {{ file.name
                                         }}{{
@@ -4493,6 +5638,9 @@ const { t } = useLocalization();
                                                 : ''
                                         }}
                                     </button>
+                                    <Badge v-if="file.version_info" :variant="file.version_info.current ? 'secondary' : 'outline'" class="shrink-0 text-xs" data-test="file-version-marker">
+                                        v{{ file.version_info.version }}<span v-if="file.version_info.current"> · {{ t('Current version') }}</span>
+                                    </Badge>
                                     <TriangleAlert
                                         v-if="file.flagged"
                                         class="size-3.5 shrink-0 text-amber-500"
@@ -4515,7 +5663,7 @@ const { t } = useLocalization();
                                     </Badge>
                                 </div>
                             </TableCell>
-                            <TableCell data-test="file-chat-cell">
+                            <TableCell v-if="showColumn('chat')" class="hidden sm:table-cell" data-test="file-chat-cell">
                                 <Link
                                     v-if="
                                         file.connection_id &&
@@ -4541,23 +5689,23 @@ const { t } = useLocalization();
                                     >{{ fileChatName(file) }}</span
                                 >
                             </TableCell>
-                            <TableCell class="hidden lg:table-cell">{{
+                            <TableCell v-if="showColumn('file_type')" class="hidden lg:table-cell">{{
                                 file.file_type
                             }}</TableCell>
-                            <TableCell class="hidden sm:table-cell">{{
+                            <TableCell v-if="showColumn('size')" class="hidden sm:table-cell">{{
                                 formatSize(file.size)
                             }}</TableCell>
-                            <TableCell class="hidden xl:table-cell">{{
+                            <TableCell v-if="showColumn('created_at')" class="hidden xl:table-cell">{{
                                 formatDate(file.created_at)
                             }}</TableCell>
-                            <TableCell class="hidden md:table-cell">{{
+                            <TableCell v-if="showColumn('updated_at')" class="hidden md:table-cell">{{
                                 formatDate(file.updated_at)
                             }}</TableCell>
                             <TableCell>
                                 <div class="flex items-center gap-1">
                                     <div
                                         v-if="!filters.trash"
-                                        class="flex items-center gap-1"
+                                        class="hidden items-center gap-1 lg:flex"
                                         data-test="file-actions"
                                     >
                                         <Button
@@ -4600,13 +5748,16 @@ const { t } = useLocalization();
                                     />
                                     <EntryMenu
                                         kind="file"
+                                    :organizable="canOrganizeFile(file)" :starred="starredFiles.has(file.id)" :organization-busy="organizationBusy"
+                                    @star="toggleFileFavorite(file)" @collection="openCollection([file])"
+                                        :context-open="contextEntry === entryKey('f', file.id)" @context-closed="dismissEntryContext(entryKey('f', file.id))"
                                         :in-trash="filters.trash"
                                         @download="download(file)"
                                         @share="shareEntry(file, 'file')"
                                         @browser-download="
                                             saveBrowserDownload(file)
                                         "
-                                        @preview="preview(file)"
+                                        @preview="openDetails(file)"
                                         @copy="openMove(file, 'file', true)"
                                         @rename="openRename(file, 'file')"
                                         @move="openMove(file, 'file')"
@@ -4623,14 +5774,17 @@ const { t } = useLocalization();
                 <!-- Listing (grid view) -->
                 <div
                     v-else
-                    class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+                    class="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+                    :class="viewPreferences.density === 'compact' ? 'gap-2' : 'gap-3'"
                     data-test="grid-view"
                 >
                     <div
                         v-for="dir in directories"
                         :key="'gd' + dir.id"
-                        class="bg-card hover:border-primary/40 flex cursor-pointer flex-col gap-2 rounded-xl border p-4 transition-colors"
-                        data-test="directory-card"
+                        class="bg-card hover:border-primary/40 focus-visible:outline-primary flex cursor-pointer flex-col gap-2 rounded-xl border transition-colors focus-visible:outline-2"
+                        :class="viewPreferences.density === 'compact' ? 'p-2' : 'p-3 sm:p-4'"
+                        data-test="directory-card" :data-entry-key="entryKey('d', dir.id)" :tabindex="entryTabIndex(entryKey('d', dir.id))"
+                        @focus="focusedEntry = entryKey('d', dir.id)" @contextmenu="openEntryContext(entryKey('d', dir.id), $event)"
                         @click="openDirectory(dir.id)"
                     >
                         <div class="flex items-start justify-between">
@@ -4647,6 +5801,9 @@ const { t } = useLocalization();
                                 />
                                 <EntryMenu
                                     kind="directory"
+                                    :organizable="!dir.purging" :starred="starredDirectories.has(dir.id)" :pinned="pinnedDirectories.has(dir.id)" :organization-busy="organizationBusy"
+                                    @star="toggleFolderMark(dir,'star_directory')" @pin="toggleFolderMark(dir,'pin_directory')"
+                                    :context-open="contextEntry === entryKey('d', dir.id)" @context-closed="dismissEntryContext(entryKey('d', dir.id))"
                                     :in-trash="filters.trash"
                                     @open="openDirectory(dir.id)"
                                     @rename="openRename(dir, 'directory')"
@@ -4668,6 +5825,10 @@ const { t } = useLocalization();
                                     @purge="purgeEntry(dir, 'directory')"
                                 />
                             </span>
+                        </div>
+                        <div v-if="starredDirectories.has(dir.id)||pinnedDirectories.has(dir.id)" class="flex items-center gap-1">
+                            <Star v-if="starredDirectories.has(dir.id)" class="size-3.5 fill-amber-400 text-amber-500" :aria-label="t('Favorites')"/>
+                            <Pin v-if="pinnedDirectories.has(dir.id)" class="size-3.5 text-muted-foreground" :aria-label="t('Pinned locations')"/>
                         </div>
                         <span
                             class="truncate text-sm font-medium"
@@ -4710,24 +5871,24 @@ const { t } = useLocalization();
                     <div
                         v-for="file in fileListing.data"
                         :key="'gf' + file.id"
-                        class="bg-card hover:border-primary/40 flex cursor-pointer flex-col gap-2 rounded-xl border p-4 transition-colors"
-                        data-test="file-card"
-                        @click="openDetails(file)"
+                        class="bg-card hover:border-primary/40 focus-visible:outline-primary flex cursor-pointer flex-col gap-2 rounded-xl border transition-colors focus-visible:outline-2"
+                        :class="[viewPreferences.density === 'compact' ? 'p-2' : 'p-3 sm:p-4', selectedIds.includes(file.id) ? 'ring-2 ring-primary/60' : '']"
+                        data-test="file-card" :data-entry-key="entryKey('f', file.id)" :tabindex="entryTabIndex(entryKey('f', file.id))"
+                        @focus="focusedEntry = entryKey('f', file.id)" @contextmenu="openEntryContext(entryKey('f', file.id), $event)"
+                        @click="fileClick(file, $event)"
                     >
-                        <input
-                            v-if="!filters.trash"
-                            v-model="selectedIds"
-                            type="checkbox"
-                            :value="file.id"
-                            :aria-label="'Select ' + file.name"
-                            class="size-4"
-                            @click.stop
-                        />
                         <div class="flex items-start justify-between">
-                            <component
-                                :is="fileTypeIcon(file)"
-                                class="text-muted-foreground size-8"
-                            />
+                            <div class="flex items-center gap-2">
+                                <input
+                            v-if="!filters.trash"
+                            type="checkbox"
+                            :checked="selectedIds.includes(file.id)"
+                            @click.stop="selectFile(file.id, $event, ($event.target as HTMLInputElement).checked)"
+                            :aria-label="'Select ' + file.name"
+                            class="size-5 sm:size-4"
+                        />
+                                <component :is="fileTypeIcon(file)" class="text-muted-foreground size-8" />
+                            </div>
                             <span @click.stop>
                                 <OfflinePinButton
                                     v-if="!filters.trash"
@@ -4738,13 +5899,16 @@ const { t } = useLocalization();
                                 />
                                 <EntryMenu
                                     kind="file"
+                                    :organizable="canOrganizeFile(file)" :starred="starredFiles.has(file.id)" :organization-busy="organizationBusy"
+                                    @star="toggleFileFavorite(file)" @collection="openCollection([file])"
+                                    :context-open="contextEntry === entryKey('f', file.id)" @context-closed="dismissEntryContext(entryKey('f', file.id))"
                                     :in-trash="filters.trash"
                                     @download="download(file)"
                                     @share="shareEntry(file, 'file')"
                                     @browser-download="
                                         saveBrowserDownload(file)
                                     "
-                                    @preview="preview(file)"
+                                    @preview="openDetails(file)"
                                     @copy="openMove(file, 'file', true)"
                                     @rename="openRename(file, 'file')"
                                     @move="openMove(file, 'file')"
@@ -4753,6 +5917,9 @@ const { t } = useLocalization();
                                     @purge="purgeEntry(file, 'file')"
                                 />
                             </span>
+                        </div>
+                        <div v-if="thumbnails.has(file.id)" class="bg-muted/40 flex items-center justify-center overflow-hidden rounded-md" :class="viewPreferences.density==='compact'?'h-20':'h-36'">
+                            <img :src="thumbnails.get(file.id)" :alt="file.name" class="size-full object-contain" loading="lazy" decoding="async" data-test="file-thumbnail"/>
                         </div>
                         <span
                             class="flex items-center gap-1 text-sm font-medium"
@@ -4763,6 +5930,7 @@ const { t } = useLocalization();
                                 aria-label="Saved for offline use in this browser"
                                 class="text-muted-foreground size-4 shrink-0"
                             />
+                            <Star v-if="starredFiles.has(file.id)" class="size-3.5 shrink-0 fill-amber-400 text-amber-500" :aria-label="t('Favorites')"/>
                             <span class="truncate" :title="file.name">{{
                                 file.name
                             }}</span>
@@ -4771,6 +5939,9 @@ const { t } = useLocalization();
                                 class="size-3.5 shrink-0 text-amber-500"
                             />
                         </span>
+                        <Badge v-if="file.version_info" :variant="file.version_info.current ? 'secondary' : 'outline'" class="w-fit text-xs" data-test="file-version-marker">
+                            v{{ file.version_info.version }}<span v-if="file.version_info.current"> · {{ t('Current version') }}</span>
+                        </Badge>
                         <span class="text-muted-foreground text-xs">
                             {{ formatSize(file.size) }} ·
                             {{ formatDate(file.updated_at) }}
@@ -5031,18 +6202,37 @@ const { t } = useLocalization();
         </Dialog>
 
         <!-- Move dialog -->
+        <Dialog v-model:open="bulkRenameOpen">
+            <DialogContent class="sm:max-w-lg" data-test="bulk-rename-dialog">
+                <form @submit.prevent="submitBulkRename">
+                    <DialogHeader>
+                        <DialogTitle>{{ t('Rename selected files') }}</DialogTitle>
+                        <DialogDescription>{{ t('Review the new names before applying. Protected metadata is not supported here.') }}</DialogDescription>
+                    </DialogHeader>
+                    <div class="my-4 max-h-[50vh] space-y-3 overflow-y-auto">
+                        <div v-for="entry in bulkRenameForm.entries" :key="entry.id">
+                            <Label :for="`bulk-rename-${entry.id}`" class="block truncate">{{ entry.expected_name }}</Label>
+                            <Input :id="`bulk-rename-${entry.id}`" v-model="entry.name" required maxlength="255" :disabled="bulkRenameForm.processing" />
+                        </div>
+                    </div>
+                    <p v-for="(error, key) in bulkRenameForm.errors" :key="key" class="text-destructive text-sm">{{ error }}</p>
+                    <DialogFooter>
+                        <DialogClose as-child><Button type="button" variant="ghost">{{ t('Cancel') }}</Button></DialogClose>
+                        <Button type="submit" :disabled="bulkRenameForm.processing || !bulkRenameForm.entries.some(entry => entry.name.trim() !== entry.expected_name)">{{ t('Save changes') }}</Button>
+                    </DialogFooter>
+                </form>
+            </DialogContent>
+        </Dialog>
+
         <Dialog :open="moveOpen" @update:open="moveOpen = $event">
             <DialogContent class="sm:max-w-sm">
                 <form @submit.prevent="submitMove">
                     <DialogHeader>
                         <DialogTitle
-                            >{{ copyMode ? 'Copy' : 'Move' }}
-                            {{ moveKind }}</DialogTitle
+                            >{{ bulkMoveIds.length ? t('Move selected files') : (copyMode ? 'Copy' : 'Move') + ' ' + moveKind }}</DialogTitle
                         >
                         <DialogDescription>
-                            Choose a destination folder for “{{
-                                moveTarget?.name
-                            }}”.
+                            {{ bulkMoveIds.length ? t('Choose a destination for selected files') : `Choose a destination folder for “${moveTarget?.name}”.` }}
                         </DialogDescription>
                     </DialogHeader>
                     <div class="mt-4 space-y-2">
@@ -5075,6 +6265,7 @@ const { t } = useLocalization();
                             </SelectContent>
                         </Select>
                     </div>
+                    <div v-if="bulkMoveIds.length"><p v-for="(error, key) in bulkMoveForm.errors" :key="key" class="text-destructive text-sm">{{ error }}</p></div>
                     <DialogFooter class="mt-4">
                         <DialogClose as-child>
                             <Button type="button" variant="ghost">{{
@@ -5084,7 +6275,7 @@ const { t } = useLocalization();
                         <Button
                             type="submit"
                             :disabled="
-                                moveForm.processing || copyForm.processing
+                                moveForm.processing || copyForm.processing || bulkMoveForm.processing
                             "
                             >{{ copyMode ? 'Copy' : 'Move' }}</Button
                         >
@@ -5100,6 +6291,11 @@ const { t } = useLocalization();
             :url="previewUrl"
             :stream="previewStream"
             :error="previewError"
+            :gallery="imageGallery"
+            :account-scope="uploadScope?.account"
+            :account-id="sessionUserId"
+            :advanced-pdf-enabled="props.document_preview_enabled === true"
+            @navigate="navigateGallery"
             @retry="previewFile && preview(previewFile)"
             @download="previewFile && download(previewFile)"
         >
@@ -5144,6 +6340,26 @@ const { t } = useLocalization();
                 <BrowserDownloads
                     :account="Number(usePage().props.auth.user.id)"
                     :file-id="detailsFile.id"
+                />
+                <Button v-if="canEncryptedStorageCopy(detailsFile)" size="sm" variant="outline" :disabled="!uploadScopeReady" @click="openEncryptedCopy(detailsFile)">{{ t('Copy encrypted file') }}</Button>
+                <Button v-if="canStorageCopy(detailsFile)" size="sm" variant="outline" :disabled="!uploadScopeReady" @click="openStorageCopies([detailsFile])">{{ t('Copy to another Storage Chat') }}</Button>
+                <Button v-if="detailsFile.status === 'uploaded' && detailsFile.encryption_mode === 'none' && !detailsFile.encryption_header && !detailsFile.metadata_protected && !detailsFile.flagged && zipPreviewable(detailsFile)"
+                    size="sm" variant="outline" data-test="archive-preview" @click="archiveFileId = detailsFile.id">
+                    <FileArchive class="size-4" />{{ t('Archive preview') }}
+                </Button>
+                <Button v-if="detailsFile.status === 'uploaded' && detailsFile.encryption_mode === 'none' && !detailsFile.encryption_header && !detailsFile.metadata_protected && !detailsFile.flagged && textEditable(detailsFile) && detailsFile.version_info?.current !== false"
+                    size="sm" variant="outline" data-test="edit-text-file" @click="editorFileId = detailsFile.id">
+                    <Pencil class="size-4" />{{ t('Edit text file') }}
+                </Button>
+                <Button v-if="!props.filters.trash && detailsFile.status === 'uploaded' && detailsFile.encryption_mode === 'none' && !detailsFile.encryption_header && !detailsFile.metadata_protected"
+                    size="sm" variant="outline" data-test="duplicate-cleanup" @click="duplicateFileId = detailsFile.id">
+                    {{ t('Review duplicate files') }}
+                </Button>
+                <FileVersionHistory
+                    v-if="detailsFile.status === 'uploaded' && detailsFile.encryption_mode === 'none' && !detailsFile.encryption_header && !detailsFile.metadata_protected && !detailsFile.flagged"
+                    :key="detailsFile.id"
+                    :file-id="detailsFile.id"
+                    @changed="refetch"
                 />
 
                 <div class="space-y-2">

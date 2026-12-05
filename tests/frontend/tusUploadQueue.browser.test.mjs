@@ -67,7 +67,7 @@ test('File Manager queues TUS and legacy uploads, pauses, reloads and resumes ex
                 await createInertiaApp({page,resolve:()=>Index,setup({el,App,props,plugin}){createApp({render:()=>h(SidebarProvider,()=>h(App,props))}).use(plugin).mount(el);}});
                 // Deliberately bind after mounting, like AppLayout's first login.
                 await bindBrowserScope(7,page.props.offlineScope);setBrowserAccount(7);
-                window.selectFiles=(files,drop=false,selector='header input[type=file]')=>{
+                window.selectFiles=(files,drop=false,selector='[data-test=regular-upload-input]')=>{
                     const data=new DataTransfer();
                     for(const [name,size,byte] of files)data.items.add(new File([new Uint8Array(size).fill(byte)],name,{type:'application/octet-stream'}));
                     if(drop)document.querySelector('[data-test=file-manager-header]').dispatchEvent(new DragEvent('drop',{bubbles:true,dataTransfer:data}));

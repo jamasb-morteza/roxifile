@@ -29,6 +29,7 @@ final readonly class SearchFilesData
         public ?int $minSize = null,
         public ?int $maxSize = null,
         public ?string $description = null,
+        public bool $duplicatesOnly = false,
     ) {}
 
     /**
@@ -38,6 +39,7 @@ final readonly class SearchFilesData
     {
         return [
             'q' => $this->q,
+            'duplicates_only' => $this->duplicatesOnly,
             'min_size' => $this->minSize,
             'max_size' => $this->maxSize,
             'description' => $this->description,

@@ -29,13 +29,16 @@ class ManageFileOperation
                 throw new \InvalidArgumentException('Restore the source file before retrying this operation.');
             }
             $metadata = $operation->metadata ?? [];
+            if (isset($metadata['storage_retirement'])) {
+                throw new \InvalidArgumentException('Use Storage migration to reverify the destination before retrying retirement.');
+            }
             if ($operation->operation === FileOperationType::Upload && empty($metadata['upload_result'])
                 && (! is_string($metadata['temp_path'] ?? null) || ! Storage::disk('local')->exists($metadata['temp_path']))) {
                 throw new \InvalidArgumentException('The original upload expired. Upload the file again.');
             }
             $bytes = in_array($operation->operation, [FileOperationType::Upload, FileOperationType::Download, FileOperationType::Copy], true) ? $file->size : 0;
             $additionalBytes = in_array($operation->operation, [FileOperationType::Upload, FileOperationType::Copy], true) && $file->status === FileStatus::Failed ? $file->size : 0;
-            $this->capacity->handle($operation->user, $additionalBytes, max(0, $bytes - $operation->reserved_temp_bytes));
+            $this->capacity->handle($operation->user, $additionalBytes, max(0, $bytes - $operation->reserved_temp_bytes), $file->telegram_connection_id);
             if ($operation->operation === FileOperationType::Copy && empty($metadata['temp_path'])) {
                 $metadata['temp_path'] = 'telegram-upload/'.Str::ulid();
             }
@@ -60,6 +63,9 @@ class ManageFileOperation
             $operation = FileOperation::query()->lockForUpdate()->findOrFail($operation->id);
             if (in_array($operation->status, [FileOperationStatus::Completed, FileOperationStatus::NeedsReview], true)) {
                 throw new \InvalidArgumentException('This operation has finished or needs review and cannot be cancelled.');
+            }
+            if (isset($operation->metadata['storage_retirement']['remote_delete_started_at'])) {
+                throw new \InvalidArgumentException('Review the remote retirement outcome before cancelling.');
             }
             if (! $operation->lease_expires_at?->isFuture()
                 && ! empty($operation->metadata['send_started_at']) && empty($operation->metadata['upload_result'])) {

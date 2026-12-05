@@ -64,6 +64,15 @@ class PersonalTelegramRuntimeManager
         return $this->sessions->exists($this->configuredSessionName($account), $messageId);
     }
 
+    public function retirementPresence(TelegramAccount $account, int $messageId): ?bool
+    {
+        if (! $this->sessions instanceof MadelineProtoPersonalTelegramSessionClient) {
+            return null;
+        }
+
+        return $this->sessions->retirementPresence($this->configuredSessionName($account), $messageId);
+    }
+
     public function partOperation(TelegramAccount $account, callable $operation, ?int $expectedSelf = null, ?MadelineProtoTransferDeadline $deadline = null, bool $allowTemporaryReconnect = true): bool
     {
         if (! $this->sessions instanceof MadelineProtoPersonalTelegramSessionClient) {

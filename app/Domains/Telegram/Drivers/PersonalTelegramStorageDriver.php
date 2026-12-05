@@ -4,6 +4,7 @@ namespace App\Domains\Telegram\Drivers;
 
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Telegram\Contracts\RetirementMessageProbe;
 use App\Domains\Telegram\Contracts\TelegramStorageDriver;
 use App\Domains\Telegram\Data\ConnectionVerification;
 use App\Domains\Telegram\Data\PersonalTelegramUploadData;
@@ -24,7 +25,7 @@ use Throwable;
 /**
  * Personal account storage backed by the owner's worker-managed MTProto session.
  */
-class PersonalTelegramStorageDriver implements TelegramStorageDriver
+class PersonalTelegramStorageDriver implements RetirementMessageProbe, TelegramStorageDriver
 {
     public function __construct(
         private readonly PersonalTelegramRuntimeManager $runtime,
@@ -62,6 +63,11 @@ class PersonalTelegramStorageDriver implements TelegramStorageDriver
     {
         $account = $this->accountForFile($file);
         $this->runtime->delete($account, $this->messageIdFor($file));
+    }
+
+    public function retirementPresence(File $file): ?bool
+    {
+        return $this->runtime->retirementPresence($this->accountForFile($file), $this->messageIdFor($file));
     }
 
     public function exists(File $file): ?bool

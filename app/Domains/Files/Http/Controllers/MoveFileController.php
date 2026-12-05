@@ -15,7 +15,7 @@ class MoveFileController
     public function __invoke(Request $request, File $file, MoveFile $action): JsonResponse
     {
         $this->authorize('update', $file);
-        $request->validate(['connection_id' => ['prohibited'], 'telegram_connection_id' => ['prohibited']]);
+        $request->validate(['connection_id' => ['prohibited'], 'telegram_connection_id' => ['prohibited'], 'directory_id' => ['present', 'nullable', 'integer', 'min:1']]);
 
         $file = $action->handle(
             $file,

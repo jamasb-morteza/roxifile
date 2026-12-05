@@ -11,6 +11,10 @@ import {
     Trash2,
     FolderGit2,
     FolderSearch,
+    Star,
+    Clock,
+    Pin,
+    FolderOpen,
     Bookmark,
     LayoutGrid,
     Music2,
@@ -35,10 +39,12 @@ import {
     SidebarMenuButton,
     SidebarMenuItem,
 } from '@/components/ui/sidebar';
-import { dashboard, documentation } from '@/routes';
+import { dashboard, documentation, storageDashboard } from '@/routes';
 import { index as sharedPlaylistsIndex } from '@/routes/shared-playlists';
 import { index as mediaIndex } from '@/routes/media';
 import { index as filesIndex } from '@/routes/files';
+import { index as organizerIndex } from '@/routes/file-organizer';
+import { emptyOrganization, type Organization } from '@/lib/personalOrganization';
 import { index as workspacesIndex } from '@/routes/workspaces';
 import { index as fileRequestsIndex } from '@/routes/file-requests';
 import { index as sharesIndex } from '@/routes/shares';
@@ -51,6 +57,10 @@ import type { SavedFileView } from '@/lib/savedFileViews';
 const page = usePage();
 const { t, direction } = useLocalization();
 const isFileManager = computed(() => page.component === 'files/Index');
+const isOrganizer = computed(() => page.component === 'files/Organizer');
+const organization = computed(() => (page.props.organization as Organization|undefined) ?? emptyOrganization());
+const pinnedLocations = computed<NavItem[]>(() => organization.value.pins.map(folder=>({title:folder.path,href:filesIndex({query:{directory_id:folder.id}}),icon:Pin})));
+const collectionLocations = computed<NavItem[]>(() => organization.value.collections.map(collection=>({title:collection.name,href:organizerIndex({query:{view:'collection',collection_id:collection.id}}),icon:FolderOpen})));
 const storageChats = computed(() => (page.props.storageChats ?? []) as {
     id: number;
     name: string;
@@ -76,6 +86,8 @@ const savedLocations = computed<NavItem[]>(() => savedViews.value.map(view => ({
 })));
 const fileLocations = computed<NavItem[]>(() => [
     { title: t('All files'), href: filesIndex(), icon: Files },
+    { title: t('Favorites'), href: organizerIndex({query:{view:'favorites'}}), icon: Star },
+    { title: t('Recent files'), href: organizerIndex({query:{view:'recent'}}), icon: Clock },
     {
         title: t('Trash'),
         href: filesIndex({ query: { trash: 1 } }),
@@ -133,6 +145,11 @@ const mainNavItems = computed<NavItem[]>(() => [
         icon: Users,
     },
     {
+        title: t('Storage overview'),
+        href: storageDashboard(),
+        icon: HardDrive,
+    },
+    {
         title: t('Storage Chats'),
         href: telegramConnections(),
         icon: HardDrive,
@@ -175,18 +192,26 @@ const footerNavItems = computed<NavItem[]>(() => [
 
         <SidebarContent>
             <NavMain :items="mainNavItems" />
-            <template v-if="isFileManager">
+            <template v-if="isFileManager || isOrganizer">
                 <SidebarGroup>
                     <SidebarGroupLabel>{{ t('Locations') }}</SidebarGroupLabel>
                     <SidebarGroupContent>
                         <NavMain :items="fileLocations" />
                     </SidebarGroupContent>
                 </SidebarGroup>
+                <SidebarGroup v-if="pinnedLocations.length">
+                    <SidebarGroupLabel>{{ t('Pinned locations') }}</SidebarGroupLabel>
+                    <SidebarGroupContent><NavMain :items="pinnedLocations" /></SidebarGroupContent>
+                </SidebarGroup>
+                <SidebarGroup v-if="collectionLocations.length">
+                    <SidebarGroupLabel>{{ t('Collections') }}</SidebarGroupLabel>
+                    <SidebarGroupContent><NavMain :items="collectionLocations" /></SidebarGroupContent>
+                </SidebarGroup>
                 <SidebarGroup v-if="savedLocations.length">
                     <SidebarGroupLabel>{{ t('Smart folders & saved searches') }}</SidebarGroupLabel>
                     <SidebarGroupContent><NavMain :items="savedLocations" /></SidebarGroupContent>
                 </SidebarGroup>
-                <SidebarGroup>
+                <SidebarGroup v-if="isFileManager">
                     <SidebarGroupLabel>{{
                         t('Folders in this location')
                     }}</SidebarGroupLabel>

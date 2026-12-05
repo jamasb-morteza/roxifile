@@ -8,6 +8,9 @@ import {
     Eye,
     FolderOpen,
     MoreHorizontal,
+    Star,
+    Pin,
+    FolderPlus,
     Pencil,
     Move,
     RotateCcw,
@@ -15,6 +18,7 @@ import {
     Tags,
     X,
 } from '@lucide/vue';
+import { ref, watch } from 'vue';
 import { useLocalization } from '@/composables/useLocalization';
 import { Button } from '@/components/ui/button';
 import {
@@ -27,12 +31,17 @@ import {
 
 const { t } = useLocalization();
 
-defineProps<{
+const props = defineProps<{
     kind: 'file' | 'directory';
     inTrash: boolean;
+    contextOpen?: boolean;
+    organizable?: boolean;
+    starred?: boolean;
+    pinned?: boolean;
+    organizationBusy?: boolean;
 }>();
 
-defineEmits<{
+const emit = defineEmits<{
     open: [];
     share: [];
     workspace: [];
@@ -47,16 +56,30 @@ defineEmits<{
     delete: [];
     restore: [];
     purge: [];
+    contextClosed: [];
+    star: [];
+    pin: [];
+    collection: [];
 }>();
+const open = ref(false);
+watch(() => props.contextOpen, (requested, previous) => {
+    if (requested) open.value = true;
+    else if (previous) open.value = false;
+});
+function updateOpen(value: boolean): void {
+    open.value = value;
+    if (!value && props.contextOpen) emit('contextClosed');
+}
 </script>
 
 <template>
-    <DropdownMenu>
+    <DropdownMenu :open="open" @update:open="updateOpen">
         <DropdownMenuTrigger as-child>
             <Button
                 variant="ghost"
                 size="icon"
-                class="size-8"
+                class="size-9 sm:size-8"
+                :aria-label="t('File actions')"
                 data-test="entry-menu-button"
             >
                 <MoreHorizontal class="size-4" />
@@ -66,7 +89,7 @@ defineEmits<{
             <template v-if="inTrash">
                 <DropdownMenuItem @select="$emit('restore')">
                     <RotateCcw class="size-4" />
-                    Restore
+                    {{ t('Restore') }}
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
@@ -74,7 +97,7 @@ defineEmits<{
                     @select="$emit('purge')"
                 >
                     <X class="size-4" />
-                    Delete permanently
+                    {{ t('Delete permanently') }}
                 </DropdownMenuItem>
             </template>
             <template v-else>
@@ -83,25 +106,38 @@ defineEmits<{
                     @select="$emit('open')"
                 >
                     <FolderOpen class="size-4" />
-                    Open
+                    {{ t('Open') }}
                 </DropdownMenuItem>
                 <template v-else>
                     <DropdownMenuItem @select="$emit('preview')">
                         <Eye class="size-4" />
-                        Details &amp; preview
+                        {{ t('Details & preview') }}
                     </DropdownMenuItem>
                     <DropdownMenuItem @select="$emit('download')">
                         <Download class="size-4" />
-                        Download
+                        {{ t('Download') }}
                     </DropdownMenuItem>
                     <DropdownMenuItem @select="$emit('browserDownload')">
                         <Download class="size-4" />
-                        Browser download
+                        {{ t('Browser download') }}
                     </DropdownMenuItem>
                     <DropdownMenuItem @select="$emit('copy')">
                         <Copy class="size-4" />
-                        Copy
+                        {{ t('Copy') }}
                     </DropdownMenuItem>
+                </template>
+                <template v-if="organizable">
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem :disabled="organizationBusy" @select="$emit('star')">
+                        <Star class="size-4" :class="starred?'fill-current':''" />{{ starred?t('Remove from favorites'):t('Add to favorites') }}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem v-if="kind==='directory'" :disabled="organizationBusy" @select="$emit('pin')">
+                        <Pin class="size-4" />{{ pinned?t('Unpin folder'):t('Pin folder') }}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem v-else :disabled="organizationBusy" @select="$emit('collection')">
+                        <FolderPlus class="size-4" />{{ t('Add to collection') }}
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
                 </template>
                 <DropdownMenuItem @select="$emit('share')"><Share2 class="size-4" />{{ t('Share') }}</DropdownMenuItem>
                 <DropdownMenuItem v-if="kind === 'directory'" @select="$emit('fileRequest')"><FileUp class="size-4" />{{ t('Request files') }}</DropdownMenuItem>
@@ -113,11 +149,11 @@ defineEmits<{
                 </DropdownMenuItem>
                 <DropdownMenuItem @select="$emit('rename')">
                     <Pencil class="size-4" />
-                    Rename
+                    {{ t('Rename') }}
                 </DropdownMenuItem>
                 <DropdownMenuItem @select="$emit('move')">
                     <Move class="size-4" />
-                    Move
+                    {{ t('Move') }}
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
@@ -125,7 +161,7 @@ defineEmits<{
                     @select="$emit('delete')"
                 >
                     <Trash2 class="size-4" />
-                    Delete
+                    {{ t('Delete') }}
                 </DropdownMenuItem>
             </template>
         </DropdownMenuContent>

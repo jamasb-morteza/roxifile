@@ -78,6 +78,18 @@ class SaveSharedFileTest extends TestCase
         return FileOperation::query()->findOrFail($id);
     }
 
+    public function test_destination_quota_rejection_does_not_consume_shared_transfer(): void
+    {
+        $share = $this->share(['download_limit' => 1]);
+        $this->destination->forceFill(['storage_limit_bytes' => 6])->save();
+        $path = $share['url'].'/files/'.$this->file->id.'/save';
+        $this->actingAs($this->recipient)->postJson($path, $this->payload())->assertUnprocessable();
+        $this->assertDatabaseCount('shared_file_copies', 0);
+        $this->assertDatabaseHas('file_shares', ['id' => $share['id'], 'download_count' => 0]);
+        $this->assertDatabaseMissing('files', ['user_id' => $this->recipient->id]);
+        Queue::assertNothingPushed();
+    }
+
     public function test_copy_owns_independent_bytes_and_only_consumes_one_transfer_on_replay(): void
     {
         $share = $this->share(['download_limit' => 1]);

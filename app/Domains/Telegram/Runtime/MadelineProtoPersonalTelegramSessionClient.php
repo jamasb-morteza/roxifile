@@ -322,6 +322,18 @@ class MadelineProtoPersonalTelegramSessionClient implements PersonalTelegramSess
         );
     }
 
+    public function retirementPresence(string $sessionName, int $messageId): ?bool
+    {
+        return $this->withAuthenticatedSession($sessionName, function (API $api) use ($messageId): ?bool {
+            $self = $api->getSelf();
+            if (! is_array($self) || ! is_int($self['id'] ?? null) || $self['id'] < 1) {
+                throw new PersonalTelegramSessionUnavailable;
+            }
+
+            return PersonalTelegramMessageLookup::retirementPresence($api->messages->getMessages(id: [$messageId]), $messageId, $self['id']);
+        });
+    }
+
     public function partOperation(string $sessionName, callable $operation, ?int $expectedSelf = null, ?MadelineProtoTransferDeadline $deadline = null, bool $allowTemporaryReconnect = true): bool
     {
         $activity = $this->activity($sessionName);

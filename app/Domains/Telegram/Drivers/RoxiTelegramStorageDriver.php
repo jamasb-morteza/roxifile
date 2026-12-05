@@ -8,6 +8,7 @@ use Amp\Http\Server\Request;
 use Amp\Http\Server\Response;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Telegram\Contracts\RetirementMessageProbe;
 use App\Domains\Telegram\Contracts\TelegramDownloadStreamDriver;
 use App\Domains\Telegram\Contracts\TelegramStorageDriver;
 use App\Domains\Telegram\Data\ConnectionVerification;
@@ -15,10 +16,12 @@ use App\Domains\Telegram\Data\TelegramUploadResult;
 use App\Domains\Telegram\Enums\ChatType;
 use App\Domains\Telegram\Models\TelegramConnection;
 use App\Domains\Telegram\Runtime\OperationLease;
+use App\Domains\Telegram\Runtime\PersonalTelegramMessageLookup;
 use App\Domains\Telegram\Runtime\RoxiRuntime;
 use App\Domains\Telegram\Runtime\TelegramUploadContent;
 use App\Domains\Telegram\Services\TelegramMetadataProjection;
 use App\Domains\Telegram\Services\VerifyRoxiStorageChat;
+use danog\DialogId\DialogId;
 use danog\MadelineProto\RPCErrorException;
 
 /**
@@ -26,7 +29,7 @@ use danog\MadelineProto\RPCErrorException;
  * client bound by the worker's event handler. Never constructs an API
  * instance (spec §27, Rule 1/2).
  */
-class RoxiTelegramStorageDriver implements TelegramDownloadStreamDriver, TelegramStorageDriver
+class RoxiTelegramStorageDriver implements RetirementMessageProbe, TelegramDownloadStreamDriver, TelegramStorageDriver
 {
     public function __construct(private readonly RoxiRuntime $runtime) {}
 
@@ -147,6 +150,26 @@ class RoxiTelegramStorageDriver implements TelegramDownloadStreamDriver, Telegra
         $chatId = $this->requireChatId($file);
 
         $client->deleteMessages($chatId, [(int) $file->telegram_message_id]);
+    }
+
+    public function retirementPresence(File $file): ?bool
+    {
+        $chat = $this->requireChatId($file);
+        if (! DialogId::isSupergroupOrChannel($chat)) {
+            return null;
+        }
+        $id = (int) $file->telegram_message_id;
+        $result = $this->runtime->getMessages($chat, [$id]);
+        if (PersonalTelegramMessageLookup::explicitEmpty($result, $id)) {
+            return false;
+        }
+        foreach ($result['messages'] ?? [] as $message) {
+            if (($message['id'] ?? null) === $id && ($message['_'] ?? null) === 'message') {
+                return true;
+            }
+        }
+
+        return null;
     }
 
     public function exists(File $file): ?bool

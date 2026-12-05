@@ -154,6 +154,22 @@ final class TransferRouteHealth
             && app(AdaptiveWorkerCapacity::class)->adaptive();
     }
 
+    /** Capture the applied personal route before a long-lived producer starts. */
+    public function personalMusicScope(TelegramAccount $account): ?array
+    {
+        if (! app(AdaptiveWorkerCapacity::class)->adaptive()) {
+            return null;
+        }
+        try {
+            $known = app(PersonalTelegramRuntimeManager::class)->knownProxy($account);
+
+            // Without an observed IPC route, do not guess where a fault occurred.
+            return $known === null ? null : $this->personalScope($account, $known['proxy']);
+        } catch (Throwable) {
+            return null;
+        }
+    }
+
     /** Keep the existing personal scope fingerprint for compatibility. */
     private function personalScope(TelegramAccount $account, ?array $proxy): array
     {
@@ -251,7 +267,7 @@ final class TransferRouteHealth
     public function admissionScope(?TelegramConnection $connection): ?array
     {
         try {
-            return $connection?->method === TelegramMethod::Bot ? $this->botSelection($connection)['scope'] : $this->scope($connection);
+            return $connection?->method === TelegramMethod::Bot ? $this->botSelection($connection)['scope'] : $this->personalAdmissionScope($connection, false);
         } catch (Throwable) {
             return null;
         }
@@ -421,9 +437,15 @@ final class TransferRouteHealth
         $state = $this->routes[$route] ?? ['transport' => $scope['transport'], 'failures' => [], 'until' => 0, 'recovering' => false, 'successes' => 0];
         $state['failures'] = array_slice([...array_filter($state['failures'], static fn (int $at): bool => $at >= $now - 30), $now], -3);
         $state['successes'] = 0;
+        // A native RPC may take 90s to time out: three sequential timeouts
+        // cannot fit the short burst window even when the route never recovers.
+        $state['timeout_streak'] = $kind === 'timeout'
+            ? min(3, ($state['last_timeout_at'] ?? 0) >= $now - 300 ? ($state['timeout_streak'] ?? 0) + 1 : 1)
+            : 0;
+        $state['last_timeout_at'] = $kind === 'timeout' ? $now : 0;
         $state['kind'] = $kind;
         $state['at'] = $now;
-        if (count($state['failures']) >= 3 || $state['recovering']) {
+        if (count($state['failures']) >= 3 || $state['timeout_streak'] >= 3 || $state['recovering']) {
             $state['until'] = $now + 30;
             $state['recovering'] = true;
         }
@@ -446,13 +468,16 @@ final class TransferRouteHealth
         }
         $state['at'] = now()->timestamp;
         $state['last_success'] = $state['at'];
+        $hadTimeoutStreak = ($state['timeout_streak'] ?? 0) > 0;
+        $state['timeout_streak'] = 0;
+        $state['last_timeout_at'] = 0;
         if ($state['recovering'] && ++$state['successes'] >= 2) {
             $state['recovering'] = false;
             $state['failures'] = [];
             $state['until'] = 0;
         }
         $this->remember($this->routes, $route, $state);
-        if ($wasRecovering) {
+        if ($wasRecovering || $hadTimeoutStreak) {
             $this->persist();
         }
     }

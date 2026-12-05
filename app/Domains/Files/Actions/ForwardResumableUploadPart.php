@@ -274,9 +274,6 @@ final class ForwardResumableUploadPart
             app(TransferMeasurement::class)->bytes('upload', $ackBytes);
             $successful = true;
         } catch (Throwable $error) {
-            if (! $this->drainIpcBeforeRelease($claim)) {
-                return;
-            }
             $error = $this->applyMediaDcPin($error);
             $redirect = $error instanceof FileRedirect && $this->validDc($error->dc) ? $error->dc : null;
             // Do not classify malformed part counts, auth failures, or
@@ -293,7 +290,13 @@ final class ForwardResumableUploadPart
             if (isset($connection) && $connection->method === TelegramMethod::Personal && app(TransferRouteHealth::class)->personalHandoffEnabled()) {
                 $scope = app(TransferRouteHealth::class)->scope($connection);
             }
+            // Report the observed fault while the IPC operation drains.
+            // Admission may defer other work, but the active lease and native
+            // session fence must remain intact until settlement or quarantine.
             $this->recordTransportFailure($claim, $error, $decision->kind, $scope);
+            if (! $this->drainIpcBeforeRelease($claim)) {
+                return;
+            }
             DB::transaction(function () use ($claim, $decision, $recovery, $redirect, $error): void {
                 $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                     ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
@@ -618,8 +621,10 @@ final class ForwardResumableUploadPart
             }
             app(TransferRouteHealth::class)->success($scope);
         } catch (Throwable $error) {
+            $error = $this->applyMediaDcPin($error);
+            $this->recordTransportFailure($claim, $error, ErrorClassifier::classify($error)->kind, $scope);
             if ($this->drainIpcBeforeRelease($claim)) {
-                $this->handlePublicationFailure($claim, $error, $scope);
+                $this->handlePublicationFailure($claim, $error);
             }
         }
     }
@@ -810,16 +815,17 @@ final class ForwardResumableUploadPart
             'completed_at' => now()]);
         $operation->user_id = $upload->user_id;
         $operation->save();
+        if ($upload->migration_context !== null) {
+            app(ManageEncryptedCopyPlans::class)->recordTusPublication($upload, $file, $operation);
+        }
         $upload->forceFill(['publication_message_id' => $messageId, 'publication_file_id' => $file->id,
             'telegram_state' => 'published', 'telegram_error' => null, 'telegram_available_at' => null,
             'telegram_lease_token' => null, 'telegram_lease_expires_at' => null])->save();
     }
 
     /** @param array{id: string, owner_id: int, token: string, deadline: MadelineProtoTransferDeadline, publication?: bool} $claim */
-    private function handlePublicationFailure(array $claim, Throwable $error, ?array $scope): void
+    private function handlePublicationFailure(array $claim, Throwable $error): void
     {
-        $error = $this->applyMediaDcPin($error);
-        $this->recordTransportFailure($claim, $error, ErrorClassifier::classify($error)->kind, $scope);
         DB::transaction(function () use ($claim, $error): void {
             $upload = ResumableUpload::query()->whereKey($claim['id'])->where('telegram_lease_token', $claim['token'])
                 ->where('telegram_lease_expires_at', '>', now())->lockForUpdate()->first();
@@ -866,7 +872,11 @@ final class ForwardResumableUploadPart
         for ($cause = $error; $cause !== null && count($chain) < 6; $cause = $cause->getPrevious()) {
             $chain[] = $cause::class;
         }
-        app(TransferRouteHealth::class)->exception($scope, $error);
+        try {
+            app(TransferRouteHealth::class)->exception($scope, $error);
+        } catch (Throwable) {
+            // Health telemetry must not interrupt IPC settlement or recovery.
+        }
         // Never log exception messages, traces, RPC arguments or session paths.
         try {
             Log::warning('Native Telegram transfer attempt failed', [

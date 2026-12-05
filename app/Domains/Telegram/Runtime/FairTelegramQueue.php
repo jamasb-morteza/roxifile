@@ -2,6 +2,7 @@
 
 namespace App\Domains\Telegram\Runtime;
 
+use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Telegram\Jobs\DeliverRoxiConfirmationCode;
 use App\Domains\Telegram\Jobs\ProcessPersonalTelegramLoginJob;
@@ -18,6 +19,7 @@ use Illuminate\Queue\Jobs\RedisJob;
 use Illuminate\Queue\Queue;
 use Illuminate\Queue\RedisQueue;
 use Illuminate\Redis\Connections\Connection;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Horizon\Events\JobReserved;
 
 /**
@@ -173,7 +175,7 @@ final class FairTelegramQueue
         }
         $health = app(TransferRouteHealth::class);
         $before = count($eligible);
-        $eligible = array_values(array_filter($eligible, static fn (array $candidate): bool => ! $candidate['bulk'] || $candidate['urgent'] || $health->allows($candidate['scope'])));
+        $eligible = array_values(array_filter($eligible, static fn (array $candidate): bool => ! $candidate['bulk'] || $candidate['urgent'] || ($health->allows($candidate['scope']) && $health->allows($candidate['source_scope']))));
         if (count($eligible) < $before) {
             $scheduler->recordQueueRoutePressure();
         }
@@ -241,7 +243,7 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
         return ['job' => new RedisJob(app(), $queue, $result[0], $result[1], $queue->getConnectionName(), $name), 'owner' => $chosen['owner']];
     }
 
-    /** @return list<array{raw:string,owner:int,interactive:bool,urgent:bool,bulk:bool,scope:?array,index:int,created:int}> */
+    /** @return list<array{raw:string,owner:int,interactive:bool,urgent:bool,bulk:bool,scope:?array,source_scope:?array,index:int,created:int}> */
     private function classify(array $payloads): array
     {
         $references = [];
@@ -261,10 +263,15 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
         }
         $adaptive = app(AdaptiveWorkerCapacity::class)->adaptive();
         $operations = $ids['operation'] === [] ? collect() : FileOperation::query()->whereIn('id', array_unique($ids['operation']))
-            ->get(['id', 'user_id', 'operation', 'telegram_connection_id'])->keyBy('id');
+            ->get(['id', 'user_id', 'operation', 'telegram_connection_id', 'metadata'])->keyBy('id');
         if ($adaptive && $operations->isNotEmpty()) {
             $operations->load('connection.account');
         }
+        $sourceIds = $adaptive ? $operations->filter(static fn (FileOperation $operation): bool => $operation->operation->value === 'copy' && ($operation->metadata['shared_copy'] ?? false) !== true
+            && ! is_array($operation->metadata['upload_result'] ?? null))
+            ->pluck('metadata.source_file_id')->filter(static fn ($id): bool => is_int($id) || (is_string($id) && ctype_digit($id)))->unique() : collect();
+        $sources = $sourceIds->isEmpty() ? collect() : File::withTrashed()->whereIn('id', $sourceIds)
+            ->with('connection.account')->get(['id', 'user_id', 'telegram_connection_id', 'status'])->keyBy('id');
         $scopes = [];
         $connections = $ids['connection'] === [] ? collect() : TelegramConnection::withTrashed()->whereIn('id', array_unique($ids['connection']))
             ->pluck('user_id', 'id');
@@ -295,15 +302,44 @@ LUA, 3, $key, $key.':reserved', $key.':notify', $chosen['raw'], now()->timestamp
                 }
                 $scope = $scopes[$connectionId];
             }
+            $sourceScope = null;
+            if ($adaptive && $operation?->operation->value === 'copy' && ($operation->metadata['shared_copy'] ?? false) !== true
+                && ! is_array($operation->metadata['upload_result'] ?? null)) {
+                $sourceId = $operation->metadata['source_file_id'] ?? null;
+                $source = is_int($sourceId) || (is_string($sourceId) && ctype_digit($sourceId)) ? $sources->get($sourceId) : null;
+                $path = $operation->metadata['temp_path'] ?? null;
+                if ($source !== null && $source->user_id === $operation->user_id && $source->status->value === 'uploaded'
+                    && $this->needsCopySource($path)) {
+                    $sourceConnectionId = $source->telegram_connection_id;
+                    if ($sourceConnectionId !== null && ! array_key_exists($sourceConnectionId, $scopes)) {
+                        $scopes[$sourceConnectionId] = app(TransferRouteHealth::class)->admissionScope($source->connection);
+                    }
+                    $sourceScope = $scopes[$sourceConnectionId] ?? null;
+                }
+            }
             $candidates[] = ['raw' => $raw, 'owner' => max(0, (int) $owner),
                 'interactive' => $kind === 'connection' || $kind === 'account' || $operation?->operation->value === 'download',
                 'urgent' => $operation !== null && $operation->operation->value === 'upload' && $bridge->hasSession($id),
                 'bulk' => in_array($operation?->operation->value, ['upload', 'download', 'copy'], true),
-                'scope' => $scope,
+                'scope' => $scope, 'source_scope' => $sourceScope,
                 'index' => $index, 'created' => $created[$index]];
         }
 
         return $candidates;
+    }
+
+    private function needsCopySource(mixed $path): bool
+    {
+        if (! is_string($path)) {
+            return true;
+        }
+        try {
+            return ! Storage::disk('local')->exists($path);
+        } catch (\Throwable) {
+            // Let the actual operation handle an invalid or inaccessible
+            // staging path rather than stopping the entire ready-list scan.
+            return false;
+        }
     }
 
     /** @return array{kind:string,id:int}|null */

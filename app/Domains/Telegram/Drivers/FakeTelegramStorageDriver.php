@@ -4,6 +4,7 @@ namespace App\Domains\Telegram\Drivers;
 
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Telegram\Contracts\RetirementMessageProbe;
 use App\Domains\Telegram\Contracts\TelegramStorageDriver;
 use App\Domains\Telegram\Data\ConnectionVerification;
 use App\Domains\Telegram\Data\TelegramUploadResult;
@@ -14,7 +15,7 @@ use App\Domains\Telegram\Runtime\TelegramUploadContent;
  * Test/dev double: records calls and returns deterministic results.
  * Pre-program failures with $this->throwOnNext = new SomeException.
  */
-class FakeTelegramStorageDriver implements TelegramStorageDriver
+class FakeTelegramStorageDriver implements RetirementMessageProbe, TelegramStorageDriver
 {
     public ?\Throwable $throwOnNext = null;
 
@@ -75,6 +76,11 @@ class FakeTelegramStorageDriver implements TelegramStorageDriver
         if ($file->telegram_message_id !== null) {
             $this->contents[$file->telegram_message_id] = null;
         }
+    }
+
+    public function retirementPresence(File $file): ?bool
+    {
+        return $this->exists($file);
     }
 
     public function exists(File $file): ?bool

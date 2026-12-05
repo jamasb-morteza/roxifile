@@ -41,6 +41,7 @@ class SearchFiles
      *     direction?: ?string,
      *     per_page?: ?int,
      *     trash?: bool,
+     *     duplicates_only?: bool,
      *     global?: bool,
      *     conditions?: list<array<string, mixed>>,
      *     condition_mode?: string,
@@ -68,6 +69,26 @@ class SearchFiles
         if (($description = trim($filters['description'] ?? '')) !== '') {
             $needle = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $description).'%';
             $query->whereRaw('files.description '.$this->likeOperator()." ? ESCAPE '!'", [$needle]);
+        }
+
+        if ($filters['duplicates_only'] ?? false) {
+            // Only confirmed, unencrypted, owner-owned rows with a stored
+            // SHA-256 are eligible. Ciphertext equality is not plaintext equality.
+            $query->where('files.status', 'uploaded')->whereNull('files.deleted_at')
+                ->whereNull('files.encryption_header')->whereRaw('length(files.checksum) = 64')
+                ->whereDoesntHave('connection', fn ($connection) => $connection->where('encryption_mode', '!=', 'none'))
+                ->whereExists(function (QueryBuilder $duplicates): void {
+                    $duplicates->selectRaw('1')->from('files as duplicate')
+                        ->whereColumn('duplicate.user_id', 'files.user_id')
+                        ->whereColumn('duplicate.checksum', 'files.checksum')
+                        ->whereColumn('duplicate.size', 'files.size')
+                        ->whereColumn('duplicate.id', '!=', 'files.id')
+                        ->where('duplicate.status', 'uploaded')->whereNull('duplicate.deleted_at')
+                        ->whereNull('duplicate.encryption_header')
+                        ->whereNotExists(fn (QueryBuilder $connections) => $connections->selectRaw('1')->from('telegram_connections')
+                            ->whereColumn('telegram_connections.id', 'duplicate.telegram_connection_id')
+                            ->where('encryption_mode', '!=', 'none'));
+                });
         }
 
         if ($filters['trash'] ?? false) {

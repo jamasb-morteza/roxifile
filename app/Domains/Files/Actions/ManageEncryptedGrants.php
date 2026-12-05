@@ -155,6 +155,54 @@ class ManageEncryptedGrants
         });
     }
 
+    /** Replace a direct grant only with a newly signed target grant. The
+     * candidate gate, account/device proof and all original limits remain.
+     */
+    public function reissue(User $actor, string $scope, string $oldId, string $batch, EncryptedGrantData $data): array
+    {
+        RequireEncryptedGrantCandidate::enforce();
+        $p = $data->attributes;
+        abort_if(($p['collection_context'] ?? null) !== null || $p['metadata_sidecar'] !== null || $p['id'] === $oldId, 422);
+
+        return DB::transaction(function () use ($actor, $scope, $oldId, $batch, $data, $p): array {
+            [$owner, $recipient] = $this->accounts($actor->id, (int) $p['recipient_id']);
+            $this->devices->assertScope($owner, $scope);
+            $old = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('id', $oldId)->lockForUpdate()->first();
+            abort_unless($old !== null && (int) $old->recipient_id === $recipient->id
+                && $old->collection_id === null && hash_equals($old->owner_scope, $scope)
+                && hash_equals($old->recipient_scope, $this->devices->scope($recipient))
+                && hash_equals($old->recipient_digest, $p['recipient_digest']), 404);
+            $previous = DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('reissued_from', $oldId)->first();
+            if ($previous !== null) {
+                // A replay of the exact signed replacement returns its receipt,
+                // never revives or modifies a revoked replacement.
+                abort_unless($previous->id === $p['id'] && (int) $previous->file_id === (int) $p['file_id']
+                    && hash_equals((string) $previous->signed_envelope, $p['signed_envelope'])
+                    && hash_equals((string) $previous->presentation_manifest, $p['presentation_manifest']), 409);
+
+                return ['id' => $previous->id];
+            }
+            abort_unless($old->revoked_at === null && is_string($old->presentation_manifest)
+                && now()->lt(Carbon::parse($old->expires_at))
+                && Carbon::parse($p['expires_at'])->lte(Carbon::parse($old->expires_at))
+                && (int) $p['download_limit'] <= (int) $old->download_limit - (int) $old->download_count, 409, 'Replacement exceeds remaining grant rights.');
+            // Verify current old binding and both devices before retiring any
+            // material; never reissue a stale, revoked or rotated device grant.
+            $this->contacts->activeDeviceKey($owner, $old->sender_fingerprint, $old->sender_digest);
+            $this->contacts->activeDeviceKey($recipient, $old->recipient_fingerprint, $old->recipient_digest);
+            $source = $this->source($owner->id, (int) $old->file_id);
+            abort_unless(hash_equals($old->snapshot, $this->snapshot($source)), 409);
+            app(ManageEncryptedCopyPlans::class)->assertVerifiedReplacement($owner, $batch, $source->id, (int) $p['file_id']);
+            // Retire first to free the active-grant slot. Any failure in the
+            // full signed grant creation rolls this retirement back as well.
+            $this->transactions->retire([$oldId], $owner->id, 'migration_reissued');
+            $receipt = $this->create($owner, $scope, $data);
+            DB::table('encrypted_file_grants')->where('owner_id', $owner->id)->where('id', $receipt['id'])->update(['reissued_from' => $oldId]);
+
+            return $receipt;
+        });
+    }
+
     /** Owner-only source descriptor; never included in recipient grant delivery. */
     /** @return array<string, mixed> */
     public function sourceDetails(User $actor, string $scope, int $fileId): array
@@ -202,7 +250,7 @@ class ManageEncryptedGrants
         return DB::table('encrypted_file_grants')->where('owner_id', $actor->id)->where('owner_scope', $scope)
             ->orderByDesc('created_at')->orderBy('id')->paginate(30, [
                 'id', 'file_id', 'recipient_id', 'recipient_fingerprint', 'recipient_digest',
-                'expires_at', 'download_limit', 'download_count', 'revoked_at', 'created_at',
+                'expires_at', 'download_limit', 'download_count', 'revoked_at', 'created_at', 'collection_id', 'reissued_from',
             ])->toArray();
     }
 

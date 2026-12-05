@@ -34,4 +34,12 @@ final class PersonalTelegramMessageLookupTest extends TestCase
 
         $this->assertSame($exists ? $message : null, $found);
     }
+
+    public function test_retirement_absence_requires_exact_explicit_empty_message(): void
+    {
+        $this->assertFalse(PersonalTelegramMessageLookup::retirementPresence(['messages' => [['_' => 'messageEmpty', 'id' => 42]]], 42, 7));
+        $this->assertNull(PersonalTelegramMessageLookup::retirementPresence(['messages' => []], 42, 7));
+        $this->assertNull(PersonalTelegramMessageLookup::retirementPresence(['messages' => [['_' => 'messageEmpty', 'id' => 43]]], 42, 7));
+        $this->assertNull(PersonalTelegramMessageLookup::retirementPresence(['messages' => [['_' => 'message', 'id' => 42, 'peer_id' => 8]]], 42, 7));
+    }
 }

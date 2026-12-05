@@ -262,7 +262,7 @@ class ReceiveTelegramImport
                 if ($media === null) {
                     throw new \RuntimeException('The source media is missing. Send the file again to restart.');
                 }
-                $this->capacity->handle($connection->user, max(0, (int) ($media['size'] ?? 0)));
+                $this->capacity->handle($connection->user, max(0, (int) ($media['size'] ?? 0)), connectionId: $connection->id);
                 if ($connection->encryption_locked_at === null) {
                     $connection->update(['encryption_locked_at' => now()]);
                 }

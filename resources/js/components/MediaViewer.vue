@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import MediaControls from '@/components/MediaControls.vue';
+import FileTextPreview from '@/components/FileTextPreview.vue';
+import PdfDocumentViewer from '@/components/PdfDocumentViewer.vue';
+import { download as fileDownload } from '@/routes/files';
+import { pdfOperationId, PDF_MAX_BYTES } from '@/lib/documentPreview';
+import { ChevronLeft, ChevronRight, Maximize, Minimize, ZoomIn, ZoomOut } from '@lucide/vue';
+import { previewKind, adjacentImage, galleryKey, type PreviewSource } from '@/lib/filePreview';
 import { useLocalization } from '@/composables/useLocalization';
 import { Button } from '@/components/ui/button';
 import {
@@ -13,7 +19,11 @@ import {
 
 const props = defineProps<{
     open: boolean;
-    file: { id: number; name: string; mime_type: string } | null;
+    file: PreviewSource | null;
+    accountScope?:string;
+    accountId?:number;
+    advancedPdfEnabled?:boolean;
+    gallery?: readonly {id:number;name:string;thumbnail?:string}[];
     url: string;
     stream?: ReadableStream<Uint8Array> | null;
     error: string;
@@ -22,6 +32,7 @@ const emit = defineEmits<{
     'update:open': [boolean];
     retry: [];
     download: [];
+    navigate: [id:number];
 }>();
 const { t } = useLocalization();
 const media = ref<HTMLMediaElement | null>(null);
@@ -30,24 +41,30 @@ let streamReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 let streamUrl = '';
 let streamGeneration = 0;
 let releasePendingWait: (() => void) | undefined;
-const kind = computed(() => {
-    const mime = (props.file?.mime_type ?? '').split(';', 1)[0];
-    if (
-        [
-            'image/jpeg',
-            'image/png',
-            'image/gif',
-            'image/webp',
-            'image/avif',
-        ].includes(mime)
-    )
-        return 'image';
-    if (['audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/webm'].includes(mime))
-        return 'audio';
-    if (['video/mp4', 'video/webm'].includes(mime)) return 'video';
-    if (['application/pdf', 'text/plain'].includes(mime)) return 'document';
-    return null;
+const kind = computed(() => previewKind(props.file?.mime_type ?? ''));
+const advancedPdf = ref(false);
+const pdfOperation = computed(() => {
+    if(!props.advancedPdfEnabled||kind.value!=='pdf'||!props.file||!props.accountScope||!props.accountId||!props.url||typeof window==='undefined'||
+        props.file.size===undefined||props.file.size<1||props.file.size>PDF_MAX_BYTES)return null;
+    return pdfOperationId(props.url,fileDownload.url(props.file.id),window.location.origin);
 });
+watch(()=>[props.open,props.file?.id,props.url,props.accountId,props.accountScope,props.advancedPdfEnabled],()=>{advancedPdf.value=false;},{flush:'sync'});
+const wide = ref(false);
+const zoomed = ref(false);
+const galleryIndex = computed(() => props.gallery?.findIndex(row=>row.id===props.file?.id) ?? -1);
+const galleryActive = computed(() => kind.value==='image' && galleryIndex.value>=0 && (props.gallery?.length??0)>1);
+const previous = computed(() => galleryActive.value && props.file ? adjacentImage(props.gallery!.map(row=>row.id),props.file.id,-1):null);
+const next = computed(() => galleryActive.value && props.file ? adjacentImage(props.gallery!.map(row=>row.id),props.file.id,1):null);
+function navigate(id:number|null):void { if(id!==null && props.open && props.gallery?.some(row=>row.id===id))emit('navigate',id); }
+function onGalleryKey(event:KeyboardEvent):void {
+    if(!galleryActive.value || event.target!==event.currentTarget)return;
+    const rtl=getComputedStyle(event.currentTarget as HTMLElement).direction==='rtl';
+    const step=galleryKey(event,rtl);
+    if(step!==null){event.preventDefault();navigate(step<0?previous.value:next.value);}
+}
+watch(()=>props.file?.id,()=>{zoomed.value=false;});
+watch(()=>props.open,open=>{if(!open){wide.value=false;zoomed.value=false;}});
+
 function release(): void {
     streamGeneration++;
     releasePendingWait?.();
@@ -116,14 +133,18 @@ async function playStream(
     streamReader = reader;
     const waitForBuffer = (): Promise<void> =>
         new Promise((resolve, reject) => {
-            buffer.addEventListener('updateend', () => resolve(), {
-                once: true,
-            });
-            buffer.addEventListener(
-                'error',
-                () => reject(new Error(t('Media could not be decoded.'))),
-                { once: true },
-            );
+            const cleanup = (): void => {
+                buffer.removeEventListener('updateend', complete);
+                buffer.removeEventListener('error', failed);
+                buffer.removeEventListener('abort', complete);
+                if (releasePendingWait === complete) releasePendingWait = undefined;
+            };
+            const complete = (): void => { cleanup(); resolve(); };
+            const failed = (): void => { cleanup(); reject(new Error(t('Media could not be decoded.'))); };
+            releasePendingWait = complete;
+            buffer.addEventListener('updateend', complete, {once:true});
+            buffer.addEventListener('error', failed, {once:true});
+            buffer.addEventListener('abort', complete, {once:true});
         });
     const waitForPlayback = (): Promise<void> =>
         new Promise((resolve) => {
@@ -148,10 +169,12 @@ async function playStream(
             if (done) break;
             if (generation !== streamGeneration) break;
             if (buffer.updating) await waitForBuffer();
+            if (generation !== streamGeneration) break;
             const mediaBytes = new Uint8Array(value.byteLength);
             mediaBytes.set(value);
             buffer.appendBuffer(mediaBytes.buffer);
             await waitForBuffer();
+            if (generation !== streamGeneration) break;
             const currentTime = media.value?.currentTime ?? 0;
             if (buffer.buffered.length) {
                 const start = buffer.buffered.start(0);
@@ -160,12 +183,14 @@ async function playStream(
                     buffer.remove(start, currentTime - 30);
                     await waitForBuffer();
                 }
+                if (generation !== streamGeneration) break;
                 if (end - currentTime > 30) await waitForPlayback();
             }
         }
         if (generation === streamGeneration && source.readyState === 'open')
             source.endOfStream();
     } finally {
+        await reader.cancel().catch(() => {});
         reader.releaseLock();
         if (streamReader === reader) streamReader = undefined;
     }
@@ -207,7 +232,8 @@ onBeforeUnmount(release);
 <template>
     <Sheet :open="open" @update:open="emit('update:open', $event)">
         <SheetContent
-            class="w-full sm:w-[min(80vw,48rem)] sm:max-w-none"
+            class="w-full sm:max-w-none"
+            :class="wide ? 'sm:w-[min(98vw,90rem)]' : 'sm:w-[min(80vw,48rem)]'"
             data-test="media-viewer"
         >
             <SheetHeader class="pe-12">
@@ -216,6 +242,22 @@ onBeforeUnmount(release);
                     t('Preview file contents and details.')
                 }}</SheetDescription>
             </SheetHeader>
+            <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4">
+                <div v-if="galleryActive" class="flex items-center gap-1" role="group" :aria-label="t('Image gallery')" tabindex="0" @keydown="onGalleryKey" data-test="gallery-navigation">
+                    <Button size="icon" variant="outline" :disabled="previous===null" :aria-label="t('Previous image')" @click="navigate(previous)"><ChevronLeft class="size-4 rtl:rotate-180"/></Button>
+                    <span class="px-2 text-xs tabular-nums" aria-live="polite">{{ galleryIndex+1 }} / {{ gallery?.length }}</span>
+                    <Button size="icon" variant="outline" :disabled="next===null" :aria-label="t('Next image')" @click="navigate(next)"><ChevronRight class="size-4 rtl:rotate-180"/></Button>
+                </div>
+                <div class="ms-auto flex items-center gap-1">
+                    <Button v-if="kind==='image'&&url&&!error&&!playbackError" size="icon" variant="outline" :aria-label="zoomed?t('Fit image'):t('Actual size')" :aria-pressed="zoomed" @click="zoomed=!zoomed"><ZoomOut v-if="zoomed" class="size-4"/><ZoomIn v-else class="size-4"/></Button>
+                    <Button size="icon" variant="outline" :aria-label="wide?t('Restore viewer size'):t('Expand viewer')" :aria-pressed="wide" @click="wide=!wide"><Minimize v-if="wide" class="size-4"/><Maximize v-else class="size-4"/></Button>
+                </div>
+            </div>
+            <div v-if="galleryActive && gallery?.some(row=>row.thumbnail)" class="flex shrink-0 gap-1 overflow-x-auto px-4" data-test="gallery-thumbnails">
+                <Button v-for="row in gallery" :key="row.id" variant="outline" class="size-12 shrink-0 overflow-hidden p-0" :aria-label="row.name" :aria-current="row.id===file?.id?'true':undefined" :class="row.id===file?.id?'border-primary ring-1 ring-primary':''" @click="navigate(row.id)">
+                    <img v-if="row.thumbnail" :src="row.thumbnail" alt="" class="size-full object-contain"/><span v-else class="truncate px-1 text-[10px]">{{ row.name }}</span>
+                </Button>
+            </div>
             <div class="min-h-0 flex-1 space-y-6 overflow-auto px-4">
                 <div
                     class="bg-muted/60 flex min-w-0 min-h-64 flex-col items-stretch justify-center gap-4 overflow-hidden rounded-2xl border p-4"
@@ -239,18 +281,19 @@ onBeforeUnmount(release);
                         {{ t('Preparing preview…') }}
                     </p>
                     <template v-else-if="open && file">
+                        <div v-if="kind === 'image'" class="min-w-0 overflow-auto" :class="zoomed?'max-h-[65dvh]':'flex justify-center'">
                         <img
-                            v-if="kind === 'image'"
                             :key="url"
                             :src="url || undefined"
                             :alt="file.name"
-                            class="block h-auto max-h-[50dvh] w-auto max-w-full self-center object-contain"
+                            class="block h-auto w-auto object-contain" :class="zoomed ? 'max-w-none max-h-none' : 'max-h-[50dvh] max-w-full self-center'"
                             @error="
                                 playbackError = t(
                                     'Preview is unavailable or the saved copy may be corrupt. Refresh it online or use Download.',
                                 )
                             "
                         />
+                        </div>
                         <MediaControls
                             v-else-if="kind === 'video' || kind === 'audio'"
                             :media="media"
@@ -271,14 +314,22 @@ onBeforeUnmount(release);
                                 "
                             />
                         </MediaControls>
+                        <template v-else-if="kind === 'pdf'">
+                            <PdfDocumentViewer v-if="advancedPdf && pdfOperation!==null && accountId && accountScope"
+                                :key="file.id+':'+pdfOperation+':'+accountScope"
+                                :file="file" :operation-id="pdfOperation" :account-id="accountId" :account-scope="accountScope" @native="advancedPdf=false"/>
+                            <template v-else>
+                                <Button v-if="pdfOperation!==null" size="sm" variant="outline" class="self-start" @click="advancedPdf=true">{{ t('Advanced PDF viewer') }}</Button>
                         <iframe
-                            v-else-if="kind === 'document'"
                             :key="url"
                             :src="url"
                             sandbox=""
                             :title="file.name"
-                            class="h-full min-h-64 w-full border"
+                            class="w-full rounded-md border" :class="wide?'h-[72dvh]':'h-[55dvh] min-h-64'"
                         />
+                            </template>
+                        </template>
+                        <FileTextPreview v-else-if="kind==='text'" :key="file.id+':'+url" :file="file" :url="url" :account-scope="accountScope"/>
                     </template>
                 </div>
                 <slot />

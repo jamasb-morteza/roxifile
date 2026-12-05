@@ -18,7 +18,7 @@ use function Amp\async;
 final class TrackedPersonalMusicStream
 {
     /** @param array<string, mixed> $media */
-    public static function response(API $api, array $media, Request $request, int $size, string $mime, string $name, PersonalSessionActivity $activity): Response
+    public static function response(API $api, array $media, Request $request, int $size, string $mime, string $name, PersonalSessionActivity $activity, ?array $routeScope = null): Response
     {
         $info = $api->getDownloadInfo($media) + ['size' => $size, 'mime' => $mime];
         $info['name'] = $name;
@@ -30,13 +30,13 @@ final class TrackedPersonalMusicStream
 
         return self::produce($range->getCode(), $range->getHeaders(), $activity, static function (WritableStream $sink) use ($api, $info, $start, $end): void {
             $api->downloadToStream($info, $sink, null, $start, $end);
-        }, (bool) config('resumable-upload.music_aware_adaptive_enabled') && (bool) config('resumable-upload.music_latency_adaptive_enabled'), (bool) config('resumable-upload.profile_parts'));
+        }, (bool) config('resumable-upload.music_aware_adaptive_enabled') && (bool) config('resumable-upload.music_latency_adaptive_enabled'), (bool) config('resumable-upload.profile_parts'), $routeScope);
     }
 
     /** @param array<non-empty-string, string|list<string>> $headers
      * @param  callable(WritableStream): void  $download
      */
-    public static function produce(int $status, array $headers, PersonalSessionActivity $activity, callable $download, bool $measureLatency = false, bool $profileLatency = false): Response
+    public static function produce(int $status, array $headers, PersonalSessionActivity $activity, callable $download, bool $measureLatency = false, bool $profileLatency = false, ?array $routeScope = null): Response
     {
         $pipe = new Pipe(1024 * 1024);
         $source = $pipe->getSource();
@@ -47,13 +47,20 @@ final class TrackedPersonalMusicStream
         $signal = $measureLatency ? $activity->musicLatency() : null;
         $sample = $signal?->begin($activity->musicBaselineEligible(), $activity->nativeEpoch());
         $producer = $signal === null ? $sink : new FirstByteMusicSink($sink, static fn () => $signal->firstByte($sample));
-        async(static function () use ($sink, $producer, $download, $release, $activity, $signal, $sample, $profileLatency): void {
+        async(static function () use ($sink, $source, $producer, $download, $release, $activity, $signal, $sample, $profileLatency, $routeScope): void {
             $success = false;
             try {
                 $download($producer);
                 $success = true;
             } catch (Throwable $error) {
                 $decision = ErrorClassifier::classify($error);
+                if ($routeScope !== null && ! $source->isClosed() && in_array($decision->kind, ['network', 'timeout', 'flood_wait', 'rate_limit'], true)) {
+                    try {
+                        app(TransferRouteHealth::class)->exception($routeScope, $error);
+                    } catch (Throwable) {
+                        // Advisory route health must not strand the producer or its fence.
+                    }
+                }
                 if ($error instanceof CancelledException || ($decision->retryable && in_array($decision->kind, ['timeout', 'network'], true))) {
                     $activity->inhibitReconnect();
                 }

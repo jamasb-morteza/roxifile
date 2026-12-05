@@ -2,6 +2,7 @@
 
 namespace App\Domains\Telegram\Runtime;
 
+use App\Domains\Files\Actions\ManageStorageCopies;
 use App\Domains\Files\Actions\PurgeDirectory;
 use App\Domains\Files\Actions\SaveSharedFile;
 use App\Domains\Files\Enums\FileOperationStatus;
@@ -16,9 +17,11 @@ use App\Domains\Files\Events\FileUploadProgress;
 use App\Domains\Files\Events\FileUploadStarted;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
+use App\Domains\Files\Services\DownloadIntegrityException;
 use App\Domains\Files\Services\PreparedDownloadIntegrity;
 use App\Domains\Media\Data\SharedChatCopySource;
 use App\Domains\Telegram\Actions\DownloadSharedChatTrack;
+use App\Domains\Telegram\Contracts\RetirementMessageProbe;
 use App\Domains\Telegram\Data\TelegramUploadResult;
 use App\Domains\Telegram\Services\SyncTelegramMetadata;
 use App\Domains\Telegram\StorageManager;
@@ -93,7 +96,8 @@ class TelegramOperationProcessor
             return $this->upload($operation);
         }
         $shared = ($operation->metadata['shared_copy'] ?? false) === true;
-        $source = $shared ? $this->sharedCopySource($operation) : null;
+        $storageCopy = is_array($operation->metadata['storage_copy'] ?? null);
+        $source = $shared ? $this->sharedCopySource($operation) : ($storageCopy ? app(ManageStorageCopies::class)->workerSource($operation) : null);
         if (! is_string($path) || ! Storage::disk('local')->exists($path)) {
             $source ??= File::withTrashed()->where('user_id', $operation->user_id)->whereKey($operation->metadata['source_file_id'] ?? null)->firstOrFail();
             if ($source instanceof File && $source->status !== FileStatus::Uploaded) {
@@ -120,8 +124,25 @@ class TelegramOperationProcessor
                     || ($source->checksum !== null && ! hash_equals($source->checksum, hash_file('sha256', Storage::disk('local')->path($staging)))))) {
                     throw new \RuntimeException('Shared source content verification failed.');
                 }
+                $measured = $storageCopy ? app(ManageStorageCopies::class)->validateStaging($operation, $source, Storage::disk('local')->path($staging)) : null;
                 $this->lease->throwIfCancelled($operation->id);
-                $operation = $this->lease->updateMetadata($operation->id, ['temp_path' => $staging]);
+                if ($storageCopy && ($operation->metadata['storage_copy']['origin'] ?? 'original') === 'observed') {
+                    // Atomically pin the first observed digest and staging path under
+                    // the transfer lease. A retry may never substitute new bytes.
+                    $operation = $this->lease->mutate($operation->id, function (FileOperation $current) use ($measured, $staging): void {
+                        $metadata = $current->metadata;
+                        $pinned = $metadata['storage_copy']['checksum'];
+                        if ($pinned !== null && ! hash_equals($pinned, $measured['sha256'])) {
+                            throw new DownloadIntegrityException;
+                        }
+                        $metadata['storage_copy']['checksum'] = $measured['sha256'];
+                        $metadata['temp_path'] = $staging;
+                        $current->file()->firstOrFail()->forceFill(['checksum' => $measured['sha256']])->save();
+                        $current->update(['metadata' => $metadata]);
+                    });
+                } else {
+                    $operation = $this->lease->updateMetadata($operation->id, ['temp_path' => $staging]);
+                }
             } catch (Throwable $error) {
                 if (FileOperation::query()->find($operation->id)?->metadata['temp_path'] !== $staging) {
                     Storage::disk('local')->delete($staging);
@@ -141,6 +162,23 @@ class TelegramOperationProcessor
                     $this->lease->updateMetadata($operation->id, ['temp_path' => null]);
                 }
                 throw new \RuntimeException('Shared source content verification failed.');
+            }
+        }
+
+        if ($storageCopy) {
+            $source = app(ManageStorageCopies::class)->workerSource($operation);
+            $path = $operation->metadata['temp_path'] ?? null;
+            try {
+                if (! is_string($path) || ! preg_match('~^telegram-upload/[A-Za-z0-9_-]+$~D', $path)) {
+                    throw new \RuntimeException('Invalid storage copy staging path.');
+                }
+                app(ManageStorageCopies::class)->validateStaging($operation, $source, Storage::disk('local')->path($path));
+            } catch (\RuntimeException $error) {
+                if (is_string($path) && preg_match('~^telegram-upload/[A-Za-z0-9_-]+$~D', $path)) {
+                    Storage::disk('local')->delete($path);
+                    $this->lease->updateMetadata($operation->id, ['temp_path' => null]);
+                }
+                throw $error;
             }
         }
 
@@ -340,16 +378,93 @@ class TelegramOperationProcessor
         }
 
         $file = $this->requireFile($operation);
+        if (is_array($operation->metadata['storage_retirement'] ?? null)) {
+            $migration = app(ManageStorageCopies::class);
+            $migration->assertRetirementDependencies($operation, $file);
+            if (isset($operation->metadata['storage_retirement']['observed_digest'])) {
+                $operation = $this->verifyObservedRetirement($operation, $file);
+                $migration->assertRetirementDependencies($operation, $file);
+            }
+            $proof = $operation->metadata['storage_retirement'];
+            $proof['remote_delete_started_at'] = now()->toIso8601String();
+            $operation = $this->lease->updateMetadata($operation->id, ['storage_retirement' => $proof]);
+        }
 
         $driver = $this->storageManager->for($file->connection);
 
         $driver->delete($file);
 
+        return $this->completeDelete($operation, $file);
+    }
+
+    /** Obtain an independent source read, not the staged bytes used to create the copy. */
+    private function verifyObservedRetirement(FileOperation $operation, File $source): FileOperation
+    {
+        if ($operation->reserved_temp_bytes < $source->size) {
+            throw new \RuntimeException('Independent source readback reservation is missing.');
+        }
+        $oldPath = $operation->metadata['temp_path'] ?? null;
+        if (is_string($oldPath) && (! preg_match('~^telegram-download/[A-Za-z0-9_-]+$~D', $oldPath) || ! Storage::disk('local')->delete($oldPath))) {
+            throw new \RuntimeException('Previous independent readback could not be cleaned.');
+        }
+        $path = 'telegram-download/'.(string) Str::ulid();
+        Storage::disk('local')->makeDirectory('telegram-download');
+        $operation = $this->lease->updateMetadata($operation->id, ['temp_path' => $path]);
+        try {
+            $driver = $this->storageManager->for($source->connection);
+            app(TransferRouteHealth::class)->run($source->connection, fn () => $driver->download($source, Storage::disk('local')->path($path)));
+            $measured = $this->downloadIntegrity->scan(Storage::disk('local')->path($path));
+            if ($measured['size'] !== $source->size || ! hash_equals($operation->metadata['storage_retirement']['observed_digest'], $measured['sha256'])) {
+                throw new \RuntimeException('Independent source readback does not match the observed copy.');
+            }
+        } finally {
+            if (! Storage::disk('local')->delete($path)) {
+                throw new \RuntimeException('Independent source readback cleanup failed.');
+            }
+        }
+        $this->lease->throwIfCancelled($operation->id);
+
+        return $this->lease->mutate($operation->id, function (FileOperation $current): void {
+            $metadata = $current->metadata;
+            $metadata['temp_path'] = null;
+            $metadata['storage_retirement']['source_readback_at'] = now()->toIso8601String();
+            $current->update(['metadata' => $metadata]);
+        });
+    }
+
+    /** Read-only remote reconciliation; this path must never issue a delete RPC. */
+    public function reviewStorageRetirement(FileOperation $operation): void
+    {
+        $operation = $this->markProcessing($operation);
+        $source = $this->requireFile($operation);
+        app(ManageStorageCopies::class)->assertRetirementDependencies($operation, $source);
+        $driver = $this->storageManager->for($source->connection);
+        $present = $driver instanceof RetirementMessageProbe
+            ? $driver->retirementPresence($source) : null;
+        $proof = $operation->metadata['storage_retirement'];
+        unset($proof['review_requested']);
+        $proof['observation'] = $present === false ? 'absent' : ($present === true ? 'present' : 'inconclusive');
+        $proof['observed_at'] = now()->toIso8601String();
+        $operation = $this->lease->updateMetadata($operation->id, ['storage_retirement' => $proof]);
+        if ($present === false) {
+            // Revalidate after the remote observation, before local settlement.
+            app(ManageStorageCopies::class)->assertRetirementDependencies($operation, $source->fresh() ?? $source);
+            $this->completeDelete($operation, $source);
+
+            return;
+        }
+        $this->lease->mutate($operation->id, function (FileOperation $current): void {
+            $current->update(['status' => FileOperationStatus::NeedsReview, 'error' => 'Remote deletion is not conclusively confirmed. The destination remains protected.']);
+        });
+    }
+
+    private function completeDelete(FileOperation $operation, File $file): FileOperation
+    {
         $event = DB::transaction(function () use ($operation, $file): FileDeleteCompleted {
             FileOperation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail();
             $this->lease->assertOwned($operation->id);
             $operation->forceFill([
-                'status' => FileOperationStatus::Completed, 'error' => null, 'completed_at' => Carbon::now(),
+                'status' => FileOperationStatus::Completed, 'error' => null, 'completed_at' => Carbon::now(), 'reserved_temp_bytes' => 0,
             ])->save();
             $event = new FileDeleteCompleted($operation);
             $file->forceDelete();

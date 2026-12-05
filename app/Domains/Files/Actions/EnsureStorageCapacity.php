@@ -2,37 +2,39 @@
 
 namespace App\Domains\Files\Actions;
 
-use App\Domains\Files\Models\File;
-use App\Domains\Files\Models\FileOperation;
-use App\Domains\Files\Models\ResumableUpload;
+use App\Domains\Files\Services\StorageAccounting;
 use App\Domains\Identity\Models\User;
-use App\Domains\Telegram\Models\TelegramImportRequest;
+use App\Domains\Telegram\Models\TelegramConnection;
 
 class EnsureStorageCapacity
 {
-    public function handle(User $user, int $additionalBytes = 0, int $temporaryBytes = 0): void
+    public function __construct(private readonly StorageAccounting $accounting) {}
+
+    public function handle(User $user, int $additionalBytes = 0, int $temporaryBytes = 0, ?int $connectionId = null): void
     {
         $user = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
         if ($user->deletion_requested_at !== null && ($additionalBytes > 0 || $temporaryBytes > 0)) {
             throw new \InvalidArgumentException('Account deletion is in progress. New transfers are disabled.');
         }
-        $used = (int) File::withTrashed()->where('user_id', $user->id)->where('status', '!=', 'failed')->sum('size');
-        $imports = TelegramImportRequest::query()->where('user_id', $user->id)->whereIn('state', ['copying', 'uncertain', 'conflict', 'cancelling']);
-        $used += (int) (clone $imports)->sum('size');
-        $uploads = ResumableUpload::query()->where('user_id', $user->id)->where('state', '!=', 'cleaned');
-        $ingressBytes = (int) (clone $uploads)->sum('length');
-        $used += (int) (clone $uploads)->whereNull('publication_file_id')->sum('length');
-        if ($used + $additionalBytes > (int) config('telegram.storage.max_user_bytes', 10 * 1024 ** 3)) {
+        $totals = $this->accounting->totals($user);
+        if ($totals['limit_bytes'] < $totals['used_bytes'] + $additionalBytes) {
             throw new \InvalidArgumentException('Your storage limit has been reached. Permanently delete files to free space.');
         }
-        $active = FileOperation::query()->where('user_id', $user->id)
-            ->whereIn('status', ['pending', 'processing', 'uploading', 'downloading', 'retrying', 'needs_review'])->count();
-        $active += $imports->count() + $uploads->count();
-        if ($active >= (int) config('telegram.storage.max_active_operations', 10)) {
+        if ($additionalBytes > 0 && $connectionId !== null) {
+            // The owner row is already locked for the whole reservation
+            // transaction, including quota edits. Check only growth.
+            $connection = TelegramConnection::query()->where('user_id', $user->id)->findOrFail($connectionId);
+            if ($connection->storage_limit_bytes !== null) {
+                $destination = $this->accounting->totals($user, $connectionId);
+                if ($additionalBytes > (int) $connection->storage_limit_bytes - $destination['used_bytes']) {
+                    throw new \InvalidArgumentException('This Storage Chat has reached its storage quota.');
+                }
+            }
+        }
+        if ($totals['active_operations'] >= $totals['active_limit']) {
             throw new \InvalidArgumentException('Too many transfers are active. Wait for them to finish before starting another.');
         }
-        $reserved = (int) FileOperation::query()->where('user_id', $user->id)->sum('reserved_temp_bytes');
-        if ($reserved + $ingressBytes + $temporaryBytes > (int) config('telegram.storage.max_temp_user_bytes', 2 * 1024 ** 3)) {
+        if ($totals['temp_limit_bytes'] < $totals['temp_bytes'] + $temporaryBytes) {
             throw new \InvalidArgumentException('Your temporary transfer space is full. Wait for active transfers to finish.');
         }
     }

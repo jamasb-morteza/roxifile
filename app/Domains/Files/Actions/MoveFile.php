@@ -12,18 +12,11 @@ class MoveFile
 {
     public function handle(File $file, ?int $newDirectoryId): File
     {
-        $directory = $newDirectoryId === null
-            ? null
-            : Directory::query()->where('user_id', $file->user_id)->findOrFail($newDirectoryId);
-
-        DB::transaction(function () use ($file, $directory): void {
+        DB::transaction(function () use ($file, $newDirectoryId): void {
             User::query()->whereKey($file->user_id)->lockForUpdate()->firstOrFail();
-            $current = File::withTrashed()->lockForUpdate()->findOrFail($file->id);
-            if ($current->directory_id !== $directory?->id) {
-                DB::table('encrypted_collection_entries')->where('file_id', $file->id)->whereNull('source_playlist_id')->whereNull('revoked_at')->update(['revoked_at' => now()]);
-            }
-            $file->update(['directory_id' => $directory?->id]);
-            app(QueueTelegramMetadata::class)->handle(new QueueTelegramMetadataData($file->id, $file->status, $file->telegram_message_id));
+            $directory = $this->destination($file->user_id, $newDirectoryId);
+            $current = File::query()->where('user_id', $file->user_id)->lockForUpdate()->findOrFail($file->id);
+            $this->moveLocked($current, $directory?->id);
         });
 
         return $file->refresh();
@@ -34,19 +27,32 @@ class MoveFile
      */
     public function bulk(User $user, array $fileIds, ?int $newDirectoryId): int
     {
-        $moved = 0;
-
-        foreach ($fileIds as $id) {
-            $file = File::withTrashed()->where('user_id', $user->id)->find($id);
-
-            if ($file === null) {
-                continue;
+        return DB::transaction(function () use ($user, $fileIds, $newDirectoryId): int {
+            User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $directory = $this->destination($user->id, $newDirectoryId);
+            $files = File::query()->where('user_id', $user->id)->whereIn('id', $fileIds)
+                ->orderBy('id')->lockForUpdate()->get();
+            foreach ($files as $file) {
+                $this->moveLocked($file, $directory?->id);
             }
 
-            $this->handle($file, $newDirectoryId);
-            $moved++;
-        }
+            return $files->count();
+        });
+    }
 
-        return $moved;
+    private function destination(int $ownerId, ?int $directoryId): ?Directory
+    {
+        return $directoryId === null ? null : Directory::query()
+            ->where('user_id', $ownerId)->where('purging', false)->lockForUpdate()->findOrFail($directoryId);
+    }
+
+    private function moveLocked(File $file, ?int $directoryId): void
+    {
+        if ($file->directory_id === $directoryId) {
+            return;
+        }
+        DB::table('encrypted_collection_entries')->where('file_id', $file->id)->whereNull('source_playlist_id')->whereNull('revoked_at')->update(['revoked_at' => now()]);
+        $file->update(['directory_id' => $directoryId]);
+        app(QueueTelegramMetadata::class)->handle(new QueueTelegramMetadataData($file->id, $file->status, $file->telegram_message_id));
     }
 }

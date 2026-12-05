@@ -39,6 +39,38 @@ void test(
                         req.url,
                         `<html><body><video controls></video><script type="module">
                         import { encryptFile, decryptFileStream, createSharingDeviceKey, sharingDeviceFingerprint, wrapSharedFileKey, openSharedFileStream } from '/resources/js/lib/contentsEncryption.ts';
+                        import { prepareEncryptedStorageCopy, blobDigest, encryptedStorageCopySupported, compareResumedEncryptedCopy } from '/resources/js/lib/encryptedStorageCopy.ts';
+                        window.runLargeEncryptedMigration = async () => {
+                            const size=33*1024*1024+3;
+                            const fromContext={userId:7,connectionId:31},toContext={userId:7,connectionId:32};
+                            const from=await crypto.subtle.importKey('raw',new Uint8Array(32).fill(7),'HKDF',false,['deriveKey']);
+                            const to=await crypto.subtle.importKey('raw',new Uint8Array(32).fill(8),'HKDF',false,['deriveKey']);
+                            const root=await navigator.storage.getDirectory();
+                            const count=async()=>{let n=0;for await(const [name] of root.entries())if(name.startsWith('roxifile-transfer-'))n++;return n;};
+                            const before=await count();
+                            const original=await encryptFile(new Blob([new Uint8Array(size).fill(91)]),from,fromContext);
+                            let result,verified=false,onlyCiphertext=false;
+                            try{
+                                const source={id:1,size:original.file.size,connection_id:31,encryption_mode:'contents',encryption_header:btoa(String.fromCharCode(...new Uint8Array(await original.file.slice(0,64).arrayBuffer()))),checksum:await blobDigest(original.file),storage_name:'fixture.bin',name:'fixture.bin',mime_type:'application/octet-stream',metadata_protected:false,protected_metadata:null};
+                                if(!encryptedStorageCopySupported(source.size,64*1024*1024))throw Error('Large encrypted copy should use OPFS');
+                                result=await prepareEncryptedStorageCopy(source,new Response(original.file),from,to,toContext,()=>{},new AbortController().signal,64*1024*1024);
+                                onlyCiphertext=true;
+                                for await(const [name,handle] of root.entries()){
+                                    if(name.startsWith('roxifile-transfer-')&&handle.kind==='file'){
+                                        const staged=await handle.getFile();
+                                        if(await staged.slice(0,8).text()!=='ROXIF001')onlyCiphertext=false;
+                                    }
+                                }
+                                const reader=(await decryptFileStream(result.staged.file,to,toContext)).getReader();
+                                let total=0,matching=true;
+                                try{for(;;){const {done,value}=await reader.read();if(done)break;total+=value.length;if(value.some(v=>v!==91))matching=false;}}
+                                finally{reader.releaseLock();}
+                                const target={...source,id:2,connection_id:32,checksum:result.digest,encryption_header:btoa(String.fromCharCode(...new Uint8Array(await result.staged.file.slice(0,64).arrayBuffer())))};
+                                await compareResumedEncryptedCopy(source,original.file,from,target,result.staged.file,to,7,()=>{},new AbortController().signal);
+                                verified=matching&&total===size&&result.digest!==source.checksum;
+                            }finally{await result?.staged.dispose();await original.dispose();}
+                            return {verified,onlyCiphertext,cleaned:await count()===before};
+                        };
                         import { createLocalSharingDevice, localSharingDevices, sharingDevicePublicKey, proveSharingDevice, forgetLocalSharingDevice } from '/resources/js/lib/sharingDeviceIdentity.ts';
                         import { newOwnContactCard, ownContactCards, trustedContacts, pinContact, revokeContactTrust, forgetOwnContactCard } from '/resources/js/lib/sharingContactStore.ts';
                         import { wrapAuthenticatedFileKey, openAuthenticatedFileStream } from '/resources/js/lib/sharingContactCrypto.ts';
@@ -551,6 +583,11 @@ void test(
                 privateKeyExtractable: false,
                 wrongDeviceDenied: true,
             });
+            const migration = await send('Runtime.evaluate', {
+                expression: 'runLargeEncryptedMigration()', awaitPromise: true, returnByValue: true,
+            }, sessionId);
+            assert.equal(migration.exceptionDetails, undefined, JSON.stringify(migration.exceptionDetails));
+            assert.deepEqual(migration.result.value, {verified:true,onlyCiphertext:true,cleaned:true});
             const result = await send(
                 'Runtime.evaluate',
                 {

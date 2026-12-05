@@ -16,9 +16,9 @@ class BulkMoveFilesController
         $request->validate([
             'connection_id' => ['prohibited'],
             'telegram_connection_id' => ['prohibited'],
-            'file_ids' => ['required', 'array', 'max:100'],
-            'file_ids.*' => ['integer'],
-            'directory_id' => ['nullable', 'integer'],
+            'file_ids' => ['required', 'array', 'min:1', 'max:100'],
+            'file_ids.*' => ['required', 'integer', 'min:1', 'distinct'],
+            'directory_id' => ['present', 'nullable', 'integer', 'min:1'],
         ]);
 
         $moved = $action->bulk(

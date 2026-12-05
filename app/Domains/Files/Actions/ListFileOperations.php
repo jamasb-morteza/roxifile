@@ -38,7 +38,7 @@ class ListFileOperations
 
     private function canRetryOperation(FileOperation $operation): bool
     {
-        if (! in_array($operation->status, [FileOperationStatus::Failed, FileOperationStatus::Cancelled], true)) {
+        if (isset($operation->metadata['storage_retirement']) || ! in_array($operation->status, [FileOperationStatus::Failed, FileOperationStatus::Cancelled], true)) {
             return false;
         }
 

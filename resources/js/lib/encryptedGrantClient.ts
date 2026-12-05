@@ -89,6 +89,9 @@ export type OwnedGrant = {
     id: string;
     file_id: number;
     recipient_id: number;
+    recipient_digest: string;
+    collection_id: string | null;
+    reissued_from: string | null;
     expires_at: string;
     download_limit: number;
     download_count: number;
@@ -453,6 +456,7 @@ export function encryptedGrantClient(
             expiresAt: string;
             downloadLimit: number;
             collectionContext?: CollectionGrantContext | null;
+            replacement?: { grantId: string; batch: string };
         }) {
             const {
                 fileId,
@@ -469,6 +473,7 @@ export function encryptedGrantClient(
                     : (Object.freeze([
                           ...input.collectionContext,
                       ]) as CollectionGrantContext);
+            if (input.replacement && (!uuid.test(input.replacement.grantId) || !uuid.test(input.replacement.batch) || context || selection.name || selection.mime || selection.description)) reject();
             if (!id(fileId)) reject();
             const source = await json<Source>(
                 '/encrypted-grants/source/' + fileId,
@@ -586,7 +591,7 @@ export function encryptedGrantClient(
                     own.signingKeys.privateKey,
                 );
                 await assertCurrent();
-                return await json<{ id: string }>('/encrypted-grants', 'POST', {
+                return await json<{ id: string }>(input.replacement ? '/encrypted-grants/'+input.replacement.grantId+'/reissue/'+input.replacement.batch : '/encrypted-grants', 'POST', {
                     id: scope.grantId,
                     file_id: scope.fileId,
                     recipient_id: scope.recipientId,

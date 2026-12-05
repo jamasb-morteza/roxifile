@@ -19,6 +19,7 @@ class DeleteDirectory
             User::query()->whereKey($directory->user_id)->lockForUpdate()->firstOrFail();
             $directory = Directory::query()->lockForUpdate()->findOrFail($directory->id);
             $ids = $this->subtreeIds($directory);
+            app(GuardStorageRetirement::class)->directories($directory->user_id, $ids);
             if (FileOperation::query()->where('user_id', $directory->user_id)->whereIn('operation', ['upload', 'copy'])
                 ->whereNotIn('status', ['completed', 'cancelled', 'failed'])->whereHas('file', fn ($query) => $query->whereIn('directory_id', $ids))->exists()) {
                 throw new \InvalidArgumentException('Finish or cancel transfers in this folder before moving it to Trash.');
