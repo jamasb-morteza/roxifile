@@ -198,7 +198,7 @@ class TelegramOperationJob implements ShouldQueue
             unset($metadata['storage_retirement']['review_requested']);
             $metadata['storage_retirement']['observation'] = 'inconclusive';
             $current->update([
-                'status' => FileOperationStatus::NeedsReview, 'metadata' => $metadata,
+                'status' => FileOperationStatus::NeedsReview, 'metadata' => $metadata, 'available_at' => null,
                 'error' => 'Telegram may have deleted the retired source. Verify the remote outcome before retrying.',
             ]);
         });

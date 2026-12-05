@@ -85,8 +85,8 @@ class StorageCopyController
     public function review(Request $request, int $operation, ManageStorageCopies $action): Response
     {
         $this->scope($request);
-        $request->validate(['verification_id' => ['required', 'integer', 'min:1']]);
-        $action->reviewRetirement($request->user(), $operation, $request->integer('verification_id'));
+        $request->validate(['verification_id' => ['required', 'integer', 'min:1'], 'retry_inconclusive' => ['sometimes', 'boolean']]);
+        $action->reviewRetirement($request->user(), $operation, $request->integer('verification_id'), $request->boolean('retry_inconclusive'));
 
         return response()->noContent();
     }

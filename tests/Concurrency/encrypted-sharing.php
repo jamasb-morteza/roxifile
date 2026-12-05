@@ -42,6 +42,7 @@ use App\Domains\Media\Actions\ManageSharedPlaylists;
 use App\Domains\Media\Data\SharedPlaylistData;
 use App\Domains\Media\Data\UpdateMediaLibraryData;
 use App\Domains\Telegram\Models\TelegramConnection;
+use App\Domains\Telegram\Runtime\OperationLease;
 use App\Http\Middleware\RequireEncryptedGrantCandidate;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -152,6 +153,11 @@ function runOperation(array $job): array
                 new CreateResumableUploadData(strlen($bytes), $connection->id, null, 'fixture.bin', '', base64_encode($header), hash('sha256', $bytes)));
 
             return ['status' => 201];
+        }
+        if ($job['kind'] === 'retirement-review-lease') {
+            $lease = app(OperationLease::class);
+
+            return ['status' => $lease->acquire($job['operation']) ? 200 : 409];
         }
         if ($job['kind'] === 'restore-deleting-file') {
             $stale = File::withTrashed()->findOrFail($job['file']);
@@ -1008,4 +1014,10 @@ check(race([['kind' => 'restore-purging-directory', 'directory' => $restoreDirec
 }) === [422], 'Stale directory restore crossed permanent deletion admission.');
 check(Directory::withTrashed()->findOrFail($restoreDirectory->id)->trashed(), 'Stale directory restore exposed deleted folder.');
 pass('storage retirement: stale restore cannot cross owner-locked directory purge');
+$review = FileOperation::factory()->create(['operation' => 'delete', 'status' => 'retrying', 'available_at' => now()->subSecond(),
+    'metadata' => ['storage_retirement' => ['remote_delete_started_at' => now()->subMinutes(5)->toIso8601String(), 'review_requested' => true, 'review_attempts' => 1, 'review_limit' => 3]]]);
+$reviewJob = ['kind' => 'retirement-review-lease', 'operation' => $review->id];
+check(race([$reviewJob, $reviewJob], fn () => FileOperation::query()->lockForUpdate()->findOrFail($review->id)) === [200, 409], 'Competing retirement probes acquired multiple execution leases.');
+check($review->fresh()->lease_expires_at->isFuture(), 'The winning retirement probe did not retain its lease.');
+pass('storage retirement: two independent due probe workers admit exactly one lease');
 echo 'All PostgreSQL concurrency primitive checks passed.'.PHP_EOL;

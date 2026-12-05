@@ -450,6 +450,9 @@ class ManageStorageCopies
                 'can_purge_archive' => (bool) $canPurgeArchive,
                 'can_review_retirement' => $purge?->status === FileOperationStatus::NeedsReview && isset($purge->metadata['storage_retirement']['remote_delete_started_at']),
                 'retirement_observation' => $purge?->metadata['storage_retirement']['observation'] ?? null,
+                'retirement_review_attempts' => $purge?->metadata['storage_retirement']['review_attempts'] ?? null,
+                'retirement_review_limit' => $purge?->metadata['storage_retirement']['review_limit'] ?? null,
+                'retirement_review_next_at' => $purge?->status === FileOperationStatus::Retrying && ($purge->metadata['storage_retirement']['review_requested'] ?? false) ? $purge->available_at?->toIso8601String() : null,
                 'id' => $op->id, 'batch' => $proof['batch'], 'source_id' => $op->metadata['source_file_id'], 'file_id' => $op->file_id,
                 'name' => $file?->name ?? $op->metadata['file_name'], 'destination' => $op->connection?->name, 'status' => $op->status->value,
                 'progress' => $op->progress, 'integrity_origin' => $proof['origin'] ?? 'original', 'source_trashed' => isset($proof['source_trashed_at']), 'verification_id' => $download?->id,
@@ -664,9 +667,9 @@ class ManageStorageCopies
         abort_unless(($rows[$source->id]['can_trash'] ?? false) && ($rows[$target->id]['can_keep'] ?? false), 422, 'Archived source has protected dependencies.');
     }
 
-    public function reviewRetirement(User $user, int $id, int $verificationId): void
+    public function reviewRetirement(User $user, int $id, int $verificationId, bool $retryInconclusive = false): void
     {
-        $purgeId = DB::transaction(function () use ($user, $id, $verificationId): ?int {
+        $purgeId = DB::transaction(function () use ($user, $id, $verificationId, $retryInconclusive): ?int {
             $owner = User::query()->lockForUpdate()->findOrFail($user->id);
             abort_if($owner->deletion_requested_at !== null, 409);
             $copy = $this->copies($owner)->lockForUpdate()->findOrFail($id);
@@ -678,7 +681,7 @@ class ManageStorageCopies
             $proof = $purge->metadata['storage_retirement'] ?? [];
             abort_unless($purge->operation === FileOperationType::Delete && ($proof['copy_id'] ?? null) === $copy->id
                 && isset($proof['remote_delete_started_at']), 409);
-            if ($purge->status === FileOperationStatus::Pending && ($proof['review_requested'] ?? false)) {
+            if (in_array($purge->status, [FileOperationStatus::Pending, FileOperationStatus::Processing, FileOperationStatus::Retrying], true) && ($proof['review_requested'] ?? false)) {
                 return null;
             }
             abort_unless($purge->status === FileOperationStatus::NeedsReview && ! $purge->lease_expires_at?->isFuture(), 409);
@@ -687,6 +690,8 @@ class ManageStorageCopies
             abort_unless($target->id === $proof['target_id'] && $this->integrity->source($target) === $proof['target_identity'], 409);
             $proof['verification_id'] = $verificationId;
             $proof['review_requested'] = true;
+            $proof['review_attempts'] = 0;
+            $proof['review_limit'] = $retryInconclusive ? 3 : 1;
             $purge->forceFill(['status' => FileOperationStatus::Pending, 'available_at' => null, 'lease_token' => null, 'lease_expires_at' => null,
                 'error' => null, 'metadata' => [...$purge->metadata, 'storage_retirement' => $proof]])->save();
 

@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Files;
 
+use App\Domains\Files\Actions\GuardStorageRetirement;
 use App\Domains\Files\Models\Directory;
 use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
@@ -845,5 +846,132 @@ class StorageCopyTest extends TestCase
         $this->getJson($path.'/0/observed-bytes?operation_id='.$read, $this->headers)->assertConflict();
         $this->assertSame('invalid historical digest', $source->fresh()->checksum);
         $this->assertDatabaseCount('files', 1);
+    }
+
+    public function test_inconclusive_retirement_retries_only_read_only_probes_and_settles_once(): void
+    {
+        $source = $this->upload();
+        $row = $this->postJson('/storage-copies', $this->payload($source), $this->headers)->assertAccepted()->json('copies.0');
+        $path = '/storage-copies/'.$row['id'];
+        $verification = $this->postJson($path.'/verify', [], $this->headers)->assertAccepted()->json('operation_id');
+        $this->sourceDriver->throwOnNext = new \RuntimeException('connection reset by peer');
+        $this->postJson($path.'/retire', ['verification_id' => $verification, 'confirmed' => true, 'permanent' => true, 'permanent_confirmed' => true], $this->headers)->assertNoContent();
+        $purge = FileOperation::findOrFail(FileOperation::findOrFail($row['id'])->metadata['storage_copy']['purge_operation_id']);
+        $this->assertSame('needs_review', $purge->status->value);
+        $this->sourceDriver->calls = [];
+        $this->sourceDriver->existsResult = null;
+        $request = ['verification_id' => $verification, 'retry_inconclusive' => true];
+        $this->postJson($path.'/review', $request, $this->headers)->assertNoContent();
+        $this->assertSame('retrying', $purge->fresh()->status->value);
+        $this->assertSame(1, $purge->fresh()->metadata['storage_retirement']['review_attempts']);
+        $this->getJson('/storage-copies', $this->headers)->assertJsonPath('copies.0.retirement_review_attempts', 1)->assertJsonPath('copies.0.retirement_review_limit', 3)
+            ->assertJsonPath('copies.0.retirement_review_next_at', $purge->fresh()->available_at->toIso8601String());
+        // Repeated review requests and early duplicate jobs must not reset or consume the budget.
+        $this->postJson($path.'/review', $request, $this->headers)->assertNoContent();
+        app()->call([new TelegramOperationJob($purge->id), 'handle']);
+        $this->artisan('telegram:recover-operations')->assertSuccessful();
+        $this->assertSame(['exists'], array_column($this->sourceDriver->calls, 'method'));
+        $this->assertSame(2 * $source->size, (int) File::withTrashed()->sum('size'));
+        $this->deleteJson('/files/'.$row['file_id'])->assertUnprocessable();
+        $this->postJson('/file-operations/'.$purge->id.'/cancel')->assertUnprocessable();
+        try {
+            app(GuardStorageRetirement::class)->connection($source->user_id, $this->source->id);
+            $this->fail('Source connection was not protected during remote reconciliation.');
+        } catch (\InvalidArgumentException) {
+            $this->assertTrue(true);
+        }
+        $this->travel(121)->seconds();
+        $this->sourceDriver->throwOnNext = new \RuntimeException('network unavailable');
+        $this->artisan('telegram:recover-operations')->assertSuccessful();
+        $this->assertSame('retrying', $purge->fresh()->status->value);
+        $this->assertSame(2, $purge->fresh()->metadata['storage_retirement']['review_attempts']);
+        $this->travel(241)->seconds();
+        $this->sourceDriver->existsResult = false;
+        $this->sourceDriver->contents[$source->telegram_message_id] = null;
+        $this->artisan('telegram:recover-operations')->assertSuccessful();
+        $this->assertSame('completed', $purge->fresh()->status->value);
+        $this->assertSame('absent', $purge->fresh()->metadata['storage_retirement']['observation']);
+        $this->assertSame(3, $purge->fresh()->metadata['storage_retirement']['review_attempts']);
+        $this->assertSame($source->size, (int) File::withTrashed()->sum('size'));
+        $this->assertDatabaseMissing('files', ['id' => $source->id]);
+        app()->call([new TelegramOperationJob($purge->id), 'handle']);
+        $this->postJson($path.'/review', $request, $this->headers)->assertNoContent();
+        $this->assertSame(['exists', 'exists', 'exists'], array_column($this->sourceDriver->calls, 'method'));
+    }
+
+    public function test_inconclusive_retirement_stops_after_budget_and_does_not_repeat_delete_when_present(): void
+    {
+        $source = $this->upload();
+        $row = $this->postJson('/storage-copies', $this->payload($source), $this->headers)->assertAccepted()->json('copies.0');
+        $path = '/storage-copies/'.$row['id'];
+        $verification = $this->postJson($path.'/verify', [], $this->headers)->assertAccepted()->json('operation_id');
+        $this->sourceDriver->throwOnNext = new \RuntimeException('connection reset by peer');
+        $this->postJson($path.'/retire', ['verification_id' => $verification, 'confirmed' => true, 'permanent' => true, 'permanent_confirmed' => true], $this->headers)->assertNoContent();
+        $purge = FileOperation::findOrFail(FileOperation::findOrFail($row['id'])->metadata['storage_copy']['purge_operation_id']);
+        $request = ['verification_id' => $verification, 'retry_inconclusive' => true];
+        $this->sourceDriver->calls = [];
+        $this->sourceDriver->existsResult = null;
+        $this->postJson($path.'/review', $request, $this->headers)->assertNoContent();
+        $this->travel(121)->seconds();
+        $this->artisan('telegram:recover-operations')->assertSuccessful();
+        $this->travel(241)->seconds();
+        $this->artisan('telegram:recover-operations')->assertSuccessful();
+        $this->assertSame('needs_review', $purge->fresh()->status->value);
+        $this->assertSame(3, $purge->fresh()->metadata['storage_retirement']['review_attempts']);
+        $this->assertArrayNotHasKey('review_requested', $purge->fresh()->metadata['storage_retirement']);
+        $this->travel(121)->seconds();
+        $this->artisan('telegram:recover-operations')->assertSuccessful();
+        $this->assertSame(['exists', 'exists', 'exists'], array_column($this->sourceDriver->calls, 'method'));
+        $this->sourceDriver->existsResult = true;
+        $this->postJson($path.'/review', $request, $this->headers)->assertNoContent();
+        $this->assertSame('needs_review', $purge->fresh()->status->value);
+        $this->assertSame('present', $purge->fresh()->metadata['storage_retirement']['observation']);
+        $this->assertSame(1, $purge->fresh()->metadata['storage_retirement']['review_attempts']);
+        $this->assertSame(['exists', 'exists', 'exists', 'exists'], array_column($this->sourceDriver->calls, 'method'));
+        $this->assertSoftDeleted($source);
+        $this->assertSame(2 * $source->size, (int) File::withTrashed()->sum('size'));
+        $this->deleteJson('/files/'.$row['file_id'])->assertUnprocessable();
+    }
+
+    public function test_retirement_absence_cannot_settle_if_destination_changes_during_probe(): void
+    {
+        $source = $this->upload();
+        $row = $this->postJson('/storage-copies', $this->payload($source), $this->headers)->assertAccepted()->json('copies.0');
+        $path = '/storage-copies/'.$row['id'];
+        $verification = $this->postJson($path.'/verify', [], $this->headers)->assertAccepted()->json('operation_id');
+        $this->sourceDriver->throwOnNext = new \RuntimeException('connection reset by peer');
+        $this->postJson($path.'/retire', ['verification_id' => $verification, 'confirmed' => true, 'permanent' => true, 'permanent_confirmed' => true], $this->headers)->assertNoContent();
+        $purge = FileOperation::findOrFail(FileOperation::findOrFail($row['id'])->metadata['storage_copy']['purge_operation_id']);
+        $this->sourceDriver->calls = [];
+        $this->sourceDriver->existsResult = false;
+        $this->sourceDriver->duringRetirementProbe = fn () => File::findOrFail($row['file_id'])->update(['checksum' => str_repeat('0', 64)]);
+        $this->postJson($path.'/review', ['verification_id' => $verification, 'retry_inconclusive' => true], $this->headers)->assertNoContent();
+        $this->assertSame('needs_review', $purge->fresh()->status->value);
+        $this->assertSoftDeleted($source);
+        $this->assertSame(2 * $source->size, (int) File::withTrashed()->sum('size'));
+        $this->assertSame(['exists'], array_column($this->sourceDriver->calls, 'method'));
+        $this->deleteJson('/files/'.$row['file_id'])->assertUnprocessable();
+    }
+
+    public function test_scheduled_retirement_probe_stops_if_destination_readback_expired(): void
+    {
+        $source = $this->upload();
+        $row = $this->postJson('/storage-copies', $this->payload($source), $this->headers)->assertAccepted()->json('copies.0');
+        $path = '/storage-copies/'.$row['id'];
+        $verification = $this->postJson($path.'/verify', [], $this->headers)->assertAccepted()->json('operation_id');
+        $this->sourceDriver->throwOnNext = new \RuntimeException('connection reset by peer');
+        $this->postJson($path.'/retire', ['verification_id' => $verification, 'confirmed' => true, 'permanent' => true, 'permanent_confirmed' => true], $this->headers)->assertNoContent();
+        $purge = FileOperation::findOrFail(FileOperation::findOrFail($row['id'])->metadata['storage_copy']['purge_operation_id']);
+        $this->sourceDriver->calls = [];
+        $this->sourceDriver->existsResult = null;
+        $this->postJson($path.'/review', ['verification_id' => $verification, 'retry_inconclusive' => true], $this->headers)->assertNoContent();
+        $this->travel(16)->minutes();
+        $this->sourceDriver->existsResult = false;
+        $this->artisan('telegram:recover-operations')->assertSuccessful();
+        $this->assertSame('needs_review', $purge->fresh()->status->value);
+        $this->assertArrayNotHasKey('review_requested', $purge->fresh()->metadata['storage_retirement']);
+        $this->assertSame(['exists'], array_column($this->sourceDriver->calls, 'method'));
+        $this->assertSoftDeleted($source);
+        $this->assertSame(2 * $source->size, (int) File::withTrashed()->sum('size'));
     }
 }

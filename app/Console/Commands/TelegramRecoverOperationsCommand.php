@@ -39,15 +39,26 @@ class TelegramRecoverOperationsCommand extends Command
                     $uncertain = in_array($operation->operation, [FileOperationType::Upload, FileOperationType::Copy], true)
                         && ! empty($operation->metadata['send_started_at'])
                         && empty($operation->metadata['upload_result']);
+                    $metadata = $operation->metadata ?? [];
+                    $retirement = $metadata['storage_retirement'] ?? [];
+                    $uncertainRetirement = $operation->operation === FileOperationType::Delete && isset($retirement['remote_delete_started_at'])
+                        && (! ($retirement['review_requested'] ?? false)
+                            || (int) ($retirement['review_attempts'] ?? 0) >= min(3, max(1, (int) ($retirement['review_limit'] ?? 1))));
+                    if ($uncertainRetirement) {
+                        unset($retirement['review_requested']);
+                        $retirement['observation'] = 'inconclusive';
+                        $metadata['storage_retirement'] = $retirement;
+                    }
                     $operation->forceFill([
-                        'status' => $uncertain ? FileOperationStatus::NeedsReview : FileOperationStatus::Pending,
+                        'status' => $uncertain || $uncertainRetirement ? FileOperationStatus::NeedsReview : FileOperationStatus::Pending,
+                        'metadata' => $metadata,
                         'lease_token' => null,
                         'lease_expires_at' => null,
-                        'error' => $uncertain ? 'Telegram may have received this upload. Review it before retrying.' : null,
+                        'error' => $uncertainRetirement ? 'Telegram may have deleted the retired source. Verify the remote outcome before retrying.' : ($uncertain ? 'Telegram may have received this upload. Review it before retrying.' : null),
                     ])->save();
                     $operation->touch();
 
-                    return ! $uncertain;
+                    return ! $uncertain && ! $uncertainRetirement;
                 });
 
                 if ($dispatch) {

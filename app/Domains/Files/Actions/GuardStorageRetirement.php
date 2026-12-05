@@ -12,7 +12,8 @@ class GuardStorageRetirement
     private function pending(int $userId): Builder
     {
         return FileOperation::query()->where('user_id', $userId)->where('operation', FileOperationType::Delete)
-            ->whereNotIn('status', ['completed', 'cancelled', 'failed'])->whereNotNull('metadata->storage_retirement->target_id');
+            ->where('status', '!=', 'completed')->whereNotNull('metadata->storage_retirement->target_id')
+            ->where(fn ($query) => $query->whereNotIn('status', ['cancelled', 'failed'])->orWhereNotNull('metadata->storage_retirement->remote_delete_started_at'));
     }
 
     /** Must be called under the existing owner mutation lock. */
@@ -46,7 +47,8 @@ class GuardStorageRetirement
 
     public function connection(int $userId, int $connectionId): void
     {
-        if ($this->pending($userId)->where('metadata->storage_retirement->target_connection_id', $connectionId)->exists()) {
+        if ($this->pending($userId)->where(fn ($query) => $query->where('metadata->storage_retirement->target_connection_id', $connectionId)
+            ->orWhere('telegram_connection_id', $connectionId))->exists()) {
             throw new \InvalidArgumentException('Wait for the verified storage migration retirement to finish.');
         }
     }

@@ -19,6 +19,7 @@ use App\Domains\Files\Models\File;
 use App\Domains\Files\Models\FileOperation;
 use App\Domains\Files\Services\DownloadIntegrityException;
 use App\Domains\Files\Services\PreparedDownloadIntegrity;
+use App\Domains\Identity\Models\User;
 use App\Domains\Media\Data\SharedChatCopySource;
 use App\Domains\Telegram\Actions\DownloadSharedChatTrack;
 use App\Domains\Telegram\Contracts\RetirementMessageProbe;
@@ -448,31 +449,66 @@ class TelegramOperationProcessor
         $operation = $this->markProcessing($operation);
         $source = $this->requireFile($operation);
         app(ManageStorageCopies::class)->assertRetirementDependencies($operation, $source);
-        $driver = $this->storageManager->for($source->connection);
-        $present = $driver instanceof RetirementMessageProbe
-            ? $driver->retirementPresence($source) : null;
         $proof = $operation->metadata['storage_retirement'];
-        unset($proof['review_requested']);
-        $proof['observation'] = $present === false ? 'absent' : ($present === true ? 'present' : 'inconclusive');
-        $proof['observed_at'] = now()->toIso8601String();
-        $operation = $this->lease->updateMetadata($operation->id, ['storage_retirement' => $proof]);
-        if ($present === false) {
-            // Revalidate after the remote observation, before local settlement.
-            app(ManageStorageCopies::class)->assertRetirementDependencies($operation, $source->fresh() ?? $source);
-            $this->completeDelete($operation, $source);
+        $limit = min(3, max(1, (int) ($proof['review_limit'] ?? 1)));
+        $attempts = (int) ($proof['review_attempts'] ?? 0);
+        // Consume an attempt before remote I/O, including a crashed probe.
+        if ($attempts >= $limit) {
+            $this->finishRetirementProbe($operation, null, allowRetry: false);
 
             return;
         }
-        $this->lease->mutate($operation->id, function (FileOperation $current): void {
-            $current->update(['status' => FileOperationStatus::NeedsReview, 'error' => 'Remote deletion is not conclusively confirmed. The destination remains protected.']);
+        $proof['review_attempts'] = $attempts + 1;
+        $proof['review_limit'] = $limit;
+        $operation = $this->lease->updateMetadata($operation->id, ['storage_retirement' => $proof]);
+        try {
+            $driver = $this->storageManager->for($source->connection);
+            $present = $driver instanceof RetirementMessageProbe
+                ? $driver->retirementPresence($source) : null;
+        } catch (Throwable) {
+            // A transport error is not proof of absence. Never replay deletion.
+            $present = null;
+        }
+        $this->finishRetirementProbe($operation, $present);
+        if ($present === false) {
+            $this->completeDelete($operation, $source);
+        }
+    }
+
+    private function finishRetirementProbe(FileOperation $operation, ?bool $present, bool $allowRetry = true): void
+    {
+        $this->lease->mutate($operation->id, function (FileOperation $current) use ($present, $allowRetry): void {
+            $metadata = $current->metadata;
+            $proof = $metadata['storage_retirement'];
+            $proof['observation'] = $present === false ? 'absent' : ($present === true ? 'present' : 'inconclusive');
+            $proof['observed_at'] = now()->toIso8601String();
+            $attempts = (int) ($proof['review_attempts'] ?? 0);
+            $retry = $allowRetry && $present === null && $attempts < min(3, max(1, (int) ($proof['review_limit'] ?? 1)));
+            if (! $retry) {
+                unset($proof['review_requested']);
+            }
+            $metadata['storage_retirement'] = $proof;
+            $current->forceFill([
+                'metadata' => $metadata,
+                'status' => $present === false ? FileOperationStatus::Processing : ($retry ? FileOperationStatus::Retrying : FileOperationStatus::NeedsReview),
+                'available_at' => $retry ? now()->addSeconds($attempts === 1 ? 120 : 240) : null,
+                'error' => $present === false ? null : 'Remote deletion is not conclusively confirmed. The destination remains protected.',
+            ])->save();
+            // The existing abandoned-operation sweep dispatches due probes.
         });
     }
 
     private function completeDelete(FileOperation $operation, File $file): FileOperation
     {
         $event = DB::transaction(function () use ($operation, $file): FileDeleteCompleted {
-            FileOperation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail();
-            $this->lease->assertOwned($operation->id);
+            User::query()->whereKey($operation->user_id)->lockForUpdate()->firstOrFail();
+            $locked = FileOperation::query()->whereKey($operation->id)->lockForUpdate()->firstOrFail();
+            $this->lease->assertOwned($locked->id);
+            $file = File::withTrashed()->where('user_id', $locked->user_id)->lockForUpdate()->findOrFail($file->id);
+            if (isset($locked->metadata['storage_retirement'])) {
+                app(ManageStorageCopies::class)->assertRetirementDependencies($locked, $file);
+            }
+            $operation->setRawAttributes($locked->getAttributes(), true);
             $operation->forceFill([
                 'status' => FileOperationStatus::Completed, 'error' => null, 'completed_at' => Carbon::now(), 'reserved_temp_bytes' => 0,
             ])->save();

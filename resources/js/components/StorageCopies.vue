@@ -11,7 +11,7 @@ import { formatFileSize } from '@/lib/localization.js';
 import type { PlacementSnapshot } from '@/lib/storagePlacement';
 type CopyPlan={batch:string;name:string;admitted:number;total:number;cancelled:boolean};
 type Source={id:number;name:string;size:number;connection_id:number|null};
-type CopyRow={id:number;batch:string;source_id:number;file_id:number|null;name:string;destination:string|null;status:string;progress:number;source_trashed:boolean;verification_id:number|null;verification_status:string|null;readback_completed:boolean;integrity_origin?:string;relocated?:boolean;archived_file_id?:number|null;purge_status?:string|null;can_purge_archive?:boolean;can_review_retirement?:boolean;retirement_observation?:string|null};
+type CopyRow={id:number;batch:string;source_id:number;file_id:number|null;name:string;destination:string|null;status:string;progress:number;source_trashed:boolean;verification_id:number|null;verification_status:string|null;readback_completed:boolean;integrity_origin?:string;relocated?:boolean;archived_file_id?:number|null;purge_status?:string|null;can_purge_archive?:boolean;can_review_retirement?:boolean;retirement_observation?:string|null;retirement_review_attempts?:number|null;retirement_review_limit?:number|null;retirement_review_next_at?:string|null};
 const props=defineProps<{open:boolean;files:Source[];directoryId:number|null;sourceDirectoryId?:number|null}>();
 const emit=defineEmits<{close:[];changed:[]}>();
 const {t,locale}=useLocalization();
@@ -120,7 +120,7 @@ async function retireRow(row:CopyRow, permanent=false){
 async function reviewRetirement(row:CopyRow){
     if(!row.verification_id||!row.readback_completed)return;
     await run(async send=>{
-        const response=await send(review.url(row.id),'POST',{verification_id:row.verification_id});
+        const response=await send(review.url(row.id),'POST',{verification_id:row.verification_id,retry_inconclusive:true});
         if(!response.ok&&response.status!==204)throw Error('Retirement review failed');
         emit('changed');
     });
@@ -188,6 +188,7 @@ async function relocateRow(row:CopyRow){
                         <p v-else-if="row.source_trashed" class="text-xs">{{ t('Original previously moved to Trash') }}</p>
                         <p v-else-if="row.readback_completed" class="text-xs">{{ t('Destination readback completed') }}</p>
                         <p v-else-if="row.verification_status" class="text-xs">{{ t('Verification') }}: {{ row.verification_status }}</p>
+                        <p v-if="row.retirement_review_next_at" class="text-xs text-muted-foreground">{{ t('Read-only remote checks scheduled; no deletion will be repeated.') }} · {{ row.retirement_review_attempts }}/{{ row.retirement_review_limit }} · <span dir="ltr">{{ new Date(row.retirement_review_next_at).toLocaleString(locale) }}</span></p>
                         <p v-if="row.can_review_retirement" class="text-xs text-muted-foreground">{{ t('Remote deletion outcome is uncertain. Check the original message without deleting again.') }}<template v-if="row.retirement_observation"> · {{ t(row.retirement_observation==='present'?'Original still observed': 'Remote result inconclusive') }}</template></p>
                         <div class="flex flex-wrap gap-2">
                             <Button v-if="row.can_review_retirement&&row.readback_completed" size="sm" variant="outline" :disabled="busy" @click="reviewRetirement(row)">{{ t('Check remote deletion outcome') }}</Button>

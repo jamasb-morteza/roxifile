@@ -50,4 +50,26 @@ class OperationRecoveryTest extends TestCase
         $this->assertSame('pending', $pending->fresh()->status->value);
         $this->assertSame('pending', $last->fresh()->status->value);
     }
+
+    public function test_recovery_fences_abandoned_retirement_and_exhausted_probe_without_queueing_delete(): void
+    {
+        $this->freezeTime();
+        $proof = ['remote_delete_started_at' => now()->subMinutes(5)->toIso8601String(), 'copy_id' => 1, 'target_id' => 2];
+        $unknown = FileOperation::factory()->create(['operation' => 'delete', 'status' => 'processing', 'updated_at' => now()->subMinutes(5), 'metadata' => ['storage_retirement' => $proof]]);
+        $exhausted = FileOperation::factory()->create(['operation' => 'delete', 'status' => 'processing', 'updated_at' => now()->subMinutes(5), 'metadata' => ['storage_retirement' => $proof + ['review_requested' => true, 'review_attempts' => 3, 'review_limit' => 3]]]);
+        $due = FileOperation::factory()->create(['operation' => 'delete', 'status' => 'retrying', 'updated_at' => now()->subMinutes(5), 'available_at' => now()->subMinute(), 'metadata' => ['storage_retirement' => $proof + ['review_requested' => true, 'review_attempts' => 1, 'review_limit' => 3]]]);
+        $future = FileOperation::factory()->create(['operation' => 'delete', 'status' => 'retrying', 'updated_at' => now()->subMinutes(5), 'available_at' => now()->addMinute(), 'metadata' => ['storage_retirement' => $proof + ['review_requested' => true, 'review_attempts' => 1, 'review_limit' => 3]]]);
+        Queue::fake([TelegramOperationJob::class]);
+        $this->artisan('telegram:recover-operations')->assertSuccessful();
+        foreach ([$unknown, $exhausted] as $operation) {
+            $this->assertSame('needs_review', $operation->fresh()->status->value);
+            $this->assertSame('inconclusive', $operation->fresh()->metadata['storage_retirement']['observation']);
+            $this->assertArrayNotHasKey('review_requested', $operation->fresh()->metadata['storage_retirement']);
+        }
+        $this->assertSame('pending', $due->fresh()->status->value);
+        $this->assertTrue($due->fresh()->metadata['storage_retirement']['review_requested']);
+        $this->assertSame('retrying', $future->fresh()->status->value);
+        Queue::assertPushed(TelegramOperationJob::class, 1);
+        Queue::assertPushed(TelegramOperationJob::class, fn ($job) => $job->operationId === $due->id);
+    }
 }

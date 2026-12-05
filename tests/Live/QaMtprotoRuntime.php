@@ -49,6 +49,12 @@ final class QaMtprotoRuntime extends RoxiRuntime
 
     public bool $loseNextDeleteResponse = false;
 
+    public bool $loseNextRetirementProbeResponse = false;
+
+    public int $retirementProbes = 0;
+
+    public int $deleteCalls = 0;
+
     private ?array $upload = null;
 
     private ?array $pending = null;
@@ -182,9 +188,14 @@ final class QaMtprotoRuntime extends RoxiRuntime
     public function getMessages(int $chatId, array $messageIds): array
     {
         if (isset($this->retiredMessages[$chatId]) && $messageIds === [$this->retiredMessages[$chatId]]) {
+            $this->retirementProbes++;
             $result = $this->transport->messages($chatId, $messageIds);
             if (! PersonalTelegramMessageLookup::explicitEmpty($result, $messageIds[0])) {
                 throw new RuntimeException('QA retired message absence was not confirmed.');
+            }
+            if ($this->loseNextRetirementProbeResponse) {
+                $this->loseNextRetirementProbeResponse = false;
+                throw new RuntimeException('QA injected lost read-only probe response.');
             }
 
             return $result;
@@ -296,6 +307,7 @@ final class QaMtprotoRuntime extends RoxiRuntime
         $record = $this->requireRecord($chatId, $messageIds);
         // Verify remote identity before deleting; never delete an unconfirmed ID.
         $this->getMessages($chatId, $messageIds);
+        $this->deleteCalls++;
         $this->transport->delete($chatId, $messageIds);
         $result = $this->transport->messages($chatId, $messageIds);
         $confirmed = false;

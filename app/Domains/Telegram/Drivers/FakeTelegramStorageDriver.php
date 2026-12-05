@@ -31,6 +31,8 @@ class FakeTelegramStorageDriver implements RetirementMessageProbe, TelegramStora
 
     public ?\Closure $duringUpload = null;
 
+    public ?\Closure $duringRetirementProbe = null;
+
     public function upload(FileOperation $operation, File $file, TelegramUploadContent $content, callable $onProgress): TelegramUploadResult
     {
         $this->record('upload', $file->id, null, null);
@@ -80,7 +82,14 @@ class FakeTelegramStorageDriver implements RetirementMessageProbe, TelegramStora
 
     public function retirementPresence(File $file): ?bool
     {
-        return $this->exists($file);
+        $result = $this->exists($file);
+        if ($this->duringRetirementProbe !== null) {
+            $callback = $this->duringRetirementProbe;
+            $this->duringRetirementProbe = null;
+            $callback();
+        }
+
+        return $result;
     }
 
     public function exists(File $file): ?bool
